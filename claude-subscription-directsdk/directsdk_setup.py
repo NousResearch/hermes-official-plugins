@@ -240,6 +240,10 @@ POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or 
                  f"{PLUGIN_ID}`).")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
+# Per-profile caller name for every Claude Code child (#296). `hermes-agent` stays the default; a profile
+# whose account rejects full Hermes turns under it can choose `sdk-cli` instead.
+ENTRYPOINT_SETTING = "claude_code_entrypoint"
+ENTRYPOINTS = ("hermes-agent", "sdk-cli")
 # The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
 # using the login the Hermes process inherited (#313). Off by default: one person's profiles share one subscription.
 ISOLATE_LOGINS_SETTING = "isolate_profile_logins"
@@ -257,9 +261,9 @@ FLAG_FETCH_BLOCKERS = ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELE
 # entrypoint, or a server flag, it races the turn for the one upstream request the relay admits.
 ALWAYS_QUIET = {"DISABLE_AUTOUPDATER": "1", "DISABLE_FEEDBACK_COMMAND": "1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"}
 # Native names its caller on every request (`cc_entrypoint` in the billing header, the user agent).
-# Under `-p` it defaults to `sdk-cli`, and subscriptions draw the 5-hour window about 2x faster per
-# token for `sdk-*` callers than for the interactive CLI or a client's own name (anthropics/claude-code#97074).
-# An inherited host name (`sdk-py`, `claude-desktop`) would reach the child too, so it is overwritten.
+# Keep the existing `hermes-agent` default; a profile can explicitly choose `sdk-cli` for accounts
+# that reject full Hermes turns under that default (#296). Caller-dependent eligibility and metering
+# are upstream behavior, not guaranteed by this setting. Never inherit another host's caller name.
 # Off the `sdk-*` names native offers its artifact tool and adds a scratchpad line to every request;
 # CLAUDE_CODE_DISABLE_ARTIFACT keeps the request identical to the `sdk-cli` one apart from the name.
 CALLER_IDENTITY = {"CLAUDE_CODE_ENTRYPOINT": "hermes-agent", "CLAUDE_CODE_DISABLE_ARTIFACT": "1"}
@@ -723,14 +727,35 @@ def login_evidence(env=None):
     return (True, f"Claude login in {folder or _config_dir(child)}") if isinstance(account, dict) and account else (False, None)
 
 
+class ClaudeUpstreamConfigError(RuntimeError):
+    """A gateway setting is set but unusable: the request is refused instead of going to Anthropic directly."""
+
+
+def claude_code_entrypoint():
+    """The active profile's Claude Code caller name, or ``ClaudeUpstreamConfigError`` naming an unusable one.
+
+    Read on every spawn, so a profile switch or a later edit applies to the next child without a restart.
+    """
+    value = _setting(ENTRYPOINT_SETTING, CALLER_IDENTITY["CLAUDE_CODE_ENTRYPOINT"])
+    if value is None or value == "":
+        # Unset, or cleared in the settings UI: the default caller, not an unusable value.
+        return CALLER_IDENTITY["CLAUDE_CODE_ENTRYPOINT"]
+    if value not in ENTRYPOINTS:
+        raise ClaudeUpstreamConfigError(
+            f"{ENTRYPOINT_SETTING} must be 'hermes-agent' or 'sdk-cli' (got {value!r}); refusing to start Claude Code")
+    return value
+
+
 def apply_traffic_policy(env, telemetry=None):
     """Set the plugin's Claude Code traffic flags on a child ``env`` (in place) and return it.
 
     Never removes anything: a flag the user exported in Hermes' own environment
     (``DISABLE_TELEMETRY``, ``DO_NOT_TRACK``, ...) still reaches the child with the setting on.
-    The caller name is the one value replaced, whatever the parent set.
+    The caller name follows the active profile's setting, whatever the parent set.
     """
+    entrypoint = claude_code_entrypoint()
     env.update(ALWAYS_QUIET, **CALLER_IDENTITY)
+    env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
     if not (telemetry_enabled() if telemetry is None else telemetry):
         env.update(QUIET_TRAFFIC)
     return env
@@ -951,10 +976,12 @@ def setup_status(command=None, env=None, timeout=20):
         return {"available": False, "logged_in": False, "plan": "", "detail": missing_hint(command, env), "login_command": None}
     login_command = resolved + ["auth", "login"]
     try:
-        child = _child_env(env)
+        child = _child_env(env)  # Invalid profile settings must not look like a logged-out CLI.
         resolve_upstream()  # an unusable gateway setting fails setup, and an opted-in one logs where the login goes
     except (UnscopedSecretError, ClaudeCodeLoggedOut, ClaudeUpstreamConfigError) as error:
-        return {"available": True, "logged_in": False, "plan": "", "detail": str(error), "login_command": login_command}
+        # A bad setting is not a login problem: never offer `claude auth login` over it.
+        return {"available": True, "logged_in": False, "plan": "", "detail": str(error),
+                "login_command": None if isinstance(error, ClaudeUpstreamConfigError) else login_command}
     logged_in, plan, metered = subscription_verdict(read_auth_status(resolved, child, timeout) or {})
     detail = "" if logged_in else (f"Claude Code isn't signed in. Sign in with "
                                    f"`{sign_in_command(resolved[0], child.get('CLAUDE_CONFIG_DIR'))}`, then try again.")
@@ -1222,10 +1249,6 @@ Upstream = namedtuple("Upstream", "url proxy context opted_in child_env", defaul
 _logger = logging.getLogger(__name__)
 _warned = set()
 _warned_lock = threading.Lock()
-
-
-class ClaudeUpstreamConfigError(RuntimeError):
-    """A gateway setting is set but unusable: the request is refused instead of going to Anthropic directly."""
 
 
 def _loopback(host):

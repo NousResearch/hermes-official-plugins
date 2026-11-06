@@ -237,6 +237,17 @@ def _plan_limit(message):
             'error_context': {'display_message': message}}
 
 
+def _caller_name():
+    """The caller this profile's Claude Code children run as, for messages about a refusal.
+
+    An unusable setting is reported by the request path itself, so a message never fails over it.
+    """
+    try:
+        return _directsdk_setup.claude_code_entrypoint()
+    except Exception:
+        return _directsdk_setup.CALLER_IDENTITY["CLAUDE_CODE_ENTRYPOINT"]
+
+
 def classify_api_error(error, **_):
     # Hermes' stale-call watchdog stops a hung call through Client.cancel(), so its kill comes back as our cancel
     # error, which Hermes would retry as unknown: classify it as the timeout it is. A user interrupt never arrives
@@ -252,7 +263,7 @@ def classify_api_error(error, **_):
     if type(error).__name__ == 'ClaudeAPIError' and THIRD_PARTY_EXTRA_USAGE in str(error).lower():
         return _plan_limit(
             'Claude refused this request and would bill it to extra usage ("Third-party apps now draw from your '
-            'extra usage"), which this account cannot draw now. Claude Code runs as `hermes-agent` for this '
+            f'extra usage"), which this account cannot draw now. Claude Code runs as `{_caller_name()}` for this '
             'provider. Check the plan and extra-usage settings at https://claude.ai/settings/usage (on Team or '
             f'Enterprise, your workspace admin controls them). Upstream said: {str(error)[:400]}')
     # A request refused before Claude Code starts fails the same way on every retry; another provider may serve it.

@@ -16,6 +16,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -207,7 +208,11 @@ def rewrite_loopback_url(url: str) -> tuple[str, Optional[dict[str, str]]]:
 # ---- Health / VNC ----
 
 # One VNC address per Camofox server URL: routed profiles may each point CAMOFOX_URL at their own server.
-_vnc_url_by_camofox_url: dict[str, Optional[str]] = {}
+_vnc_url_by_camofox_url: dict[str, str] = {}
+# When a healthy server last reported no VNC. VNC can be switched on by a server restart, so
+# "no VNC" is re-probed after a while instead of on every browser_navigate.
+_vnc_missing_at: dict[str, float] = {}
+_VNC_REPROBE_SECONDS = 60.0
 
 
 def _vnc_url_from_health(url: str, resp: Any) -> Optional[str]:
@@ -229,10 +234,11 @@ def check_camofox_available() -> bool:
         with requests.get(f"{url}/health", timeout=5) as resp:
             if resp.status_code == 200 and url not in _vnc_url_by_camofox_url:
                 vnc_url = _vnc_url_from_health(url, resp)
-                # A healthy server can answer before VNC is enabled. Only cache a real URL:
-                # caching None makes get_vnc_url() treat "no VNC yet" as authoritative forever.
                 if vnc_url:
                     _vnc_url_by_camofox_url[url] = vnc_url
+                    _vnc_missing_at.pop(url, None)
+                else:
+                    _vnc_missing_at[url] = time.monotonic()
             return resp.status_code == 200
     except Exception:
         return False
@@ -241,7 +247,9 @@ def check_camofox_available() -> bool:
 def get_vnc_url() -> Optional[str]:
     """The VNC URL the configured Camofox server exposes, or None."""
     url = get_camofox_url()
-    if url not in _vnc_url_by_camofox_url:
+    missing_at = _vnc_missing_at.get(url)
+    if url not in _vnc_url_by_camofox_url and (
+            missing_at is None or time.monotonic() - missing_at >= _VNC_REPROBE_SECONDS):
         check_camofox_available()
     return _vnc_url_by_camofox_url.get(url)
 

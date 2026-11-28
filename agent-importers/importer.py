@@ -229,8 +229,9 @@ def claude_rule_to_command_pattern(rule: str) -> Optional[str]:
 
 
 # settings.json ``hooks`` event -> Hermes shell-hook event. Each imported entry keeps the Claude name as
-# ``event_name`` so a script branching on ``hook_event_name`` still sees ``PreToolUse`` (core reads it
-# since the shell-hook ``event_name`` key; older cores ignore the key). Absent on purpose: PreCompact (no
+# ``event_name`` so a script branching on ``hook_event_name`` still sees ``PreToolUse`` (read by cores with
+# the shell-hook ``event_name`` key, NousResearch/hermes-agent#158713; older cores ignore it and send the
+# Hermes name). Absent on purpose: PreCompact (no
 # Hermes event), Notification / PermissionRequest (UI-only), and ``type: "prompt"`` hooks (LLM-judged).
 CLAUDE_HOOK_EVENTS: dict[str, str] = {
     "PreToolUse": "pre_tool_call", "PostToolUse": "post_tool_call",
@@ -265,9 +266,19 @@ def claude_hook_matcher(matcher: Any) -> tuple[Optional[str], list[str]]:
     return "|".join(dict.fromkeys(mapped)) or None, unmapped
 
 
-def _hook_notes(claude_event: str, command: str, unmapped: list[str]) -> list[str]:
+# The only Claude events whose ``matcher`` filters on a tool; Hermes honours ``matcher`` only on their
+# counterparts, so any other event's matcher (SessionStart ``startup|resume``) cannot be carried over.
+_CLAUDE_TOOL_HOOK_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
+
+
+def _hook_notes(claude_event: str, command: str, unmapped: list[str], dropped: Optional[str]) -> list[str]:
     """What the user must know for an imported hook to behave as it did under Claude Code."""
     notes = []
+    if claude_event in _CLAUDE_TOOL_HOOK_EVENTS:
+        notes.append("stdin `tool_name`/`tool_input` use Hermes tools (`terminal`, `patch`, ...); "
+                     "a script that checks for `Bash` or `Edit` never matches")
+    if dropped:
+        notes.append(f"matcher {dropped!r} dropped: Hermes runs this hook on every {CLAUDE_HOOK_EVENTS[claude_event]}")
     if unmapped:
         notes.append(f"matcher names {', '.join(unmapped)}, which Hermes has no tool for; that part never matches")
     if "CLAUDE_PROJECT_DIR" in command:
@@ -617,6 +628,9 @@ class AgentImporter:
                 if not isinstance(group, dict):
                     continue
                 matcher, unmapped = claude_hook_matcher(group.get("matcher"))
+                dropped = None
+                if matcher and str(claude_event) not in _CLAUDE_TOOL_HOOK_EVENTS:
+                    dropped, matcher, unmapped = str(group.get("matcher")), None, []
                 for hook in group.get("hooks") or []:
                     if not isinstance(hook, dict):
                         continue
@@ -631,7 +645,8 @@ class AgentImporter:
                         entry["matcher"] = matcher
                     if isinstance(hook.get("timeout"), (int, float)) and hook["timeout"] > 0:
                         entry["timeout"] = int(hook["timeout"])
-                    # Identity is (command, matcher): the consent allowlist keys on the same pair.
+                    # Identity within an event is (command, matcher): core registers each (event, matcher,
+                    # command) once, and consent keys on (event, command).
                     same = [e for e in present + [e for ev, e in added if ev == event]
                             if (e.get("command"), e.get("matcher")) == (entry["command"], entry.get("matcher"))]
                     if same:
@@ -640,7 +655,7 @@ class AgentImporter:
                     added.append((event, entry))
                     self.record(kind, source, f"config.yaml hooks.{event}", "imported",
                                 "" if self.execute else "Would add shell hook (consent prompt on first use)",
-                                notes=_hook_notes(str(claude_event), entry["command"], unmapped))
+                                notes=_hook_notes(str(claude_event), entry["command"], unmapped, dropped))
         if added and self.execute:
             for event, entry in added:
                 block[event] = [*(block.get(event) if isinstance(block.get(event), list) else []), entry]

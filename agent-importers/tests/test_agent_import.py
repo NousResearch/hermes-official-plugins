@@ -336,6 +336,7 @@ def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree,
             {"type": "prompt", "prompt": "is this safe?"}]}],
         "Stop": [{"hooks": [{"type": "command", "command": "run-tests.sh"}]}],
         "PreCompact": [{"hooks": [{"type": "command", "command": "x.sh"}]}],
+        "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "warm.sh"}]}],
     }
     (claude_tree / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     report = run_import("claude-code", claude_tree, hermes_home, execute=True)
@@ -348,12 +349,14 @@ def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree,
         "terminal|patch|NotebookEdit", 5, "PreToolUse")
     assert config["hooks"]["pre_verify"] == [{"command": "run-tests.sh", "event_name": "Stop"}]
     hooks = [i for i in report["items"] if i["kind"] == "hooks"]
-    assert sorted(i["status"] for i in hooks) == ["imported", "imported", "skipped", "skipped"]
+    assert config["hooks"]["on_session_start"] == [{"command": "warm.sh", "event_name": "SessionStart"}]
+    assert sorted(i["status"] for i in hooks) == ["imported", "imported", "imported", "skipped", "skipped"]
 
     from agent_importers_plugin.cli import print_import_report
     print_import_report(report, dry_run=False)
     out = capsys.readouterr().out
     assert "NotebookEdit" in out and "$CLAUDE_PROJECT_DIR is not set" in out and "edited files" in out
+    assert "never matches" in out and "matcher 'startup' dropped" in out and "startup, which" not in out
 
     again = run_import("claude-code", claude_tree, hermes_home, execute=True)
     assert all(i["status"] != "imported" for i in again["items"] if i["kind"] == "hooks")

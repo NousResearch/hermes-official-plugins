@@ -177,7 +177,7 @@ def secret_source_bootstrap_env():
     try:
         from agent.secret_sources.registry import list_sources
         names.update(name for source in list_sources() if (name := source.token_env({})))
-    except Exception:  # an older core without the registry keeps the static names
+    except ImportError:  # an older core without the registry keeps the static names
         pass
     return names
 

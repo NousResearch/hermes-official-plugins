@@ -615,14 +615,18 @@ class AgentImporter:
                 # category; only a byte-identical twin is the same skill, so only that one skips.
                 twins = [t for t in sorted(destination_root.parent.glob(f"*/{skill_dir.name}"))
                          if (t / "SKILL.md").is_file()]
-                same = next((t for t in twins if skill_tree_digest(t) == skill_tree_digest(skill_dir)), None)
+                digest = skill_tree_digest(skill_dir) if twins else None
+                same = next((t for t in twins if skill_tree_digest(t) == digest), None)
                 if same:
                     self.record("skill", skill_dir, destination, "skipped",
                                 f"Already imported under {same.parent.name}")
                     continue
-                if twins:
+                # Skills are looked up by name, so a second same-named copy makes the name ambiguous:
+                # report it like any other conflict, and only --overwrite writes it.
+                if twins and not self.overwrite:
                     self.record("skill", skill_dir, destination, "conflict",
                                 f"Name already exists under {twins[0].parent.name} with different content")
+                    continue
 
             def copy(skill_dir=skill_dir, destination=destination) -> str | None:
                 # Stage beside the destination and swap only after a complete copy: the old code

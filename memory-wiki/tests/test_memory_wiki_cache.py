@@ -136,7 +136,7 @@ def test_cached_result_is_identical_to_the_uncached_path(tmp_path, memory_wiki_c
     db_path = tmp_path / "state.db"
     db = _three_sessions(db_path)
     try:
-        sidecar = tmp_path / "cache" / "memory-wiki" / "session_units-v2.json"
+        sidecar = tmp_path / "cache" / "memory-wiki" / memory_wiki_cache.CACHE_FILENAME
         cache = memory_wiki_cache.SessionUnitCache(sidecar)
         cached = memory_wiki_core.build_memory_overview(
             db, subject_limit=50, day_limit=30, cache=cache
@@ -285,6 +285,7 @@ def test_default_cache_is_profile_scoped(tmp_path, memory_wiki_cache, monkeypatc
     second = mwc.default_cache(tmp_path / "home-b" / "cache" / "memory-wiki")
     assert second is not first, "a different HERMES_HOME must not share units"
 
+
 def test_bounded_snippets_keep_the_user_evidence_the_finalizer_ranks_first(
     tmp_path, hermes_home, memory_wiki_core, memory_wiki_cache
 ):
@@ -317,7 +318,7 @@ def test_bounded_snippets_keep_the_user_evidence_the_finalizer_ranks_first(
 
     db = hermes_state.SessionDB(db_path=db_path, read_only=True)
     try:
-        sidecar = tmp_path / "cache" / "memory-wiki" / "session_units-v2.json"
+        sidecar = tmp_path / "cache" / "memory-wiki" / memory_wiki_cache.CACHE_FILENAME
         cache = memory_wiki_cache.SessionUnitCache(sidecar)
         cached = memory_wiki_core.build_memory_overview(db, subject_limit=50, day_limit=30, cache=cache)
         cache.flush()

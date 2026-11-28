@@ -39,7 +39,10 @@ def test_both_frontends_cover_host_platform_sources():
     known = {node.value.value for node in platform.body
              if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
              and isinstance(node.value.value, str)}
-    assert "weixin" in known and "email" in known
+    assert "email" in known
+    # Platforms that left core for a plugin keep writing the same session source, and
+    # sessions recorded before the move keep theirs: the UI still has to label them.
+    known |= {"weixin", "wecom", "wecom_callback", "dingtalk", "yuanbao"}
     desktop = (PLUGIN / "desktop/plugin.js").read_text(encoding="utf-8")
     dictionaries = _dictionary_keys(desktop, "source")
     assert len(dictionaries) == 2

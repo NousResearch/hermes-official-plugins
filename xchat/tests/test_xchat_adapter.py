@@ -1419,3 +1419,30 @@ async def test_a_binary_keychange_from_the_accounts_other_device_refreshes_its_r
     api.events_pages["999-999"] = {"data": [], "meta": {"conversation_key_events": [thrift_like]}}
     await adapter._poll_conversation("999-999")
     assert {k["public_key_version"] for k in crypto.signing_keys} == {"1", "2"}
+
+
+@pytest.mark.asyncio
+async def test_self_chat_handshake_names_the_conversation_for_the_real_sdk():
+    """`hermes send -t xchat:<own id>` with no stored key starts a self-chat handshake. The real
+    chat_xdk derives a 1:1 id only from two distinct users and raised "cannot derive a one-to-one
+    conversation id from 1 distinct user(s)" before any request was made (#173)."""
+    pytest.importorskip("chat_xdk")
+    crypto = XChatCrypto()
+    reg = crypto.generate_and_register_payload()
+    crypto.load_keys(reg["private_keys_b64"], reg["version"])
+    crypto.set_identity("999")
+    pub = reg["registration"]["public_key"]
+    api = FakeApi()
+    api.public_keys["999"] = [{
+        "public_key_version": reg["version"],
+        "public_key": pub["public_key"],
+        "signing_public_key": pub["signing_public_key"],
+        "identity_public_key_signature": pub["identity_public_key_signature"],
+    }]
+
+    out = await xchat_adapter._initiate_conversation(api, crypto, "999", "999")
+
+    assert out["conversation_key"]
+    assert api.key_changes and api.key_changes[0][0] == "999"
+    keys = api.key_changes[0][1]["conversation_participant_keys"]
+    assert [k["user_id"] for k in keys] == ["999"]

@@ -1645,7 +1645,10 @@ async def _initiate_conversation(
             }
         )
 
-    prepared = crypto.prepare_conversation_key_change(participants)
+    # The SDK derives a 1:1 id from two distinct users and refuses a self-chat's single one, so name
+    # the self-chat in the SDK's own ``A:B`` form.
+    self_chat_id = f"{bot_user_id}:{recipient_id}" if bot_user_id == recipient_id else None
+    prepared = crypto.prepare_conversation_key_change(participants, conversation_id=self_chat_id)
     resp = await api.add_conversation_keys(recipient_id, prepared["body"])
     data = resp.get("data") or {}
     return {

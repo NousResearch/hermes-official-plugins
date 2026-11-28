@@ -1152,6 +1152,11 @@ class Client:
                     frame = copy.deepcopy(frame)
                     if frame['type'] == 'user' and index < len(frames) - 1:
                         frame['shouldQuery'] = False
+                    elif frame['type'] == 'user':
+                        # Hermes' text, never a command line: native runs a turn that opens with one of its built-in
+                        # names (/skills, /help, /cost) as a local command even under --disable-slash-commands, and
+                        # answers with no model request (#550). Native's own SDK mark for such a message.
+                        frame['text_not_typed'] = True
                     send(json.dumps(frame, allow_nan=False) + '\n')
                     if frame.get('shouldQuery') is False:
                         while True:

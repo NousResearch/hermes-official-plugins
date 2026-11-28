@@ -44,3 +44,18 @@ def test_a_tool_call_cut_off_mid_argument_is_dropped_and_the_stream_still_captur
     assert capture.complete
     assert capture.message['content'] == [{'type': 'text', 'text': 'Writing it.'}]
     assert capture.message['stop_reason'] == 'max_tokens'
+
+
+def test_a_complete_call_with_a_raw_control_character_in_a_string_is_kept():
+    """#538: a literal tab or newline inside an argument string is a finished call, not a cut-off one; strict
+    parsing dropped it and Hermes re-sent the request with finish length on every retry."""
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"content": "a\tb\nc"}'}},
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert capture.unparsed_calls == []
+    assert capture.message['content'] == [{'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {'content': 'a\tb\nc'}}]

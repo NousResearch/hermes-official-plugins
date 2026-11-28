@@ -18,7 +18,7 @@ def _adapter(**extra) -> HomeAssistantAdapter:
     return HomeAssistantAdapter(PlatformConfig(enabled=True, token="tok", extra=extra))
 
 
-@pytest.mark.parametrize("raw", ["abc", "", "   ", "12s", None, [], {}])
+@pytest.mark.parametrize("raw", ["abc", "", "   ", "12s", None, [], {}, float("inf")])
 def test_a_non_numeric_cooldown_falls_back_to_the_default(raw):
     adapter = _adapter(cooldown_seconds=raw)
     assert adapter._cooldown_seconds == 30

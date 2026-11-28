@@ -382,7 +382,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             return 30
         try:
             return max(0, int(float(raw)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # OverflowError: YAML .inf
             return 30
 
     @classmethod

@@ -810,11 +810,6 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools:
     return mcp
 
 
-def _eager_events() -> bool:
-    """HERMES_MCP_EAGER_EVENTS=1: start the poll thread with the server, as before."""
-    return os.environ.get("HERMES_MCP_EAGER_EVENTS", "").strip() == "1"
-
-
 def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False,
                    tools_only: bool = False) -> None:
     """Start the Hermes MCP server on stdio."""
@@ -828,11 +823,8 @@ def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_ho
     # --tools-only serves no bridge tools, so it starts no event bridge (no state.db poller).
     bridge = None if tools_only else EventBridge()
     if bridge is not None:
-        if _eager_events():
-            bridge.start()  # opt-in old behaviour
-        else:
-            bridge.prime()  # baseline now; the first events_poll / events_wait starts the poll thread
-            bridge._auto_start = True
+        bridge.prime()  # baseline now; the first events_poll / events_wait starts the poll thread
+        bridge._auto_start = True
     server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
     import asyncio
 

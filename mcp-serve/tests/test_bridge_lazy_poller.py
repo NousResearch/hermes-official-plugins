@@ -161,8 +161,7 @@ def test_stop_is_final(fake_state):
     assert not b._running and b._thread is None
 
 
-@pytest.mark.parametrize("eager", [False, True])
-def test_run_mcp_server_primes_and_starts_only_when_eager(monkeypatch, fake_state, eager):
+def test_run_mcp_server_primes_without_starting_the_poller(monkeypatch, fake_state):
     seen = {}
 
     class _Server:
@@ -178,10 +177,6 @@ def test_run_mcp_server_primes_and_starts_only_when_eager(monkeypatch, fake_stat
 
     monkeypatch.setattr(B, "_MCP_SERVER_AVAILABLE", True)
     monkeypatch.setattr(B, "create_mcp_server", fake_create)
-    if eager:
-        monkeypatch.setenv("HERMES_MCP_EAGER_EVENTS", "1")
-    else:
-        monkeypatch.delenv("HERMES_MCP_EAGER_EVENTS", raising=False)
     orig_init = B.EventBridge.__init__
 
     def init(self):
@@ -191,6 +186,6 @@ def test_run_mcp_server_primes_and_starts_only_when_eager(monkeypatch, fake_stat
     monkeypatch.setattr(B.EventBridge, "__init__", init)
     B.run_mcp_server()
     assert seen["baselined_at_run"] is True
-    assert seen["thread_at_run"] is eager
-    assert seen["bridge"]._auto_start is (not eager)
+    assert seen["thread_at_run"] is False
+    assert seen["bridge"]._auto_start is True
     assert seen["bridge"]._stopped

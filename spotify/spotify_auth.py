@@ -304,7 +304,10 @@ def _token_post(
     try:
         payload = response.json()
     except ValueError as exc:
-        raise _err(invalid_message, invalid_code, relogin=relogin_required) from exc
+        # A captive portal or proxy page, not Spotify rejecting the grant: no relogin, so the
+        # refresh token is not quarantined over a transient network problem.
+        raise _err(f"Spotify {what} returned a non-JSON response (a proxy or captive portal?).",
+                   failed_code) from exc
     if not isinstance(payload, dict) or not _clean(payload.get("access_token")):
         raise _err(invalid_message, invalid_code, relogin=relogin_required)
     return payload

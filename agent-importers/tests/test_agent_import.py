@@ -10,6 +10,7 @@ nothing touches the real home.
 """
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -345,6 +346,30 @@ class TestCodexImport:
 
     def test_skill_copied(self, report, hermes_home):
         assert (hermes_home / "skills" / "codex-imports" / "db-migrate" / "SKILL.md").exists()
+
+
+def test_a_skill_already_imported_under_another_category_is_not_copied_again(codex_tree, hermes_home):
+    """A byte-identical copy under another category (left by a dedupe that removed the
+    codex-imports twin) is skipped; a same-named skill with different content is a conflict and
+    writes nothing until --overwrite."""
+    source = codex_tree / "skills" / "db-migrate"
+    other = hermes_home / "skills" / "claude-code-imports" / "db-migrate"
+    shutil.copytree(source, other)
+    own = hermes_home / "skills" / "codex-imports" / "db-migrate"
+
+    items = {i["source"]: i for i in run_import("codex", codex_tree, hermes_home, execute=True)["items"]}
+    assert (items[str(source)]["status"], items[str(source)]["reason"]) == (
+        "skipped", "Already imported under claude-code-imports")
+    assert not own.exists()
+
+    (other / "SKILL.md").write_text("---\nname: db-migrate\n---\n\nEdited since import.\n", encoding="utf-8")
+    items = [i for i in run_import("codex", codex_tree, hermes_home, execute=True)["items"]
+             if i["source"] == str(source)]
+    assert [i["status"] for i in items] == ["conflict"]
+    assert "claude-code-imports" in items[0]["reason"] and not own.exists()
+
+    run_import("codex", codex_tree, hermes_home, execute=True, overwrite=True)
+    assert (own / "SKILL.md").read_text(encoding="utf-8") == (source / "SKILL.md").read_text(encoding="utf-8")
 
 
 class TestCursorImport:

@@ -28,19 +28,14 @@ _BEAT_S = 1.0
 
 
 class SlotCapacityCancelled(RuntimeError):
-    """A queued call was dropped while waiting for a ``max_concurrent`` slot.
+    """``Client.cancel()`` (Hermes' stale watchdog, or an interrupt) stopped a call still queued behind a full
+    ``max_concurrent`` pool. It is the plugin's cancel error, classified as a timeout like any cancel; the message
+    also names the cap that kept the call from starting (#475)."""
 
-    Distinct from an operator interrupt so the turn error and core's ``error_type``
-    name the real cause instead of looking like ``Claude request cancelled`` (#475).
-    """
-
-    def __init__(self, running: int, limit: int):
+    def __init__(self, running, limit):
         self.running, self.limit = running, limit
-        super().__init__(
-            f"Claude Code call was cancelled while waiting for a free slot "
-            f"({running} running, max_concurrent {limit}). "
-            f"Raise the plugin setting max_concurrent to run more at once."
-        )
+        super().__init__(f'Claude request cancelled while waiting for a free Claude Code slot ({running} running, '
+                         f'max_concurrent {limit}). Raise the plugin setting max_concurrent to run more at once.')
 
 
 class _Waiter:
@@ -113,7 +108,9 @@ def acquire(limit, cancelled, timeout, beat):
                     logger.info('Claude Code call started after waiting %.1f s for a free slot', waited)
                 return slot
             if cancelled.is_set():
-                raise SlotCapacityCancelled(running, limit)
+                if running >= limit:
+                    raise SlotCapacityCancelled(running, limit)
+                raise RuntimeError('Claude request cancelled')
             if waited >= timeout:
                 raise TimeoutError(f'Claude request timed out after {waited:.0f} s waiting for a free Claude Code '
                                    f'slot ({running} running, max_concurrent {limit})')

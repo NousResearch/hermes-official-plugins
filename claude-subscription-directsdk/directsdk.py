@@ -154,6 +154,11 @@ def _parse_tool_arguments(args):
     except ValueError as err:
         logger.warning('Malformed JSON in assistant tool_calls arguments (%s); preserving bounded raw text', err)
         return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}
+    if not isinstance(parsed, dict):
+        # A tool_use input must be an object: a list or scalar would 400 every retry of the same history.
+        logger.warning('Assistant tool_calls arguments are JSON %s, not an object; preserving bounded raw text',
+                       type(parsed).__name__)
+        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}
     return parsed
 
 

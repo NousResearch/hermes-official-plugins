@@ -70,3 +70,16 @@ def test_prepare_history_treats_corrupted_carrier_arguments_as_mismatch_and_caps
     tool_use = frames[1]["message"]["content"][0]
     assert tool_use["type"] == "tool_use"
     assert len(tool_use["input"]["_unparsed_arguments"]) == directsdk._UNPARSED_ARGUMENTS_CAP
+
+
+def test_prepare_history_wraps_json_that_is_not_an_object():
+    # A tool_use input must be an object; a list or scalar would be refused upstream on every retry.
+    for raw in ('[1, 2]', '"text"', 'null'):
+        messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_3", "type": "function", "function": {"name": "probe", "arguments": raw}}]},
+            {"role": "tool", "tool_call_id": "call_3", "content": "ok"},
+        ]
+        _system, frames = directsdk.prepare_history(messages)
+        assert frames[1]["message"]["content"][0]["input"] == {"_unparsed_arguments": raw}

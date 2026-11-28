@@ -7,14 +7,14 @@ import subprocess
 def no_window_kwargs():
     """Popen/run kwargs that suppress a flashing console window for console-subsystem children on Windows."""
     if os.name == 'nt':
-        return {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+        return {'creationflags': subprocess.CREATE_NO_WINDOW}
     return {}
 
 
 def own_process_group():
     """Popen kwargs that put native (and the node/cmd children it spawns) in a group we can kill as one."""
     if os.name == 'nt':
-        return {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+        return {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     return {'start_new_session': True}
 
 

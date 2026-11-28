@@ -618,7 +618,9 @@ class Capture:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:
-                self.message['content'][index]['input'] = json.loads(raw) if raw.strip() else {}
+                # strict=False: a model can write a raw control character (a literal tab or newline) inside an
+                # argument string, which is still a complete call; native and Hermes accept it (#538).
+                self.message['content'][index]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the

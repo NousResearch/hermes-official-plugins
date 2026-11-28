@@ -57,9 +57,11 @@ def _isolated_home(tmp_path, monkeypatch):
     from camofox_plugin import camofox_client as client
     client._sessions.clear()
     client._vnc_url_by_camofox_url.clear()
+    client._vnc_missing_at.clear()
     yield home
     client._sessions.clear()
     client._vnc_url_by_camofox_url.clear()
+    client._vnc_missing_at.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -7,6 +7,7 @@ keys - would reach every child this plugin spawns. The turn and setup spawn path
 subprocess rules (``tools/environments/local_env_policy.py``); only an explicit ``Client(env=...)``
 fixture keeps its values. Each test reads the environment the fake CLI actually received.
 """
+import logging
 import sys
 
 import pytest
@@ -78,10 +79,15 @@ def test_an_explicit_env_keeps_its_values(profile, tmp_path):
     assert _picked(env, _merged()) == _merged()
 
 
-def test_without_the_core_policy_module_the_env_passes_through(monkeypatch):
+def test_without_the_core_policy_module_the_env_passes_through(monkeypatch, caplog):
     """A core without the spawn-policy module keeps today's behavior instead of failing the spawn."""
     import directsdk_setup
 
     monkeypatch.setitem(sys.modules, "tools.environments.local_env_policy", None)
+    monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
     env = dict(HERMES_CUSTOM_X_API_KEY="hx", OPENAI_API_KEY="oak", KEEP="1")
-    assert directsdk_setup.scrub_hermes_internal_env(env) == env
+    with caplog.at_level(logging.WARNING):
+        assert directsdk_setup.scrub_hermes_internal_env(env) == env
+        assert directsdk_setup.scrub_hermes_internal_env(dict(env)) == env
+    # Fail-open, but said once: a core rename must not silently turn the scrub off.
+    assert sum("child-env policy is unavailable" in r.getMessage() for r in caplog.records) == 1

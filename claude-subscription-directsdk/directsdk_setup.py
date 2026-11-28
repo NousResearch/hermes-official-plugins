@@ -189,6 +189,9 @@ def drop_api_credentials(env):
     return env
 
 
+_scrub_unavailable_logged = False
+
+
 def scrub_hermes_internal_env(env, keep=()):
     """Strip the credential names a Hermes subprocess never carries (#514).
 
@@ -206,7 +209,13 @@ def scrub_hermes_internal_env(env, keep=()):
         from tools.environments.local_env_policy import (
             _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
             _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
-    except ImportError:
+    except ImportError as error:
+        # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
+        global _scrub_unavailable_logged
+        if not _scrub_unavailable_logged:
+            _scrub_unavailable_logged = True
+            _logger.warning("claude-subscription-directsdk: Hermes' child-env policy is unavailable (%s); Claude Code "
+                            "children inherit Hermes' environment unscrubbed", error)
         return env
     kept = frozenset(name.upper() for name in keep)
     registered = _registry_adapter_secret_env() | _home_declared_key_env()

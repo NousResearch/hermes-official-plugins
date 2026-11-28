@@ -214,7 +214,8 @@ def classify_api_error(error, **_):
     # Hermes' stale-call watchdog stops a hung call through Client.cancel(), so its kill comes back as our cancel
     # error, which Hermes would retry as unknown: classify it as the timeout it is. A user interrupt never arrives
     # as this error; Hermes marks its request cancelled first, drops ours and raises InterruptedError.
-    if isinstance(error, RuntimeError) and str(error) == 'Claude request cancelled':
+    if isinstance(error, RuntimeError) and (str(error) == 'Claude request cancelled'
+                                            or type(error).__name__ == 'SlotCapacityCancelled'):
         return {'reason': 'timeout'}
     if type(error).__name__ == 'ClaudeUpstreamConfigError':
         # The profile's gateway setting is wrong: no retry fixes it, and no provider switch should hide it.

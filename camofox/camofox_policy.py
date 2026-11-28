@@ -183,9 +183,8 @@ def _risky_eval_reason(expression: str) -> Optional[str]:
     hit = next((reason for pattern, reason in _RISKY_EVAL_PATTERNS if pattern.search(expression)), None)
     if hit:
         return hit
-    # A template literal with empty substitutions (``coo${""}kie``) is the same string as
-    # concatenated literals; strip ``${...}`` so its parts can form the token. A non-empty
-    # substitution stays as-is — decoding arbitrary expressions is not this denylist's job.
+    # Drop every ``${...}`` from a template literal so its fragments join: ``coo${""}kie`` and
+    # ``coo${x}kie`` both read as ``cookie`` (a false positive beats a bypass here).
     literals = "".join(
         re.sub(r"\$\{[^}]*\}", "", _decode_js_string_literal(m.group(0)))
         for m in _JS_STRING_LITERAL_RE.finditer(expression)

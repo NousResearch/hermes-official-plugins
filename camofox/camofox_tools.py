@@ -328,19 +328,16 @@ def browser_console(expression: Optional[str] = None, task_id: Optional[str] = N
 
 
 def _vision_settings() -> tuple[float, float]:
-    """``(timeout, temperature)`` for the ``camofox_vision`` auxiliary task; 120 s / 0.1 on error.
+    """``(timeout, temperature)`` for the ``camofox_vision`` task; 120 s / 0.1 on any config error.
 
-    Core registers that task with ``inherit_from: vision``, so a task-specific block must win over
-    the inherited one. Reading only ``auxiliary.vision`` made the registered task's own knobs dead
-    configuration even though they are documented as supported.
+    The task is registered with ``inherit_from: vision``, so ``auxiliary.camofox_vision`` keys win
+    over ``auxiliary.vision`` ones, field by field.
     """
     try:
         cfg = read_raw_config()
+        vision = cfg_get(cfg, "auxiliary", "vision", default={}) or {}
         task = cfg_get(cfg, "auxiliary", VISION_TASK, default={}) or {}
-        parent_name = task.get("inherit_from")
-        parent = cfg_get(cfg, "auxiliary", parent_name, default={}) or {} \
-            if isinstance(parent_name, str) and parent_name else {}
-        merged = {**parent, **task}
+        merged = {**vision, **task}
         return float(merged.get("timeout", 120)), float(merged.get("temperature", 0.1))
     except Exception:
         return 120.0, 0.1

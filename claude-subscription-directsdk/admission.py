@@ -2,6 +2,7 @@
 import base64
 import codecs
 import copy
+import errno
 import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -100,6 +101,20 @@ def rejected_window_reset(response):
 
 class UpstreamIdle(OSError):
     """The upstream sent headers, then nothing for UPSTREAM_IDLE_SECONDS."""
+
+
+# A plain OSError names no failure by its class: an unreachable network raises one with only an errno
+# (#549). Winsock reports its own codes, so both spellings count.
+_NETWORK_ERRNOS = {code: name for name in ('ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETRESET')
+                   for code in (getattr(errno, name, None), getattr(errno, 'WSA' + name, None)) if code is not None}
+
+
+def failure_label(exc):
+    """The relay's failure label: the exception class, plus the errno name for a plain network OSError."""
+    name = type(exc).__name__
+    if type(exc) is OSError and exc.errno in _NETWORK_ERRNOS:
+        return f'{name}.{_NETWORK_ERRNOS[exc.errno]}'
+    return name
 
 
 def keepalive(sock):
@@ -981,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
         except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
-            gate.failure = type(exc).__name__
+            gate.failure = failure_label(exc)
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)

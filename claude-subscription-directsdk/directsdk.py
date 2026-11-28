@@ -93,6 +93,14 @@ _TRANSPORT_PHRASES = {
     "LocalProtocolError": "response ended prematurely",
     "IncompleteRead": "response ended prematurely",
     "ConnectionRefusedError": "connection refused",
+    # A plain OSError carries its network errno in the label (admission.failure_label), and a failed name
+    # lookup is socket.gaierror: connect failures, never a disconnect (#549).
+    "ENETUNREACH": "network is unreachable",
+    "ENETDOWN": "network is unreachable",
+    "EHOSTUNREACH": "no route to host",
+    "EHOSTDOWN": "no route to host",
+    "ENETRESET": "connection reset",
+    "gaierror": "getaddrinfo failed",
     "TimeoutError": "timed out",
     "socket.timeout": "timed out",
 }

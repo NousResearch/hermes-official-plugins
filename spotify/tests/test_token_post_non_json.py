@@ -17,5 +17,6 @@ def test_refresh_oauth_state_handles_non_json_200_response(monkeypatch):
             {"refresh_token": "rt-123", "client_id": "cid-123", "accounts_base_url": "https://accounts.spotify.com"}
         )
 
-    assert exc_info.value.code == "spotify_refresh_invalid"
-    assert exc_info.value.relogin_required is True
+    assert exc_info.value.code == "spotify_refresh_failed"
+    # Transient: the stored refresh token must survive (relogin_required quarantines it).
+    assert exc_info.value.relogin_required is False

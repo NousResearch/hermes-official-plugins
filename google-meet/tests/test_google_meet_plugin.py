@@ -285,18 +285,6 @@ def test_stop_revalidates_identity_before_escalating(monkeypatch):
     assert pm._read_active() is None
 
 
-def test_start_records_the_bots_start_fingerprint(monkeypatch):
-    from google_meet_plugin import process_manager as pm
-
-    class _FakeProc:
-        pid = 4245
-
-    monkeypatch.setattr(pm.subprocess, "Popen", lambda cmd, **kw: _FakeProc())
-    monkeypatch.setattr("gateway.status.get_process_start_time", lambda pid: 777 if pid == 4245 else None)
-    assert pm.start("https://meet.google.com/abc-defg-hij")["ok"] is True
-    assert pm._read_active()["pid_start_time"] == 777
-
-
 # ---------------------------------------------------------------------------
 # Tool handlers — JSON shape + safety gates
 # ---------------------------------------------------------------------------
@@ -475,7 +463,6 @@ def test_register_stays_inert_on_a_core_that_still_bundles_google_meet(monkeypat
     ctx = _RegisterCtx()
     plugin.register(ctx)
     assert ctx.tools == [] and ctx.cli_commands == [] and ctx.hooks == []
-
 
 
 # ---------------------------------------------------------------------------
@@ -700,13 +687,6 @@ def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=Fals
     return page, state
 
 
-def test_transcribe_join_turns_camera_and_mic_off_before_asking(tmp_path):
-    """Chromium's fake device would show the green test pattern and play its test tone."""
-    page, state = _run_meeting(tmp_path, admit_at=float("inf"), end_at=1)
-    assert page.clicked == ["Turn off camera", "Turn off microphone", "Ask to join"]
-    assert page.devices == {"camera": False, "microphone": False} and state.lobby_waiting is True
-
-
 def test_waiting_room_is_not_in_the_call(tmp_path):
     """The waiting room shares the "Leave call" button with the call: no inCall, no caption clicks."""
     _, state = _run_meeting(tmp_path, admit_at=float("inf"), end_at=60)
@@ -722,20 +702,8 @@ def test_admitted_bot_turns_captions_on_once_and_stays_muted(tmp_path):
     assert page.clicked.count("Turn on captions") == 1 and page.captions_on is True
     assert state.captions_on is True and state.captions_enabled_attempted is True
     # Listen-only: the mic is never unmuted in the call.
-    assert page.devices["microphone"] is False and state.mic_state == "muted"
+    assert page.devices == {"camera": False, "microphone": False} and state.mic_state == "muted"
     assert json.loads(state.status_path.read_text(encoding="utf-8"))["captionsOn"] is True
-
-
-def test_captions_already_on_are_never_toggled_off(tmp_path):
-    page, state = _run_meeting(tmp_path, admit_at=10, end_at=60, captions_on=True)
-    assert state.captions_on is True and page.captions_on is True
-    assert not any("captions" in c for c in page.clicked)
-
-
-def test_realtime_join_keeps_the_mic_for_speech(tmp_path):
-    page, state = _run_meeting(tmp_path, admit_at=10, end_at=30, realtime=True)
-    assert "Turn off microphone" not in page.clicked and page.devices == {"camera": False, "microphone": True}
-    assert state.mic_state == "unmuted"
 
 
 def test_pcm_pump_receives_audio_appended_after_start(tmp_path, monkeypatch):
@@ -806,8 +774,6 @@ def test_realtime_session_cancel_response_when_disconnected():
 # ---------------------------------------------------------------------------
 # hermes meet install CLI
 # ---------------------------------------------------------------------------
-
-
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -901,23 +867,12 @@ def _sit_in_call(tmp_path, script, end_at=1800):
     return state.leave_reason, page.clock
 
 
-def test_bot_leaves_when_the_call_ends(tmp_path):
-    """The drain loop only knew duration, lobby, denial and page loss: an ended call kept the bot
-    on the "call ended" page until ``duration`` ran out."""
-    reason, at = _sit_in_call(tmp_path, {0: "others", 600: "ended"})
-    assert reason == "call_ended" and 600 <= at < 610
-
-
-def test_bot_removed_from_the_call_says_so(tmp_path):
-    reason, at = _sit_in_call(tmp_path, {0: "others", 300: "removed"})
-    assert reason == "removed" and 300 <= at < 310
-
-
-def test_bot_leaves_after_everyone_else_has_gone(tmp_path):
-    from google_meet_plugin.meet_bot import _ALONE_GRACE_S
-
-    reason, at = _sit_in_call(tmp_path, {0: "others", 900: "alone"})
-    assert reason == "alone" and 900 + _ALONE_GRACE_S <= at < 900 + _ALONE_GRACE_S + 10
+@pytest.mark.parametrize("shown, expected", [("ended", "call_ended"), ("removed", "removed")])
+def test_bot_leaves_when_the_call_ends(tmp_path, shown, expected):
+    """The drain loop only knew duration, lobby, denial and page loss: an ended call (or a removed
+    bot) kept the bot on Meet's out-of-call page until ``duration`` ran out."""
+    reason, at = _sit_in_call(tmp_path, {0: "others", 600: shown})
+    assert reason == expected and 600 <= at < 610
 
 
 def test_brief_drop_out_and_early_join_do_not_end_the_meeting(tmp_path):

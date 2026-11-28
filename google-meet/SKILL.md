@@ -101,7 +101,7 @@ Run `hermes meet setup` to preflight local prereqs.
 
 ## Important limits
 
-- **The bot is stopped when your turn ends** (open issue NousResearch/hermes-official-plugins#518): the plugin's `on_session_end` hook runs after every agent turn and stops a running bot. Tell the user: a `meet_join` from a chat turn leaves when that turn finishes, and the transcript so far stays in `workspace/meetings/<meeting-id>/transcript.txt`. A bot started with `hermes meet join` from a terminal is stopped by the next agent turn in that profile.
+- **The bot outlives your turn.** It stays in the call across turns and leaves on `meet_leave`, when the call ends, when it is removed, when everyone else has been gone for 2 minutes, on `duration`, or when the session that joined it ends (`/new`, exit). The transcript stays in `workspace/meetings/<meeting-id>/transcript.txt`.
 - Captions are only as good as Google Meet's live captions. English-biased, lossy on overlapping speakers.
 - Guest mode sits in the lobby until a host admits. Warn the user. `meet_join` always joins as a guest; the `hermes meet auth` session is only used by `hermes meet join`.
 - **Lobby timeout**: if the host doesn't admit the bot within 5 minutes (configurable via `HERMES_MEET_LOBBY_TIMEOUT` env), the bot leaves and `meet_status` reports `leaveReason: "lobby_timeout"`.

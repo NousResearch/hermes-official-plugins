@@ -15,11 +15,6 @@ in it, and do the followup work afterwards.
 | v2 | Realtime speech out: bot speaks in-call via OpenAI Realtime + BlackHole/PulseAudio null-sink; input stays caption-derived | opt in with `mode='realtime'` (local bot only, see [Known limitations](#known-limitations)) |
 | v3 | Remote node host: run the bot on a different machine than the gateway | opt in with `node='<name>'` (transcribe only) |
 
-> **Known limitation:** a bot started by the agent's `meet_join` is stopped when that agent turn ends, so
-> multi-turn meetings driven by the agent do not work yet
-> ([#518](https://github.com/NousResearch/hermes-official-plugins/issues/518)). See
-> [Known limitations](#known-limitations).
-
 ## Architecture
 
 ```
@@ -137,7 +132,7 @@ Read off the code at this commit (paths are in this directory):
 
 | What | Goes to | Where in the code |
 |---|---|---|
-| The Meet URL, the guest name, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. In transcribe mode the camera and microphone are Chromium's fake devices (a test pattern and a tone, [#518](https://github.com/NousResearch/hermes-official-plugins/issues/518)); in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_ensure_mic_on` |
+| The Meet URL, the guest name, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. The bot turns Chromium's fake camera off before joining and again once admitted, and in transcribe mode the fake microphone too, so the call sees no video and hears nothing; in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_mute_local_av`, `_ensure_mic_on` |
 | Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. Only `hermes meet join` on the CLI uses them; the agent's `meet_join` tool joins as a guest | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (passes no `auth_state`) |
 | Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
 | Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
@@ -147,12 +142,9 @@ Read off the code at this commit (paths are in this directory):
 
 ## Known limitations
 
-- **The agent's bot does not outlive the turn that started it.** Hermes runs the `on_session_end` hook at
-  the end of every agent turn, and this plugin's hook stops a running bot, so a meeting joined with the
-  `meet_join` tool is left as soon as that turn finishes, and a bot started with `hermes meet join` is
-  stopped by the next agent turn in that profile. The transcript written so far is kept. Tracked in
-  [#518](https://github.com/NousResearch/hermes-official-plugins/issues/518) with the other open
-  defects (waiting room reported as `inCall`, no exit when the call ends, English-only UI matching).
+- **Meet's UI is matched in English.** The bot opens Meet with `hl=en`; the waiting-room, caption,
+  call-ended and removed checks read Meet's English labels. Caption language is Meet's own
+  per-participant setting and is not changed.
 - **Remote nodes run transcribe mode only.** The node server passes `url`, `guest_name`, `duration`,
   `headed`, `auth_state`, `session_id` and `out_dir` to the bot, not `mode`, so `mode='realtime'` with
   `node=` starts a listen-only bot and `meet_say` text is queued but never spoken

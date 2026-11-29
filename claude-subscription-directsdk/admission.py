@@ -595,7 +595,12 @@ class Capture:
             frame, self.pending = self.pending[:match.start()], self.pending[match.end():]
             data = '\n'.join(line[5:].lstrip(' ') for line in frame.splitlines() if line.startswith('data:'))
             if data:
-                self.event(json.loads(data))
+                try:
+                    parsed = json.loads(data)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    self.event(parsed)
 
     def event(self, event):
         handler = {

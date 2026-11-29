@@ -44,7 +44,14 @@ class MicrosoftGraphClient:
                  sleep: Callable[[float], Awaitable[None]] | None = None,
                  user_agent: str = "Hermes-Agent/graph-client") -> None:
         self.token_provider, self.base_url, self.timeout = token_provider, base_url.rstrip("/"), timeout
-        self.max_retries, self.user_agent = max(0, int(max_retries)), user_agent
+        if max_retries is None or isinstance(max_retries, bool):
+            retries = 3
+        else:
+            try:
+                retries = max(0, int(max_retries))
+            except (TypeError, ValueError):
+                retries = 3
+        self.max_retries, self.user_agent = retries, user_agent
         self._transport, self._sleep = transport, sleep or asyncio.sleep
 
     async def get_json(self, path: str, *, params: Params = None, headers: Headers = None) -> Any:

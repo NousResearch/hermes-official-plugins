@@ -50,7 +50,12 @@ def _portal_post(path: str, payload: dict, timeout: float, fail_msg: str) -> dic
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
         resp = client.post(f"https://{PORTAL_HOST}{path}", json=payload, headers=get_api_headers())
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"{fail_msg}: non-JSON response from {PORTAL_HOST} (HTTP {resp.status_code})") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{fail_msg}: unexpected JSON payload type {type(data).__name__}")
     if data.get("retcode") != 0:
         raise RuntimeError(data.get("msg", fail_msg))
     return data

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -338,7 +339,13 @@ def _vision_settings() -> tuple[float, float]:
         vision = cfg_get(cfg, "auxiliary", "vision", default={}) or {}
         task = cfg_get(cfg, "auxiliary", VISION_TASK, default={}) or {}
         merged = {**vision, **task}
-        return float(merged.get("timeout", 120)), float(merged.get("temperature", 0.1))
+        timeout = float(merged.get("timeout", 120))
+        temperature = float(merged.get("temperature", 0.1))
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 120.0
+        if not math.isfinite(temperature) or temperature < 0:
+            temperature = 0.1
+        return timeout, temperature
     except Exception:
         return 120.0, 0.1
 

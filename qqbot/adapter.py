@@ -46,7 +46,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task, platform_http_client
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task, platform_http_client, send_chunks
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
@@ -1448,13 +1448,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=True)
 
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
-        last_result = SendResult(success=False, error="No chunks")
-        for chunk in chunks:
-            last_result = await self._send_chunk(chat_id, chunk, reply_to)
-            if not last_result.success:
-                return last_result
-            reply_to = None  # only reply_to the first chunk
-        return last_result
+        next_reply_to = reply_to
+
+        async def _send_one(chunk: str) -> SendResult:
+            nonlocal next_reply_to
+            result = await self._send_chunk(chat_id, chunk, next_reply_to)
+            next_reply_to = None  # only reply_to the first chunk
+            return result
+
+        return await send_chunks(chunks, _send_one)
 
     _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
 

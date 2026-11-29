@@ -392,7 +392,30 @@ class TeamsMeetingPipeline:
             existing = self.store.get_sink_record(sink_key)
             # Sinks may be writer objects (write_summary) or bare async callables.
             write: Any = getattr(sink, "write_summary", sink)
+            if name == "teams" and isinstance(config, dict) and config.get("incoming_webhook_urls"):
+                urls = self._resolve_webhook_urls(payload, config)
+                if urls:
+                    results = [await write(payload, {**config, "incoming_webhook_url": url}, existing) for url in urls]
+                    self.store.upsert_sink_record(sink_key, results[-1] if len(results) == 1 else {"deliveries": results})
+                    continue
             self.store.upsert_sink_record(sink_key, await write(payload, config, existing))
+
+    @staticmethod
+    def _resolve_webhook_urls(payload: TeamsMeetingSummaryPayload, config: dict[str, Any]) -> list[str]:
+        raw = config.get("incoming_webhook_urls")
+        if isinstance(raw, dict):
+            org_id = str(payload.meeting_ref.organizer_user_id or "").strip()
+            org_email = str((payload.meeting_ref.metadata or {}).get("organizer_email") or "").strip()
+            for key in (org_id, org_email, "default"):
+                if key and str(raw.get(key) or "").strip():
+                    return [str(raw[key]).strip()]
+            fallback = str(config.get("incoming_webhook_url") or "").strip()
+            return [fallback] if fallback else []
+        if isinstance(raw, (list, tuple)):
+            return [str(u).strip() for u in raw if str(u).strip()]
+        if isinstance(raw, str) and raw.strip():
+            return [u.strip() for u in raw.split(",") if u.strip()]
+        return []
 
 
 def _collect_call_metrics(artifacts: list[MeetingArtifact]) -> dict[str, Any]:

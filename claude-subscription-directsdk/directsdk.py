@@ -329,6 +329,10 @@ def prepare_history(messages, names=None):
                 blocks[0]['is_error'] = bool(message['is_error'])
         elif role == 'user':
             blocks = content_blocks(message.get('content'))
+            # Native CLI intercepts leading "/" as a built-in slash command (e.g. /skills, /help)
+            # even with --disable-slash-commands, producing no API request (#550).
+            if blocks and blocks[0].get('type') == 'text' and blocks[0].get('text', '').startswith('/'):
+                blocks[0] = {**blocks[0], 'text': ' ' + blocks[0]['text']}
         else:
             raise RequestRejected(f'Unsupported message role: {role}')
         if frames and frames[-1]['type'] == role and role == 'user':

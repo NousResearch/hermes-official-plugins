@@ -79,9 +79,9 @@ def _open_turn(mod, session="s1", platform="cli"):
     )
 
 
-# The deployment labels (service / host / environment) ride on every trace, roots and children
+# The deployment labels (service, opt-in host) ride on every trace, roots and children
 # alike; these tests are about attribution, so compare the propagated metadata without them.
-_DEPLOYMENT_LABELS = ("service", "host", "environment")
+_DEPLOYMENT_LABELS = ("service", "host")
 
 
 def _identity(metadata):

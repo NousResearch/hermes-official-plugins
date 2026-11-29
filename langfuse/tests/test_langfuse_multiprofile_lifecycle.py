@@ -186,8 +186,7 @@ class _OptInByHome:
         return None
 
     def get_config(self, name, default=False):
-        assert name == "end_user_attribution"
-        return self.opt_in.get(hermes_home_key(), False)
+        return self.opt_in.get(hermes_home_key(), False) if name == "end_user_attribution" else default
 
 
 def _opt_in(module, homes, a_enabled, b_enabled):

@@ -111,7 +111,14 @@ def _as_list(raw: Any) -> list[str]:
     return [str(item).strip() for item in items if str(item).strip()]
 
 
-_offset = lambda args: max(0, int(args.get("offset") or 0))
+def _offset(args: dict) -> int:
+    """Clamp ``offset`` to >= 0; non-numeric input falls back to 0."""
+    raw: Any = args.get("offset")
+    try:
+        value = int(raw) if raw is not None else 0
+    except Exception:
+        value = 0
+    return max(0, value)
 
 
 def _limit(args: dict, default: int = 20) -> int:

@@ -35,10 +35,13 @@ def memory_char_limit(target_root: Path, store: str) -> int:
     except ConfigReadError:
         return default
     value = section.get(key) if isinstance(section, dict) else None
+    if value is None or isinstance(value, bool):
+        return default
     try:
-        return int(value) if value is not None else default
+        parsed = int(value)
     except (TypeError, ValueError):
         return default
+    return parsed if parsed > 0 else default
 
 
 SUPPORTED_AGENTS = ("claude-code", "codex", "cursor")

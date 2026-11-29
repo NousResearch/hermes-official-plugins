@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -343,11 +344,33 @@ def _vision_settings() -> tuple[float, float]:
         return 120.0, 0.1
 
 
+_SCREENSHOT_TTL_SECONDS = 86400
+_SCREENSHOT_PRUNE_INTERVAL = 3600
+_last_screenshot_prune_at: dict[str, float] = {}
+
+
+def _cleanup_old_screenshots(screenshots_dir) -> None:
+    """Throttled per-directory 24h prune of old browser screenshots."""
+    now = time.time()
+    key = str(screenshots_dir)
+    if now - _last_screenshot_prune_at.get(key, 0.0) < _SCREENSHOT_PRUNE_INTERVAL:
+        return
+    _last_screenshot_prune_at[key] = now
+    cutoff = now - _SCREENSHOT_TTL_SECONDS
+    try:
+        for entry in screenshots_dir.iterdir():
+            if entry.is_file() and entry.name.startswith("browser_screenshot_") and entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Failed pruning old Camofox screenshots in %s", screenshots_dir, exc_info=True)
+
+
 def _save_screenshot(content: bytes) -> str:
-    """Write PNG bytes under ``$HERMES_HOME/browser_screenshots`` and return the path."""
-    from hermes_constants import get_hermes_home
-    screenshots_dir = get_hermes_home() / "browser_screenshots"
+    """Write PNG bytes under ``cache/screenshots`` (or legacy ``browser_screenshots``) and prune >24h files."""
+    from hermes_constants import get_hermes_dir
+    screenshots_dir = get_hermes_dir("cache/screenshots", "browser_screenshots")
     screenshots_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_old_screenshots(screenshots_dir)
     path = screenshots_dir / f"browser_screenshot_{uuid.uuid4().hex[:8]}.png"
     path.write_bytes(content)
     return str(path)

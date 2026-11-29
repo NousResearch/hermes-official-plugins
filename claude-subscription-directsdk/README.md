@@ -82,6 +82,31 @@ model:
 
 Auxiliary/fallback routing remains owned by Hermes. Configure those routes explicitly if they must also use the subscription; this provider does not silently change other selected providers.
 
+### Several Claude logins in one profile
+
+Hermes' [credential pool](https://hermes-agent.nousresearch.com/docs/user-guide/features/credential-pools) can hold several of your own Claude logins for one profile. Each login is either a Claude config directory or a `claude setup-token` token:
+
+```sh
+# a second account, in a config directory of its own
+CLAUDE_CONFIG_DIR=~/.claude-work claude auth login
+hermes auth add claude-subscription-directsdk-experimental --label work   # prompts; type ~/.claude-work
+# your usual login too (otherwise the pool replaces it)
+hermes auth add claude-subscription-directsdk-experimental --label home   # type ~/.claude
+# or a long-lived token from `claude setup-token` (typed at the hidden prompt, never on the command line)
+hermes auth add claude-subscription-directsdk-experimental --label laptop
+hermes auth list claude-subscription-directsdk-experimental
+hermes auth status claude-subscription-directsdk-experimental   # re-checks each login with `claude auth status`
+```
+
+- Once the pool has a login, every request, auxiliary call (titles, compression) and `/usage` uses the login the pool is on instead of `claude_config_dir`, `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`, `CLAUDE_CONFIG_DIR` or the profile's `CLAUDE_CODE_OAUTH_TOKEN`. A token row drops every config directory and a directory row drops every token, as above. With an empty pool nothing changes.
+- When a login reports its plan limit (`429`, with the window's reset time when Claude sends one), Hermes benches it until that reset and the next request uses the next login. A request in flight is never moved to another login. When every login is benched, the limit error you see today stays.
+- Hermes stays on the first login until it is benched (`fill_first`, the default). Keep it that way: Claude's prompt cache is per account, so every switch starts a cold cache on the other account. `round_robin` and `least_used` would switch on every request.
+- A login that is signed out (Claude Code found no usable login in that directory) leaves rotation at once, without an upstream request, and shows as `signed out (left rotation; sign in again)` in `hermes auth list`. Sign it in again (`CLAUDE_CONFIG_DIR=<dir> claude auth login`), then `hermes auth status claude-subscription-directsdk-experimental` or `hermes auth reset claude-subscription-directsdk-experimental <label>`.
+- `hermes auth remove`, `reset` and `priority` work as for every pool. Pools are per profile; `isolate_profile_logins` still governs only profiles with an empty pool. The plugin stores the directory path or the token in the profile's `auth.json`; it never reads, copies or refreshes a directory's own token.
+- Needs a Hermes release whose credential pool serves agent-CLI providers (`agent.credential_pool_plugin.external_process_pool_key`); older releases refuse `hermes auth add` with that message and keep one login per profile.
+
+**Anthropic's terms.** The [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) do not forbid one person holding several subscriptions of their own, and they forbid sharing a login or an account with other people. The [Usage Policy](https://www.anthropic.com/legal/aup) forbids creating multiple accounts to "circumvent product guardrails", and plan limits [assume ordinary, individual usage](https://code.claude.com/docs/en/legal-and-compliance#acceptable-use), so switching to another account specifically to keep going past a usage limit is a grey area. Hermes does not check any of this; use only your own accounts and decide for yourself.
+
 ### Proxies
 
 The relay opens the upstream connection itself, so it applies native's proxy variables from the Hermes process environment: `https_proxy`/`HTTPS_PROXY`, then `http_proxy`/`HTTP_PROXY`, with `NO_PROXY` exceptions (standard-library matching; comma- or space-separated). The proxy must be an `http://` CONNECT proxy; `user:pass@` in its URL becomes a `Proxy-Authorization` header. TLS still terminates at `api.anthropic.com`, so the subscription bearer never reaches the proxy. A SOCKS or TLS-to-proxy URL is ignored with a warning and the relay connects directly, as it did before proxy support. For a proxy that must never be bypassed, use the `upstream_proxy` setting below, which fails closed.

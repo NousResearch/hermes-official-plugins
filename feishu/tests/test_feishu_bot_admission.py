@@ -816,7 +816,7 @@ def test_group_card_click_from_non_allowlisted_user_is_dropped():
     adapter._allowed_group_users = frozenset({"ou_owner"})
     assert _run_card_click(adapter, "ou_stranger", chat_id="oc_g") == []
     routed = _run_card_click(adapter, "ou_owner", chat_id="oc_g")
-    assert [e.text for e in routed] == ["/card button {\"custom_action\": \"x\"}"]
+    assert [e.text for e in routed] == ["card_button:button value={\"custom_action\": \"x\"}"]
 
 
 def test_group_card_click_respects_per_chat_disabled_rule():

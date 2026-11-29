@@ -188,14 +188,24 @@ class InteractionEvent:
 _SCENE_NAMES = {0: "guild", 1: "group", 2: "c2c"}
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value) if value is not None and not isinstance(value, bool) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def parse_interaction_event(raw: dict[str, Any]) -> InteractionEvent:
     """Parse a raw ``INTERACTION_CREATE`` dispatch payload (``d``)."""
-    data_raw = raw.get("data") or {}
-    resolved, scene_code = data_raw.get("resolved") or {}, int(raw.get("chat_type", 0) or 0)
+    if not isinstance(raw, dict):
+        return InteractionEvent()
+    data_raw = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+    resolved = data_raw.get("resolved") if isinstance(data_raw.get("resolved"), dict) else {}
+    scene_code = _safe_int(raw.get("chat_type"), 0)
     return InteractionEvent(
-        id=str(raw.get("id", "")), type=int(data_raw.get("type", 0) or 0), chat_type=scene_code,
-        scene=_SCENE_NAMES.get(scene_code, ""), group_openid=str(raw.get("group_openid", "")),
-        group_member_openid=str(raw.get("group_member_openid", "")), user_openid=str(raw.get("user_openid", "")),
-        channel_id=str(raw.get("channel_id", "")), guild_id=str(raw.get("guild_id", "")),
-        button_data=str(resolved.get("button_data", "")), button_id=str(resolved.get("button_id", "")),
-        resolver_user_id=str(resolved.get("user_id", "")))
+        id=str(raw.get("id") or ""), type=_safe_int(data_raw.get("type"), 0), chat_type=scene_code,
+        scene=_SCENE_NAMES.get(scene_code, ""), group_openid=str(raw.get("group_openid") or ""),
+        group_member_openid=str(raw.get("group_member_openid") or ""), user_openid=str(raw.get("user_openid") or ""),
+        channel_id=str(raw.get("channel_id") or ""), guild_id=str(raw.get("guild_id") or ""),
+        button_data=str(resolved.get("button_data") or ""), button_id=str(resolved.get("button_id") or ""),
+        resolver_user_id=str(resolved.get("user_id") or ""))

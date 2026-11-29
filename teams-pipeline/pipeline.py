@@ -373,10 +373,14 @@ class TeamsMeetingPipeline:
             ("linear", "writing_linear", self.config.linear, self.linear_writer),
             ("teams", "sending_teams", self.config.teams_delivery, self.teams_sender))
         for name, status, config, sink in sinks:
-            if not (config and config.get("enabled") and sink):
+            if not (config and config.get("enabled")):
+                continue
+            sink_key = f"{name}:{payload.meeting_ref.meeting_id}"
+            if not sink:
+                logger.warning("[TeamsPipeline] Sink %r is enabled but has no writer configured; skipping", name)
+                self.store.upsert_sink_record(sink_key, {"status": "skipped", "reason": "no_writer"})
                 continue
             job = self._persist_job(job, status=status)
-            sink_key = f"{name}:{payload.meeting_ref.meeting_id}"
             existing = self.store.get_sink_record(sink_key)
             # Sinks may be writer objects (write_summary) or bare async callables.
             write: Any = getattr(sink, "write_summary", sink)

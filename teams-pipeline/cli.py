@@ -174,7 +174,10 @@ def _cmd_show(args) -> None:
 
 
 def _cmd_run(args) -> None:
-    pipeline = TeamsMeetingPipeline(graph_client=build_graph_client(), store=_open_store(args), config={})
+    from gateway.config import load_gateway_config
+    from .runtime import build_pipeline_runtime
+
+    pipeline = build_pipeline_runtime(load_gateway_config(), store=_open_store(args))
     _print_json(_compact_job(asyncio.run(pipeline.run_job(_text(args, "job_id"))).to_dict()))
 
 

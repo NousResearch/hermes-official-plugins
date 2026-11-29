@@ -1,7 +1,7 @@
 name: singularity
 label: Singularity/Apptainer
 kind: backend
-version: 1.0.0
+version: 1.0.1
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/singularity
 description: >

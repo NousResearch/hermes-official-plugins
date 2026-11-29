@@ -107,8 +107,21 @@ class _HttpSinkWriter:
     async def _request(self, method: str, url: str, *, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
             response = await client.request(method, url, headers=headers, json=body)
-        response.raise_for_status()
-        return response.json()
+        if response.status_code >= 400:
+            raise TeamsPipelineSinkError(
+                f"{self.SECRET_NAME} sink HTTP {response.status_code}: {response.text[:300]}"
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise TeamsPipelineSinkError(
+                f"{self.SECRET_NAME} sink returned non-JSON response (HTTP {response.status_code})"
+            ) from exc
+        if not isinstance(data, dict):
+            raise TeamsPipelineSinkError(
+                f"{self.SECRET_NAME} sink returned non-object JSON payload"
+            )
+        return data
 
 
 class NotionWriter(_HttpSinkWriter):

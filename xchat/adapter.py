@@ -834,8 +834,20 @@ class XChatAdapter(BasePlatformAdapter):
                 event = self._crypto.decrypt_one(
                     event_b64, self._conversation_keys.get(_conv_key(conv_id)) or None
                 )
+                failures = getattr(self, "_decrypt_failures", None)
+                if failures is not None:
+                    failures.pop(event_id, None)
             except Exception as e:
                 logger.warning("[xchat] decrypt failed conv=%s event=%s: %s", conv_id, event_id, e)
+                self._seen_event_ids.pop(event_id, None)
+                failures = getattr(self, "_decrypt_failures", None)
+                if failures is None:
+                    failures = self._decrypt_failures = {}
+                attempts = failures.get(event_id, 0) + 1
+                failures[event_id] = attempts
+                if attempts < 3:
+                    break  # retry on next poll before advancing cursor past this event
+                failures.pop(event_id, None)
                 self._set_cursor(conv_id, event_id)
                 continue
 

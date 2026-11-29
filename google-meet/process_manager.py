@@ -99,6 +99,17 @@ def _pid_is_recorded_bot(pid: int, record: dict[str, Any]) -> bool:
     return argv[1:] in (_bot_argv()[1:], ["-m", "plugins.google_meet.meet_bot"])
 
 
+def _safe_pid(active: Optional[dict[str, Any]]) -> int:
+    raw = (active or {}).get("pid")
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return pid if pid > 0 else 0
+
+
 def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
           auth_state: Optional[str] = None, guest_name: str = "Hermes Agent", duration: Optional[str] = None,
           session_id: Optional[str] = None, mode: str = "transcribe", realtime_model: Optional[str] = None,
@@ -108,7 +119,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     from .meet_bot import _is_safe_meet_url, _meeting_id_from_url
     if not _is_safe_meet_url(url):
         return {"ok": False, "error": "refusing: only https://meet.google.com/ URLs are allowed. got: " + repr(url)}
-    if _pid_alive(int((_read_active() or {}).get("pid", 0))):
+    if _pid_alive(_safe_pid(_read_active())):
         stop(reason="replaced by new meet_join")
     meeting_id = _meeting_id_from_url(url)
     out = out_dir or (_root() / meeting_id)
@@ -163,7 +174,7 @@ def status() -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
-    pid = int(active.get("pid", 0))
+    pid = _safe_pid(active)
     alive = _pid_is_recorded_bot(pid, active) if pid else False
 
     status_path = Path(active.get("out_dir", "")) / "status.json"
@@ -235,7 +246,7 @@ def stop(*, reason: str = "requested") -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
-    pid = int(active.get("pid", 0))
+    pid = _safe_pid(active)
     out_dir = active.get("out_dir")
     if _pid_is_recorded_bot(pid, active):
         _kill(pid, signal.SIGTERM)

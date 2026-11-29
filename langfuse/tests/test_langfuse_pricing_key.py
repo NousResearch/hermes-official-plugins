@@ -61,10 +61,18 @@ def endpoint(monkeypatch):
     return main, seen
 
 
+# Core publishes the key lookup as agent.aux_accounting.main_endpoint_pricing_key (hermes-agent#161314);
+# on an older core the plugin prices without a key, so the keyed cases only run where it exists.
+needs_core_key_lookup = pytest.mark.skipif(
+    not hasattr(importlib.import_module("agent.aux_accounting"), "main_endpoint_pricing_key"),
+    reason="core without agent.aux_accounting.main_endpoint_pricing_key")
+
+
 def _export(mod, base_url):
     return mod._usage_and_cost(None, provider="custom", model="priced-model", base_url=base_url, usage=USAGE)
 
 
+@needs_core_key_lookup
 def test_a_keyed_main_endpoint_is_priced_with_its_key(endpoint):
     main, seen = endpoint
     mod = _fresh_plugin()
@@ -90,6 +98,7 @@ def test_another_host_never_gets_the_main_key(endpoint):
     assert cost_details == {}
 
 
+@needs_core_key_lookup
 def test_no_saved_key_goes_beside_a_live_credential_source(endpoint):
     main, seen = endpoint
     mod = _fresh_plugin()
@@ -112,6 +121,7 @@ def test_no_saved_key_goes_beside_a_live_credential_source(endpoint):
 def test_usage_is_exported_when_the_config_backend_is_down(endpoint, monkeypatch):
     main, seen = endpoint
     mod = _fresh_plugin()
+    import agent.usage_pricing  # noqa: F401 - loaded long before any turn in a real process
     import hermes_cli.config as config
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
@@ -128,12 +138,12 @@ def test_usage_is_exported_when_the_config_backend_is_down(endpoint, monkeypatch
 
 
 def test_a_core_without_the_key_lookup_prices_without_a_key(endpoint, monkeypatch):
-    """Core before v0.23.3 has no ``_pricing_api_key``: the plugin prices without a key, as before."""
+    """A core without ``main_endpoint_pricing_key``: the plugin prices without a key, as before."""
     main, seen = endpoint
     mod = _fresh_plugin()
     import agent.aux_accounting as aux_accounting
 
-    monkeypatch.delattr(aux_accounting, "_pricing_api_key")
+    monkeypatch.delattr(aux_accounting, "main_endpoint_pricing_key", raising=False)
 
     usage_details, cost_details = _export(mod, f"{main}/v1")
 

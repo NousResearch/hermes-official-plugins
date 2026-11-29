@@ -9,21 +9,19 @@ module owns only the provider's `hermes auth add` / `hermes auth status` steps; 
 token: a directory row only points at a login Claude Code keeps.
 """
 import getpass
-import json
 import os
-import subprocess
 import sys
 import time
 import uuid
 
 try:
-    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login,
-                                  apply_traffic_policy, drop_api_credentials, no_window_kwargs, pool_login,
-                                  scrub_hermes_internal_env)
+    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
+                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                  read_auth_status, scrub_hermes_internal_env, subscription_verdict)
 except ImportError:
-    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login,
-                                 apply_traffic_policy, drop_api_credentials, no_window_kwargs, pool_login,
-                                 scrub_hermes_internal_env)
+    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
+                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                 read_auth_status, scrub_hermes_internal_env, subscription_verdict)
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -61,20 +59,22 @@ def parse_login(value):
 
 
 def login_status(login, command=None, timeout=20):
-    """``{"logged_in": bool, "plan": str}`` from Claude Code's own offline ``auth status`` for one pooled login.
-    A token row reads as logged in until a request proves otherwise: the CLI does not validate it offline."""
+    """What Claude Code's own offline ``auth status`` says about one pooled login: ``known`` (False when it could not
+    answer: not installed, timed out, unreadable output), ``logged_in`` (a subscription login, the same check setup
+    makes), ``plan``, ``metered`` (an API-billed login, named) and ``detail``. A token row reads as logged in until a
+    request proves otherwise: the CLI does not validate it offline."""
     env = dict(os.environ)
     resolved = _resolve(command, env)
     if resolved is None:
-        return {"logged_in": False, "plan": "", "detail": "Claude Code is not installed"}
+        return {"known": False, "logged_in": False, "plan": "", "metered": None, "detail": "Claude Code is not installed"}
     child = apply_traffic_policy(apply_pool_login(scrub_hermes_internal_env(drop_api_credentials(env)), login))
-    try:
-        run = subprocess.run(resolved + ["auth", "status"], env=child, stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=timeout, **no_window_kwargs())
-        auth = json.loads(run.stdout) if run.stdout.strip().startswith("{") else {}
-    except (OSError, ValueError, subprocess.SubprocessError):
-        auth = {}
-    return {"logged_in": auth.get("loggedIn") is True, "plan": str(auth.get("subscriptionType") or ""), "detail": ""}
+    auth = read_auth_status(resolved, child, timeout)
+    if auth is None:
+        return {"known": False, "logged_in": False, "plan": "", "metered": None,
+                "detail": "`claude auth status` gave no answer"}
+    logged_in, plan, metered = subscription_verdict(auth)
+    return {"known": True, "logged_in": logged_in, "plan": plan, "metered": metered,
+            "detail": METERED_HINT.format(metered) if metered else ""}
 
 
 def _describe(login):
@@ -82,8 +82,10 @@ def _describe(login):
     return f"config dir {value}" if kind == "config_dir" else "setup-token"
 
 
-def _signed_in(status):
-    return "signed in" + (f" ({status['plan']})" if status["plan"] else "")
+def _state(status, login, label):
+    if status["logged_in"]:
+        return "signed in" + (f" ({status['plan']})" if status["plan"] else "")
+    return f"signed out: {status['detail'] or _relogin_hint(login, label)}"
 
 
 def _relogin_hint(login, label):
@@ -114,6 +116,9 @@ def add_login(args):
     pool = load_pool(PLUGIN_ID)
     if any(entry.access_token == key for entry in pool.entries()):
         raise SystemExit(f"That Claude login is already in this profile's pool (`hermes auth list {PLUGIN_ID}`).")
+    status = login_status(login)
+    if status["metered"]:
+        raise SystemExit(f"Not added: {status['detail']}")
     count = len(pool.entries())
     default = os.path.basename(login[1].rstrip(os.sep)) if login[0] == "config_dir" else f"setup-token-{count + 1}"
     label = (getattr(args, "label", None) or "").strip() or default
@@ -122,13 +127,9 @@ def add_login(args):
         source=SOURCES[login[0]], access_token=key, base_url=BASE_URL))
     if getattr(args, "priority", None) is not None:
         pool.move_entry(entry.id, int(args.priority))
-    status = login_status(login)
     _record(pool, entry, status)
     print(f'Added {PLUGIN_ID} login #{count + 1}: "{label}" ({_describe(login)})')
-    if status["logged_in"]:
-        print(f"  {_signed_in(status)}")
-    else:
-        print(f"  signed out: {status['detail'] or _relogin_hint(login, label)}")
+    print(f"  {_state(status, login, label)}")
     if count == 0:
         print(f"  Requests now use this login instead of the profile's default Claude login. Add another login and "
               f"Hermes moves to it when this one reaches its plan limit.")
@@ -159,8 +160,7 @@ def report_status(args):
         login = pool_login(entry.access_token)
         status = login_status(login)
         _record(pool, entry, status)
-        state = _signed_in(status) if status["logged_in"] else f"signed out: {_relogin_hint(login, entry.label)}"
-        print(f"  #{index}  {entry.label}  {_describe(login)}  {state}{_bench(entry)}")
+        print(f"  #{index}  {entry.label}  {_describe(login)}  {_state(status, login, entry.label)}{_bench(entry)}")
     current = pool.peek()
     if current is not None:
         print(f"  Requests use {current.label!r} until it reaches its plan limit.")

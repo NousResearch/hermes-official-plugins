@@ -164,7 +164,7 @@ def _meshy_get(path: str, key: str, timeout: float = 15.0):
     try:
         with _open(req, timeout, _same_api_origin) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except http.client.HTTPException as exc:  # a short or malformed response: report it as unreachable
+    except (http.client.HTTPException, ValueError) as exc:  # a short, non-JSON, or malformed response: report it as unreachable
         raise urllib.error.URLError(exc) from exc
 
 

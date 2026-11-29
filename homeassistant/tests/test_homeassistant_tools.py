@@ -236,19 +236,19 @@ class TestCallServiceVerification:
         assert result["success"] is False
         assert "already" not in result["error"]
         assert "still 'off'" in result["error"] and "ha_get_state" in result["error"]
-        assert reads == 1 + len(ha_tool._STATE_CONFIRM_DELAYS)
+        assert reads == 2 + len(ha_tool._STATE_CONFIRM_DELAYS)
         assert sum(sleeps) <= 2.0  # the wait for a confirmation stays short
 
     def test_a_true_noop_answers_from_one_read_without_waiting(self):
         result, reads, sleeps = self._call_with_states(["on"], "switch", "turn_on", "switch.plug")
         assert result["success"] is True and "already in state 'on'" in result["note"]
-        assert reads == 1 and sleeps == []
+        assert reads == 2 and sleeps == []
 
     def test_turn_on_is_reached_by_any_on_like_state(self):
         # media_player / climate report playing, idle, heat ... once on, never the literal "on".
         result, reads, _ = self._call_with_states(["idle"], "media_player", "turn_on", "media_player.tv")
         assert result["success"] is True and "already in state 'idle'" in result["note"]
-        assert reads == 1
+        assert reads == 2
 
     def test_toggle_is_never_already_satisfied(self):
         result, _, _ = self._call_with_states(["on", "off"], "light", "toggle", "light.bulb")
@@ -256,7 +256,7 @@ class TestCallServiceVerification:
         assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
 
     def test_a_lock_moving_through_locking_counts_as_confirmed(self):
-        result, _, _ = self._call_with_states(["unlocked", "locking"], "lock", "lock", "lock.door")
+        result, _, _ = self._call_with_states(["unlocked", "unlocked", "locking"], "lock", "lock", "lock.door")
         assert result["success"] is True and "now 'locking'" in result["note"]
 
     def test_a_service_without_a_target_state_does_not_claim_it_was_already_satisfied(self):
@@ -264,12 +264,32 @@ class TestCallServiceVerification:
         result, reads, sleeps = self._call_with_states(["open"], "cover", "set_cover_position", "cover.blind")
         assert result["success"] is True and "error" not in result
         assert "already" not in result["note"] and "'open'" in result["note"]
-        assert reads == 1 and sleeps == []
+        assert reads == 2 and sleeps == []
 
     def test_a_device_dropping_to_unavailable_is_not_reported_as_confirmed(self):
         result, _, _ = self._call_with_states(["on", "unavailable"], "switch", "turn_off", "switch.plug")
         assert result["success"] is False
         assert "'unavailable'" in result["error"] and "still" not in result["error"]
+
+    def test_a_synchronous_change_is_reported_as_a_change(self):
+        # The state flips synchronously, so the verification read sees the POST-change state.
+        # With no baseline to compare, an empty result would be reported as "already satisfied"
+        # even though this call changed the entity (#213's late-confirm sibling case).
+        reads = []
+
+        async def fake_api_json(method, path, timeout, payload=None):
+            if method == "POST":
+                return []
+            reads.append(path)
+            return {"entity_id": "light.bulb", "state": "on" if len(reads) == 1 else "off"}
+
+        with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
+            result = asyncio.run(_async_call_service("light", "turn_off", "light.bulb", None))
+
+        assert result["success"] is True
+        assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
+        assert "changed from 'on' to 'off'" in result["note"]
+        assert "already in state" not in result["note"]
 
     def test_a_failed_recheck_while_waiting_is_reported_not_raised(self):
         reads = []
@@ -278,7 +298,7 @@ class TestCallServiceVerification:
             if method == "POST":
                 return []
             reads.append(path)
-            if len(reads) == 1:
+            if len(reads) <= 2:
                 return {"entity_id": "switch.plug", "state": "on"}
             raise asyncio.TimeoutError()
 

@@ -712,6 +712,15 @@ async def _async_call_service(
     domain: str, service: str, entity_id: Optional[str] = None, data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload = _build_service_payload(entity_id, data)
+    # Baseline read before the call: when the entity applies the change synchronously it is
+    # already in the target state when the empty result is verified, so an empty response
+    # alone cannot distinguish "was already satisfied" from "this call changed it".
+    baseline = None
+    if entity_id:
+        try:
+            baseline = await _api_json("GET", f"/api/states/{entity_id}", 5)
+        except Exception:
+            baseline = None
     try:
         result = await _api_json("POST", f"/api/services/{domain}/{service}", 15, payload)
     except Exception as e:
@@ -750,6 +759,31 @@ async def _async_call_service(
                 f"{domain}.{service} affected no entities: {entity_id} exists but is in the "
                 f"'{actual_domain}' domain, not '{domain}'. Service calls only affect entities "
                 f"of their own domain — call {actual_domain}.{service} instead."
+            )
+            return out
+        if (
+            baseline
+            and state.get("state") != baseline.get("state")
+            and state.get("state") not in ("unavailable", "unknown", None)
+        ):
+            # The call changed the entity (applied synchronously, so HA's empty result and the
+            # verification read both see the post-change state). Report that honestly rather
+            # than calling the call a no-op.
+            out["success"] = True
+            del out["error"]
+            out["affected_entities"] = [{"entity_id": entity_id, "state": state["state"]}]
+            out["note"] = (
+                f"{entity_id} changed from '{baseline['state']}' to '{state['state']}' "
+                f"via {domain}.{service} — Home Assistant returned an empty result but the state did change."
+            )
+            return out
+        if state.get("state") in ("unavailable", "unknown", None):
+            # The entity dropped out — report as something needing a recheck, not as success.
+            out["success"] = False
+            out["error"] = (
+                f"{domain}.{service} was accepted but {entity_id} is "
+                f"'{state['state']}': the device may be offline or slow to confirm. "
+                "Check it with ha_get_state before retrying."
             )
             return out
         return await _verify_unchanged_entity(out, domain, service, entity_id, state.get("state"))

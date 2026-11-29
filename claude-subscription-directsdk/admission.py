@@ -99,6 +99,18 @@ def rejected_window_reset(response):
     return round(reset) if math.isfinite(reset) and reset > 0 else None
 
 
+PLAN_WINDOW_HEADERS = ('anthropic-ratelimit-unified-status', 'anthropic-ratelimit-unified-representative-claim',
+                       'anthropic-ratelimit-unified-reset')
+
+
+def rejected_window_headers(response):
+    """The plan-window headers of a 429 that rejected a used-up window, else None: what Hermes reads (its
+    ``record_plan_window``) to move a pooled login on the first limit answer instead of retrying the spent one."""
+    if rejected_window_reset(response) is None:
+        return None
+    return {name: response.getheader(name) for name in PLAN_WINDOW_HEADERS if response.getheader(name)}
+
+
 class UpstreamIdle(OSError):
     """The upstream sent headers, then nothing for UPSTREAM_IDLE_SECONDS."""
 
@@ -744,6 +756,7 @@ class Admission:
         self.request_id = None
         self.status = None
         self.reset_at = None
+        self.plan_window = None
         self.failure = None
         self.unrestored = None
         self.capture = Capture()
@@ -974,6 +987,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.request_id = response.getheader('request-id') or response.getheader('x-request-id')
             gate.status = response.status
             gate.reset_at = rejected_window_reset(response)
+            gate.plan_window = rejected_window_headers(response)
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in ('connection','transfer-encoding','server','date'):

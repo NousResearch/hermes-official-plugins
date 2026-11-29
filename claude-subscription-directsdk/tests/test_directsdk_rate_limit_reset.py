@@ -99,3 +99,16 @@ def test_hermes_reads_the_reset_for_its_fallback_bench_and_limit_notice(profile,
     # The fallback bench (classifier) and the limit notice / Desktop retry card (error context) both see it.
     assert (verdict.error_context or {}).get('reset_at') == pytest.approx(reset, abs=5)
     assert extract_api_error_context(error).get('reset_at') == reset
+
+
+def test_a_used_up_plan_window_moves_a_pooled_login_on_its_first_429(profile, tmp_path):
+    # Core's pool rotates on the FIRST 429 only when the error names a spent plan window; otherwise it retries the
+    # used-up login once (one more request to it, plus a backoff) and, with agent.api_max_retries: 1, never rotates.
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool_model_cooldowns import account_window_spent, usage_allowance_spent
+
+    context = extract_api_error_context(_rejected_through_relay(tmp_path, _window(int(time.time()) + 3600)))
+    assert usage_allowance_spent(context) and account_window_spent(context)
+    # A throttle while the window is open is not a spent allowance: that one keeps core's retry-first rule.
+    throttle = extract_api_error_context(_rejected_through_relay(tmp_path, _window(int(time.time()) + 3600, 'allowed')))
+    assert not usage_allowance_spent(throttle)

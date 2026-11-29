@@ -76,7 +76,8 @@ _STATUS_FIELDS = (
     ("realtime", "realtime", False), ("realtimeReady", "realtime_ready", False),
     ("realtimeDevice", "realtime_device", None), ("audioBytesOut", "audio_bytes_out", 0),
     ("lastAudioOutAt", "last_audio_out_at", None), ("lastBargeInAt", "last_barge_in_at", None),
-    ("leaveReason", "leave_reason", None), ("micState", "mic_state", None))
+    ("leaveReason", "leave_reason", None), ("micState", "mic_state", None),
+    ("captionLanguage", "caption_language", None), ("captionLanguageError", "caption_language_error", None))
 
 
 class _BotState:
@@ -150,19 +151,21 @@ _CAPTION_OBSERVER_JS = r"""
     pushEntry('', (root.innerText || '').split('\n').filter(Boolean).pop());
   }
 
+  let region;
+  const observer = new MutationObserver(() => scan(region));
   function attach() {
     const el = document.querySelector(captionSelector);
-    if (!el) return false;
-    new MutationObserver(() => scan(el)).observe(el, { childList: true, subtree: true, characterData: true });
-    scan(el);
-    return true;
+    if (el === region) return;
+    observer.disconnect();
+    region = el;
+    if (!region) return;
+    observer.observe(region, { childList: true, subtree: true, characterData: true });
+    scan(region);
   }
 
-  // Retry on interval — the caption region only appears after captions are
-  // enabled and someone speaks.
-  if (!attach()) {
-    const iv = setInterval(() => { if (attach()) clearInterval(iv); }, 1500);
-  }
+  // The region appears when someone speaks and can be replaced after a language change.
+  attach();
+  setInterval(attach, 1500);
 
   window.__hermesMeetDrain = () => {
     const out = window.__hermesMeetQueue.slice();
@@ -381,6 +384,7 @@ def _config_from_env() -> _BotConfig:
         headed=env("HERMES_MEET_HEADED", "").lower() in {"1", "true", "yes"},
         auth_state=env("HERMES_MEET_AUTH_STATE", "").strip(),
         guest_name=env("HERMES_MEET_GUEST_NAME", "Hermes Agent"),
+        caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
         realtime=env("HERMES_MEET_MODE", "transcribe").strip().lower() == "realtime",
         # HERMES_MEET_REALTIME_KEY is resolved by process_manager.start() via the parent's
@@ -425,6 +429,22 @@ def _enable_captions(page) -> bool | None:
     if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
         return False
     return None
+
+
+def _set_caption_language(page, language: str) -> bool:
+    """Select Meet's per-participant caption language from its English settings panel."""
+    combo = page.get_by_role("combobox", name=re.compile(r"Meeting language", re.IGNORECASE)).first
+    option = page.get_by_role("option", name=language, exact=True).first
+    if not option.is_visible():
+        if not combo.is_visible():
+            region = _visible(page.locator('[role="region"][aria-label*="aption" i]'))
+            if region is not None:
+                _quiet(region.hover, timeout=1_000)
+            settings = page.get_by_role("button", name=re.compile(r"Open caption settings", re.IGNORECASE)).first
+            settings.click(timeout=2_000)
+        combo.click(timeout=2_000)
+    option.click(timeout=2_000)
+    return True
 
 
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
@@ -475,6 +495,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     last_admission_check = last_captions_check = last_presence_check = 0.0
     others_seen, alone_since = False, None
     realtime = bool(rt.get("enabled"))
+    language = getattr(cfg, "caption_language", "")
+    language_attempts = 0
     while not stop_flag["stop"]:
         now = time.time()
         if deadline and now > deadline:
@@ -507,11 +529,22 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             elif _probe(page, _DENIED_PROBE_JS):
                 state.set(error="host denied admission", leave_reason="denied")
                 return
-        if state.in_call and not state.captions_on and (now - last_captions_check) > 5.0:
+        if state.in_call and (not state.captions_on or language) and (now - last_captions_check) > 5.0:
             last_captions_check = now
             captions = _enable_captions(page)
             if captions is not None:
                 state.set(captions_on=captions, captions_enabled_attempted=True)
+            if captions is True and language:
+                language_attempts += 1
+                selected = _quiet(_set_caption_language, page, language)
+                if selected or language_attempts >= 4:
+                    if selected:
+                        state.set(caption_language=language)
+                    else:
+                        state.set(caption_language_error=f"Could not select {language!r}; using Meet's current language")
+                    # Meet replaces the caption region when the language changes.
+                    _install_caption_observer(page, state)
+                    language = ""
         try:
             queued = page.evaluate("window.__hermesMeetDrain && window.__hermesMeetDrain()")
             for entry in (e for e in (queued if isinstance(queued, list) else ()) if isinstance(e, dict)):
@@ -536,6 +569,13 @@ _CONTEXT_ARGS = {
     "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
+
+
+def _install_caption_observer(page, state: _BotState) -> None:
+    try:
+        page.evaluate(_CAPTION_OBSERVER_JS)
+    except Exception as e:
+        state.set(error=f"caption observer install failed: {e}")
 
 
 def run_bot() -> int:
@@ -589,10 +629,8 @@ def run_bot() -> int:
                 state.set(error=f"navigate failed: {e}", exited=True)
                 return 4
             _join(page, cfg, state, keep_mic=rt["enabled"])
-            try:
-                page.evaluate(_CAPTION_OBSERVER_JS)
-            except Exception as e:
-                state.set(error=f"caption observer install failed: {e}")
+            if not cfg.caption_language:
+                _install_caption_observer(page, state)
             # in_call stays False until admission is confirmed by the drain loop.
             state.set(captioning=True, join_attempted_at=time.time())
             if rt["enabled"]:

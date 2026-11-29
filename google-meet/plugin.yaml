@@ -24,3 +24,9 @@ provides_tools:
   - meet_say
 provides_hooks:
   - on_session_finalize
+config_schema:
+  caption_language:
+    type: str
+    default: ""
+    label: Caption language
+    description: Exact language name in Meet's English caption settings. Blank uses Meet's default.

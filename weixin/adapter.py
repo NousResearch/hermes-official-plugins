@@ -759,6 +759,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
+        self._seen_message_ids: dict[str, float] = {}
+        self._seen_message_order: list[str] = []
+        self._dedup_state_path = Path(hermes_home) / "weixin" / "seen_message_ids.json"
+        self._load_seen_message_ids()
         self._account_id = _extra_or_secret(extra, "account_id")
         self._token = str(config.token or extra.get("token") or _wx_secret("WEIXIN_TOKEN", "")).strip()
         self._base_url = _extra_or_secret(extra, "base_url", ILINK_BASE_URL).rstrip("/")
@@ -922,11 +926,65 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
 
+    _PERSISTENT_DEDUP_TTL = 86400
+    _PERSISTENT_DEDUP_MAX = 1000
+
+    def _load_seen_message_ids(self) -> None:
+        path = getattr(self, "_dedup_state_path", None)
+        if not path:
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError):
+            logger.warning("[%s] Failed to load dedup state from %s", self.name, path, exc_info=True)
+            return
+        seen_data = payload.get("message_ids", {}) if isinstance(payload, dict) else {}
+        if not isinstance(seen_data, dict):
+            return
+        now = time.time()
+        valid = {
+            k: float(v)
+            for k, v in seen_data.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)) and now - float(v) < self._PERSISTENT_DEDUP_TTL
+        }
+        sorted_ids = sorted(valid, key=lambda k: valid[k], reverse=True)[:self._PERSISTENT_DEDUP_MAX]
+        self._seen_message_order = list(reversed(sorted_ids))
+        self._seen_message_ids = {k: valid[k] for k in sorted_ids}
+
+    def _persist_seen_message_ids(self) -> None:
+        path = getattr(self, "_dedup_state_path", None)
+        if not path:
+            return
+        try:
+            mkdir_under_hermes_home(path.parent)
+            recent = self._seen_message_order[-self._PERSISTENT_DEDUP_MAX:]
+            atomic_json_write(path, {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}, indent=None)
+        except OSError:
+            logger.warning("[%s] Failed to persist dedup state to %s", self.name, path, exc_info=True)
+
+    async def _is_duplicate_message_id(self, message_id: str) -> bool:
+        seen_ids = getattr(self, "_seen_message_ids", None)
+        seen_order = getattr(self, "_seen_message_order", None)
+        if seen_ids is None or seen_order is None:
+            return self._dedup.is_duplicate(message_id)
+        now = time.time()
+        seen_at = seen_ids.get(message_id)
+        if seen_at is not None and now - seen_at < self._PERSISTENT_DEDUP_TTL:
+            return True
+        seen_ids[message_id] = now
+        seen_order.append(message_id)
+        while len(seen_order) > self._PERSISTENT_DEDUP_MAX:
+            seen_ids.pop(seen_order.pop(0), None)
+        await asyncio.to_thread(self._persist_seen_message_ids)
+        return False
+
     async def _process_message(self, message: dict[str, Any]) -> None:
         assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
         message_id = str(message.get("message_id") or "").strip()
-        if not sender_id or sender_id == self._account_id or (message_id and self._dedup.is_duplicate(message_id)):
+        if not sender_id or sender_id == self._account_id or (message_id and await self._is_duplicate_message_id(message_id)):
             return
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []

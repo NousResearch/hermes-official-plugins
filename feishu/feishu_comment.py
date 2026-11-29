@@ -33,8 +33,10 @@ async def _exec_request(client, method, uri, paths=None, queries=None, body=None
     code, msg, raw = getattr(response, "code", None), getattr(response, "msg", ""), getattr(response, "raw", None)
     has_raw = bool(raw and hasattr(raw, "content"))
     try:
-        data: dict = json.loads(raw.content).get("data", {}) if has_raw else {}
-    except (json.JSONDecodeError, AttributeError):
+        parsed = json.loads(raw.content) if has_raw else {}
+        raw_data = parsed.get("data") if isinstance(parsed, dict) else {}
+        data: dict = raw_data if isinstance(raw_data, dict) else {}
+    except (ValueError, TypeError, AttributeError):
         data = {}
     resp_data = None if data else getattr(response, "data", None)
     if isinstance(resp_data, dict) or (resp_data and hasattr(resp_data, "__dict__")):

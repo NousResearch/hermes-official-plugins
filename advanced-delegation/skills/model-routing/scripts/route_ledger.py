@@ -281,10 +281,13 @@ def load_ladder(required: bool = True) -> List[Dict[str, str]]:
     path = routes_path()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        routes = [r for r in data.get("routes", []) if isinstance(r, dict) and r.get("name")]
+        raw_routes = data.get("routes", [])
+        if not isinstance(raw_routes, list):
+            raise TypeError("routes must be a list")
+        routes = [r for r in raw_routes if isinstance(r, dict) and r.get("name")]
     except FileNotFoundError:
         routes = []
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError):
         raise LadderError(f"{path} is not a valid route ladder; run `route_ledger.py sync-routes` to rebuild it")
     if not routes and required:
         raise LadderError(f"no route ladder at {path}. Define model_map routes (cheapest first) with "

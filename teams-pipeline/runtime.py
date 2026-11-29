@@ -9,7 +9,7 @@ from typing import Any
 from gateway.config import Platform, load_gateway_config
 from .graph_auth import MicrosoftGraphTokenProvider
 from .graph_client import MicrosoftGraphClient
-from .pipeline import TeamsMeetingPipeline
+from .pipeline import LinearWriter, NotionWriter, TeamsMeetingPipeline
 from .store import TeamsPipelineStore, resolve_teams_pipeline_store_path
 from .subscriptions import build_graph_client
 
@@ -71,10 +71,18 @@ def _graph_client_for(access_token: str) -> MicrosoftGraphClient:
     return MicrosoftGraphClient(provider)
 
 
-def build_pipeline_runtime(gateway_config: Any) -> TeamsMeetingPipeline:
+def build_pipeline_runtime(gateway_config: Any, *, store: TeamsPipelineStore | None = None) -> TeamsMeetingPipeline:
     teams_sender = None
+    notion_writer = None
+    linear_writer = None
     teams_config = gateway_config.platforms.get(Platform("teams"))
     pipeline_config = build_pipeline_runtime_config(gateway_config)
+    notion_cfg = pipeline_config.get("notion")
+    if isinstance(notion_cfg, dict) and notion_cfg.get("enabled"):
+        notion_writer = NotionWriter(api_key=str(notion_cfg.get("api_key") or "").strip() or None)
+    linear_cfg = pipeline_config.get("linear")
+    if isinstance(linear_cfg, dict) and linear_cfg.get("enabled"):
+        linear_writer = LinearWriter(api_key=str(linear_cfg.get("api_key") or "").strip() or None)
     if teams_config and teams_config.enabled and (pipeline_config.get("teams_delivery") or {}).get("enabled"):
         try:
             from plugins.platforms.teams.summary_writer import TeamsSummaryWriter
@@ -83,8 +91,12 @@ def build_pipeline_runtime(gateway_config: Any) -> TeamsMeetingPipeline:
         else:
             teams_sender = TeamsSummaryWriter(platform_config=teams_config, graph_client_factory=_graph_client_for)
     return TeamsMeetingPipeline(
-        graph_client=build_graph_client(), store=TeamsPipelineStore(resolve_teams_pipeline_store_path()),
-        config=pipeline_config, teams_sender=teams_sender,
+        graph_client=build_graph_client(),
+        store=store or TeamsPipelineStore(resolve_teams_pipeline_store_path()),
+        config=pipeline_config,
+        notion_writer=notion_writer,
+        linear_writer=linear_writer,
+        teams_sender=teams_sender,
     )
 
 

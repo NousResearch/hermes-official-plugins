@@ -85,18 +85,20 @@ def _parse_prepare_response(raw: dict[str, Any]) -> _PrepareResult:
     src = raw.get("data") if isinstance(raw.get("data"), dict) else raw
     if not (upload_id := str(src.get("upload_id", ""))):
         raise ValueError(f"upload_prepare response missing upload_id: {str(raw)[:200]}")
-    block_size = int(src.get("block_size", 0))
+    block_size = int(src.get("block_size") or 0)
     raw_parts = src.get("parts") or src.get("part_list") or []
     if not isinstance(raw_parts, list) or not raw_parts:
         raise ValueError(f"upload_prepare response missing parts: {str(raw)[:200]}")
     parts = [_PreparePart(index=int(p.get("part_index") or p.get("index") or 0),
                           presigned_url=str(p.get("presigned_url") or p.get("url") or ""),
-                          block_size=int(p.get("block_size", 0)))
+                          block_size=int(p.get("block_size") or 0))
              for p in raw_parts if isinstance(p, dict)]
+    if not parts:
+        raise ValueError(f"upload_prepare response has no valid part objects: {str(raw)[:200]}")
     return _PrepareResult(
         upload_id=upload_id, block_size=block_size, parts=parts,
-        concurrency=int(src.get("concurrency", _DEFAULT_CONCURRENT_PARTS)) or _DEFAULT_CONCURRENT_PARTS,
-        retry_timeout=float(src.get("retry_timeout", 0.0) or 0.0))
+        concurrency=int(src.get("concurrency") or _DEFAULT_CONCURRENT_PARTS) or _DEFAULT_CONCURRENT_PARTS,
+        retry_timeout=float(src.get("retry_timeout") or 0.0))
 
 
 def _api_path(chat_type: str, target_id: str, endpoint: str) -> str:

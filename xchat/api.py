@@ -303,6 +303,16 @@ class XChatApi:
             json_body={"seen_until_sequence_id": str(seen_until_sequence_id)},
         )
 
+    # -- activity subscriptions (stream intake) ----------------------------------
+
+    async def list_activity_subscriptions(self, user_id: str) -> dict[str, Any]:
+        """GET /2/activity/subscriptions — this account's X Activity API subscriptions."""
+        return await self._request("GET", "/2/activity/subscriptions", params={"user_id": user_id})
+
+    async def create_activity_subscription(self, body: dict[str, Any]) -> dict[str, Any]:
+        """POST /2/activity/subscriptions — needs the user token (``dm.read`` for chat events)."""
+        return await self._request("POST", "/2/activity/subscriptions", json_body=body)
+
     # -- media (encrypted attachments) ------------------------------------------
 
     async def media_upload(

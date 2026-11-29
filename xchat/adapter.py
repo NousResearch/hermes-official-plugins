@@ -11,8 +11,10 @@ Inbound is a polling loop over ``GET /2/chat/conversations/{id}/events``
 (the same shape as X's own bot example). Conversations are auto-discovered
 via ``GET /2/chat/conversations`` (or pinned with
 ``XCHAT_CONVERSATION_IDS``); each is polled every ``XCHAT_POLL_INTERVAL``
-seconds with exponential backoff on errors. Outbound goes through
-``POST /2/chat/conversations/{id}/messages``.
+seconds with exponential backoff on errors. With an app Bearer token
+(``XCHAT_BEARER_TOKEN``) messages also arrive live over the X Activity API
+stream (``stream.py``) and the poll slows to a backstop while it is up.
+Outbound goes through ``POST /2/chat/conversations/{id}/messages``.
 
 Identity / key state (written by ``hermes xchat setup``):
 
@@ -48,6 +50,7 @@ from gateway.platforms.base import (
 )
 
 from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited
+from .stream import ActivityStream
 from .crypto import (
     XChatCrypto,
     detect_image_dimensions,
@@ -421,10 +424,24 @@ class XChatAdapter(BasePlatformAdapter):
             extra.get("mention_patterns") or os.getenv("XCHAT_MENTION_PATTERNS")
         )
 
+        # App Bearer token: when set, inbound arrives live on the X Activity API stream and the
+        # poll drops to a backstop cadence while the stream is connected (#228).
+        self._stream_bearer: str = (
+            extra.get("bearer_token") or os.getenv("XCHAT_BEARER_TOKEN", "")
+        ).strip()
+
         # Runtime state
         self._api: Optional[XChatApi] = None
         self._crypto: Optional[XChatCrypto] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._stream: Optional[ActivityStream] = None
+        self._stream_task: Optional[asyncio.Task] = None
+        # Set to cut the poll's sleep short: the stream came up (check the gap) or went down
+        # (resume the normal cadence now, not after a backstop interval).
+        self._poll_wake = asyncio.Event()
+        # Messages claimed by an intake, keyed by the signed message id both intakes decrypt
+        # (their envelope ids differ): False while dispatching, True once delivered.
+        self._message_claims: Dict[str, bool] = {}
         self._running = False
         self._lock_acquired = False
 
@@ -551,19 +568,30 @@ class XChatAdapter(BasePlatformAdapter):
         self._load_conversations()
         self._running = True
         self._poll_task = asyncio.create_task(self._run_poll_loop())
+        if self._stream_bearer:
+            self._stream = ActivityStream(
+                self._stream_bearer,
+                self._bot_user_id,
+                self._api,
+                self._on_stream_event,
+                self._on_stream_state,
+            )
+            self._stream_task = asyncio.create_task(self._stream.run())
         self._mark_connected()
         logger.info("[xchat] connected as user %s", self._bot_user_id)
         return True
 
     async def disconnect(self) -> None:
         self._running = False
-        if self._poll_task is not None:
-            self._poll_task.cancel()
+        for task in (self._stream_task, self._poll_task):
+            if task is None:
+                continue
+            task.cancel()
             try:
-                await self._poll_task
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
-            self._poll_task = None
+        self._poll_task = self._stream_task = self._stream = None
         await self._teardown()
         logger.info("[xchat] disconnected")
 
@@ -621,7 +649,7 @@ class XChatAdapter(BasePlatformAdapter):
                     await self._poll_conversation(conv_id)
 
                 backoff_idx = 0
-                await asyncio.sleep(self._cycle_interval())
+                await self._idle(self._cycle_interval())
             except asyncio.CancelledError:
                 return
             except XChatRateLimited as e:
@@ -637,16 +665,35 @@ class XChatAdapter(BasePlatformAdapter):
 
     def _cycle_interval(self) -> float:
         """The poll interval, stretched so reading every known conversation each cycle stays
-        inside the events allowance (one conversation at 10 s fits; ten need ~96 s)."""
-        return max(self._poll_interval, len(self._conversations) * 86400.0 / EVENTS_READS_PER_DAY)
+        inside the events allowance (one conversation at 10 s fits; ten need ~96 s). While the
+        activity stream is connected the poll is only a backstop: one cycle per discovery
+        cadence, so every cycle lists conversations and reads events only where the list shows
+        something past the cursor."""
+        interval = max(self._poll_interval, len(self._conversations) * 86400.0 / EVENTS_READS_PER_DAY)
+        if self._stream is not None and self._stream.connected:
+            return max(interval, self._discovery_cadence())
+        return interval
+
+    async def _idle(self, seconds: float) -> None:
+        """Sleep between cycles; with a stream configured its state changes cut the sleep short."""
+        if self._stream is None:
+            await asyncio.sleep(seconds)
+            return
+        try:
+            await asyncio.wait_for(self._poll_wake.wait(), seconds)
+        except asyncio.TimeoutError:
+            pass
+        self._poll_wake.clear()
+
+    def _discovery_cadence(self) -> float:
+        return max(600.0, self._poll_interval * 20)
 
     def _discovery_due(self) -> bool:
         """Discovery runs at most once per cadence (default 10 min, at least 20 poll
         cycles): the first pass always runs so startup learns the conversation set."""
         if not self._initial_discovery_done:
             return True
-        cadence = max(600.0, self._poll_interval * 20)
-        return (time.monotonic() - self._last_discovery_at) >= cadence
+        return (time.monotonic() - self._last_discovery_at) >= self._discovery_cadence()
 
     async def _discover_conversations(self) -> Dict[str, str]:
         """List conversations; returns ``{conversation: newest_event_id}`` where reported."""
@@ -851,42 +898,143 @@ class XChatAdapter(BasePlatformAdapter):
                 self._set_cursor(conv_id, event_id)
                 continue
 
-            sender_id = str(event.get("sender_id") or item.get("sender_id") or "")
-            # The signature covers the canonical conversation id embedded in
-            # the event — prefer it for replies.
-            canonical_conv = str(event.get("conversation_id") or conv_id)
-            if sender_id == self._bot_user_id and not self._is_owner_self_chat_message(canonical_conv, event):
-                # Our own replies, and the account's messages in its other conversations.
-                self._set_cursor(conv_id, event_id)
-                continue
-            self._cache_event(canonical_conv, event_id, event_b64)
-
-            # Encrypted media attachments: download + decrypt + cache locally
-            # so vision / the agent can read them.
-            media_urls, media_types = await self._fetch_attachments(
-                conv_id, event, item
-            )
-
-            text = message_text(event) or ""
-            for url in self._shared_post_urls(event):
-                if url not in text:
-                    text = f"{text}\n{url}".strip()
-            if not text and not media_urls:
-                self._set_cursor(conv_id, event_id)
-                continue
-
-            await self._dispatch_inbound(
-                conv_id=canonical_conv,
-                sender_id=sender_id,
-                text=text,
-                message_id=event_id,
-                raw=item,
-                media_urls=media_urls,
-                media_types=media_types,
-                reply_to=self._reply_context(canonical_conv, event),
+            state = self._claim_message(event)
+            if state == "pending":
+                # The stream is dispatching it right now: leave the cursor before it so the
+                # next cycle re-reads it if that dispatch fails and releases the claim.
+                return
+            # A streamed message carries no sequence id, so its read receipt goes out from here.
+            delivered = state == "done" or (
+                await self._deliver_claimed(conv_id, event, event_b64, item, event_id)
             )
             self._set_cursor(conv_id, event_id)
-            await self._maybe_mark_read(conv_id, item)
+            if delivered:
+                await self._maybe_mark_read(conv_id, item)
+
+    def _claim_message(self, event: Dict[str, Any]) -> str:
+        """Claim a decrypted message for dispatch: ``new`` (caller dispatches), ``pending`` or
+        ``done`` (the other intake has it). Synchronous, so a check and claim never interleave."""
+        message_id = str(event.get("id") or "")
+        if not message_id:
+            return "new"
+        key = f"{event.get('type')}:{message_id}"
+        if key in self._message_claims:
+            return "done" if self._message_claims[key] else "pending"
+        self._message_claims[key] = False
+        if len(self._message_claims) > DEDUP_MAX_SIZE:
+            for old in [k for k, done in self._message_claims.items() if done][: DEDUP_MAX_SIZE // 2]:
+                del self._message_claims[old]
+        return "new"
+
+    async def _deliver_claimed(
+        self,
+        conv_id: str,
+        event: Dict[str, Any],
+        event_b64: str,
+        raw: Dict[str, Any],
+        message_id: str,
+    ) -> bool:
+        """Dispatch a message this intake claimed; a failed dispatch releases the claim."""
+        key = f"{event.get('type')}:{event.get('id') or ''}"
+        try:
+            delivered = await self._deliver_message(conv_id, event, event_b64, raw, message_id)
+        except BaseException:
+            self._message_claims.pop(key, None)
+            raise
+        if key in self._message_claims:
+            self._message_claims[key] = True
+        return delivered
+
+    async def _deliver_message(
+        self,
+        conv_id: str,
+        event: Dict[str, Any],
+        event_b64: str,
+        raw: Dict[str, Any],
+        message_id: str,
+    ) -> bool:
+        """Dispatch one decrypted message; False when it is filtered out (own message, empty)."""
+        sender_id = str(event.get("sender_id") or raw.get("sender_id") or "")
+        # The signature covers the canonical conversation id embedded in
+        # the event — prefer it for replies.
+        canonical_conv = str(event.get("conversation_id") or conv_id)
+        if sender_id == self._bot_user_id and not self._is_owner_self_chat_message(canonical_conv, event):
+            # Our own replies, and the account's messages in its other conversations.
+            return False
+        self._cache_event(canonical_conv, message_id, event_b64)
+
+        # Encrypted media attachments: download + decrypt + cache locally
+        # so vision / the agent can read them.
+        media_urls, media_types = await self._fetch_attachments(conv_id, event, raw)
+
+        text = message_text(event) or ""
+        for url in self._shared_post_urls(event):
+            if url not in text:
+                text = f"{text}\n{url}".strip()
+        if not text and not media_urls:
+            return False
+
+        await self._dispatch_inbound(
+            conv_id=canonical_conv,
+            sender_id=sender_id,
+            text=text,
+            message_id=message_id,
+            raw=raw,
+            media_urls=media_urls,
+            media_types=media_types,
+            reply_to=self._reply_context(canonical_conv, event),
+        )
+        return True
+
+    # -- Activity stream intake ----------------------------------------------------
+
+    def _on_stream_state(self, connected: bool) -> None:
+        # Up: one poll now covers the gap the stream cannot replay. Down: back to the normal cadence.
+        self._poll_wake.set()
+
+    async def _on_stream_event(self, payload: Dict[str, Any]) -> None:
+        """One ``chat.received`` payload: the events-endpoint ciphertext plus any inline KeyChange."""
+        assert self._crypto is not None
+        conv_id = self._watch_conversation(str(payload.get("conversation_id") or ""))
+        if not conv_id:
+            return
+        item = {"sender_id": str(payload.get("sender_id") or ""), "conversation_id": conv_id}
+        key_change = payload.get("conversation_key_change_event")
+        refresh: set = set()
+        if key_change and key_change not in self._seen_key_events:
+            self._seen_key_events.add(key_change)
+            refresh = _key_change_participants(conv_id, [item], self._bot_user_id)
+        await self._register_signing_keys([item], refresh=refresh)
+        if key_change:
+            self._absorb_key_batch(conv_id, [key_change], label="stream key-change")
+        event_b64 = payload["encoded_event"]
+        try:
+            event = self._crypto.decrypt_one(event_b64, self._conversation_keys.get(_conv_key(conv_id)) or None)
+        except Exception as e:
+            logger.warning("[xchat] stream decrypt failed conv=%s: %s", conv_id, e)
+            return
+        if event.get("type") not in ("Message", "MessageEdit"):
+            return
+        if self._claim_message(event) == "new":
+            message_id = str(payload.get("id") or event.get("id") or "")
+            await self._deliver_claimed(conv_id, event, event_b64, payload, message_id)
+
+    def _watch_conversation(self, conversation_id: str) -> str:
+        """The poll's id for a streamed conversation, adding a new one to the poll set ('' when
+        it is outside the pinned set)."""
+        key = _conv_key(conversation_id)
+        if not key:
+            return ""
+        for known in self._conversations:
+            if _conv_key(known) == key:
+                return known
+        if self._pinned_conversations:
+            return ""
+        self._conversations.add(key)
+        if self._initial_discovery_done:
+            self._live_conversations.add(key)
+        self._persist_conversations()
+        return key
 
     def _is_owner_self_chat_message(self, conv_id: str, event: Dict[str, Any]) -> bool:
         """A message the account owner typed in their self-chat (not one Hermes sent)."""

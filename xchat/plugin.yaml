@@ -8,9 +8,11 @@ description: >
   official X Chat API. Hermes runs as the X account you connect: use your
   own account and chat with Hermes in your self-chat ("message yourself"),
   or connect a separate account made for the agent and DM it. Message bodies are encrypted/decrypted locally with
-  the Chat XDK (chatxdk) — X only ever routes ciphertext. Inbound messages
-  arrive through a polling loop over the conversation-events endpoint;
-  outbound replies are encrypted, signed, and POSTed back.
+  the Chat XDK (chatxdk) — X only ever routes ciphertext.  Inbound messages
+  arrive through a polling loop over the conversation-events endpoint, or
+  live over the X Activity API stream when an app Bearer token is set (the
+  poll then runs as a slow backstop); outbound replies are encrypted,
+  signed, and POSTed back.
 
   One-time onboarding runs through `hermes xchat setup`: it stores the
   OAuth2 user token, shows which account Hermes will run as, adds that
@@ -91,3 +93,9 @@ optional_env:
     description: "Human label for the home channel (defaults to the id)"
     prompt: "Home channel display name (or empty)"
     password: false
+config_schema:
+  bearer_token:
+    type: secret
+    env: XCHAT_BEARER_TOKEN
+    label: Live stream bearer token
+    description: "Your X app's Bearer token. When set, messages arrive live over the X Activity API stream and polling becomes a slow backstop. The app needs X Activity API access; each delivered message is billed like a DM event read."

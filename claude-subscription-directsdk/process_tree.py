@@ -42,8 +42,17 @@ def kill_process_tree(process):
     if os.name == 'nt':
         if process.poll() is not None:
             return
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **no_window_kwargs())
+        try:
+            subprocess.run(
+                ['taskkill', '/F', '/T', '/PID', str(process.pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=False, timeout=5, **no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                process.kill()
+            except OSError:
+                pass
         return
     if not unreaped(process):
         return

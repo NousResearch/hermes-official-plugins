@@ -794,6 +794,25 @@ _TOOLS_ONLY_INSTRUCTIONS = (
 )
 
 
+def _wrap_mcp_error_result(fn):
+    """Wrap a tool handler registered on MCPServer so JSON ``{"error": ...}`` payloads set ``isError=True`` (#566)."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        result = fn(*args, **kwargs)
+        if isinstance(result, str):
+            try:
+                parsed = json.loads(result)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("error"):
+                raise RuntimeError(result)
+        return result
+
+    return _wrapped
+
+
 def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools: bool = False,
                       tools_only: bool = False) -> MCPServer:
     """Create and return the Hermes MCP server.
@@ -810,7 +829,7 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools:
         mcp = MCPServer("hermes", instructions=_BRIDGE_INSTRUCTIONS + (_TOOLS_INSTRUCTIONS if include_tools else ""))
         handlers = _ToolHandlers(event_bridge or EventBridge())
         for name in _TOOL_NAMES:
-            mcp.tool()(getattr(handlers, name))
+            mcp.tool()(_wrap_mcp_error_result(getattr(handlers, name)))
     if tools_only or include_tools:
         from .hermes_tools import register_hermes_tools
         reserved = () if tools_only else _TOOL_NAMES

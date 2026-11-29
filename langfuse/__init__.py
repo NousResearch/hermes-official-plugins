@@ -697,25 +697,19 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
 
 
 def _pricing_key(base_url: str) -> str:
-    """The key core's own pricing lookup sends to *base_url* ("" when it sends none).
+    """The key core's own pricing lookup sends to *base_url* (``""`` when it sends none).
 
     Hermes prices a custom endpoint from its ``/models`` list. A keyed endpoint (LiteLLM, vLLM with
     ``--api-key``) answers that list with 401 without the key, so a keyless lookup logs a rejected
-    request there each time the cached list is cold, and the generation gets no cost. Core's aux
-    pricing resolves this key: only for the configured main endpoint, none beside a live credential
-    source, and none when the config backend is down.
+    request there each time the cached list is cold, and the generation gets no cost. Core gives the
+    key only for the configured main endpoint, none beside a live credential source, and none when
+    config cannot be read. A core without ``main_endpoint_pricing_key`` prices without a key, as before.
     """
-    if not base_url:
-        return ""
     try:
-        from agent.aux_accounting import _pricing_api_key
-    except ImportError:  # core before v0.23.3: price without a key, as before
+        from agent.aux_accounting import main_endpoint_pricing_key
+    except ImportError:
         return ""
-    try:
-        return _pricing_api_key(base_url, None) or ""
-    except Exception as exc:  # pragma: no cover - fail-open: price without a key
-        _debug(f"pricing key lookup failed: {exc}")
-        return ""
+    return main_endpoint_pricing_key(base_url) or ""
 
 
 def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,

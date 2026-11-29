@@ -506,7 +506,8 @@ def _remember_locked(mapping: OrderedDict, key: str, value: str) -> None:
 def _turn_user_locked(turn_id: str, session_id: str) -> str:
     """Caller holds ``_STATE_LOCK``. The messaging user behind a turn: its own sender, else the user
     inherited by a subagent session, else ``""`` (cron, CLI, API-server and other senderless turns)."""
-    return (_SENDER_BY_TURN.get(_profile_attribution_key(turn_id), "") if turn_id else "")         or _USER_BY_CHILD_SESSION.get(_profile_attribution_key(str(session_id)), "")
+    return ((_SENDER_BY_TURN.get(_profile_attribution_key(turn_id), "") if turn_id else "")
+            or _USER_BY_CHILD_SESSION.get(_profile_attribution_key(str(session_id)), ""))
 
 
 def _state_for_turn(turn_id: str) -> Optional[TraceState]:

@@ -129,6 +129,8 @@ def _resolve(command, env):
 # The plugin's settings live at plugins.entries.<manifest name>.settings in the active profile's
 # config.yaml (plugin.yaml `config_schema`; Desktop → Capabilities → Plugins, or `hermes config set`).
 PLUGIN_ID = "claude-subscription-directsdk-experimental"
+POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or signed out (`hermes auth list "
+                 f"{PLUGIN_ID}`), and Hermes does not fall back to another account.")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
 # The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
@@ -320,12 +322,22 @@ def pool_login(api_key):
 
 def current_pool_login():
     """The pooled login this profile's pool is on, for spawns core hands no key (setup probes, ``/usage``).
-    None on a core without the external-process pool seam, or with no usable row."""
+    None on a core without the external-process pool seam, or with no pool. A pool whose every login is benched or
+    signed out raises ClaudeCodeLoggedOut: the profile's default login is another account (or none), so a probe
+    there would report someone else's plan."""
     try:
         from agent.credential_pool_plugin import external_process_pool_key
     except ImportError:
         return None
-    return pool_login(external_process_pool_key(PLUGIN_ID))
+    login = pool_login(external_process_pool_key(PLUGIN_ID))
+    if login is None:
+        from agent.credential_pool import load_pool
+        pool = load_pool(PLUGIN_ID)
+        if any(pool_login(entry.access_token) for entry in pool.entries()):
+            back = pool.next_available_at()
+            when = time.strftime(" The next one is back at %H:%M.", time.localtime(back)) if back else ""
+            raise ClaudeCodeLoggedOut(POOL_OUT_HINT + when)
+    return login
 
 
 def apply_pool_login(env, login):

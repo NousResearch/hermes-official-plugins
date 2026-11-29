@@ -683,11 +683,16 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 continue
             try:
                 data = json.loads(ws_msg.data)
-            except json.JSONDecodeError:
-                logger.debug("Invalid JSON from HA WS: %s", ws_msg.data[:200])
+            except (ValueError, TypeError):
+                logger.debug("Invalid JSON from HA WS: %s", str(ws_msg.data)[:200])
+                continue
+            if not isinstance(data, dict):
+                logger.debug("Non-dict JSON from HA WS: %s", type(data).__name__)
                 continue
             if data.get("type") == "event":
-                await self._handle_ha_event(data.get("event", {}))
+                event = data.get("event")
+                if isinstance(event, dict):
+                    await self._handle_ha_event(event)
 
     def _close_reason(self) -> str:
         """A one-line description of why the WebSocket ended."""

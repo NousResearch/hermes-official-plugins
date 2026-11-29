@@ -172,3 +172,32 @@ def test_hermes_auth_status_that_cannot_check_a_login_leaves_its_health_alone(pr
     assert profile.auth_handler("status", SimpleNamespace())
     assert [row.last_status for row in load_pool(PLUGIN_NAME).entries()] != [STATUS_DEAD]
     assert "not checked" in capsys.readouterr().out
+
+
+def test_usage_with_every_pooled_login_out_never_reports_another_account(profile, tmp_path, monkeypatch):
+    # The pool exists but no login in it is usable now: /usage must say so, not probe the profile's default Claude
+    # login (another account, or none) and show that account's plan as this profile's.
+    import subprocess
+    import time
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.account_usage import fetch_account_usage
+    from agent.credential_pool import load_pool
+    _status_cli(tmp_path, monkeypatch, login_pool, {"loggedIn": True, "subscriptionType": "max"})
+    (tmp_path / "work").mkdir()
+    profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "work"), label="work", priority=None))
+    row = load_pool(PLUGIN_NAME).entries()[0]
+    load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=429, credential_id=row.id,
+                                                     error_context={"reset_at": time.time() + 3600})
+    spawned = []
+
+    def no_spawn(argv, **kwargs):
+        spawned.append(argv)
+        raise OSError("the usage probe must not start Claude Code")
+
+    monkeypatch.setattr(subprocess, "Popen", no_spawn)
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", sys.executable)
+    snapshot = fetch_account_usage(PLUGIN_NAME)
+    assert snapshot.windows == () and "rate-limited or signed out" in (snapshot.unavailable_reason or "")
+    assert spawned == []

@@ -39,7 +39,8 @@ def _read_active() -> Optional[dict[str, Any]]:
     if not p.is_file():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8-sig"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -163,14 +164,16 @@ def status() -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
-    pid = int(active.get("pid", 0))
+    pid = int(active.get("pid") or 0)
     alive = _pid_is_recorded_bot(pid, active) if pid else False
 
     status_path = Path(active.get("out_dir", "")) / "status.json"
     bot_status: dict[str, Any] = {}
     if status_path.is_file():
         try:
-            bot_status = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            parsed = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                bot_status = parsed
         except Exception:
             pass
 

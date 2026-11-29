@@ -201,8 +201,11 @@ mount uses the resolved path, so a symlink changed later cannot redirect it. A p
   environment Hermes runs from (credentials, transcripts and the other profiles live there).
 
 A refused read-only `binds` entry or profile home stops the backend with an error naming it: skipping
-a read-only bind would leave the path as writable as the directory around it. Any other refused path
-is skipped with one warning in the log, and the sandbox runs without it.
+a read-only bind would leave the path as writable as the directory around it. The same check runs
+when the backend is set up: `hermes doctor` and `hermes status` show it on a `bubblewrap settings`
+row, and the dashboard lists the backend as needing setup with that error, so a refused entry is
+fixed before a session, not found as every command's failure. Any other refused path is skipped with
+one warning in the log, and the sandbox runs without it.
 
 A CA bundle you keep in the Hermes home therefore needs to move elsewhere (for example
 `/usr/local/share/ca-certificates`), and one in a dot directory needs that directory in `home_allow`.

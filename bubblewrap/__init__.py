@@ -107,9 +107,20 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
             return ("needs_setup", "bwrap not found on PATH: install the bubblewrap package.")
         try:
             _path, failure = _sandbox().run_probe()
+            if failure is None:
+                failure = self.config_refusal()
         except Exception as exc:
             return ("unavailable", f"bwrap probe failed: {exc}")
         return ("ready", "") if failure is None else ("needs_setup", failure)
+
+    def config_refusal(self) -> Optional[str]:
+        """Why a sandbox built from this profile's settings would be refused (a bind, the home layout), else None."""
+        sandbox = _sandbox()
+        try:
+            config = self.load_config()
+        except ValueError as exc:
+            return str(exc)
+        return sandbox.config_refusal(config, sandbox.writable_root_for(_terminal_env("TERMINAL_CWD", "")))
 
     def doctor_checks(self) -> List[Tuple[bool, str, str]]:
         bwrap = shutil.which("bwrap")
@@ -130,6 +141,9 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
             failure = f"probe could not run: {exc}"
         rows.append((failure is None, "bwrap sandbox probe",
                      "(ok)" if failure is None else f"({failure}; allow unprivileged user namespaces for this user)"))
+        if failure is None:
+            refusal = self.config_refusal()
+            rows.append((refusal is None, "bubblewrap settings", "(ok)" if refusal is None else f"({refusal})"))
         rows.append((True, "hidden from commands",
                      "(credential stores, agent sockets and HERMES_HOME are hidden; not an exhaustive list)"))
         return rows

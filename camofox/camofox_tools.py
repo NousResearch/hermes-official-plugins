@@ -497,7 +497,7 @@ def cleanup_task(task_id: Optional[str]) -> None:
             logger.debug("Camofox close for task %s: %s", task_id, warning)
 
 
-# ---- Signed-in status (read-only) ----
+# ---- Signed-in status (read-only, `hermes camofox signed-in`) ----
 
 def _cookie_host_match(cookie_domain: str, host: str) -> bool:
     """RFC 6265 domain-match: the host equals the cookie's domain or is a subdomain of it."""
@@ -556,28 +556,30 @@ def _summarise_cookies(cookies: list, host: str, now: float) -> dict[str, Any]:
     return summary
 
 
-def check_signed_in_status_available() -> bool:
-    """Storage-state export is gated by the same bearer token as cookie import."""
-    return bool(client.get_camofox_url()) and bool(client._env("CAMOFOX_API_KEY"))
-
-
-def browser_signed_in_status(origin: str, user_id: Optional[str] = None, open_session: bool = False,
-                             task_id: Optional[str] = None) -> str:
-    """Whether the Camofox profile still holds cookies for ``origin`` — names and expiries only,
-    never cookie values (``GET /sessions/<user>/storage_state``, the route ``CAMOFOX_API_KEY`` gates)."""
-    if not check_signed_in_status_available():
+def signed_in_status(origin: str, user_id: Optional[str] = None, open_session: bool = False) -> str:
+    """Whether the Camofox profile still holds cookies for ``origin``, for ``hermes camofox signed-in``:
+    names and expiries only, never cookie values (``GET /sessions/<user>/storage_state``, the route
+    ``CAMOFOX_API_KEY`` gates)."""
+    url = client.get_camofox_url()
+    if not url:
+        return _fail("CAMOFOX_URL is not set. Run `hermes camofox setup` first.")
+    if not client._env("CAMOFOX_API_KEY"):
         return _fail("CAMOFOX_API_KEY is not set. Signed-in status reads the server's storage-state "
                      "route, which requires CAMOFOX_API_KEY on both the Camofox server and Hermes.")
+    # The storage-state export carries every cookie value of the profile, and the request the bearer.
+    if not secret_transport_ok(url):
+        return _fail("Signed-in status refuses a plain-HTTP Camofox URL on a remote host; use HTTPS "
+                     "or set browser.camofox.allow_insecure_transport: true.")
     try:
         host = _origin_host(origin)
     except ValueError as exc:
         return _fail(str(exc))
     checked, source = (str(user_id).strip(), "user_id") if str(user_id or "").strip() else (None, None)
     if checked is None:
-        identity = client.status_identity(task_id)
+        identity = client.status_identity()
         if identity is None:
-            return _fail("No durable Camofox identity to check: turn on browser.camofox.managed_persistence "
-                         "(or durable_agent_identity for a cron task), or pass user_id.")
+            return _fail("No durable Camofox identity to check: turn on browser.camofox.managed_persistence, "
+                         "or pass --user-id.")
         checked, source = identity["user_id"], identity["source"]
     state_path = f"/sessions/{checked}/storage_state"
     try:
@@ -590,9 +592,8 @@ def browser_signed_in_status(origin: str, user_id: Optional[str] = None, open_se
                 "success": True, "origin": host, "user_id": checked, "identity_source": source,
                 "signed_in": None, "reason": "no_active_session",
                 "note": "No active Camofox session for this profile: its persisted logins are not "
-                        "loaded right now, so they may still be valid. Retry with open_session to "
-                        "load the profile (starts the browser), or run the check from the task that "
-                        "uses the profile.",
+                        "loaded right now, so they may still be valid. Run again with --open-session "
+                        "to load the profile (opens one about:blank tab).",
             })
         # Opt-in: building the session restores the persisted cookies (camofox-browser persistence).
         try:
@@ -660,11 +661,6 @@ def handle_import_cookies(args: dict, **kw: Any) -> str:
     suffix = args.get("domain_suffix")
     return browser_import_cookies(str(args.get("cookies_path", "")), None if suffix is None else str(suffix),
                                   task_id=_kw_task(kw))
-
-
-def handle_signed_in_status(args: dict, **kw: Any) -> str:
-    return browser_signed_in_status(str(args.get("origin", "")), user_id=str(args.get("user_id") or ""),
-                                    open_session=bool(args.get("open_session")), task_id=_kw_task(kw))
 
 
 def make_vision_handler(llm_source: Callable[[], Any]) -> Callable[..., str]:

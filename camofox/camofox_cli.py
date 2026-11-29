@@ -91,7 +91,7 @@ def cmd_identity(job: str) -> int:
 
 def cmd_signed_in(origin: str, user_id: str | None, open_session: bool) -> int:
     from . import camofox_tools as tools
-    result = tools.browser_signed_in_status(origin, user_id=user_id, open_session=open_session)
+    result = tools.signed_in_status(origin, user_id=user_id, open_session=open_session)
     try:
         data = json.loads(result)
     except ValueError:

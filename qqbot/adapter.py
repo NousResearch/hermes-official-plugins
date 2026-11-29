@@ -54,7 +54,8 @@ from .constants import (
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
-    MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE)
+    MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
+    SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -284,7 +285,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            raise RuntimeError(f"Failed to get QQ Bot {what}: {exc}") from exc
+            raise RuntimeError(f"Failed to get QQ Bot {what}: {type(exc).__name__}: {exc}") from exc
 
     def _token_fresh(self) -> bool:
         return bool(self._access_token) and time.time() < self._token_expires_at - 60
@@ -340,10 +341,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _listen_loop(self) -> None:
         """Read WebSocket events and reconnect on errors. Close codes: 4004 → refresh
         token; 4006/4007/49xx → clear session and re-identify; 4008 → rate limited,
-        back off; _FATAL_CLOSE_CODES → stop."""
+        back off; _FATAL_CLOSE_CODES → stop. A wall-clock jump larger than
+        SLEEP_RESUME_THRESHOLD_SECONDS resets backoff state so suspend/wake cycles
+        do not exhaust MAX_RECONNECT_ATTEMPTS."""
         backoff_idx = 0
         connect_time = 0.0
         quick_disconnect_count = 0
+        last_loop_wall = time.time()
 
         async def reconnect() -> None:
             nonlocal backoff_idx, quick_disconnect_count
@@ -353,6 +357,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 backoff_idx += 1
 
         while self._running:
+            now_wall = time.time()
+            wall_jump = now_wall - last_loop_wall
+            last_loop_wall = now_wall
+            if wall_jump > SLEEP_RESUME_THRESHOLD_SECONDS and (backoff_idx or quick_disconnect_count):
+                logger.info(
+                    "[%s] System sleep/wake suspected (wall clock jumped %.0fs); "
+                    "resetting reconnect backoff (was attempt %d)",
+                    self._log_tag, wall_jump, backoff_idx + 1,
+                )
+                backoff_idx = quick_disconnect_count = 0
             try:
                 connect_time = time.monotonic()
                 await self._read_events()

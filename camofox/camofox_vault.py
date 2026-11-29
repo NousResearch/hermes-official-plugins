@@ -56,9 +56,13 @@ def make_page_backend():
             # Empty-string proxies per scheme AND for "all": requests drops None-valued keys after it
             # merged the environment, so ALL_PROXY would still carry the fill script past the
             # loopback/HTTPS check above; "" survives the merge and means "no proxy".
-            resp = client.request("post", client.tab_path(session, "evaluate"), allow_redirects=False,
-                                  proxies=NO_PROXIES,
-                                  json={"expression": expression, "userId": session["user_id"]}).json()
+            raw_resp = client.request("post", client.tab_path(session, "evaluate"), allow_redirects=False,
+                                      proxies=NO_PROXIES,
+                                      json={"expression": expression, "userId": session["user_id"]})
+            try:
+                resp = raw_resp.json()
+            except ValueError as exc:
+                raise RuntimeError("evaluate failed: non-JSON response from Camofox") from exc
             if not isinstance(resp, dict) or "result" not in resp or resp.get("error"):
                 raise RuntimeError(str(resp.get("error") if isinstance(resp, dict) else "") or "evaluate failed")
             return resp["result"]

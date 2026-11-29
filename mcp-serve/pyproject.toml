@@ -9,6 +9,8 @@ requires-python = ">=3.11"
 dependencies = [
   # mcp 2.x moved FastMCP to mcp.server.MCPServer, which the server is built on.
   "mcp>=2.0,<3",
+  # bridge.py's attachment TypedDict: pydantic refuses typing.TypedDict on Python < 3.12.
+  "typing_extensions>=4.6,<5",
 ]
 
 [project.urls]

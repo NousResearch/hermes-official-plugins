@@ -29,6 +29,12 @@ from zoneinfo import ZoneInfo
 
 from agent.secret_scope import get_secret
 
+try:
+    from gateway.platforms.base import gateway_trust_env as _gateway_trust_env
+except ImportError:  # running outside the gateway (tests, CLI)
+    def _gateway_trust_env() -> bool:  # type: ignore[misc]
+        return False
+
 logger = logging.getLogger(__name__)
 
 TOOLSET = "homeassistant"
@@ -480,7 +486,7 @@ async def _registry_area_map():
         """Auth + the three registry lists. None = auth refused (logged, not cached)."""
         ent_area: Dict[str, str] = {}
         ent_dev: Dict[str, str] = {}
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(trust_env=_gateway_trust_env()) as session:
             async with session.ws_connect(ws_url, max_msg_size=_REGISTRY_MAX_MSG) as ws:
                 await ws.receive_json()                      # auth_required
                 await ws.send_json({"type": "auth", "access_token": hass_token})

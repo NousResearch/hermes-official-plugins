@@ -45,6 +45,46 @@ REQUEST = dict(
 posix_only = pytest.mark.skipif(not hasattr(os, "getuid"), reason="the shared workspace is keyed by the POSIX uid")
 
 
+def git_repo(path):
+    """A directory someone ran `git init` in; Claude Code only looks for the `.git` entry."""
+    (path / ".git").mkdir(parents=True)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def home_inside_a_repo(tmp_path, monkeypatch):
+    """The tempdir fallbacks below run when the profile's home sits inside a git repo (a dotfiles home)."""
+    home = git_repo(tmp_path / "dotfiles") / "hermes-home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    return home
+
+
+def own_folder(home):
+    return home / "plugin-data" / "claude-subscription-directsdk" / "workdir"
+
+
+def test_native_runs_in_the_profiles_own_folder_with_no_parent_repo(tmp_path, monkeypatch):
+    """#385: native's environment block names its cwd and git state; a tempdir under a repo said `true`."""
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    if any(os.path.lexists(p / ".git") for p in (home, *home.parents)):
+        pytest.skip("this host's temp root sits inside a git repo")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(native.tempfile, "tempdir", str(git_repo(tmp_path / "project")))
+    assert set(run_clients(tmp_path, 2)) == {str(own_folder(home))}
+    assert not any((p / ".git").exists() for p in own_folder(home).parents)
+
+
+@posix_only
+def test_a_home_inside_a_repo_falls_back_to_the_tempdir_workspace(tmp_path, home_inside_a_repo, monkeypatch):
+    root = tmp_path / "tmp"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(native.tempfile, "tempdir", str(root))
+    assert set(run_clients(tmp_path, 2)) == {str(shared_path(root))}
+    assert not own_folder(home_inside_a_repo).exists()
+
+
 def shared_path(tmp_path):
     return tmp_path / f"claude-directsdk-cwd-{os.getuid()}"
 

@@ -894,6 +894,40 @@ def _create_private(path):
     return True
 
 
+def _under_git(path):
+    """True when path or a parent holds a `.git` entry, which is how Claude Code decides its "Is a git
+    repository" line: it ignores GIT_CEILING_DIRECTORIES and counts any `.git`, even a broken one.
+    Resolved first, as native's getcwd() sees it."""
+    real = Path(os.path.realpath(path))
+    return any(os.path.lexists(p / '.git') for p in (real, *real.parents))
+
+
+def profile_workdir():
+    """Native's cwd in this profile's Hermes home, or None when it would sit inside a git repo.
+
+    Native names its cwd and whether it is a git repo in the environment block of every request
+    (#385). A folder of our own outside any repo leaves those lines nothing wrong to say, unlike a
+    tempdir under a repo, and Hermes' scratch prune never reaches it. Created one level at a time
+    so a deleted profile's home is never brought back."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        return None
+    path = get_hermes_home() / 'plugin-data' / 'claude-subscription-directsdk' / 'workdir'
+    try:
+        if _under_git(path):
+            return None
+        for level in (path.parent.parent, path.parent):
+            with suppress(FileExistsError):
+                os.mkdir(level)
+        _create_private(path)
+        if not _private_dir(path):
+            return None
+    except OSError:
+        return None
+    return str(path)
+
+
 def shared_workdir():
     """One native cwd for every client of this OS user, or None to fall back to a private one.
 
@@ -1003,8 +1037,9 @@ class Client:
         return None
 
     def _workdir(self):
-        """The shared cwd, else the one private cwd of this process."""
-        return shared_workdir() or process_workdir()
+        """The profile's own cwd, else the shared tempdir one, else the one private cwd of this process.
+        Native runs no tools of its own (`--tools ''`): Hermes runs every tool in its own cwd."""
+        return profile_workdir() or shared_workdir() or process_workdir()
 
     def create(self, **kwargs):
         # Hermes' auxiliary seam returns this same object and awaits create. A running loop alone

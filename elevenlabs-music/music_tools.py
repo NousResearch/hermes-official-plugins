@@ -278,6 +278,14 @@ def compose_plan(args: dict, setting: Setting, *, surface: str | None = None, se
                   surface=surface, settings=settings, session_id=session_id)
 
 
+def _json_body(response, context: str):
+    """Parse JSON from an ElevenLabs response or raise ToolFailure."""
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ToolFailure(f"ElevenLabs returned a {context} this tool cannot read") from exc
+
+
 @_guarded
 def draft_plan(args: dict, setting: Setting, **_) -> str:
     settings = read_settings(setting)
@@ -291,7 +299,7 @@ def draft_plan(args: dict, setting: Setting, **_) -> str:
     if args.get("source_chunks") not in (None, []):
         source, _total = _in.chunks(args["source_chunks"])
         body["source_composition_plan"] = {"chunks": source}
-    plan = ok(call(settings, "POST", "/v1/music/plan", json_body=body, deadline=120)).json()
+    plan = _json_body(ok(call(settings, "POST", "/v1/music/plan", json_body=body, deadline=120)), "plan")
     if not isinstance(plan, dict) or not isinstance(plan.get("chunks"), list):
         raise ToolFailure("ElevenLabs returned a plan this tool cannot read")
     sections = _sections(plan)
@@ -313,7 +321,7 @@ def finetunes(args: dict, setting: Setting, **_) -> str:
     created_by = _in.choice(args, "created_by", ("self", "workspace", "elevenlabs"), None)
     if created_by:
         params["created_by"] = created_by
-    data = ok(call(settings, "GET", "/v1/music/finetunes", params=params, deadline=60)).json()
+    data = _json_body(ok(call(settings, "GET", "/v1/music/finetunes", params=params, deadline=60)), "finetune list")
     rows = data.get("finetunes") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ToolFailure("ElevenLabs returned a finetune list this tool cannot read")
@@ -365,8 +373,11 @@ def upload(args: dict, setting: Setting, *, surface: str | None = None, session_
         data["extract_composition_plan"] = settings.model if settings.model in PLAN_MODELS else PLAN_MODELS[-1]
 
     def work() -> dict:
-        answer = ok(call(settings, "POST", "/v1/music/upload", data=data,
-                         files=[("file", (name, audio, _mime(name)))], deadline=_SONG_DEADLINE)).json()
+        answer = _json_body(
+            ok(call(settings, "POST", "/v1/music/upload", data=data,
+                    files=[("file", (name, audio, _mime(name)))], deadline=_SONG_DEADLINE)),
+            "upload response",
+        )
         if not isinstance(answer, dict) or not answer.get("song_id"):
             raise ToolFailure(f"ElevenLabs accepted the upload (billed) but returned no song id. {NO_RETRY}")
         plan = answer.get("composition_plan") if isinstance(answer.get("composition_plan"), dict) else {}

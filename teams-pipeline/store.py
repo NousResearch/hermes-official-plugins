@@ -44,10 +44,16 @@ class TeamsPipelineStore:
         with self._lock:
             if not self.path.exists():
                 return
-            data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
+            except (OSError, ValueError):
+                return
             if not isinstance(data, dict):
                 return
-            self._state = {bucket: dict(data.get(bucket) or {}) for bucket in _BUCKETS}
+            self._state = {
+                bucket: dict(val) if isinstance((val := data.get(bucket)), dict) else {}
+                for bucket in _BUCKETS
+            }
 
     def _persist(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

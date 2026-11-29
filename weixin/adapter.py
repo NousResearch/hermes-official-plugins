@@ -215,6 +215,9 @@ class ContextTokenStore:
         except Exception as exc:
             logger.warning("weixin: failed to restore context tokens for %s: %s", _safe_id(account_id), exc)
             return
+        if not isinstance(data, dict):
+            logger.warning("weixin: ignoring non-dict context tokens for %s", _safe_id(account_id))
+            return
         restored = {self._key(account_id, u): t for u, t in data.items() if isinstance(t, str) and t}
         self._cache.update(restored)
         if restored:

@@ -838,10 +838,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
                 if ret not in {0, None} or errcode not in {0, None}:
                     if _is_session_expired(response, ret, errcode):
-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
-                        await asyncio.sleep(600)
-                        consecutive_failures = 0
-                        continue
+                        logger.error("[%s] Session expired; marking adapter fatal and stopping poll loop", self.name)
+                        self._set_fatal_error(
+                            "weixin_session_expired",
+                            "Weixin session expired; re-authenticate with QR login",
+                            retryable=False,
+                        )
+                        await self._notify_fatal_error()
+                        break
                     consecutive_failures += 1
                     logger.warning("[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)", self.name, ret, errcode,
                                    response.get("errmsg", ""), consecutive_failures, MAX_CONSECUTIVE_FAILURES)

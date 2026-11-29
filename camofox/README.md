@@ -162,9 +162,11 @@ remove that `userId`'s directory by hand after the session is closed.
 ## Is a site still signed in?
 
 Persisted cookies expire and sites log you out; an unattended job usually only finds out when the
-task fails mid-run. `browser_signed_in_status` answers that beforehand, read-only, without
-navigating to the site. Like cookie import it is offered only when `CAMOFOX_API_KEY` is set, and the
-storage-state route on the server checks the same key:
+task fails mid-run. `hermes camofox signed-in` answers that beforehand, read-only, without
+navigating to the site (a command you or a script run, not a tool the agent sees). Like cookie
+import it needs `CAMOFOX_API_KEY`, which the server's storage-state route checks, and it refuses a
+plain-HTTP `CAMOFOX_URL` on a remote host (the export carries every cookie value) unless
+`browser.camofox.allow_insecure_transport` is `true`:
 
 ```bash
 hermes camofox signed-in github.com

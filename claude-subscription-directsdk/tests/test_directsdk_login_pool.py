@@ -81,6 +81,45 @@ def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, 
     assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
 
 
+def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
+    # A Console API key is not a subscription login (it would 401 as CLAUDE_CODE_OAUTH_TOKEN on every request), and a
+    # mistyped directory is a typo first: neither becomes a pool row.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    add = lambda value: profile.auth_handler("add", SimpleNamespace(api_key=value, label=None, priority=None))
+    with pytest.raises(SystemExit, match="Console API key"):
+        add("sk-ant-api03-" + "x" * 40)
+    with pytest.raises(SystemExit, match="Check the path"):
+        add(str(tmp_path / "claude-wrok"))
+    assert load_pool(PLUGIN_NAME).entries() == []
+
+
+def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tmp_path, monkeypatch, capsys):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    import time
+    from agent.credential_pool import load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "signed-in").write_text("")
+        profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / name), label=name, priority=None))
+    first = next(row for row in load_pool(PLUGIN_NAME).entries() if row.label == "first")
+    load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=429, credential_id=first.id,
+                                                     error_context={"reset_at": time.time() + 3600})
+    capsys.readouterr()
+    assert profile.auth_handler("status", SimpleNamespace())
+    out = capsys.readouterr().out
+    lines = {line.split()[1]: line for line in out.splitlines() if line.strip().startswith("#")}
+    assert "rate-limited until" in lines["first"] and "rate-limited" not in lines["second"]
+    assert "Requests use 'second'" in out
+
+
 def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
     # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body.
     import directsdk_setup

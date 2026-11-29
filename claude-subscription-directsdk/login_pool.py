@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import uuid
 
 try:
@@ -46,12 +47,16 @@ def parse_login(value):
     value = (value or "").strip()
     if not value:
         raise SystemExit("No Claude login given.")
+    if value.startswith("sk-ant-api"):
+        # A Console key would ride as CLAUDE_CODE_OAUTH_TOKEN and fail every request: it bills the API, not a plan.
+        raise SystemExit("That is an Anthropic Console API key, not a Claude subscription login. Add a `claude "
+                         "setup-token` token (sk-ant-oat…) or a Claude config directory you are signed in to.")
     if value.startswith(TOKEN_KEY_PREFIX):
         return value
     path = os.path.abspath(os.path.expanduser(value))
     if not os.path.isdir(path):
-        raise SystemExit(f"{path} is not a directory. Log a Claude account in there first: "
-                         f"CLAUDE_CONFIG_DIR={path} claude auth login")
+        raise SystemExit(f"No directory at {path}. Check the path; for a new login, sign a Claude account in "
+                         f"there first: CLAUDE_CONFIG_DIR={path} claude auth login")
     return CONFIG_DIR_KEY_PREFIX + path
 
 
@@ -130,6 +135,19 @@ def add_login(args):
     return True
 
 
+def _bench(entry):
+    """``, rate-limited until 14:05`` while the pool keeps a used-up login out of rotation, else ``""``."""
+    from agent.credential_pool import STATUS_EXHAUSTED
+    try:
+        reset = float(entry.last_error_reset_at or 0)
+    except (TypeError, ValueError):
+        reset = 0.0
+    if entry.last_status != STATUS_EXHAUSTED or reset <= time.time():
+        return ""
+    return ", rate-limited until " + time.strftime("%H:%M" if reset - time.time() < 86400 else "%a %H:%M",
+                                                   time.localtime(reset))
+
+
 def report_status(args):
     from agent.credential_pool import load_pool
     pool = load_pool(PLUGIN_ID)
@@ -142,7 +160,10 @@ def report_status(args):
         status = login_status(login)
         _record(pool, entry, status)
         state = _signed_in(status) if status["logged_in"] else f"signed out: {_relogin_hint(login, entry.label)}"
-        print(f"  #{index}  {entry.label}  {_describe(login)}  {state}")
+        print(f"  #{index}  {entry.label}  {_describe(login)}  {state}{_bench(entry)}")
+    current = pool.peek()
+    if current is not None:
+        print(f"  Requests use {current.label!r} until it reaches its plan limit.")
     return True
 
 

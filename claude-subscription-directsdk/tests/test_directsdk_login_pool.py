@@ -126,3 +126,27 @@ def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
     from agent.agent_runtime_helpers import extract_api_error_context
     error = directsdk_setup.ClaudeCodeLoggedOut("no login")
     assert error.status_code == 401 and extract_api_error_context(error)["reason"] == "invalid_token"
+
+
+def _status_cli(tmp_path, monkeypatch, login_pool, answer):
+    """A stand-in `claude` whose `auth status` prints ``answer`` (a dict, or raw text)."""
+    script = tmp_path / "claude.py"
+    body = json.dumps(answer) if isinstance(answer, dict) else answer
+    script.write_text("import sys\nif sys.argv[1:3] == ['auth', 'status']:\n    print(%r)\n" % body, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+
+
+@pytest.mark.parametrize("answer", [{"loggedIn": True, "authMethod": "api_key", "subscriptionType": None},
+                                    {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "bedrock"}])
+def test_hermes_auth_add_refuses_a_login_that_bills_api_usage(profile, tmp_path, monkeypatch, answer):
+    # `claude auth status` says loggedIn for a Console API key or a cloud backend too; a pool row on it would bill
+    # every request to the API. Setup refuses that login with this warning, and so does `hermes auth add`.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    _status_cli(tmp_path, monkeypatch, login_pool, answer)
+    (tmp_path / "console").mkdir()
+    with pytest.raises(SystemExit, match="bills API usage instead of your Claude subscription"):
+        profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "console"), label=None, priority=None))
+    assert load_pool(PLUGIN_NAME).entries() == []

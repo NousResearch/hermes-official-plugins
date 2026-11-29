@@ -675,25 +675,38 @@ def setup_status(command=None, env=None, timeout=20):
         resolve_upstream()  # an unusable gateway setting fails setup, and an opted-in one logs where the login goes
     except (UnscopedSecretError, ClaudeCodeLoggedOut, ClaudeUpstreamConfigError) as error:
         return {"available": True, "logged_in": False, "plan": "", "detail": str(error), "login_command": login_command}
+    logged_in, plan, metered = subscription_verdict(read_auth_status(resolved, child, timeout) or {})
+    detail = "" if logged_in else LOGIN_HINT
+    if metered:
+        # No login_command: Hermes setup would run `claude auth login` and print only "Login failed" when an
+        # environment switch keeps the metered backend, so setup shows the whole instruction instead.
+        detail, login_command = METERED_HINT.format(metered), None
+    return {"available": True, "logged_in": logged_in, "plan": _plan_label(plan), "detail": detail,
+            "login_command": login_command}
+
+
+def read_auth_status(resolved, child, timeout):
+    """Claude Code's offline ``auth status`` answer for the login in ``child``, or None when it could not be read
+    (the CLI failed to start, timed out, or printed something other than its JSON)."""
     try:
         run = subprocess.run(resolved + ["auth", "status"], env=child, stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                              **no_window_kwargs())
-        auth = json.loads(run.stdout) if run.stdout.strip().startswith("{") else {}
+        auth = json.loads(run.stdout) if run.stdout.strip().startswith("{") else None
     except (OSError, ValueError, subprocess.SubprocessError):
-        auth = {}
+        return None
+    return auth if isinstance(auth, dict) else None
+
+
+def subscription_verdict(auth):
+    """``(subscription_login, plan, metered)`` for an ``auth status`` answer. ``loggedIn`` is also true for a Console
+    API key or a cloud backend, whose requests bill API usage: ``metered`` names that login, and it is no
+    subscription login."""
     logged_in = auth.get("loggedIn") is True
-    plan = str(auth.get("subscriptionType") or "")
-    detail = "" if logged_in else LOGIN_HINT
-    # loggedIn is also true for a Console API key or a cloud backend; requests would then bill API usage.
     provider = str(auth.get("apiProvider") or "firstParty")
     metered = _METERED_AUTH.get(auth.get("authMethod")) or (f"the {provider} backend" if provider != "firstParty" else None)
-    if logged_in and metered:
-        # No login_command: Hermes setup would run `claude auth login` and print only "Login failed" when an
-        # environment switch keeps the metered backend, so setup shows the whole instruction instead.
-        logged_in, detail, login_command = False, METERED_HINT.format(metered), None
-    return {"available": True, "logged_in": logged_in, "plan": _plan_label(plan), "detail": detail,
-            "login_command": login_command}
+    metered = metered if logged_in else None
+    return logged_in and not metered, str(auth.get("subscriptionType") or ""), metered
 
 
 def _first_party(env):

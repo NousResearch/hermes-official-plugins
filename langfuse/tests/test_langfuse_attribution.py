@@ -110,6 +110,28 @@ def test_routed_turn_names_the_served_profile_not_the_launch_one(traced, monkeyp
     assert _identity(propagated[0]["metadata"]) == {"profile": "arkana"}
 
 
+def test_routed_profile_traces_into_its_own_langfuse_environment(traced, monkeypatch):
+    """Each profile's client gets the profile's name as its Langfuse environment (not the shared
+    ``default``), and an environment the profile sets itself still wins."""
+    mod, _, _, home = traced
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    built = []
+    monkeypatch.setattr(mod, "Langfuse", lambda **kw: built.append(kw) or object())
+    keys = {"HERMES_LANGFUSE_PUBLIC_KEY": "pk-lf-0a1b2c3d", "HERMES_LANGFUSE_SECRET_KEY": "sk-lf-4e5f6a7b"}
+    (home / "profiles" / "ops").mkdir()
+    for name, secrets in (("arkana", keys), ("ops", {**keys, "HERMES_LANGFUSE_ENV": "staging"})):
+        home_token, scope_token = set_hermes_home_override(str(home / "profiles" / name)), set_secret_scope(secrets)
+        try:
+            mod._build_client()
+        finally:
+            reset_secret_scope(scope_token)
+            reset_hermes_home_override(home_token)
+    assert [kw.get("environment") for kw in built] == ["arkana", "staging"]
+
+
 def test_kanban_worker_trace_names_its_board_task_and_run(traced, monkeypatch):
     """hermes-agent#68384 / #72990: the dispatcher hands a worker HERMES_KANBAN_TASK / _RUN_ID, so its
     traces can be joined back to the board card."""

@@ -102,7 +102,8 @@ async def _qqbot_upload_url(client, headers, chat_type, chat_id, url, file_type,
 def _qqbot_extract_file_info(upload: dict):
     if not isinstance(upload, dict):
         return None
-    file_info = upload.get("file_info") or (upload.get("data") or {}).get("file_info")
+    data = upload.get("data")
+    file_info = upload.get("file_info") or (data.get("file_info") if isinstance(data, dict) else None)
     return file_info if file_info else None
 
 

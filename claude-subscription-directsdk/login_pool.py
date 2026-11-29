@@ -83,6 +83,8 @@ def _describe(login):
 
 
 def _state(status, login, label):
+    if not status["known"]:
+        return f"not checked ({status['detail']}); its health is unchanged"
     if status["logged_in"]:
         return "signed in" + (f" ({status['plan']})" if status["plan"] else "")
     return f"signed out: {status['detail'] or _relogin_hint(login, label)}"
@@ -96,8 +98,11 @@ def _relogin_hint(login, label):
 
 
 def _record(pool, entry, status):
-    """Write what ``auth status`` says into the row: signed out leaves rotation, signed in rejoins it."""
+    """Write what ``auth status`` says into the row: signed out leaves rotation, signed in rejoins it. A check that
+    could not run says nothing about the login, so the row keeps the health requests gave it."""
     from agent.credential_pool import STATUS_DEAD
+    if not status["known"]:
+        return
     if not status["logged_in"]:
         # The same terminal reason a request on this login reports (ClaudeCodeLoggedOut), so both read alike.
         pool.mark_exhausted_and_rotate(status_code=401, credential_id=entry.id,

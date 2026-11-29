@@ -150,3 +150,25 @@ def test_hermes_auth_add_refuses_a_login_that_bills_api_usage(profile, tmp_path,
     with pytest.raises(SystemExit, match="bills API usage instead of your Claude subscription"):
         profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "console"), label=None, priority=None))
     assert load_pool(PLUGIN_NAME).entries() == []
+
+
+@pytest.mark.parametrize("cli", ["missing", "garbage"])
+def test_hermes_auth_status_that_cannot_check_a_login_leaves_its_health_alone(profile, tmp_path, monkeypatch, capsys,
+                                                                             cli):
+    # A missing `claude`, a timeout or output that is not its JSON says nothing about the login: only an explicit
+    # "signed out" takes a row out of rotation, or a broken PATH would bench every healthy login.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import STATUS_DEAD, load_pool
+    _status_cli(tmp_path, monkeypatch, login_pool, {"loggedIn": True, "subscriptionType": "max"})
+    (tmp_path / "work").mkdir()
+    profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "work"), label="work", priority=None))
+    if cli == "missing":
+        monkeypatch.setattr(login_pool, "_resolve", lambda command, env: None)
+    else:
+        _status_cli(tmp_path, monkeypatch, login_pool, "Error: something went wrong")
+    capsys.readouterr()
+    assert profile.auth_handler("status", SimpleNamespace())
+    assert [row.last_status for row in load_pool(PLUGIN_NAME).entries()] != [STATUS_DEAD]
+    assert "not checked" in capsys.readouterr().out

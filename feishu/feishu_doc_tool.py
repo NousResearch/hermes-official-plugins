@@ -37,7 +37,8 @@ FEISHU_DOC_READ_SCHEMA = {
 
 
 def _handle_feishu_doc_read(args: dict, **kwargs) -> str:
-    doc_token = args.get("doc_token", "").strip()
+    raw_token = args.get("doc_token") if isinstance(args, dict) else None
+    doc_token = raw_token.strip() if isinstance(raw_token, str) else ""
     if not doc_token:
         return tool_error("doc_token is required")
     client = get_client()

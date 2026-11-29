@@ -141,24 +141,16 @@ def _secret(name: str) -> str:
     return (get_secret(name) or "").strip()
 
 
-def _default_environment() -> str:
-    """Active profile name as the Langfuse environment fallback.
+# Langfuse's own rule for an environment name; anything else is rejected server-side.
+_LANGFUSE_ENVIRONMENT_RE = re.compile(r"^(?!langfuse)[a-z0-9_-]{1,40}$")
 
-    Runs at client construction (first LLM call), so it works for resumed
-    sessions where on_session_start doesn't fire. ``get_active_profile_name()``
-    reads the HERMES_HOME override set by the multiplexed gateway's
-    ``_profile_runtime_scope``, so it returns the routed profile, not the
-    launch profile.
-    """
-    try:
-        from hermes_cli.profiles import get_active_profile_name
-        name = (get_active_profile_name() or "").strip()
-        # "custom" = unrecognized HERMES_HOME; bucketing under it is worse than unset.
-        if not name or name == "custom":
-            return ""
-        return name
-    except Exception:
-        return ""
+
+def _default_environment() -> str:
+    """The served profile's name as the Langfuse environment, so a multiplexed gateway's profiles no
+    longer all land in ``default``. Read at client build, which is per profile home. ``""`` (Langfuse's
+    ``default``) for an unrecognized ``custom`` home or a name Langfuse would reject."""
+    name = _PLUGIN_CTX.profile_name if _PLUGIN_CTX is not None else ""
+    return name if name != "custom" and _LANGFUSE_ENVIRONMENT_RE.fullmatch(name) else ""
 
 
 def _debug(message: str) -> None:
@@ -432,8 +424,10 @@ def _build_client() -> Optional[Langfuse]:
         )
 
     kwargs: dict[str, Any] = {"public_key": public_key, "secret_key": secret_key}
-    for key, name, default in (("base_url", "BASE_URL", "https://cloud.langfuse.com"), ("environment", "ENV", _default_environment()),
-                               ("release", "RELEASE", "")):
+    # Any explicit environment, the SDK's own LANGFUSE_TRACING_ENVIRONMENT included, beats the profile default.
+    environment = _secret("LANGFUSE_TRACING_ENVIRONMENT") or _default_environment()
+    for key, name, default in (("base_url", "BASE_URL", "https://cloud.langfuse.com"),
+                               ("environment", "ENV", environment), ("release", "RELEASE", "")):
         value = _secret(f"HERMES_LANGFUSE_{name}") or _secret(f"LANGFUSE_{name}") or default
         if value:
             kwargs[key] = value

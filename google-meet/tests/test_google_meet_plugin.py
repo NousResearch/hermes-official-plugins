@@ -393,6 +393,11 @@ def test_served_profile_bot_never_gets_the_launch_profiles_env(monkeypatch, tmp_
     served = launch / "profiles" / "b"
     served.mkdir(parents=True)
     (launch / ".env").write_text("OPENAI_API_KEY=sk-launch-profile\n", encoding="utf-8")
+    for home, language in ((launch, "Spanish"), (served, "French")):
+        (home / "config.yaml").write_text(
+            f"plugins:\n  entries:\n    google-meet:\n      settings:\n        caption_language: {language}\n",
+            encoding="utf-8",
+        )
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-launch-profile")  # launch .env loaded at boot
     monkeypatch.setenv("PYTHONPATH", "/opt/hermes-agent")  # launcher-composed import path
@@ -417,6 +422,7 @@ def test_served_profile_bot_never_gets_the_launch_profiles_env(monkeypatch, tmp_
     assert "HERMES_MEET_REALTIME_KEY" not in captured
     assert captured["HERMES_HOME"] == str(served)
     assert "/opt/hermes-agent" in captured["PYTHONPATH"].split(os.pathsep)
+    assert captured["_HERMES_MEET_CAPTION_LANGUAGE"] == "French"
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +674,7 @@ class _MeetPage:
             self.stop["stop"] = True
 
 
-def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=False):
+def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=False, caption_language=""):
     import time
     from types import SimpleNamespace
 
@@ -682,7 +688,8 @@ def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=Fals
                             localtime=time.localtime)
     with patch.object(meet_bot, "time", clock):
         _join(page, _BotConfig(guest_name="Bot"), state, timeout=5.0, keep_mic=realtime)
-        _drain_loop(page, _BotConfig(guest_name="Bot", duration_s=0, lobby_timeout=300), state,
+        _drain_loop(page, _BotConfig(guest_name="Bot", duration_s=0, lobby_timeout=300,
+                                     caption_language=caption_language), state,
                     {"session": None, "enabled": realtime}, stop)
     return page, state
 
@@ -726,6 +733,35 @@ def test_admitted_bot_turns_captions_on_once_and_stays_muted(tmp_path):
     # Listen-only: the mic is never unmuted in the call.
     assert page.devices == {"camera": False, "microphone": False} and state.mic_state == "muted"
     assert json.loads(state.status_path.read_text(encoding="utf-8"))["captionsOn"] is True
+
+
+@pytest.mark.parametrize("select_succeeds", [True, False])
+def test_caption_language_waits_for_admission_and_precedes_observer(tmp_path, monkeypatch, select_succeeds):
+    from google_meet_plugin import meet_bot
+
+    events = []
+
+    def select_language(page, language):
+        assert page.phase() == "call" and page.captions_on
+        assert language == "French"
+        events.append("select")
+        return select_succeeds
+
+    def install_observer(_page, _state):
+        events.append("observe")
+
+    monkeypatch.setattr(meet_bot, "_set_caption_language", select_language)
+    monkeypatch.setattr(meet_bot, "_install_caption_observer", install_observer)
+    _, state = _run_meeting(tmp_path, admit_at=20, end_at=60, caption_language="French")
+
+    assert events == ["select"] * (1 if select_succeeds else 4) + ["observe"]
+    status = json.loads(state.status_path.read_text(encoding="utf-8"))
+    if select_succeeds:
+        assert status["captionLanguage"] == "French"
+        assert status["captionLanguageError"] is None
+    else:
+        assert status["captionLanguage"] is None
+        assert status["captionLanguageError"] == "Could not select 'French'; using Meet's current language"
 
 
 def test_pcm_pump_receives_audio_appended_after_start(tmp_path, monkeypatch):

@@ -1,0 +1,89 @@
+"""#441 / #37: several Claude logins in one profile, held in Hermes' credential pool.
+
+Core hands the pool row it selected to the client as ``api_key`` (and rebuilds the client with the next row after a
+usage limit). The child must then see exactly that login, whatever the profile's single-login settings say, and a
+signed-out login must leave rotation where `hermes auth list` shows it.
+"""
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import PLUGIN_NAME
+from test_directsdk import FAKE
+
+TOKEN_ENV, NATIVE_DIR = "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"
+REQUEST = dict(model="sonnet", messages=[{"role": "user", "content": "go"}],
+               tools=[{"type": "function", "function": {"name": "probe", "description": "TAIL",
+                                                        "parameters": {"type": "object", "properties": {}}}}])
+
+
+@pytest.mark.parametrize("kind", ["config_dir", "token"])
+def test_a_pooled_login_is_the_only_login_the_child_sees(profile, tmp_path, kind):
+    import directsdk
+    from hermes_cli.config import get_config_path
+    get_config_path().write_text("plugins:\n  enabled: []\n  entries:\n    %s:\n      settings:\n        claude_config_dir: %s\n"
+                                 % (PLUGIN_NAME, json.dumps(str(tmp_path / "profile-setting"))), encoding="utf-8")
+    capture = tmp_path / "logins.jsonl"
+    probe = ("open(os.environ['LOGIN_CAPTURE'], 'a').write(json.dumps({k: os.environ[k] for k in "
+             "('CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN') if k in os.environ}) + '\\n')\n")
+    script = tmp_path / "native.py"
+    script.write_text(FAKE.replace("rows=[]", probe + "rows=[]"), encoding="utf-8")
+    env = {"PATH": os.defpath, "HOME": str(tmp_path), "LOGIN_CAPTURE": str(capture),
+           TOKEN_ENV: "sk-ant-oat01-inherited", NATIVE_DIR: str(tmp_path / "inherited")}
+    work = str(tmp_path / "claude-work")
+    row = "claude-config-dir:" + work if kind == "config_dir" else "sk-ant-oat01-pooled"
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env, api_key=row)
+    try:
+        assert client.create(**REQUEST).choices[0].message.content == "hello\n"
+    finally:
+        client.close()
+    expected = {NATIVE_DIR: work} if kind == "config_dir" else {TOKEN_ENV: "sk-ant-oat01-pooled"}
+    assert [json.loads(line) for line in capture.read_text().splitlines()] == [expected]
+    assert client.api_key == "external-process"  # the row never becomes a routing attribute core snapshots
+
+
+FAKE_STATUS = r"""
+import json, os, sys
+if sys.argv[1:3] == ['auth', 'status']:
+    login = os.environ.get('CLAUDE_CONFIG_DIR', '')
+    print(json.dumps({'loggedIn': os.path.exists(os.path.join(login, 'signed-in')), 'subscriptionType': 'max'}))
+"""
+
+
+def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, monkeypatch, capsys):
+    login_pool = sys.modules[profile.auth_handler.__module__]  # the installed copy core calls, not the flat import
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    # The stand-in CLI, run by this interpreter so Windows needs no shebang.
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    home, work = tmp_path / "claude-home", tmp_path / "claude-work"
+    for login in (home, work):
+        login.mkdir()
+    (home / "signed-in").write_text("")
+    add = lambda path, label: profile.auth_handler("add", SimpleNamespace(api_key=str(path), label=label, priority=None))
+    if not login_pool.pool_supported():
+        with pytest.raises(SystemExit, match="needs a Hermes release"):
+            add(home, "home")
+        return
+    from agent.credential_pool import STATUS_DEAD, load_pool
+    assert add(home, "home") and add(work, "work")
+    with pytest.raises(SystemExit, match="already in this profile's pool"):
+        add(home, "again")
+    rows = {row.label: row for row in load_pool(PLUGIN_NAME).entries()}
+    assert rows["home"].access_token == "claude-config-dir:" + str(home) and rows["home"].last_status != STATUS_DEAD
+    assert rows["work"].last_status == STATUS_DEAD  # signed out at add time: never selected
+    assert "signed out: CLAUDE_CONFIG_DIR=" in capsys.readouterr().out
+    (work / "signed-in").write_text("")
+    assert profile.auth_handler("status", SimpleNamespace())
+    assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
+
+
+def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
+    # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body.
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+    error = directsdk_setup.ClaudeCodeLoggedOut("no login")
+    assert error.status_code == 401 and extract_api_error_context(error)["reason"] == "invalid_token"

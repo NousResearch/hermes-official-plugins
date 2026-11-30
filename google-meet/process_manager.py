@@ -101,6 +101,7 @@ def _pid_is_recorded_bot(pid: int, record: dict[str, Any]) -> bool:
 
 def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
           auth_state: Optional[str] = None, guest_name: str = "Hermes Agent", duration: Optional[str] = None,
+          caption_lang: Optional[str] = None,
           session_id: Optional[str] = None, mode: str = "transcribe", realtime_model: Optional[str] = None,
           realtime_voice: Optional[str] = None, realtime_instructions: Optional[str] = None,
           realtime_api_key: Optional[str] = None) -> dict[str, Any]:
@@ -114,7 +115,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     out = out_dir or (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
     # Wipe stale files from a previous run of this meeting id.
-    for name in ("transcript.txt", "status.json"):
+    for name in ("transcript.txt", "chat.txt", "status.json"):
         with contextlib.suppress(OSError):
             (out / name).unlink()
     # The bot acts for the served profile: its home, none of the launch profile's .env residue, no
@@ -129,6 +130,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
         (headed and "1", "HERMES_MEET_HEADED"),
         (auth_state, "HERMES_MEET_AUTH_STATE"),
         (duration, "HERMES_MEET_DURATION"),
+        (caption_lang, "HERMES_MEET_CAPTION_LANG"),
         (mode, "HERMES_MEET_MODE"),  # bot defaults to transcribe when unset (v1 behavior)
         (realtime_model, "HERMES_MEET_REALTIME_MODEL"),
         (realtime_voice, "HERMES_MEET_REALTIME_VOICE"),
@@ -228,6 +230,23 @@ def enqueue_say(text: str) -> dict[str, Any]:
         f.write(json.dumps(entry) + "\n")
     return {"ok": True, "meetingId": active.get("meeting_id"), "enqueued_id": entry["id"],
             "queue_path": str(queue_path)}
+
+
+def enqueue_chat(text: str) -> dict[str, Any]:
+    """Append a ``chat`` request to ``<out_dir>/chat_queue.jsonl`` for the active bot."""
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "reason": "text is required"}
+    active = _read_active()
+    if not active:
+        return dict(_NO_ACTIVE)
+    out_dir = Path(active.get("out_dir", ""))
+    if not out_dir.is_dir():
+        return {"ok": False, "reason": f"out_dir missing: {out_dir}"}
+    queue_path = out_dir / "chat_queue.jsonl"
+    with queue_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"text": text, "ts": time.time()}) + "\n")
+    return {"ok": True, "queued": True, "meetingId": active.get("meeting_id")}
 
 
 def stop(*, reason: str = "requested") -> dict[str, Any]:

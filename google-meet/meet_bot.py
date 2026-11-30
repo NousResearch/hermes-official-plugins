@@ -10,6 +10,7 @@ Debug: ``HERMES_MEET_URL=... HERMES_MEET_OUT_DIR=./meet-out HERMES_MEET_HEADED=1
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -84,23 +85,137 @@ class _BotState:
 
     def __init__(self, out_dir: Path, meeting_id: str, url: str):
         self.__dict__.update({attr: default for _, attr, default in _STATUS_FIELDS if attr})
-        self.__dict__.update(out_dir=out_dir, meeting_id=meeting_id, url=url, _seen=set(),  # seen "speaker|text"
-                             transcript_path=out_dir / "transcript.txt", status_path=out_dir / "status.json")
+        self.__dict__.update(
+            out_dir=out_dir, meeting_id=meeting_id, url=url,
+            _seen=set(), _chat_seen=set(),
+            _pending_cap=None, _committed_tails=[],
+            transcript_path=out_dir / "transcript.txt",
+            chat_path=out_dir / "chat.txt",
+            status_path=out_dir / "status.json",
+        )
         out_dir.mkdir(parents=True, exist_ok=True)
         self._flush()
 
-    def record_caption(self, speaker: str, text: str) -> None:
-        """Append a caption line unless this exact (speaker, text) was already seen."""
-        speaker, text = (speaker or "").strip() or "Unknown", (text or "").strip()
-        key = f"{speaker}|{text}"
-        if not text or key in self._seen:
+    @staticmethod
+    def _norm(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+    def _commit_caption(self, speaker: str, text: str, ts_epoch: float) -> None:
+        speaker = (speaker or "").strip() or "Unknown"
+        text = re.sub(r"\s+", " ", (text or "").strip())
+        if not text:
+            return
+        norm = self._norm(text)
+        # Strip previously committed tail if Meet kept old caption visible in the same box
+        for prev_norm in reversed(self._committed_tails[-5:]):
+            if norm == prev_norm:
+                return
+            if len(prev_norm) >= 6 and norm.startswith(prev_norm + " "):
+                text = text[len(prev_norm):].strip()
+                norm = self._norm(text)
+                if not text:
+                    return
+                break
+        key = f"{speaker}|{norm}"
+        if key in self._seen:
             return
         self._seen.add(key)
+        self._committed_tails.append(norm)
+        if len(self._committed_tails) > 20:
+            self._committed_tails = self._committed_tails[-20:]
         self.transcript_lines += 1
-        self.last_caption_at = time.time()
-        ts = time.strftime("%H:%M:%S", time.localtime(self.last_caption_at))
+        self.last_caption_at = ts_epoch
+        ts = time.strftime("%H:%M:%S", time.localtime(ts_epoch))
         with self.transcript_path.open("a", encoding="utf-8") as f:
             f.write(f"[{ts}] {speaker}: {text}\n")
+        self._flush()
+
+    def flush_pending_captions(self, *, max_idle_s: float = 2.5, force: bool = False) -> None:
+        p = self._pending_cap
+        if not p:
+            return
+        if force or (time.time() - p["updated_at"]) >= max_idle_s:
+            self._pending_cap = None
+            self._commit_caption(p["speaker"], p["text"], p["updated_at"])
+
+    def record_caption(self, speaker: str, text: str) -> None:
+        """Buffer incremental caption updates per speaker and commit finalized utterances."""
+        speaker = (speaker or "").strip() or "Unknown"
+        text = re.sub(r"\s+", " ", (text or "").strip())
+        if not text:
+            return
+        norm = self._norm(text)
+        # Strip any already-committed prefix if Meet kept previous lines visible
+        for prev_norm in reversed(self._committed_tails[-5:]):
+            if norm == prev_norm:
+                return
+            if len(prev_norm) >= 6 and norm.startswith(prev_norm + " "):
+                text = text[len(prev_norm):].strip()
+                norm = self._norm(text)
+                if not text:
+                    return
+                break
+        now = time.time()
+        p = self._pending_cap
+        if p is None:
+            self._pending_cap = {"speaker": speaker, "text": text, "norm": norm, "updated_at": now}
+            return
+        p_norm = p["norm"]
+        same_speaker = (
+            p["speaker"].lower() == speaker.lower()
+            or p["speaker"] == "Unknown"
+            or speaker == "Unknown"
+        )
+        if same_speaker:
+            resolved_spk = speaker if speaker != "Unknown" else p["speaker"]
+            if norm == p_norm:
+                p["speaker"] = resolved_spk
+                p["updated_at"] = now
+                return
+            if norm.startswith(p_norm):
+                p.update(speaker=resolved_spk, text=text, norm=norm, updated_at=now)
+                return
+            if p_norm.startswith(norm):
+                p["speaker"] = resolved_spk
+                return
+            p_words = p_norm.split()
+            n_words = norm.split()
+            # Same utterance with minor STT correction in early words
+            if len(p_words) >= 2 and len(n_words) >= 2 and p_words[:2] == n_words[:2]:
+                p.update(speaker=resolved_spk, text=text, norm=norm, updated_at=now)
+                return
+            # Sliding caption window overlap (e.g. last >=3 words of pending == first >=3 words of new)
+            max_ov = min(len(p_words), len(n_words))
+            for k in range(max_ov, 2, -1):
+                if p_words[-k:] == n_words[:k]:
+                    orig_p_words = p["text"].split()
+                    orig_n_words = text.split()
+                    merged = " ".join(orig_p_words[:-k] + orig_n_words)
+                    p.update(speaker=resolved_spk, text=merged, norm=self._norm(merged), updated_at=now)
+                    return
+        # Different speaker or brand-new utterance -> commit pending and start new
+        self.flush_pending_captions(force=True)
+        self._pending_cap = {"speaker": speaker, "text": text, "norm": norm, "updated_at": now}
+
+    def record_chat(self, msg_id: str, sender: str, text: str) -> None:
+        """Record an in-call chat message once into transcript.txt ([CHAT]) and chat.txt."""
+        sender = (sender or "").strip() or "Unknown"
+        text = re.sub(r"\s+", " ", (text or "").strip())
+        if not text:
+            return
+        key = msg_id.strip() if msg_id and msg_id.strip() else f"{sender}|{text}"
+        if key in self._chat_seen:
+            return
+        self._chat_seen.add(key)
+        self.flush_pending_captions(force=True)
+        now = time.time()
+        self.transcript_lines += 1
+        self.last_caption_at = now
+        ts = time.strftime("%H:%M:%S", time.localtime(now))
+        with self.transcript_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] [CHAT] {sender}: {text}\n")
+        with self.chat_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {sender}: {text}\n")
         self._flush()
 
     def _flush(self) -> None:
@@ -125,8 +240,21 @@ _CAPTION_OBSERVER_JS = r"""
                           'div[jsname="YSxPC"], ' +  // legacy
                           'div[jsname="tgaKEf"]';    // current (Apr 2026)
 
+  const UI_NOISE = new Set([
+    'language', 'arrow_downward', 'jump to bottom', 'format_size', 'settings',
+    'captions', 'closed captions', 'meeting language'
+  ]);
+
+  function isUiNoise(s) {
+    const t = (s || '').trim().toLowerCase();
+    if (!t) return true;
+    if (UI_NOISE.has(t)) return true;
+    if (/^(english|polish(?:\s*\(poland\))?)$/i.test(t)) return true;
+    return false;
+  }
+
   function pushEntry(speaker, text) {
-    if (!text || !text.trim()) return;
+    if (!text || !text.trim() || isUiNoise(text)) return;
     window.__hermesMeetQueue.push({
       ts: Date.now(),
       speaker: (speaker || '').trim(),
@@ -135,19 +263,54 @@ _CAPTION_OBSERVER_JS = r"""
   }
 
   function scan(root) {
-    // Meet captions render as rows of speaker label + text block. Selectors
-    // vary across Meet rewrites; try a few shapes and fall back to raw text.
-    const rows = root.querySelectorAll('div[jsname="dsyhDe"], div.CNusmb, div.TBMuR');
+    // 1. Try known Meet caption row selectors (classic + 2025/2026)
+    const rows = root.querySelectorAll('div[jsname="dsyhDe"], div.CNusmb, div.TBMuR, div.nMcdL');
     if (rows.length) {
       rows.forEach((row) => {
-        const spkEl = row.querySelector('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"]');
-        const txtEl = row.querySelector('div.bh44bd, span[jsname="tgaKEf"], div.iTTPOb');
-        pushEntry(spkEl ? spkEl.innerText : '', txtEl ? txtEl.innerText : row.innerText);
+        const spkEl = row.querySelector('div.KcIKyf, div.zs7s8d, span[jsname="YSxPC"], span.NWpY1d, div.NWpY1d');
+        const txtEl = row.querySelector('div.bh44bd, span[jsname="tgaKEf"], div.iTTPOb, div.ygicle, div.VbkSUe');
+        const spk = spkEl ? spkEl.innerText : '';
+        const txt = txtEl ? txtEl.innerText : '';
+        if (txt) {
+          pushEntry(spk, txt);
+        } else {
+          const lines = (row.innerText || '').split('\n').map(s => s.trim()).filter(s => s && !isUiNoise(s));
+          if (lines.length >= 2) pushEntry(lines[0], lines.slice(1).join(' '));
+          else if (lines.length === 1) pushEntry(spk, lines[0]);
+        }
       });
       return;
     }
-    // Fallback: treat the whole region's innerText as one anonymous line.
-    pushEntry('', (root.innerText || '').split('\n').filter(Boolean).pop());
+    // 2. Try finding speaker-turn containers via avatar <img> inside the caption region
+    const imgs = root.querySelectorAll('img');
+    if (imgs.length) {
+      let pushed = false;
+      imgs.forEach((img) => {
+        let block = img.parentElement;
+        while (block && block.parentElement && block.parentElement !== root) {
+          if ((block.innerText || '').trim().length > 0 && block.querySelectorAll('img').length === 1) {
+            const nxt = block.innerText.trim();
+            if (nxt && !isUiNoise(nxt)) break;
+          }
+          block = block.parentElement;
+        }
+        if (block && block !== root) {
+          const lines = (block.innerText || '').split('\n').map(s => s.trim()).filter(s => s && !isUiNoise(s));
+          if (lines.length >= 2) {
+            pushEntry(lines[0], lines.slice(1).join(' '));
+            pushed = true;
+          } else if (lines.length === 1) {
+            pushEntry(img.getAttribute('alt') || '', lines[0]);
+            pushed = true;
+          }
+        }
+      });
+      if (pushed) return;
+    }
+    // 3. Fallback: filter UI noise from region innerText
+    const lines = (root.innerText || '').split('\n').map(s => s.trim()).filter(s => s && !isUiNoise(s));
+    if (lines.length >= 2) pushEntry(lines[0], lines.slice(1).join(' '));
+    else if (lines.length === 1) pushEntry('', lines[0]);
   }
 
   function attach() {
@@ -175,8 +338,9 @@ _CAPTION_OBSERVER_JS = r"""
 # Captions are turned on after admission by a real (trusted) Playwright click on the toolbar toggle while it
 # offers the positive action. A synthetic ``KeyboardEvent`` is ``isTrusted: false`` and Meet ignores it, and in
 # the lobby there is no toggle yet. Its label flips to "Turn off captions" once they are on. English only.
-_CAPTIONS_ON_RE = re.compile(r"Turn on captions", re.IGNORECASE)
-_CAPTIONS_OFF_RE = re.compile(r"Turn off captions", re.IGNORECASE)
+_CAPTIONS_ON_RE = re.compile(r"Turn on (?:live )?captions", re.IGNORECASE)
+_CAPTIONS_OFF_RE = re.compile(r"Turn off (?:live )?captions", re.IGNORECASE)
+_CAPTIONS_MENU_RE = re.compile(r"Captions and translation", re.IGNORECASE)
 
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
@@ -415,15 +579,93 @@ def _in_lobby(page) -> bool:
     return _visible(page.get_by_text(_LOBBY_TEXT_RE)) is not None
 
 
-def _enable_captions(page) -> bool | None:
+def _load_meet_config(out_dir: Optional[Path]) -> dict:
+    """Load optional per-workspace settings from ``<out_dir>/../config.json``."""
+    if not out_dir:
+        return {}
+    cfg_file = Path(out_dir).parent / "config.json"
+    if not cfg_file.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        sys.stderr.write(f"[meet] config.json error: {e}\n")
+        return {}
+
+
+def _set_caption_language(page, target_lang: str = "Polish") -> bool:
+    """Switch Meet caption language to *target_lang* (e.g. 'Polish') when the combobox is present."""
+    cb = page.get_by_role("combobox", name=re.compile(r"Meeting language", re.IGNORECASE))
+    if cb.count() == 0:
+        sys.stderr.write("[captions] Meeting language combobox not found\n")
+        return False
+    txt = _quiet(cb.first.inner_text, timeout=1_000) or ""
+    if target_lang.lower() in txt.lower():
+        return True
+    try:
+        # Close any open popover (e.g. Captions and translation menu) that steals clicks
+        _quiet(page.keyboard.press, "Escape")
+        time.sleep(0.3)
+        cap_region = page.locator('[role="region"][aria-label="Captions"]')
+        if cap_region.count() > 0:
+            _quiet(cap_region.first.hover, timeout=1_000)
+        cb.first.scroll_into_view_if_needed(timeout=2_000)
+        cb.first.click(timeout=3_000)
+        time.sleep(0.6)
+        opt = page.locator('[role="option"]').filter(has_text=re.compile(re.escape(target_lang), re.IGNORECASE))
+        sys.stderr.write(f"[captions] lang='{txt.strip()}', polish opts={opt.count()}, vis={opt.first.is_visible() if opt.count() else False}\n")
+        if opt.count() > 0 and not opt.first.is_visible():
+            cb.first.click(force=True, timeout=3_000)
+            time.sleep(0.6)
+        if opt.count() > 0:
+            if opt.first.is_visible():
+                opt.first.scroll_into_view_if_needed(timeout=2_000)
+                opt.first.click(timeout=3_000)
+            else:
+                opt.first.evaluate("el => el.click()")
+            time.sleep(0.5)
+            new_txt = _quiet(cb.first.inner_text, timeout=1_000) or ""
+            sys.stderr.write(f"[captions] lang after click='{new_txt.strip()}'\n")
+            return target_lang.lower() in new_txt.lower()
+    except Exception as e:
+        sys.stderr.write(f"[captions] _set_caption_language error: {e}\n")
+    return False
+
+
+def _enable_captions(page, out_dir: Optional[Path] = None) -> bool | None:
     """Turn live captions on with a trusted click on the toggle while it reads "Turn on captions".
-    True: they are on (the toggle offers "Turn off captions"); False: clicked now, check again later;
+    Handles Meet's newer "Captions and translation" submenu as well as the legacy direct button.
+    True: they are on (the toggle offers "Turn off [live] captions"); False: clicked now, check again later;
     None: no toggle visible yet. Never clicks the toggle when it would turn captions off."""
-    if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
+    caption_lang = os.environ.get("HERMES_MEET_CAPTION_LANG")
+    if caption_lang is None:
+        caption_lang = str(_load_meet_config(out_dir).get("caption_lang", ""))
+    caption_lang = caption_lang.strip()
+    if (_visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None
+            or _visible(page.locator('[role="region"][aria-label="Captions"]')) is not None):
+        if caption_lang:
+            return _set_caption_language(page, caption_lang)
         return True
     toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
     if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
+        if caption_lang:
+            time.sleep(1.5)
+            return _set_caption_language(page, caption_lang)
         return False
+    menu_btn = _visible(page.get_by_role("button", name=_CAPTIONS_MENU_RE))
+    if menu_btn is not None and _quiet(lambda: (menu_btn.click(timeout=3_000), True)):
+        time.sleep(0.5)
+        if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
+            if caption_lang:
+                return _set_caption_language(page, caption_lang)
+            return True
+        sub_toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
+        if sub_toggle is not None and _quiet(lambda: (sub_toggle.click(timeout=3_000), True)):
+            if caption_lang:
+                time.sleep(1.5)
+                return _set_caption_language(page, caption_lang)
+            return False
     return None
 
 
@@ -437,7 +679,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
-        for label in ("Join now", "Ask to join"):
+        for label in ("Join now", "Switch here", "Ask to join"):
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
                 _mute_local_av(page, keep_mic=keep_mic)
@@ -463,6 +705,98 @@ def _ensure_mic_on(page) -> str:
     return "unknown"
 
 
+def _send_chat_message(page, text: str) -> bool:
+    """Open Google Meet chat panel if needed, type *text*, and press Enter."""
+    try:
+        box = _visible(page.get_by_role("textbox", name=re.compile(r"Send a message", re.IGNORECASE)))
+        if box is None:
+            chat_btn = _visible(page.get_by_role("button", name=re.compile(r"Chat with everyone", re.IGNORECASE)))
+            sys.stderr.write(f"[chat] chat_btn={chat_btn is not None}\n")
+            if chat_btn is not None:
+                chat_btn.click(timeout=3_000)
+                time.sleep(0.8)
+                box = _visible(page.get_by_role("textbox", name=re.compile(r"Send a message", re.IGNORECASE)))
+                if box is None:
+                    box = _visible(page.get_by_placeholder(re.compile(r"Send a message", re.IGNORECASE)))
+        sys.stderr.write(f"[chat] box={box is not None}\n")
+        if box is None:
+            return False
+        box.click(timeout=2_000)
+        box.fill(text, timeout=3_000)
+        time.sleep(0.3)
+        send_btn = _visible(page.get_by_role("button", name=re.compile(r"Send a message", re.IGNORECASE)))
+        if send_btn is not None:
+            send_btn.click(timeout=2_000)
+        else:
+            box.press("Enter", timeout=2_000)
+        sys.stderr.write("[chat] sent greeting\n")
+        return True
+    except Exception as e:
+        sys.stderr.write(f"[chat] _send_chat_message error: {e}\n")
+        return False
+
+
+_CHAT_SCRAPE_JS = r"""
+(defaultSelfName) => {
+  const root = document.querySelector('div[jsname="xySENc"]');
+  if (!root) return [];
+  const out = [];
+  root.querySelectorAll('[data-message-id]').forEach((msgEl) => {
+    const id = msgEl.getAttribute('data-message-id') || '';
+    const txtEl = msgEl.querySelector('div[jsname="dTKtvb"]') || msgEl;
+    const text = (txtEl.innerText || '').trim();
+    if (!text) return;
+    let sender = '';
+    const grp = msgEl.closest('div.Ss4fHf, div[jsname="Ypafjf"]');
+    if (grp) {
+      const hdr = grp.querySelector('div.HNucUd');
+      if (hdr) {
+        sender = Array.from(hdr.children)
+          .filter(c => c.getAttribute('jsname') !== 'biJjHb')
+          .map(c => (c.innerText || '').trim())
+          .filter(Boolean)
+          .join(' ');
+      }
+    }
+    out.push({ id, sender: sender || defaultSelfName || 'Self', text });
+  });
+  return out;
+}
+"""
+
+
+def _ensure_chat_open(page) -> bool:
+    """Ensure Google Meet's chat side-panel is open so incoming chat messages appear in DOM."""
+    if _quiet(page.evaluate, "() => !!document.querySelector('div[jsname=\"xySENc\"]')"):
+        return True
+    chat_btn = _visible(page.get_by_role("button", name=re.compile(r"Chat with everyone", re.IGNORECASE)))
+    if chat_btn is not None:
+        _quiet(chat_btn.click, timeout=3_000)
+        time.sleep(0.5)
+    return bool(_quiet(page.evaluate, "() => !!document.querySelector('div[jsname=\"xySENc\"]')"))
+
+
+def _drain_chat_queue(page, out_dir: Path) -> None:
+    q = out_dir / "chat_queue.jsonl"
+    if not q.is_file():
+        return
+    try:
+        lines = q.read_text(encoding="utf-8").splitlines()
+        q.unlink(missing_ok=True)
+    except Exception:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            text = str(json.loads(line).get("text", "")).strip()
+        except Exception:
+            text = ""
+        if text:
+            _send_chat_message(page, text)
+
+
 def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: dict) -> None:
     """Admission + caption drain loop until SIGTERM, duration expiry, lobby timeout/denial, the call
     ending (removed, ended, or everyone else gone for ``_ALONE_GRACE_S``) or page loss.
@@ -472,18 +806,20 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     that joins an empty call early waits for the others."""
     deadline = (time.time() + cfg.duration_s) if cfg.duration_s else None
     lobby_deadline = time.time() + cfg.lobby_timeout
-    last_admission_check = last_captions_check = last_presence_check = 0.0
+    last_admission_check = last_captions_check = last_presence_check = last_chat_check = 0.0
     others_seen, alone_since = False, None
     realtime = bool(rt.get("enabled"))
     while not stop_flag["stop"]:
         now = time.time()
         if deadline and now > deadline:
+            state.flush_pending_captions(force=True)
             state.set(leave_reason="duration_expired")
             return
         if state.in_call and (now - last_presence_check) > 3.0:
             last_presence_check = now
             out = _out_of_call(page)
             if out is not None:
+                state.flush_pending_captions(force=True)
                 state.set(leave_reason=out)
                 return
             if _visible(page.get_by_text(_ALONE_TEXT_RE)) is None:
@@ -491,6 +827,7 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             elif others_seen:
                 alone_since = alone_since or now
                 if now - alone_since >= _ALONE_GRACE_S:
+                    state.flush_pending_captions(force=True)
                     state.set(leave_reason="alone")
                     return
         if not state.in_call and (now - last_admission_check) > 3.0:
@@ -499,6 +836,16 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 mic_state = _mute_local_av(page, keep_mic=realtime)  # again in the call: pre-join may have missed
                 state.set(in_call=True, lobby_waiting=False, joined_at=now,
                           mic_state=_ensure_mic_on(page) if realtime else mic_state)
+                greeting = os.environ.get("HERMES_MEET_GREETING")
+                if greeting is None:
+                    greeting = str(_load_meet_config(cfg.out_dir).get("greeting", ""))
+                greeting = (greeting or "").strip()
+                if greeting:
+                    time.sleep(2.0)
+                    _send_chat_message(page, greeting)
+                else:
+                    time.sleep(1.0)
+                    _ensure_chat_open(page)
             elif now > lobby_deadline:
                 waited = int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
@@ -509,9 +856,19 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 return
         if state.in_call and not state.captions_on and (now - last_captions_check) > 5.0:
             last_captions_check = now
-            captions = _enable_captions(page)
+            captions = _enable_captions(page, cfg.out_dir)
             if captions is not None:
                 state.set(captions_on=captions, captions_enabled_attempted=True)
+        if state.in_call:
+            _drain_chat_queue(page, cfg.out_dir)
+            if (now - last_chat_check) > 2.0:
+                last_chat_check = now
+                _ensure_chat_open(page)
+                msgs = _quiet(page.evaluate, _CHAT_SCRAPE_JS, cfg.guest_name)
+                if isinstance(msgs, list):
+                    for m in msgs:
+                        if isinstance(m, dict):
+                            state.record_chat(str(m.get("id", "")), str(m.get("sender", "")), str(m.get("text", "")))
         try:
             queued = page.evaluate("window.__hermesMeetDrain && window.__hermesMeetDrain()")
             for entry in (e for e in (queued if isinstance(queued, list) else ()) if isinstance(e, dict)):
@@ -521,18 +878,22 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 if (rt["session"] is not None and _looks_like_human_speaker(speaker, cfg.guest_name)
                         and _quiet(rt["session"].cancel_response)):
                     state.set(last_barge_in_at=now)
+            state.flush_pending_captions(max_idle_s=2.5)
         except Exception:
             if page.is_closed():  # Meet reloaded or we got booted — exit rather than spin
+                state.flush_pending_captions(force=True)
                 state.set(leave_reason="page_closed")
                 return
         if rt["session"] is not None:
             state.set(audio_bytes_out=rt["session"].audio_bytes_out,
                       last_audio_out_at=rt["session"].last_audio_out_at)
         time.sleep(1.0)
+    state.flush_pending_captions(force=True)
 
 
 _CONTEXT_ARGS = {
     "viewport": {"width": 1280, "height": 800},
+    "locale": "en-US",
     "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
@@ -573,8 +934,17 @@ def run_bot() -> int:
         # Playwright's launch() takes no env: set PULSE_SOURCE on ourselves so Chrome inherits it.
         os.environ["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
     context_args = dict(_CONTEXT_ARGS)
-    if cfg.auth_state and Path(cfg.auth_state).is_file():
-        context_args["storage_state"] = cfg.auth_state
+    auth_state = cfg.auth_state
+    if not auth_state:
+        try:
+            from hermes_constants import get_hermes_home
+            default_auth = Path(get_hermes_home()) / "workspace" / "meetings" / "auth.json"
+            if default_auth.is_file():
+                auth_state = str(default_auth)
+        except Exception:
+            pass
+    if auth_state and Path(auth_state).is_file():
+        context_args["storage_state"] = auth_state
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(

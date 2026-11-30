@@ -64,6 +64,8 @@ MEET_JOIN_SCHEMA = _schema(
      "guest_name": _str("Display name to use when joining as guest. Defaults to 'Hermes Agent'."),
      "duration": _str("Optional max duration before auto-leave (e.g. '30m', "
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
+     "caption_lang": _str("Optional Meet caption language (e.g. 'Polish', 'English'). "
+                          "Defaults to workspace/meetings/config.json 'caption_lang' or Meet's UI default."),
      "headed": {"type": "boolean",
                 "description": "Run Chromium headed instead of headless (debug only). Default false."},
      "node": _str("Name of a registered remote node to run the bot on (useful when the gateway "
@@ -102,6 +104,12 @@ MEET_SAY_SCHEMA = _schema(
     "(PulseAudio null-sink on Linux, BlackHole on macOS). Returns immediately — the actual "
     "speech lags by a couple of seconds.",
     {"text": _str("Text to speak."), "node": _NODE_PROP},
+    required=["text"])
+
+MEET_CHAT_SCHEMA = _schema(
+    "meet_chat",
+    "Send a text message to the in-call Google Meet chat.",
+    {"text": _str("Message text to send."), "node": _NODE_PROP},
     required=["text"])
 
 
@@ -146,7 +154,14 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
             return {"ok": False, "error": (
                 "google_meet plugin prerequisites missing — install with "
                 "`hermes meet install`. Plugin is supported on Linux and macOS only.")}
-        return pm.start(**common, session_id=_kw.get("session_id") or None)
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        auth = Path(get_hermes_home()) / "workspace" / "meetings" / "auth.json"
+        cap_lang = (args.get("caption_lang") or "").strip() or None
+        return pm.start(**common,
+                        caption_lang=cap_lang,
+                        auth_state=str(auth) if auth.is_file() else None,
+                        session_id=_kw.get("session_id") or None)
 
     return _dispatch(args.get("node"), "start_bot", lambda c: c.start_bot(**common), _local)
 
@@ -176,3 +191,10 @@ def handle_meet_say(args: dict[str, Any], **_kw) -> str:
     if not text:
         return _err("text is required")
     return _dispatch(args.get("node"), "say", lambda c: c.say(text), lambda: pm.enqueue_say(text))
+
+
+def handle_meet_chat(args: dict[str, Any], **_kw) -> str:
+    text = (args.get("text") or "").strip()
+    if not text:
+        return _err("text is required")
+    return _dispatch(args.get("node"), "chat", lambda c: c.chat(text), lambda: pm.enqueue_chat(text))

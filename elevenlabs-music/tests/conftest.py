@@ -52,6 +52,13 @@ def _hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home.parent))
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    for k in ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    try:
+        from gateway.session_context import clear_session_vars
+        clear_session_vars()
+    except Exception:
+        pass
     return home
 
 

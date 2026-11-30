@@ -65,8 +65,13 @@ def test_two_concurrent_clients_each_use_their_own_loop_and_overrides(monkeypatc
     """Two profiles start() concurrently through the module global: each must
     run on its own loop, and websockets.connect must receive only the
     calling profile's ping overrides. On main both are last-write-wins."""
-    real_connect = MagicMock(name="real-connect")
+    real_connect = AsyncMock(name="real-connect")
     client_mod = _inject_fake_lark_module(monkeypatch, connect=real_connect)
+    # The dispatcher now routes bare-URI connects through an async failover dial, so pin DNS to
+    # "unresolvable" — the dial passes straight through to real_connect without hitting the network.
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("no DNS in test"))
+    )
 
     results = {}
     barrier = threading.Barrier(2)
@@ -83,7 +88,8 @@ def test_two_concurrent_clients_each_use_their_own_loop_and_overrides(monkeypatc
                 return id(asyncio.get_running_loop())
 
             results[self._name] = client_mod.loop.run_until_complete(probe())
-            client_mod.websockets.connect(f"wss://{self._name}")
+            # Await the dispatcher: the dial path is async now, so only an awaited call records.
+            client_mod.loop.run_until_complete(client_mod.websockets.connect(f"wss://{self._name}"))
 
     pings = {"p0": 10, "p1": 20}
 

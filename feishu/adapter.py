@@ -1064,6 +1064,62 @@ _WS_STUCK_AFTER_SECONDS = 600.0  # continuous ``retrying`` before the gateway's 
 _WS_STUCK_BUSY_RECHECK_SECONDS = 60.0  # a running turn still sends through this adapter, so wait for it ...
 _WS_STUCK_BUSY_LIMIT_SECONDS = 1800.0  # ... but a wedged session must not keep the link deaf forever
 
+# Per-IP deadline for _connect_with_ip_failover: long enough for a slow-but-healthy CDN edge to
+# finish the TCP+TLS+WS handshake, short enough that one dead edge costs seconds instead of the
+# whole open_timeout (after which the SDK's reconnect ladder backs off minutes).
+_WS_CONNECT_PER_IP_TIMEOUT = 4.0
+
+
+async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:
+    """Dial each resolved IP behind the WS endpoint instead of whichever the resolver listed first.
+
+    The WS endpoint (``msg-frontier.feishu.cn``) is a rotating CDN pool: it resolves to a dozen
+    or so edges and occasionally harbors a dead one that black-holes the TCP/TLS handshake — the
+    SYN goes out and nothing ever comes back, not even an RST. ``websockets.connect`` dials the
+    first resolved address, so landing on a dead edge hangs the whole connect until open_timeout
+    elapses. Resolving here and trying each unique IP with a short per-IP deadline turns that
+    into seconds: the first edge that completes the handshake wins. ``websockets`` only
+    ``setdefault``s ``host`` and keeps ``server_hostname`` pinned to the URI hostname, so the
+    dial IP and the certificate identity stay decoupled. Single-address, unresolvable, or
+    explicitly-pinned endpoints pass straight through to ``connect``, keeping the caller's
+    timeout semantics.
+
+    Upgrade path: replace with happy-eyeballs (RFC 8305) if websockets grows native support, or
+    delete this if the CDN pool stops harboring dead nodes.
+    """
+    import socket as _socket
+    from urllib.parse import urlparse as _urlparse
+
+    if kwargs.get("host") is not None:  # caller already pinned the dial target
+        return await connect(uri, **kwargs)
+    parsed = _urlparse(uri)
+    host = parsed.hostname
+    port = parsed.port or (80 if parsed.scheme == "ws" else 443)
+    if not host:
+        return await connect(uri, **kwargs)
+    try:
+        infos = _socket.getaddrinfo(host, port, type=_socket.SOCK_STREAM)
+    except OSError:
+        return await connect(uri, **kwargs)
+    unique_ips = list(dict.fromkeys(sa[0] for *_, sa in infos))
+    if len(unique_ips) <= 1:
+        return await connect(uri, **kwargs)
+    last_exc: "Optional[Exception]" = None
+    for ip in unique_ips:
+        per_ip: "dict[str, Any]" = dict(kwargs)
+        per_ip["open_timeout"] = None  # the per-IP deadline is asyncio.wait_for below
+        if ip != host:
+            per_ip["host"], per_ip["port"] = ip, port
+        try:
+            return await asyncio.wait_for(connect(uri, **per_ip), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+        except Exception as exc:
+            last_exc = exc
+            logger.debug(
+                "[Feishu] WS connect to %s via %s failed (%s); trying the next resolved IP",
+                host, ip, type(exc).__name__,
+            )
+    raise last_exc or ConnectionError(f"every resolved IP for {host} failed")
+
 
 class _ThreadLocalLoopProxy:
     """Forwards attribute access to the current thread's registered loop."""
@@ -1113,6 +1169,10 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             overrides = getattr(_ws_isolation_state, "connect_kwargs", None) or {}
             for key, value in overrides.items():
                 kwargs.setdefault(key, value)
+            # A bare URI (the SDK's call shape) dials through the per-IP failover; anything else
+            # (extra positionals, an already-pinned host) passes through untouched.
+            if len(args) == 1 and isinstance(args[0], str):
+                return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 
         # Keep inspect.signature(websockets.connect) honest — the SDK probes it for ``proxy`` support.

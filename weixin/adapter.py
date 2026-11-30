@@ -891,6 +891,26 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
 
+    def _duplicate_text_delivery(self, sender_id: str, text: str, created_at: object) -> bool:
+        fingerprint = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
+        if text.strip().lower() not in {"/approve", "/deny"}:
+            return self._dedup.is_duplicate(fingerprint)
+
+        # iLink can redeliver the same message under a new envelope ID. Its
+        # original creation time distinguishes separately sent approval replies.
+        ambiguous_key = f"{fingerprint}:no-creation-time"
+        if type(created_at) is int and created_at > 0:
+            if self._dedup.contains(ambiguous_key) or self._dedup.is_duplicate(f"{fingerprint}:{created_at}"):
+                return True
+            # Keep suppressing copies with missing metadata for the full TTL.
+            self._dedup.discard(fingerprint)
+            self._dedup.is_duplicate(fingerprint)
+            return False
+        if self._dedup.is_duplicate(fingerprint):
+            return True
+        self._dedup.is_duplicate(ambiguous_key)
+        return False
+
     async def _process_message(self, message: dict[str, Any]) -> None:
         assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
@@ -900,7 +920,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
-        if text and self._dedup.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
+        if text and self._duplicate_text_delivery(sender_id, text, message.get("create_time_ms")):
             logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
             return
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)

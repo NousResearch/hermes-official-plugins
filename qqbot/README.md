@@ -81,6 +81,7 @@ platforms:
       app_id: "your-app-id"
       client_secret: "your-secret"
       markdown_support: true       # QQ markdown (msg_type 2); config only
+      at_sender: true              # mention triggering user (<qqbot-at-user id="..." />) in group replies (default: true)
       dm_policy: "pairing"         # pairing | open | allowlist | disabled
       allow_from: ["user_openid_1"]
       group_policy: "allowlist"    # open | allowlist | disabled

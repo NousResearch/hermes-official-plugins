@@ -55,8 +55,9 @@ def parse_login(value):
         return value
     path = os.path.abspath(os.path.expanduser(value))
     if not os.path.isdir(path):
-        raise SystemExit(f"No directory at {path}. Check the path; for a new login, sign a Claude account in "
-                         f"there first: CLAUDE_CONFIG_DIR={path} claude auth login")
+        raise SystemExit("That is neither a `claude setup-token` token (sk-ant-oat…) nor an existing directory. "
+                         "Check the path; for a new login, sign a Claude account in to that directory first: "
+                         "CLAUDE_CONFIG_DIR=<dir> claude auth login")
     return CONFIG_DIR_KEY_PREFIX + path
 
 

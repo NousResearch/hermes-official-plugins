@@ -900,9 +900,19 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
-        if text and self._dedup.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
-            logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
-            return
+        words = text.split(maxsplit=1)
+        is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
+        # Identical approval commands can answer different prompts. When creation time is
+        # unavailable, the delivery-ID check above is the only dedup for these commands.
+        created_at = message.get("create_time_ms") if is_approval_command else None
+        has_creation_time = type(created_at) is int and created_at > 0
+        if text and (not is_approval_command or has_creation_time):
+            fingerprint = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
+            if has_creation_time:
+                fingerprint = f"{fingerprint}:{created_at}"
+            if self._dedup.is_duplicate(fingerprint):
+                logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
+                return
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
@@ -923,8 +933,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not text and not media_paths:
             return
         source = self.build_source(chat_id=effective_chat_id, chat_type=chat_type, user_id=sender_id, user_name=sender_id)
+        message_type = _message_type_from_media(media_types, text.lstrip() if is_approval_command else text)
         event = MessageEvent(
-            text=text, message_type=_message_type_from_media(media_types, text), source=source, raw_message=message,
+            text=text, message_type=message_type, source=source, raw_message=message,
             message_id=message_id or None, media_urls=media_paths, media_types=media_types, timestamp=datetime.now())
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
         if event.message_type == MessageType.TEXT:

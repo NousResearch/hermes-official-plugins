@@ -12,13 +12,14 @@ sessions-table fingerprint is unchanged; ``cache=None`` keeps the original uncac
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
 import importlib.util
 import re
 import sys
 import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 # Keep Han runs intact: these are bounded literal phrases, not semantic segmentation.
 # Include Extension A and supplementary ideographs (e.g. 𠮷), as well as common Han.
 _HAN_RANGES = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af"
+_SUBJECT_SEPARATOR_RE = re.compile(f"[^a-z0-9{_HAN_RANGES}]+")
 _HAN_RE = re.compile(f"[{_HAN_RANGES}]")
 _MIXED_WORD_RE = re.compile(f"[A-Za-z0-9{_HAN_RANGES}]+")
 _CHINESE_QUOTE_RE = re.compile(r"[\"'“‘「『]([^\"'”’」』]{2,80})[\"'”’」』]")
@@ -127,7 +129,7 @@ def slugify_subject(name: str) -> str:
     merging mixed names that happen to share the same Latin suffix).
     """
 
-    slug = re.sub(f"[^a-z0-9{_HAN_RANGES}]+", "-", name.lower()).strip("-")
+    slug = _SUBJECT_SEPARATOR_RE.sub("-", name.lower()).strip("-")
     return slug or "subject"
 
 
@@ -742,9 +744,8 @@ def _snippets_for_candidates(
         if message.get("role") not in ("user", "assistant"):
             continue
         text = _message_text(message)
-        for candidate in candidates:
-            if _matches_candidate(text, candidate):
-                snippets[candidate.slug].append(_snippet(session, message, text))
+        for candidate in _matching_candidates(text, candidates):
+            snippets[candidate.slug].append(_snippet(session, message, text))
 
     # Keep only the snippets the aggregation can actually surface: per slug the
     # finalize step sorts by (role != "user", timestamp, session_id, message_id)
@@ -762,19 +763,28 @@ def _snippets_for_candidates(
     return snippets
 
 
-def _matches_candidate(text: str, candidate: SubjectCandidate) -> bool:
-    normalized = re.sub(f"[^a-z0-9{_HAN_RANGES}]+", "-", text.lower()).strip("-")
+def _matching_candidates(text: str, candidates: list[SubjectCandidate]) -> Iterator[SubjectCandidate]:
+    if not candidates:
+        return
+    normalized = _SUBJECT_SEPARATOR_RE.sub("-", text.lower()).strip("-")
     if not normalized:
-        return False
-    if f"-{candidate.slug}-" in f"-{normalized}-":
-        return True
-    # Normalize whole-message, quoted and title-case phrases as extraction does.
-    texts = [text, *_QUOTED_PHRASE_RE.findall(text), *_TITLE_CASE_PHRASE_RE.findall(text)]
-    for phrase_text in texts:
-        phrase = _keyword_phrase(phrase_text)
-        if phrase and candidate.slug == slugify_subject(phrase):
-            return True
-    return False
+        return
+    bounded_text = f"-{normalized}-"
+    phrase_slugs: set[str] | None = None
+    for candidate in candidates:
+        if f"-{candidate.slug}-" in bounded_text:
+            yield candidate
+            continue
+        if phrase_slugs is None:
+            # Extract fallback phrases on the first literal miss and reuse them.
+            texts = [text, *_QUOTED_PHRASE_RE.findall(text), *_TITLE_CASE_PHRASE_RE.findall(text)]
+            phrase_slugs = {
+                slugify_subject(phrase)
+                for phrase_text in texts
+                if (phrase := _keyword_phrase(phrase_text))
+            }
+        if candidate.slug in phrase_slugs:
+            yield candidate
 
 
 def _snippet(session: dict, message: dict, text: str) -> dict:
@@ -814,7 +824,7 @@ def _work_items_for_session(session: dict, messages: list[dict]) -> list[dict]:
         elif role == "assistant" and text:
             lowered = text.lower()
             if (any(word in lowered for word in ("implemented", "added", "fixed", "updated"))
-                    and any(_matches_candidate(text, candidate) for candidate in candidates)):
+                    and any(_matching_candidates(text, candidates))):
                 item = _work_item(session, message, _classify_work(text), text)
                 if not any(existing["text"] == item["text"] for existing in support):
                     support.append(item)

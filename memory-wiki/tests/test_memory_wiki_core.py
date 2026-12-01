@@ -1,5 +1,7 @@
 """Aggregation tests for dashboard/memory_wiki_core.py (ported from hermes-agent PR #31244 / #89940)."""
 
+import pytest
+
 
 def test_slugify_subject_name(memory_wiki_core):
     slugify_subject = memory_wiki_core.slugify_subject
@@ -41,6 +43,40 @@ def test_extract_subject_candidates_merges_duplicate_slugs_and_accumulates_score
     matches = [candidate for candidate in candidates if candidate.slug == "memory-wiki"]
     assert len(matches) == 1
     assert matches[0].score > 6
+
+
+@pytest.mark.parametrize("view", ["snippets", "work_items"])
+def test_candidate_matching_reuses_message_phrases(memory_wiki_core, monkeypatch, view):
+    core = memory_wiki_core
+    session = {"id": "wiki", "title": "Memory Wiki", "started_at": 1}
+    unmatched_text = "Updated an unrelated report"
+    quoted_text = 'Updated "Memory and Wiki"'
+    messages = [
+        {"id": 1, "role": "user", "content": "Update src/widget.py and src/helper.py"},
+        {"id": 2, "role": "assistant", "content": unmatched_text},
+        {"id": 3, "role": "assistant", "content": quoted_text},
+    ]
+    candidates = core.extract_subject_candidates(session, messages)
+    assert len(candidates) > 1
+    original_keyword_phrase = core._keyword_phrase
+    unmatched_extractions = 0
+
+    def track_keyword_phrase(text, **kwargs):
+        nonlocal unmatched_extractions
+        if text == unmatched_text:
+            unmatched_extractions += 1
+        return original_keyword_phrase(text, **kwargs)
+
+    monkeypatch.setattr(core, "_keyword_phrase", track_keyword_phrase)
+
+    if view == "snippets":
+        snippets = core._snippets_for_candidates(session, messages, candidates)
+        assert [item["message_id"] for item in snippets["memory-wiki"]] == [3]
+    else:
+        work_items = core._work_items_for_session(session, messages)
+        assert [item["text"] for item in work_items] == [messages[0]["content"], quoted_text]
+
+    assert unmatched_extractions == 1, "extract phrases once per message across candidates"
 
 
 def test_extract_subject_candidates_structured_text_mentions(memory_wiki_core):

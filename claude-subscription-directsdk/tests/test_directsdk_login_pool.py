@@ -201,3 +201,94 @@ def test_usage_with_every_pooled_login_out_never_reports_another_account(profile
     snapshot = fetch_account_usage(PLUGIN_NAME)
     assert snapshot.windows == () and "rate-limited or signed out" in (snapshot.unavailable_reason or "")
     assert spawned == []
+
+
+@pytest.mark.parametrize("cli", ["missing", "garbage"])
+def test_hermes_auth_add_refuses_when_billing_status_cannot_be_verified(profile, tmp_path, monkeypatch, cli):
+    # #650: when `claude auth status` cannot run or gives no JSON answer, billing was never checked, so `add`
+    # refuses to enroll an unverified login instead of adding it as selectable.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    if cli == "missing":
+        monkeypatch.setattr(login_pool, "_resolve", lambda command, env: None)
+    else:
+        _status_cli(tmp_path, monkeypatch, login_pool, "Error: timed out")
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(SystemExit, match="could not verify Claude login billing"):
+        profile.auth_handler("add", SimpleNamespace(api_key=str(work), label="work", priority=None))
+    assert load_pool(PLUGIN_NAME).entries() == []
+
+
+def test_pool_login_and_client_refuse_console_api_key(profile, tmp_path):
+    # #650: a Console API key written outside `hermes auth add` must never be treated as a pooled OAuth token
+    # or handed to Claude Code as CLAUDE_CODE_OAUTH_TOKEN.
+    import directsdk
+    import directsdk_setup
+    assert directsdk_setup.pool_login("sk-ant-api03-" + "x" * 30) is None
+    assert directsdk_setup.pool_login("sk-ant-oat01-valid") == ("token", "sk-ant-oat01-valid")
+    marker = tmp_path / "spawned.txt"
+    script = tmp_path / "native.py"
+    script.write_text(f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8")
+    client = directsdk.Client(command=[sys.executable, str(script)], env={"PATH": os.defpath, "HOME": str(tmp_path)},
+                              api_key="sk-ant-api03-" + "x" * 30)
+    try:
+        with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut, match="Console API key"):
+            client.create(**REQUEST)
+    finally:
+        client.close()
+    assert not marker.exists()
+
+
+def test_pooled_config_dir_rechecks_billing_on_selection(profile, tmp_path, monkeypatch):
+    # #650: a pooled config_dir row that is (or becomes) API-billed must be refused before running a turn,
+    # while a verified subscription directory runs its check once per client selection.
+    import directsdk
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+    log_path = tmp_path / "calls.jsonl"
+    status_file = tmp_path / "status.json"
+    work = tmp_path / "claude-work"
+    work.mkdir()
+    script = tmp_path / "native.py"
+    prefix = (
+        "import json, os, sys\n"
+        f"open({str(log_path)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:3]) + '\\n')\n"
+        "if sys.argv[1:3] == ['auth', 'status']:\n"
+        f"    print(open({str(status_file)!r}, encoding='utf-8').read())\n"
+        "    sys.exit(0)\n"
+    )
+    script.write_text(prefix + FAKE, encoding="utf-8")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    for var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Metered directory row: refused before `-p`, with terminal 401 so the pool rotates away.
+    status_file.write_text(json.dumps({"loggedIn": True, "authMethod": "api_key", "subscriptionType": None}),
+                           encoding="utf-8")
+    metered_client = directsdk.Client(command=[sys.executable, str(script)], api_key="claude-config-dir:" + str(work))
+    try:
+        with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut, match="bills API usage") as excinfo:
+            metered_client.create(**REQUEST)
+        assert excinfo.value.status_code == 401
+        assert extract_api_error_context(excinfo.value)["reason"] == "invalid_token"
+    finally:
+        metered_client.close()
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert calls == [["auth", "status"]]
+
+    # Subscription directory row: verified once on first turn, then reused across turns on the same client.
+    log_path.write_text("", encoding="utf-8")
+    status_file.write_text(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}),
+                           encoding="utf-8")
+    ok_client = directsdk.Client(command=[sys.executable, str(script)], api_key="claude-config-dir:" + str(work))
+    try:
+        assert ok_client.create(**REQUEST).choices[0].message.content == "hello\n"
+        assert ok_client.create(**REQUEST).choices[0].message.content == "hello\n"
+    finally:
+        ok_client.close()
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert calls.count(["auth", "status"]) == 1
+    assert len(calls) == 3

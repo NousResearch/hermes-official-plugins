@@ -12,7 +12,8 @@ info:
     (`X-Hermes-Mobile-Device-Token`). An error answers `{"detail": <reason>}`: 400 for an invalid
     profile name or invalid pairing input, 404 for a profile that does not exist, 401 without a
     pairing token, 403 when the device id and pairing token match no paired device, 409 when the
-    bridge or pairing refuses (with its reason) and 503 while the profile's storage is busy or
+    bridge or pairing refuses (with its reason), 415 when `POST /pair` is not sent as
+    `application/json`, and 503 while the profile's storage is busy or
     unreadable, which the app retries. A request body FastAPI cannot validate answers 422 with a list
     of problems in `detail`, except on `POST /pair`, which validates its own body and answers 400
     naming the offending field only, never echoing a value. A running gateway follows a `/pair`
@@ -63,8 +64,10 @@ paths:
           description: >
             Invalid profile name, a body that is not a JSON object, a missing or non-string
             `relay_url`, a disallowed relay URL (must be https:// or localhost http://, with no
-            userinfo such as `user:pass@`), or an install key that is not a string of 32 to 256
-            URL-safe ASCII characters. `detail` names the offending field, never its value.
+            userinfo such as `user:pass@`, no query string or fragment, a port from 1 to 65535 if
+            any, and no spaces, tabs, line breaks or other control characters), or an install key
+            that is not a string of 32 to 256 URL-safe ASCII characters. Nothing is stored.
+            `detail` names the offending field, never its value.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/PushError"}
@@ -75,6 +78,11 @@ paths:
               schema: {$ref: "#/components/schemas/PushError"}
         "409":
           description: The profile is already paired with a different install key (never silently rotated).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PushError"}
+        "415":
+          description: The request body is not sent as JSON (`Content-Type` must be `application/json`).
           content:
             application/json:
               schema: {$ref: "#/components/schemas/PushError"}

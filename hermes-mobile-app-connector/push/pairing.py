@@ -161,7 +161,7 @@ def relay_url_problem(relay_url) -> str | None:
     the relay or a proxy would read differently is stored and reported ready."""
     if not isinstance(relay_url, str) or not relay_url:
         return RELAY_URL_RULE
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in relay_url):
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) >= 0x7F for char in relay_url):
         return RELAY_URL_CHARACTERS_RULE
     try:
         parts = urlsplit(relay_url)

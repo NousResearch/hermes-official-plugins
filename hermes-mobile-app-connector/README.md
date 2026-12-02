@@ -8,7 +8,7 @@ Official Hermes Agent plugin for paired mobile apps: push notifications (with en
 hermes plugins disable hermes-mobile-app-connector
 ```
 
-Requires Hermes 0.23.6 or later (`requires_hermes` in `plugin.yaml`): the first release with every seam it uses — the published storage interface, `gateway.session_prompt_hooks` (`on_session_prompt` / `on_session_prompt_settled`), `ctx.turn_origin()`, `cron.plugin_api` and `hermes_cli.urllib_security.open_credentialed_url`. Features that use plugin seams newer than the running Hermes stay off until Hermes is updated.
+Requires Hermes 0.23.6 or later (`requires_hermes` in `plugin.yaml`), which provides every seam it uses — the published storage interface, `gateway.session_prompt_hooks` (`on_session_prompt` / `on_session_prompt_settled`), `ctx.turn_origin()`, `cron.plugin_api` and `hermes_cli.urllib_security.open_credentialed_url`. Features that use plugin seams newer than the running Hermes stay off until Hermes is updated.
 
 ### Replacing the legacy plugins
 
@@ -101,7 +101,7 @@ Approvals, questions, password/secret prompts, failed turns, cron and webhook de
 
 ## Known gaps
 
-- **Prompt pushes for `hermes serve` sidecar sessions.** Approval, question, password, secret and password-manager prompts in a gateway app session notify through `on_session_prompt`, which Hermes core fires only from `gateway/session_server_requests.py` (checked against v0.23.6 and current `main`). Sessions served by the `hermes serve` sidecar (Desktop and TUI through `tui_gateway`) open their prompts with `tui_gateway/server_requests.py`'s `send()` (sudo, secret, vault, clarify), which does not call `gateway.session_prompt_hooks`, so those prompts send no push until core fires the hook there as well. The plugin no longer polls the sidecar's private request registry to fill the gap.
+- **Prompt pushes for `hermes serve` sidecar sessions.** Approval, question, password, secret and password-manager prompts in a gateway app session notify through `on_session_prompt`, which Hermes core fires from `gateway/session_server_requests.py` and `gateway/session_authority.py` (checked against v0.23.6 and current `main`). Sessions served by the `hermes serve` sidecar (Desktop and TUI through `tui_gateway`) open their prompts with `tui_gateway/server_requests.py`'s `send()` (sudo, secret, vault, clarify), which does not call `gateway.session_prompt_hooks`, so those prompts send no push until core fires the hook there as well. The plugin no longer polls the sidecar's private request registry to fill the gap.
 
 ## Privacy and data
 

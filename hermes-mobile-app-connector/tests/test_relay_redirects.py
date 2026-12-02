@@ -160,4 +160,3 @@ def test_hermes_credentialed_opener_is_used_when_present(monkeypatch):
     request = urllib.request.Request("https://relay.example/notify")
     assert activity.pairing.open_relay_request(request, timeout=7) == "opened"
     assert calls == [(request, 7)]
-

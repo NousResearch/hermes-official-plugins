@@ -79,7 +79,7 @@ class FeishuSyntheticEventsMixin:
         )
 
     async def _handle_card_action_event(self, data: Any) -> None:
-        """Route Feishu interactive card button clicks as synthetic COMMAND events."""
+        """Route Feishu interactive card button clicks as synthetic TEXT events."""
         event = getattr(data, "event", None)
         token = str(getattr(event, "token", "") or "")
         if token and self._is_card_action_duplicate(token):
@@ -95,12 +95,21 @@ class FeishuSyntheticEventsMixin:
         action = getattr(event, "action", None)
         action_tag = str(getattr(action, "tag", "") or "button")
         action_value = getattr(action, "value", {}) or {}
-        synthetic_text = f"/card {action_tag}"
+        form_value = getattr(action, "form_value", {}) or {}
+        # Must NOT start with "/": a leading slash makes gateway.run treat the click as an
+        # unrecognized slash command instead of handing it to the agent.
+        parts = [f"card_button:{action_tag}"]
         if action_value:
             try:
-                synthetic_text += f" {json.dumps(action_value, ensure_ascii=False)}"
+                parts.append(f"value={json.dumps(action_value, ensure_ascii=False)}")
             except (TypeError, ValueError):  # non-JSON value: route the bare tag
                 logger.debug("[Feishu] Card action value is not JSON-serializable", exc_info=True)
+        if form_value:
+            try:
+                parts.append(f"form_value={json.dumps(form_value, ensure_ascii=False)}")
+            except (TypeError, ValueError):
+                logger.debug("[Feishu] Card action form_value is not JSON-serializable", exc_info=True)
+        synthetic_text = " ".join(parts)
         # Keep every operator id tier: allowlists may name the tenant user_id or union_id.
         sender_id = SimpleNamespace(
             open_id=open_id,
@@ -113,11 +122,13 @@ class FeishuSyntheticEventsMixin:
         if reject is not None:
             logger.debug("[Feishu] dropping card action %r from %s in %s: %s", action_tag, open_id, chat_id, reject)
             return
-        logger.info("[Feishu] Routing card action %r from %s in %s as synthetic command", action_tag, open_id, chat_id)
+        logger.info("[Feishu] Routing card action %r from %s in %s as synthetic event", action_tag, open_id, chat_id)
         await self._dispatch_synthetic_event(
-            text=synthetic_text, message_type=MessageType.COMMAND, chat_id=chat_id,
+            text=synthetic_text, message_type=MessageType.TEXT, chat_id=chat_id,
             sender_id=sender_id, event_chat_type=chat_type,
-            raw_message=data, message_id=token or str(uuid.uuid4()),
+            # "" on purpose: `token` is a callback token, not an open_message_id;
+            # passing it made every reply fail with 99992354.
+            raw_message=data, message_id="",
         )
 
     async def _synthetic_chat_type(self, chat_id: str) -> str:

@@ -10,6 +10,10 @@ hermes plugins disable hermes-mobile-app-connector
 
 Requires Hermes 0.23.6 or later (`requires_hermes` in `plugin.yaml`): the first release with every seam it uses — the published storage interface, `gateway.session_prompt_hooks` (`on_session_prompt` / `on_session_prompt_settled`), `ctx.turn_origin()`, `cron.plugin_api` and `hermes_cli.urllib_security.open_credentialed_url`. Features that use plugin seams newer than the running Hermes stay off until Hermes is updated.
 
+### Replacing the legacy plugins
+
+This plugin replaces the separate `hermes-mobile-push` and `hermes-mobile-device-access` plugins. If either is still installed in the profile's `plugins/` directory, this plugin logs a warning at registration naming it: the legacy copy can register the `push` platform first (shadowing `platforms.push`) and fire duplicate hooks (double notifications). Remove the legacy plugin directory, and keep `<profile>/plugin-data/`, which holds the push pairing, preview key and device queue this plugin goes on using. This plugin never removes or edits a legacy plugin or its config itself; the mobile app's update does that cleanup.
+
 ## What it does
 
 ### Push notifications and Live Activity

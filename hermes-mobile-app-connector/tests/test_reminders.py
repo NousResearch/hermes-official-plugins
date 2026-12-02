@@ -176,6 +176,8 @@ def test_the_update_tool_is_offered_once_a_supporting_phone_registers(tmp_path, 
 
 
 def test_registration_route_accepts_features(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")  # fastapi.testclient and ASGI transport need it
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     api = load_dashboard_api("device_api_features")

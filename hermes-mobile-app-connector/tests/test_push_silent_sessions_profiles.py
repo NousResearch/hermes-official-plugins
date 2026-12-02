@@ -4,6 +4,10 @@ Runs against a real Hermes checkout on PYTHONPATH through the published storage 
 skips without one.
 """
 import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")  # fastapi.testclient needs it
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_push_silent_sessions import load_api

@@ -6,6 +6,10 @@ import types
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")  # fastapi.testclient needs it
+
 from fastapi import HTTPException
 from push_plugin import load_dashboard_api, load_device_module, load_device_package
 

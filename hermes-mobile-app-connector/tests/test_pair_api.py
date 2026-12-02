@@ -15,6 +15,10 @@ import types
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")  # fastapi.testclient needs it
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from push_plugin import (

@@ -125,4 +125,4 @@ From `hermes-mobile-app-connector/`:
 python -m pytest -q
 ```
 
-With a `hermes-agent` checkout on `PYTHONPATH`, the real-Hermes integration tests run alongside the stubbed unit suite.
+With a `hermes-agent` checkout on `PYTHONPATH`, the real-Hermes integration tests run alongside the stubbed unit suite. Without one, the suite needs only `pytest` and `cryptography`; tests of the dashboard routes skip when `fastapi` or `httpx` is not installed.

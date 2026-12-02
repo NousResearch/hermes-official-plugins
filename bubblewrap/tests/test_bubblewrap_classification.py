@@ -27,8 +27,12 @@ class TestClassificationFlags:
 
     def test_core_sites_classify_it_as_host_path(self):
         from agent.prompt_builder import _plugin_backend_is_remote
-        from tools.env_probe import _plugin_backend_is_remote as probe_is_remote
-        from tools.terminal_tool_config import _is_container_backend
+        try:  # agent.environment_probe and terminal_backends.config since Hermes 0.23.6
+            from agent.environment_probe import _plugin_backend_is_remote as probe_is_remote
+            from terminal_backends.config import _is_container_backend
+        except ImportError:
+            from tools.env_probe import _plugin_backend_is_remote as probe_is_remote
+            from tools.terminal_tool_config import _is_container_backend
 
         assert _is_container_backend("bubblewrap") is False
         assert _plugin_backend_is_remote("bubblewrap") is False

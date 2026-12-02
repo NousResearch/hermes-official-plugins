@@ -420,3 +420,20 @@ def test_every_write_prunes_results_past_their_retention(tmp_path, write):
      "prune": store.prune}[write]()
     with pytest.raises(bridge.BridgeError):
         store.result(old["id"])
+
+
+def test_a_device_id_picks_that_device_among_several(tmp_path):
+    """Store.request sends to the named device only, and refuses to guess between several."""
+    store = bridge.Store(tmp_path / "bridge.db")
+    store.register("phone-a", "Phone A", ["location.read"], "a" * 32)
+    store.register("phone-b", "Phone B", ["location.read"], "b" * 32)
+    store.register("watch", "Watch", ["reminders.read"], "c" * 32)
+    with pytest.raises(bridge.BridgeError, match="More than one device"):
+        store.request("location.current", {})
+    assert store.request("location.current", {}, device="phone-b")["device_id"] == "phone-b"
+    assert store.request("location.current", {}, device="phone-a")["device_id"] == "phone-a"
+    # A named device that has not shared this data is not replaced by one that has.
+    with pytest.raises(bridge.AccessUnavailable):
+        store.request("location.current", {}, device="watch")
+    with pytest.raises(bridge.AccessUnavailable):
+        store.request("location.current", {}, device="missing")

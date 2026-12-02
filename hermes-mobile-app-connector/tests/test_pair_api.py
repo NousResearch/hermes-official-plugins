@@ -915,6 +915,95 @@ def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_
         shutil.rmtree(short, ignore_errors=True)
 
 
+def test_a_trickling_gateway_answer_stays_within_the_wall_clock_deadline(monkeypatch, clean_env):
+    """Real Hermes client, a profile socket that trickles a byte just inside each read timeout and
+    never ends its line: core's client restarts its read timeout per chunk, yet the nudge returns by
+    the deadline (scaled to 2.0 s with a 0.5 s reserve) and drops the answer. Unbounded, the read
+    would end at 2.4 s, after the second chunk."""
+    import socket
+    import tempfile
+    import threading
+    import time
+
+    real = _real_control_socket_module()
+    if real is None:
+        pytest.skip("Hermes gateway.control_socket is not importable here")
+    work = clean_env / "profiles" / "work"
+    short = Path(tempfile.mkdtemp(prefix="hmcs"))
+    if len(str(short)) > 80:
+        short = Path(tempfile.mkdtemp(prefix="hmcs", dir="/tmp"))
+    stop = threading.Event()
+    path = short / "p.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(1)
+    (work / "gateway.sock.path").write_text(str(path), encoding="utf-8")
+
+    def serve():
+        with contextlib.suppress(OSError):
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(65536)
+                chunk = b'{"ok":true,'
+                while not stop.wait(1.2):  # under the 1.5 s per-read timeout, so reads never time out
+                    conn.sendall(chunk)
+                    chunk = b" "
+
+    feeder = threading.Thread(target=serve, daemon=True)
+    feeder.start()
+    try:
+        monkeypatch.setitem(sys.modules, "gateway.control_socket", real)
+        _, api = _make_client()
+        monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 2.0)
+        monkeypatch.setattr(api.pair_api, "_RECONCILE_FALLBACK_RESERVE_SECS", 0.5)
+        started = time.monotonic()
+        assert api.pair_api.reconcile_running_gateway(work) is None
+        elapsed = time.monotonic() - started
+        assert 1.9 <= elapsed <= 2.0 + 0.25, elapsed
+    finally:
+        stop.set()
+        server.close()
+        feeder.join(2)
+        for thread in threading.enumerate():
+            if thread.name == "hermes-mobile-reconcile":
+                thread.join(3)
+        shutil.rmtree(short, ignore_errors=True)
+    assert not any(t.name == "hermes-mobile-reconcile" for t in threading.enumerate())
+
+
+def test_abandoned_nudges_are_capped_and_never_pile_up(monkeypatch, clean_env):
+    """A gateway that never answers leaves at most ``_RECONCILE_MAX_WORKERS`` workers running; a
+    further nudge is skipped without asking until one ends, and none raises."""
+    import threading
+
+    release = threading.Event()
+    fake = _FakeControlSocket()
+    original = fake.query_gateway_control
+
+    def hang(home, verb, *, params=None, timeout=2.0):
+        original(home, verb, params=params, timeout=timeout)
+        release.wait(10)
+        return _RECONCILED
+
+    fake.query_gateway_control = hang
+    _install_control_socket(monkeypatch, fake)
+    _, api = _make_client()
+    monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(api.pair_api, "_reconcile_workers", threading.BoundedSemaphore(2))
+    try:
+        assert [api.pair_api.reconcile_running_gateway(clean_env) for _ in range(5)] == [None] * 5
+        assert len(fake.calls) == 2  # two abandoned workers; the other three nudges were skipped
+        assert sum(t.name == "hermes-mobile-reconcile" for t in threading.enumerate()) <= 2
+    finally:
+        release.set()
+        for thread in threading.enumerate():
+            if thread.name == "hermes-mobile-reconcile":
+                thread.join(2)
+    monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 5.0)
+    assert api.pair_api.reconcile_running_gateway(clean_env) == _RECONCILED  # workers ended: asks again
+    assert len(fake.calls) == 3
+
+
 @pytest.mark.parametrize("body,status", [
     ({"relay_url": "javascript:alert(1)"}, 400),
     ({"install_key": "SecretKeyValue_0123456789abcdefghijklmn"}, 400),

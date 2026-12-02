@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -41,6 +42,11 @@ _RECONCILE_TIMEOUT_SECS = 15.0
 # nothing: core's default control-socket timeout. The profile's socket still gets 13 s, past the 10 s
 # the gateway takes before it answers "pending".
 _RECONCILE_FALLBACK_RESERVE_SECS = 2.0
+# Core's Unix client restarts its read timeout per chunk, so a gateway that trickles its answer can
+# outlast the timeout it is given. The nudge runs on a worker the request stops waiting for at the
+# deadline; at most this many abandoned workers run at once (a further nudge is skipped meanwhile).
+_RECONCILE_MAX_WORKERS = 4
+_reconcile_workers = threading.BoundedSemaphore(_RECONCILE_MAX_WORKERS)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -102,6 +108,20 @@ def _same_home(a: Path, b: Path) -> bool:
         return a == b
 
 
+def _reconcile_over_sockets(query_gateway_control, target_home: Path, deadline: float) -> dict | None:
+    """The profile's socket, then (for a served named profile) the multiplexer's, inside *deadline*."""
+    params = {"home": str(target_home)}
+    root = _default_root(target_home)
+    fallback = not _same_home(root, target_home)
+    first = _RECONCILE_TIMEOUT_SECS - (_RECONCILE_FALLBACK_RESERVE_SECS if fallback else 0.0)
+    answer = query_gateway_control(target_home, "reconcile-platforms", params=params, timeout=first)
+    if answer is None and fallback:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            answer = query_gateway_control(root, "reconcile-platforms", params=params, timeout=remaining)
+    return answer
+
+
 def reconcile_running_gateway(target_home) -> dict | None:
     """Ask the running gateway serving *target_home* to reconcile its platforms now, so the push
     platform starts after a pairing and stops after an unpairing without a gateway restart.
@@ -110,24 +130,41 @@ def reconcile_running_gateway(target_home) -> dict | None:
     default root for a served named profile; either way ``params.home`` names the profile. Best effort:
     the gateway's answer, or None when none answered (no gateway, one that predates the verb, a
     timeout, no Hermes control socket here). Never raises. Blocking: call it off the event loop.
-    Both sockets share one ``_RECONCILE_TIMEOUT_SECS`` deadline, so a request never waits longer."""
+    Both sockets share one ``_RECONCILE_TIMEOUT_SECS`` wall-clock deadline, so a request never waits
+    longer: the sockets are asked on a daemon worker that is abandoned (its answer dropped) at the
+    deadline, since a trickling answer can keep core's client reading past the timeout it is given."""
     try:
         from gateway.control_socket import query_gateway_control
     except Exception:
         return None
     try:
         target_home = Path(target_home)
-        params = {"home": str(target_home)}
         deadline = time.monotonic() + _RECONCILE_TIMEOUT_SECS
-        root = _default_root(target_home)
-        fallback = not _same_home(root, target_home)
-        first = _RECONCILE_TIMEOUT_SECS - (_RECONCILE_FALLBACK_RESERVE_SECS if fallback else 0.0)
-        answer = query_gateway_control(target_home, "reconcile-platforms", params=params, timeout=first)
-        if answer is None and fallback:
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                answer = query_gateway_control(root, "reconcile-platforms", params=params, timeout=remaining)
-        return answer
+        if not _reconcile_workers.acquire(blocking=False):
+            logger.debug("push pairing: earlier gateway nudges still running; skipping this one")
+            return None
+        outcome: list = []
+
+        def work() -> None:
+            try:
+                outcome.append(_reconcile_over_sockets(query_gateway_control, target_home, deadline))
+            except Exception:
+                logger.debug("push pairing: gateway reconcile-platforms nudge failed", exc_info=True)
+            finally:
+                _reconcile_workers.release()
+
+        worker = threading.Thread(target=work, name="hermes-mobile-reconcile", daemon=True)
+        wait = max(0.0, deadline - time.monotonic())
+        try:
+            worker.start()
+        except Exception:
+            _reconcile_workers.release()
+            raise
+        worker.join(wait)
+        if worker.is_alive():
+            logger.debug("push pairing: gateway reconcile-platforms nudge passed its deadline")
+            return None
+        return outcome[0] if outcome else None
     except Exception:
         logger.debug("push pairing: gateway reconcile-platforms nudge failed", exc_info=True)
         return None

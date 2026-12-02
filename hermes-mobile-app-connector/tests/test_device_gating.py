@@ -158,6 +158,41 @@ def test_a_briefly_locked_store_keeps_a_paired_phones_tools(tmp_path, monkeypatc
     assert plugin.has_paired_device() is True
 
 
+
+def test_a_device_sharing_nothing_offers_no_tools(tmp_path, monkeypatch):
+    """A paired row with empty grants (nothing enabled in Device Access) is not a usable phone."""
+    plugin = load_device_package("hermes_mobile_gating_empty_grants")
+    bridge = sys.modules["hermes_mobile_gating_empty_grants.bridge"]
+    _stub_hermes_home(monkeypatch, tmp_path)
+    store = bridge.open_store(tmp_path)
+    store.register("phone", "Phone", [], TOKEN)
+    assert plugin.has_paired_device() is False
+    store.register("phone", "Phone", ["location.read"], TOKEN)
+    assert plugin.has_paired_device() is True
+
+
+def test_an_unreadable_store_is_not_a_paired_phone(tmp_path, monkeypatch):
+    """Only a busy or locked store keeps the tools; any other sqlite error hides them."""
+    plugin = load_device_package("hermes_mobile_gating_unreadable")
+    bridge = sys.modules["hermes_mobile_gating_unreadable.bridge"]
+    _stub_hermes_home(monkeypatch, tmp_path)
+    store_file = bridge.store_path(tmp_path)
+    store_file.parent.mkdir(parents=True)
+    foreign = sqlite3.connect(store_file)
+    foreign.execute("CREATE TABLE devices (id TEXT)")  # no grants column: "no such column"
+    foreign.commit()
+    foreign.close()
+    with pytest.raises(sqlite3.OperationalError):
+        bridge.read_devices_readonly(store_file)
+    assert plugin.has_paired_device() is False
+
+    for message, expected in [("disk I/O error", False), ("unable to open database file", False),
+                              ("database is locked", True), ("database is busy", True)]:
+        def fail(message=message):
+            raise sqlite3.OperationalError(message)
+        monkeypatch.setattr(plugin, "_paired_devices_readonly", fail)
+        assert plugin.has_paired_device() is expected, message
+
 DISCOVERY_PROBE = """
 import importlib.util, json, os, sys
 from pathlib import Path

@@ -132,15 +132,31 @@ def _paired_devices_readonly():
     return read_devices_readonly(store_path(get_hermes_home()))
 
 
+def _store_busy(error):
+    """Whether an sqlite3.OperationalError means another connection holds the store (busy or locked)."""
+    code = getattr(error, "sqlite_errorcode", None)  # Python 3.11+; extended codes keep the primary in the low byte
+    if isinstance(code, int) and (code & 0xFF) in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+        return True
+    message = str(error).lower()
+    return "database is locked" in message or "database is busy" in message or "database table is locked" in message
+
+
 def has_paired_device():
     """Whether at least one mobile device is paired with this profile.
 
     Hermes caches check_fn verdicts (~30s) and memoizes per tool-definition pass, so
     sharing this function across the device tools costs one stat on an unpaired home
-    and one short read-only lookup once paired, never creating bridge.db."""
+    and one short read-only lookup once paired, never creating bridge.db.
+
+    A device counts once it shares something: a row whose grants are empty (nothing enabled
+    in Settings → Device Access yet) offers no tool that could succeed."""
     try:
-        return bool(_paired_devices_readonly())
-    except sqlite3.OperationalError:
+        return any(device.get("grants") for device in _paired_devices_readonly())
+    except sqlite3.OperationalError as error:
+        if not _store_busy(error):
+            # A corrupt, unreadable or foreign file is not a paired phone.
+            logging.getLogger(__name__).warning("Paired device check failed: %s", error)
+            return False
         # Busy or locked for longer than the short read wait: the store exists, so a phone may well
         # be paired. Hermes caches this verdict, and a False here would hide a paired phone's tools
         # for the cache's lifetime; the bridge answers a request that finds no phone itself.

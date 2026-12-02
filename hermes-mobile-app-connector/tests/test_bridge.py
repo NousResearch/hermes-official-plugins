@@ -119,6 +119,8 @@ def test_hashes_from_older_plugins_are_adopted_and_expire(tmp_path):
 
 
 def test_http_device_flow_uses_the_same_result_as_the_agent(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")  # fastapi.testclient and ASGI transport need it
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     api = load_dashboard_api("device_api")
@@ -173,6 +175,8 @@ def test_the_phones_result_schedules_the_reply_without_router_lifespan(tmp_path,
     # Hermes' plugin host serves the router like this and never sends lifespan events.
     import asyncio
 
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")  # fastapi.testclient and ASGI transport need it
     import httpx
     from fastapi import FastAPI
     api = load_dashboard_api("device_api_hosted")

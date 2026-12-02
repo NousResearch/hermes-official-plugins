@@ -217,6 +217,16 @@ def pairing_path(home=None) -> Path:
 
 
 def _scoped_secret(name: str):
+    """A credential from the active profile's secret scope, as Hermes' platform adapters read it.
+
+    Prefers ``gateway.platforms._shared.get_scoped_secret`` once Hermes has loaded it. That wrapper
+    calls the ``agent.secret_scope.get_secret`` it imported (its private ``_scoped_get_secret``);
+    in a running Hermes that is the same function as ``sys.modules["agent.secret_scope"].get_secret``.
+    The identity check below only differs when something replaced ``agent.secret_scope`` after
+    ``_shared`` was imported (the test suites' profile-scope stubs): then the wrapper would read the
+    stale scope, so the replacement is read directly instead. Without the attribute (an older or
+    stubbed ``_shared``) the wrapper is trusted. Only a function identity is read from the private
+    attribute; both paths answer the same value for the same scope."""
     shared = sys.modules.get("gateway.platforms._shared")
     scope_mod = sys.modules.get("agent.secret_scope")
     if shared is not None and hasattr(shared, "get_scoped_secret"):

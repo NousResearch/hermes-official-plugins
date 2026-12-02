@@ -28,7 +28,10 @@ from .meetings import (
 from .models import (
     MeetingArtifact, TeamsMeetingPipelineJob, TeamsMeetingRef, TeamsMeetingSummaryPayload)
 from .store import TeamsPipelineStore
-from tools.transcription_tools import transcribe_audio
+try:  # speech.transcription.transcriber since Hermes 0.23.6; tools.transcription_tools before
+    from speech.transcription.transcriber import transcribe_audio
+except ImportError:
+    from tools.transcription_tools import transcribe_audio
 
 logger = logging.getLogger(__name__)
 

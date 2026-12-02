@@ -214,8 +214,10 @@ def test_a_kept_process_ends_after_the_profiles_idle_limit(home, upstream, monke
         converse(c, turns=('go',))  # the turn ends: the process now waits for its user
         pid = next(iter(session_pids(c)))
         assert gone(pid, within=15), 'the kept process outlived the idle limit'
+        # The idle timer's thread ends the process, then gives the place back once its kill returns (on Windows a
+        # taskkill that can outlast the process): wait for both, not only for the session to be let go.
         deadline = time.monotonic() + 5
-        while c._session is not None and time.monotonic() < deadline:
+        while (c._session is not None or directsdk._live) and time.monotonic() < deadline:
             time.sleep(.02)
         assert c._session is None and not directsdk._live
     finally:

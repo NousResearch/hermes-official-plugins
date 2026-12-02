@@ -45,8 +45,12 @@ def test_core_loads_the_package_as_an_untrusted_pinned_server_with_its_skill(pac
 
 
 def test_core_refuses_a_paid_meshy_call_when_nobody_can_approve(package):
-    from tools.mcp_tool_handlers import _trust_gate_check
-    from tools.mcp_tool_registration import _record_tool_trust_metadata
+    try:  # tools.mcp.* since Hermes 0.23.6; tools.mcp_tool_* before
+        from tools.mcp.handlers import _trust_gate_check
+        from tools.mcp.registration import _record_tool_trust_metadata
+    except ImportError:
+        from tools.mcp_tool_handlers import _trust_gate_check
+        from tools.mcp_tool_registration import _record_tool_trust_metadata
 
     tools = [SimpleNamespace(name="meshy_text_to_3d", annotations=None),
              SimpleNamespace(name="meshy_check_balance", annotations=SimpleNamespace(readOnlyHint=True))]
@@ -59,7 +63,10 @@ def test_core_refuses_a_paid_meshy_call_when_nobody_can_approve(package):
 def test_core_gives_a_meshy_call_longer_than_the_servers_longest_wait(package):
     """get_task_status waits up to 300 s and creative_lab up to 600 s per stage for 2 stages: on core's
     300 s MCP default the call is cut off mid-wait and 3 such timeouts trip the server's breaker."""
-    from tools.mcp_tool_common import _resolve_tool_timeout
+    try:  # tools.mcp.common since Hermes 0.23.6; tools.mcp_tool_common before
+        from tools.mcp.common import _resolve_tool_timeout
+    except ImportError:
+        from tools.mcp_tool_common import _resolve_tool_timeout
 
     assert _resolve_tool_timeout(package.mcp_servers["meshy"]) > 2 * 600
 

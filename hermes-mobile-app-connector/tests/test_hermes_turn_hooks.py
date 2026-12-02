@@ -352,8 +352,12 @@ class HermesSessionPromptTests(unittest.TestCase):
         from persistence.conversation.sessions import NewSession
         from persistence_assembly import open_persistence, profile_scope
         from tools import approval, clarify_gateway
-        from tools.approval_gateway_wait import _ApprovalEntry
         from tools.human_input_hooks import human_input_request
+
+        try:  # Hermes 0.23.6+ keeps it in the approval package
+            from approval.gateway_wait import _ApprovalEntry
+        except ImportError:
+            from tools.approval_gateway_wait import _ApprovalEntry
         live, route = "20261102_100000_live01", "agent:main:local:dm:20261102_100000_live01"
         tracker = self.adapter._activity()
         tracker._kick = lambda: None

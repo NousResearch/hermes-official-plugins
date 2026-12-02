@@ -20,7 +20,10 @@ from push_plugin import finish_turn, load_module, load_push_adapter
 def _hermes_send_path():
     try:
         from gateway.platform_registry import PlatformEntry, platform_registry
-        from tools import send_message_tool
+        try:
+            from gateway.outbound import send as send_message_tool  # Hermes 0.23.6+
+        except ImportError:
+            from tools import send_message_tool
         return PlatformEntry, platform_registry, send_message_tool
     except Exception:
         return None

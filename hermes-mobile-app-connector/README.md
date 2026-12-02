@@ -99,6 +99,10 @@ platforms:
 
 Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back.
 
+## Known gaps
+
+- **Prompt pushes for `hermes serve` sidecar sessions.** Approval, question, password, secret and password-manager prompts in a gateway app session notify through `on_session_prompt`, which Hermes core fires only from `gateway/session_server_requests.py` (checked against v0.23.6 and current `main`). Sessions served by the `hermes serve` sidecar (Desktop and TUI through `tui_gateway`) open their prompts with `tui_gateway/server_requests.py`'s `send()` (sudo, secret, vault, clarify), which does not call `gateway.session_prompt_hooks`, so those prompts send no push until core fires the hook there as well. The plugin no longer polls the sidecar's private request registry to fill the gap.
+
 ## Privacy and data
 
 - **Encrypted notification previews**: Previews are encrypted end-to-end with AES-256-GCM using a key stored on the Hermes host and on paired devices. Without the key or `cryptography`, the plugin falls back to a generic content-free alert and never sends plaintext over the relay.

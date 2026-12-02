@@ -35,7 +35,7 @@ def test_wake_uses_the_profiles_scoped_credentials(monkeypatch):
         monkeypatch.setenv(name, "from-the-launch-process")
     scope(monkeypatch, SECRETS)
     sent = []
-    monkeypatch.setattr(plugin.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or Response())
+    monkeypatch.setattr(plugin._pairing, "open_relay_request", lambda request, timeout: sent.append(request) or Response())
     assert plugin.wake("phone").startswith("Background refresh requested")
     assert [request.full_url for request in sent] == ["https://relay.example/devices/phone/wake"]
     assert sent[0].get_header("Authorization") == "Bearer install-key"
@@ -52,7 +52,7 @@ def test_wake_without_scoped_credentials_is_not_configured(monkeypatch):
 def test_the_device_id_is_one_path_segment(monkeypatch):
     scope(monkeypatch, SECRETS)
     sent = []
-    monkeypatch.setattr(plugin.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or Response())
+    monkeypatch.setattr(plugin._pairing, "open_relay_request", lambda request, timeout: sent.append(request) or Response())
     plugin.wake("../phone 1?x")
     assert sent[0].full_url == "https://relay.example/devices/..%2Fphone%201%3Fx/wake"
 
@@ -73,7 +73,7 @@ def test_the_device_id_is_one_path_segment(monkeypatch):
 def test_the_install_key_goes_only_to_https_or_a_relay_on_this_machine(monkeypatch, relay, sent_to):
     scope(monkeypatch, {**SECRETS, "HERMES_MOBILE_PUSH_RELAY_URL": relay})
     sent = []
-    monkeypatch.setattr(plugin.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or Response())
+    monkeypatch.setattr(plugin._pairing, "open_relay_request", lambda request, timeout: sent.append(request) or Response())
     answer = plugin.wake("phone")
     if sent_to is None:
         assert sent == []

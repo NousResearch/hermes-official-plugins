@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import sys
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,28 @@ class PairingConflictError(PairingError):
 
 class PairingStorageError(PairingError):
     """Pairing or preview-key storage could not be read or written (HTTP 503)."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: urllib would repeat the install key's Authorization header to
+    wherever the reply points. The 3xx reply surfaces as an ``HTTPError``."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_relay_request(request, *, timeout):
+    """Open a request to the push relay, which carries the install key as a bearer token.
+
+    Uses Hermes' ``open_credentialed_url`` (never forwards credentials to another origin on a
+    redirect); outside Hermes, or on one without it, refuses redirects altogether."""
+    try:
+        from hermes_cli.urllib_security import open_credentialed_url
+    except ImportError:
+        open_credentialed_url = None
+    if open_credentialed_url is not None:
+        return open_credentialed_url(request, timeout=timeout)
+    return urllib.request.build_opener(_NoRedirectHandler()).open(request, timeout=timeout)
 
 
 @dataclass(frozen=True)

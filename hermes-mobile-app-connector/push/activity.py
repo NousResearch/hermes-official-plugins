@@ -52,6 +52,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from . import pairing
+
 logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 300
@@ -404,5 +406,5 @@ class Tracker:
                      "User-Agent": self._user_agent},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        with pairing.open_relay_request(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             response.read(512)

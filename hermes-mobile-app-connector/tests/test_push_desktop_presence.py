@@ -525,7 +525,7 @@ class DesktopActiveTests(PresenceTestCase):
                 with self.subTest(sealing=sealing, kind=kind), \
                         patch.object(self.adapter.privacy, "load_key", load_key), \
                         patch.object(self.adapter.privacy, "_home", lambda: self.home), \
-                        patch.object(self.adapter.urllib.request, "urlopen", urlopen):
+                        patch.object(self.adapter.pairing, "open_relay_request", urlopen):
                     posted.clear()
                     metadata = {"kind": kind, "source": "gui", "session_id": "s", "desktop_active": True}
                     asyncio.run(relay.send("chat", "Hello", metadata=metadata))

@@ -345,7 +345,7 @@ def test_settings_reader_order_across_push_adapter_and_device_wake(monkeypatch, 
         def read(self, size):
             return b"{}"
 
-    monkeypatch.setattr(device_plugin.urllib.request, "urlopen", lambda req, timeout: sent.append(req) or FakeResp())
+    monkeypatch.setattr(device_plugin._pairing, "open_relay_request", lambda req, timeout: sent.append(req) or FakeResp())
     answer = device_plugin.wake("phone-1")
     assert answer.startswith("Background refresh requested")
     assert [r.full_url for r in sent] == ["https://stored.example/devices/phone-1/wake"]

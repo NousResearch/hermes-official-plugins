@@ -69,6 +69,8 @@ A running gateway reads the effective settings on every send, so a re-pair to a 
 
 `POST /pair` validates its body itself and answers `400` naming the offending field only (`relay_url` or `install_key`), never echoing the value; a body that is not a JSON object is also a `400`. The supplied `install_key` must be 32 to 256 URL-safe ASCII characters, checked before any comparison. A `relay_url` carrying a user name or password (`https://user:pass@host`) is refused with `400`; an operator-configured URL that carries one is used as configured but shown without it in every response.
 
+Every relay request (`/notify`, `/activity`, device wakes) carries the install key as a bearer token and is opened with Hermes' `open_credentialed_url`, which never forwards it to another origin on a redirect; where that is unavailable (outside Hermes), redirects are not followed at all.
+
 | Env var | Purpose |
 |---|---|
 | `HERMES_MOBILE_PUSH_RELAY_URL` | Base URL of the push relay (`https://`, or `http://` to localhost only, since the install key travels with every request); overrides `pairing.json` |

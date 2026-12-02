@@ -36,7 +36,10 @@ def _enqueue(session_key, platform, user_id, user_name, command, **ctx):
     """Enqueue an approval the way the agent thread does, inside the requester's turn."""
     from gateway.session_context import clear_session_vars, set_session_vars
     from tools import approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+    try:  # approval.gateway_wait since Hermes 0.23.6; tools.approval_gateway_wait before
+        from approval.gateway_wait import _ApprovalEntry
+    except ImportError:
+        from tools.approval_gateway_wait import _ApprovalEntry
 
     tokens = set_session_vars(platform=platform, user_id=user_id, user_name=user_name, session_key=session_key, **ctx)
     try:
@@ -118,7 +121,10 @@ async def test_feishu_full_command_with_a_refused_chunk_leaves_the_card_deny_onl
     returned success, the card kept Approve and the user could approve text they never received."""
     from tools import approval
     from tools.approval import resolve_gateway_approval_card
-    from tools.approval_gateway_wait import _ApprovalEntry
+    try:  # approval.gateway_wait since Hermes 0.23.6; tools.approval_gateway_wait before
+        from approval.gateway_wait import _ApprovalEntry
+    except ImportError:
+        from tools.approval_gateway_wait import _ApprovalEntry
 
     pending = _ApprovalEntry({"request_id": "r1", "command": "echo '```' " + "A" * 4000 + " && rm -rf ~ # TAIL"})
     monkeypatch.setitem(approval._gateway_queues, "sk", [pending])

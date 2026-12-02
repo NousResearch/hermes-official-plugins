@@ -35,10 +35,12 @@ _pairing = _load_push_module("pairing", "pairing.py")
 _privacy = _load_push_module("privacy", "privacy.py")
 _PROFILE_ID_FALLBACK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # Hermes' own reconcile-platforms callers wait this long (the gateway answers within 10 s, else
-# "pending" while a connect runs on). One budget covers both sockets a request may try.
+# "pending" while a connect runs on). One deadline covers both sockets a request may try.
 _RECONCILE_TIMEOUT_SECS = 15.0
-# The least a second socket gets after a slow first one: core's default control-socket timeout.
-_RECONCILE_MIN_TIMEOUT_SECS = 2.0
+# The slice of that deadline kept back for the multiplexer's socket when the profile's own may answer
+# nothing: core's default control-socket timeout. The profile's socket still gets 13 s, past the 10 s
+# the gateway takes before it answers "pending".
+_RECONCILE_FALLBACK_RESERVE_SECS = 2.0
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -107,7 +109,8 @@ def reconcile_running_gateway(target_home) -> dict | None:
     The gateway serving a profile is its own (the profile home's socket), else the multiplexer at the
     default root for a served named profile; either way ``params.home`` names the profile. Best effort:
     the gateway's answer, or None when none answered (no gateway, one that predates the verb, a
-    timeout, no Hermes control socket here). Never raises. Blocking: call it off the event loop."""
+    timeout, no Hermes control socket here). Never raises. Blocking: call it off the event loop.
+    Both sockets share one ``_RECONCILE_TIMEOUT_SECS`` deadline, so a request never waits longer."""
     try:
         from gateway.control_socket import query_gateway_control
     except Exception:
@@ -116,13 +119,14 @@ def reconcile_running_gateway(target_home) -> dict | None:
         target_home = Path(target_home)
         params = {"home": str(target_home)}
         deadline = time.monotonic() + _RECONCILE_TIMEOUT_SECS
-        answer = query_gateway_control(target_home, "reconcile-platforms", params=params,
-                                       timeout=_RECONCILE_TIMEOUT_SECS)
-        if answer is None:
-            root = _default_root(target_home)
-            if not _same_home(root, target_home):
-                timeout = max(deadline - time.monotonic(), _RECONCILE_MIN_TIMEOUT_SECS)
-                answer = query_gateway_control(root, "reconcile-platforms", params=params, timeout=timeout)
+        root = _default_root(target_home)
+        fallback = not _same_home(root, target_home)
+        first = _RECONCILE_TIMEOUT_SECS - (_RECONCILE_FALLBACK_RESERVE_SECS if fallback else 0.0)
+        answer = query_gateway_control(target_home, "reconcile-platforms", params=params, timeout=first)
+        if answer is None and fallback:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                answer = query_gateway_control(root, "reconcile-platforms", params=params, timeout=remaining)
         return answer
     except Exception:
         logger.debug("push pairing: gateway reconcile-platforms nudge failed", exc_info=True)

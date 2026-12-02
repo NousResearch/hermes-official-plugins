@@ -204,7 +204,7 @@ class TrackerTests(unittest.TestCase):
         sent = []
         response = unittest.mock.MagicMock()
         response.__enter__.return_value = response
-        with unittest.mock.patch.object(activity.urllib.request, "urlopen",
+        with unittest.mock.patch.object(activity.pairing, "open_relay_request",
                                         lambda request, timeout: sent.append(request) or response):
             activity.Tracker()._post_http(RELAY, {"v": 1, "agents": []})
         self.assertEqual(sent[0].full_url, "https://relay.example/activity")

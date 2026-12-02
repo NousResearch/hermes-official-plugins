@@ -147,7 +147,7 @@ def _post_notify(relay_url, install_key, payload):
                  "User-Agent": USER_AGENT},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+    with pairing.open_relay_request(request, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
         return resp.status, resp.read().decode("utf-8", "replace")[:500]
 
 

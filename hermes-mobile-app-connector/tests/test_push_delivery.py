@@ -312,7 +312,7 @@ class RelayTransportTests(unittest.TestCase):
         response = unittest.mock.MagicMock(status=200)
         response.__enter__.return_value = response
         response.read.return_value = b'{"status": "sent"}'
-        with patch.object(self.adapter.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or response):
+        with patch.object(self.adapter.pairing, "open_relay_request", lambda request, timeout: sent.append(request) or response):
             self.assertEqual(self.adapter._post_notify("https://relay.example", "key", {"body": "Hi"}),
                              (200, '{"status": "sent"}'))
         self.assertEqual(sent[0].full_url, "https://relay.example/notify")

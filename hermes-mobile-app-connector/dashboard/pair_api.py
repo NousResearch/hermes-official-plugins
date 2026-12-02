@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -32,7 +34,13 @@ def _load_push_module(suffix: str, filename: str):
 _pairing = _load_push_module("pairing", "pairing.py")
 _privacy = _load_push_module("privacy", "privacy.py")
 _PROFILE_ID_FALLBACK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# Hermes' own reconcile-platforms callers wait this long (the gateway answers within 10 s, else
+# "pending" while a connect runs on). One budget covers both sockets a request may try.
+_RECONCILE_TIMEOUT_SECS = 15.0
+# The least a second socket gets after a slow first one: core's default control-socket timeout.
+_RECONCILE_MIN_TIMEOUT_SECS = 2.0
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -74,6 +82,51 @@ def home(requested=None):
     if not named_profile_is_live(root / "profiles" / requested):
         raise HTTPException(404, f"Profile '{requested}' does not exist.")
     return root / "profiles" / requested
+
+
+def _default_root(target_home: Path) -> Path:
+    """The default Hermes root, where a multiplexing gateway serving named profiles listens."""
+    try:
+        from hermes_constants import get_default_hermes_root
+        return Path(get_default_hermes_root())
+    except Exception:
+        return target_home.parent.parent if target_home.parent.name == "profiles" else target_home
+
+
+def _same_home(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
+def reconcile_running_gateway(target_home) -> dict | None:
+    """Ask the running gateway serving *target_home* to reconcile its platforms now, so the push
+    platform starts after a pairing and stops after an unpairing without a gateway restart.
+
+    The gateway serving a profile is its own (the profile home's socket), else the multiplexer at the
+    default root for a served named profile; either way ``params.home`` names the profile. Best effort:
+    the gateway's answer, or None when none answered (no gateway, one that predates the verb, a
+    timeout, no Hermes control socket here). Never raises. Blocking: call it off the event loop."""
+    try:
+        from gateway.control_socket import query_gateway_control
+    except Exception:
+        return None
+    try:
+        target_home = Path(target_home)
+        params = {"home": str(target_home)}
+        deadline = time.monotonic() + _RECONCILE_TIMEOUT_SECS
+        answer = query_gateway_control(target_home, "reconcile-platforms", params=params,
+                                       timeout=_RECONCILE_TIMEOUT_SECS)
+        if answer is None:
+            root = _default_root(target_home)
+            if not _same_home(root, target_home):
+                timeout = max(deadline - time.monotonic(), _RECONCILE_MIN_TIMEOUT_SECS)
+                answer = query_gateway_control(root, "reconcile-platforms", params=params, timeout=timeout)
+        return answer
+    except Exception:
+        logger.debug("push pairing: gateway reconcile-platforms nudge failed", exc_info=True)
+        return None
 
 
 def _invalid(field: str, rule: str = "") -> HTTPException:
@@ -121,7 +174,7 @@ async def post_pair(request: Request, profile: str | None = None):
         raise HTTPException(415, "The request body must be JSON sent as Content-Type: application/json.")
     relay_url, install_key = _pair_fields(await request.body())
     try:
-        return await run_in_threadpool(
+        result = await run_in_threadpool(
             _pairing.pair_install,
             relay_url,
             install_key,
@@ -134,12 +187,18 @@ async def post_pair(request: Request, profile: str | None = None):
         raise HTTPException(409, str(error)) from None
     except _pairing.PairingStorageError as error:
         raise HTTPException(503, str(error)) from None
+    # The gateway watches config.yaml and .env, not pairing.json: start push there now.
+    await run_in_threadpool(reconcile_running_gateway, target_home)
+    return result
 
 
 @router.delete("/pair")
 def delete_pair(profile: str | None = None):
     target_home = home(profile)
     try:
-        return _pairing.unpair_install(home=target_home)
+        result = _pairing.unpair_install(home=target_home)
     except _pairing.PairingStorageError as error:
         raise HTTPException(503, str(error)) from None
+    # Stop push in the running gateway now (unless an environment or config pairing keeps it on).
+    reconcile_running_gateway(target_home)
+    return result

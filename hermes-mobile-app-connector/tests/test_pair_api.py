@@ -698,6 +698,184 @@ def test_openapi_documents_config_source_and_400s(monkeypatch, clean_env):
     assert "userinfo" in post["responses"]["400"]["description"]
 
 
+# ── reconcile-platforms nudge: a pairing change reaches the running gateway without a restart ──────
+
+class _FakeControlSocket:
+    """``gateway.control_socket`` answering ``query_gateway_control`` from a per-home script."""
+
+    def __init__(self, answers=None, raises=None):
+        self.calls = []
+        self.answers = answers or {}  # Path -> answer (missing: None, as when no gateway listens)
+        self.raises = raises
+        self.loop_running = []
+
+    def query_gateway_control(self, home, verb, *, params=None, timeout=2.0):
+        import asyncio
+        try:
+            asyncio.get_running_loop()
+            self.loop_running.append(True)
+        except RuntimeError:
+            self.loop_running.append(False)
+        self.calls.append((Path(home), verb, params, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.answers.get(Path(home))
+
+
+def _install_control_socket(monkeypatch, fake):
+    module = types.ModuleType("gateway.control_socket")
+    module.query_gateway_control = fake.query_gateway_control
+    if "gateway" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "gateway", types.ModuleType("gateway"))
+    monkeypatch.setitem(sys.modules, "gateway.control_socket", module)
+    return fake
+
+
+_RECONCILED = {"applied": True, "changed": True, "started": ["push"], "platforms": {"push": "connected"}}
+
+
+def test_post_pair_reconciles_the_running_gateway_for_the_paired_home(monkeypatch, clean_env):
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    client, _ = _make_client()
+    resp = client.post(PAIR, json={"relay_url": "https://relay.example"})
+    assert resp.status_code == 200
+    assert set(resp.json()) == {"install_key", "install_id", "preview_key", "relay_url", "source", "notifications_ready"}
+    assert fake.calls == [(clean_env, "reconcile-platforms", {"home": str(clean_env)}, 15.0)]
+    assert fake.loop_running == [False]  # a blocking socket call, never on the event loop
+
+
+def test_post_pair_for_a_served_profile_falls_back_to_the_multiplexer_socket(monkeypatch, clean_env):
+    work = clean_env / "profiles" / "work"
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    client, _ = _make_client()
+    assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
+    assert (work / "plugin-data" / "hermes-mobile-push" / "pairing.json").is_file()
+    params = {"home": str(work)}
+    assert [call[:3] for call in fake.calls] == [(work, "reconcile-platforms", params),
+                                                 (clean_env, "reconcile-platforms", params)]
+
+
+def test_a_profile_with_its_own_gateway_is_reconciled_there_only(monkeypatch, clean_env):
+    work = clean_env / "profiles" / "work"
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({work: _RECONCILED, clean_env: _RECONCILED}))
+    client, _ = _make_client()
+    assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
+    assert fake.calls == [(work, "reconcile-platforms", {"home": str(work)}, 15.0)]
+
+
+def test_a_bound_profile_dashboard_reconciles_its_own_profile(monkeypatch, clean_env):
+    """A dashboard bound to a named profile (no ?profile=) pairs and reconciles that profile."""
+    work = clean_env / "profiles" / "work"
+    _make_hermes_stubs(monkeypatch, clean_env, clean_env, override=work)
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket())
+    client, _ = _make_client()
+    assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+    assert [call[0] for call in fake.calls] == [work, clean_env]
+    assert all(call[2] == {"home": str(work)} for call in fake.calls)
+
+
+@pytest.mark.parametrize("profile", [None, "work"])
+def test_delete_pair_reconciles_the_running_gateway(monkeypatch, clean_env, profile):
+    target = clean_env if profile is None else clean_env / "profiles" / "work"
+    client, _ = _make_client()
+    query = "" if profile is None else "?profile=work"
+    assert client.post(PAIR + query, json={"relay_url": "https://relay.example"}).status_code == 200
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: {"applied": True}}))
+    resp = client.delete(PAIR + query)
+    assert resp.status_code == 200 and resp.json()["paired"] is False
+    assert not (target / "plugin-data" / "hermes-mobile-push" / "pairing.json").exists()
+    expected = [target] if profile is None else [target, clean_env]
+    assert [call[0] for call in fake.calls] == expected
+    assert all(call[1:3] == ("reconcile-platforms", {"home": str(target)}) for call in fake.calls)
+
+
+@pytest.mark.parametrize("raises", [OSError("connection refused"), TimeoutError("timed out"), RuntimeError("boom")])
+def test_a_failing_gateway_nudge_never_fails_pairing(monkeypatch, clean_env, raises):
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket(raises=raises))
+    client, _ = _make_client()
+    posted = client.post(PAIR, json={"relay_url": "https://relay.example"})
+    assert posted.status_code == 200 and posted.json()["notifications_ready"] is True
+    deleted = client.delete(PAIR)
+    assert deleted.status_code == 200 and deleted.json()["paired"] is False
+    assert len(fake.calls) == 2
+
+
+def test_no_running_gateway_is_not_an_error(monkeypatch, clean_env):
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket())  # every socket answers None
+    client, _ = _make_client()
+    assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
+    assert client.delete(PAIR + "?profile=work").status_code == 200
+    assert len(fake.calls) == 4  # profile socket, then the multiplexer's, per request
+
+
+def test_without_a_hermes_control_socket_pairing_still_works(monkeypatch, clean_env):
+    """Standalone (or a stubbed Hermes): no gateway.control_socket to import is not an error."""
+    monkeypatch.setitem(sys.modules, "gateway.control_socket", None)  # import fails
+    client, api = _make_client()
+    assert api.pair_api.reconcile_running_gateway(clean_env) is None
+    assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+    assert client.delete(PAIR).status_code == 200
+
+
+def test_the_fallback_socket_shares_one_bounded_budget(monkeypatch, clean_env):
+    """A slow profile socket leaves the multiplexer's the rest of the budget, never less than 2 s."""
+    clock = [1000.0]
+    fake = _FakeControlSocket()
+    original = fake.query_gateway_control
+
+    def slow(home, verb, *, params=None, timeout=2.0):
+        answer = original(home, verb, params=params, timeout=timeout)
+        clock[0] += timeout - 0.5 if len(fake.calls) == 1 else 0.0
+        return answer
+
+    fake.query_gateway_control = slow
+    _install_control_socket(monkeypatch, fake)
+    _, api = _make_client()
+    monkeypatch.setattr(api.pair_api, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    assert api.pair_api.reconcile_running_gateway(clean_env / "profiles" / "work") is None
+    assert [call[3] for call in fake.calls] == [15.0, 2.0]
+
+
+@pytest.mark.parametrize("body,status", [
+    ({"relay_url": "javascript:alert(1)"}, 400),
+    ({"install_key": "SecretKeyValue_0123456789abcdefghijklmn"}, 400),
+    ({"relay_url": "https://relay.example", "install_key": "\u00e9" * 32}, 400),
+])
+def test_rejected_pair_requests_do_not_reconcile(monkeypatch, clean_env, body, status):
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    client, _ = _make_client()
+    assert client.post(PAIR, json=body).status_code == status
+    assert fake.calls == []
+
+
+def test_non_json_and_conflicting_pair_requests_do_not_reconcile(monkeypatch, clean_env):
+    client, _ = _make_client()
+    assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    body = json.dumps({"relay_url": "https://relay.example"}).encode()
+    assert client.post(PAIR, content=body, headers={"Content-Type": "text/plain"}).status_code == 415
+    assert client.post(PAIR, json={"relay_url": "https://relay.example", "install_key": "Q" * 43}).status_code == 409
+    assert client.post(PAIR + "?profile=Work", json={"relay_url": "https://relay.example"}).status_code == 400
+    assert client.post(PAIR + "?profile=missing", json={"relay_url": "https://relay.example"}).status_code == 404
+    assert client.delete(PAIR + "?profile=missing").status_code == 404
+    assert fake.calls == []
+
+
+def test_a_storage_failure_does_not_reconcile(monkeypatch, clean_env):
+    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    client, api = _make_client()
+    pairing = api.pair_api._pairing
+
+    def refuse(*args, **kwargs):
+        raise pairing.PairingStorageError("Stored pairing file could not be written.")
+
+    monkeypatch.setattr(pairing, "pair_install", refuse)
+    monkeypatch.setattr(pairing, "unpair_install", refuse)
+    assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 503
+    assert client.delete(PAIR).status_code == 503
+    assert fake.calls == []
+
+
 def _hermes_available():
     try:
         return (
@@ -834,6 +1012,164 @@ def test_real_hermes_pair_enables_push_and_delivers_without_restart(tmp_path):
     assert out["recorded_auth_matches"] is True
     assert out["preview_key_kept"] is True
     assert out["pairing_file_deleted"] is True
+
+
+REAL_GATEWAY_DRIVER = r"""
+import http.server, json, os, sys, threading, time
+from pathlib import Path
+
+out_path, profile = sys.argv[1], sys.argv[2] or None
+root = Path(os.environ["HERMES_HOME"])
+target = root if profile is None else root / "profiles" / profile
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        reply = b'{"status":"delivered","delivered":1}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+relay_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+from gateway.control_socket import query_gateway_control
+
+
+def status():
+    # The gateway's runtime status, read live; unlike reconcile-platforms it changes nothing.
+    return query_gateway_control(root, "status", timeout=5.0) or {}
+
+
+def push_state():
+    key = "push" if profile is None else f"{profile}:push"
+    return ((status().get("platforms") or {}).get(key) or {}).get("state")
+
+
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline:
+    current = status()
+    if current.get("gateway_state") == "running" and (profile is None or profile in (current.get("served_profiles") or [])):
+        break
+    time.sleep(0.5)
+else:
+    raise SystemExit("gateway never came up: " + json.dumps(status()))
+time.sleep(2.0)  # past the startup platform pass
+before = push_state()
+
+from fastapi.testclient import TestClient
+import hermes_cli.web_server as server
+
+client = TestClient(server.app)
+client.__enter__()
+headers = {"Authorization": f"Bearer {server._SESSION_TOKEN}", "Host": "127.0.0.1"}
+
+# Every reconcile-platforms ask the /pair routes send (whichever copy of the plugin module the
+# dashboard loads for the profile): which socket, for which home, and the gateway's answer.
+import gateway.control_socket as control_socket
+asks = []
+_query = control_socket.query_gateway_control
+
+
+def _recording_query(home, verb, **kwargs):
+    answer = _query(home, verb, **kwargs)
+    if verb == "reconcile-platforms":
+        asks.append({"socket": str(home), "params": kwargs.get("params"), "answer": answer})
+    return answer
+
+
+control_socket.query_gateway_control = _recording_query
+
+url = "/api/plugins/hermes-mobile-app-connector/pair" + (f"?profile={profile}" if profile else "")
+pairing = target / "plugin-data" / "hermes-mobile-push" / "pairing.json"
+steps = {}
+for name, call in (
+    ("pair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url})),
+    ("repair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url + "/v2"})),
+    ("unpair", lambda: client.delete(url, headers=headers)),
+):
+    seen = len(asks)
+    resp = call()
+    steps[name] = {"status": resp.status_code, "push": push_state(), "paired_file": pairing.is_file(),
+                   "asks": asks[seen:]}
+srv.shutdown()
+Path(out_path).write_text(json.dumps({"before": before, "steps": steps, "root": str(root), "target": str(target)}))
+os._exit(0)
+"""
+
+
+def _sandbox_home(home: Path) -> None:
+    (home / "plugins").mkdir(parents=True)
+    (home / "config.yaml").write_text(f"plugins:\n  enabled: [{PLUGIN_NAME}]\n")
+    (home / ".env").write_text("")
+    shutil.copytree(ROOT, home / "plugins" / PLUGIN_NAME, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+
+
+@pytest.mark.skipif(not _hermes_available(), reason="needs a Hermes checkout on PYTHONPATH (run on the test server)")
+@pytest.mark.skipif(sys.platform == "win32", reason="drives a real gateway over its POSIX control socket")
+@pytest.mark.parametrize("profile", ["", "work"])
+def test_real_gateway_starts_and_stops_push_on_pair_without_restart(tmp_path, profile):
+    """A running gateway (the multiplexer at the root, for a named profile) starts push when the
+    dashboard pairs and stops it when it unpairs: before this, push stayed down until a restart."""
+    root = tmp_path / "home"
+    _sandbox_home(root)
+    if profile:
+        _sandbox_home(root / "profiles" / profile)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("HERMES_", "GATEWAY_")) and key not in ("TMPDIR", "TMP", "TEMP")}
+    env.update({"HERMES_HOME": str(root), "HOME": str(tmp_path / "user"), "TMPDIR": str(tmp_path),
+                "PYTHONDONTWRITEBYTECODE": "1"})
+    if profile:
+        env["GATEWAY_MULTIPLEX_PROFILES"] = "1"
+    (tmp_path / "user").mkdir()
+    log = (tmp_path / "gateway.log").open("w")
+    gateway = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run"], env=env,
+                               cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        result_path = tmp_path / "result.json"
+        done = subprocess.run([sys.executable, "-c", REAL_GATEWAY_DRIVER, str(result_path), profile],
+                              env={k: v for k, v in env.items() if k != "GATEWAY_MULTIPLEX_PROFILES"},
+                              cwd=tmp_path, capture_output=True, text=True, timeout=240, check=False)
+    finally:
+        gateway.terminate()
+        try:
+            gateway.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            gateway.kill()
+            gateway.wait(timeout=10)
+        log.close()
+    gateway_log = (tmp_path / "gateway.log").read_text(errors="replace")[-2000:]
+    assert done.returncode == 0 and result_path.exists(), done.stderr[-2000:] + gateway_log
+    out = json.loads(result_path.read_text())
+    steps = out["steps"]
+    assert out["before"] is None, out  # no pairing at boot: push not started
+    assert steps["pair"]["status"] == 200 and steps["pair"]["paired_file"] is True
+    assert steps["pair"]["push"] == "connected", out
+    # A new relay URL is read live by the running adapter: it stays up.
+    assert steps["repair"]["status"] == 200 and steps["repair"]["push"] == "connected", out
+    assert steps["unpair"]["status"] == 200 and steps["unpair"]["paired_file"] is False
+    assert steps["unpair"]["push"] == "disabled", out
+    if profile:
+        # Only the multiplexer at the root listens: the named profile was reached through it. (The
+        # dashboard answers a named profile's plugin routes in a child process, out of the driver's
+        # sight, so its asks are not recorded.)
+        assert not (root / "profiles" / profile / "gateway.sock").exists()
+        return
+    for step in steps.values():
+        assert [ask["socket"] for ask in step["asks"]] == [out["root"]], out
+        assert step["asks"][0]["params"] == {"home": out["target"]}, out
+        assert step["asks"][0]["answer"]["applied"] is True, out
+    answers = {name: step["asks"][0]["answer"] for name, step in steps.items()}
+    assert answers["pair"]["started"] == ["push"], out
+    assert answers["repair"]["changed"] is False, out  # never restarted for a re-pair
+    assert answers["unpair"]["stopped"] == ["push"], out
 
 
 @pytest.mark.parametrize("name,status", [

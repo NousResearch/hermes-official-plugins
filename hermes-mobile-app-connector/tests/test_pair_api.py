@@ -831,3 +831,25 @@ def test_real_hermes_pair_enables_push_and_delivers_without_restart(tmp_path):
     assert out["recorded_auth_matches"] is True
     assert out["preview_key_kept"] is True
     assert out["pairing_file_deleted"] is True
+
+
+@pytest.mark.parametrize("name,status", [
+    ("work", 200), ("default", 200), ("a" * 64, 404), ("w0rk_2-x", 404),
+    ("Work", 400), ("-work", 400), ("_work", 400), ("a" * 65, 400), ("../work", 400), ("work/x", 400),
+    ("work.x", 400), ("wörk", 400), ("wo\nrk", 400), ("", 400),
+])
+def test_without_hermes_constants_profile_names_follow_the_fallback_rule(monkeypatch, tmp_path, name, status):
+    """Outside Hermes the /pair routes check a profile name with their own copy of Hermes' rule
+    (lowercase letter or digit first, then up to 63 of [a-z0-9_-]) before touching the disk."""
+    from fastapi import HTTPException
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)  # import fails: the fallback path
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "profiles" / "work").mkdir(parents=True)
+    api = load_dashboard_api("hermes_mobile_pair_api_fallback").pair_api
+    if status == 200:
+        expected = tmp_path if name == "default" else tmp_path / "profiles" / name
+        assert api.home(name) == expected
+        return
+    with pytest.raises(HTTPException) as raised:
+        api.home(name)
+    assert raised.value.status_code == status

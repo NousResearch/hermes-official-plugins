@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import unittest
+import unittest.mock
 
 from push_plugin import load_privacy
 
@@ -62,6 +63,50 @@ class PublicSessionTests(unittest.TestCase):
         clear = self.open_sealed(self.protect({"platform": "x" * 500, "source": 7}))["hermes"]
         self.assertEqual(clear["platform"], "x" * 64)
         self.assertEqual(clear["source"], "7")
+
+
+class SealedNonceTests(unittest.TestCase):
+    """AES-GCM must never reuse a nonce under one key: each sealed preview gets a fresh 96-bit one."""
+
+    def setUp(self):
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest("needs cryptography")
+
+    def sealed_box(self, privacy):
+        protected = privacy.protect({"title": "Same", "body": "Same body", "kind": "reply",
+                                     "hermes": {"profile": "work", "session_id": "s"}}, INSTALL_KEY)
+        return base64.b64decode(protected["hermes"]["sealed"]["data"])
+
+    def test_every_preview_has_its_own_twelve_byte_nonce(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        privacy = load_privacy()
+        privacy.load_key = lambda: bytes(range(32))
+        aad = ("hermes-preview-v1:" + hashlib.sha256(INSTALL_KEY.encode()).hexdigest()).encode()
+        boxes = [self.sealed_box(privacy) for _ in range(64)]
+        nonces = [box[:12] for box in boxes]
+        # The same notification sealed twice never shares a nonce (a fixed or counter-less nonce fails here).
+        self.assertEqual(len(set(nonces)), len(nonces))
+        for box in boxes:
+            clear = json.loads(AESGCM(bytes(range(32))).decrypt(box[:12], box[12:], aad))
+            self.assertEqual(clear["body"], "Same body")
+            # nonce (12) + ciphertext (as long as the plaintext) + tag (16)
+            self.assertEqual(len(box), 12 + len(json.dumps(clear, ensure_ascii=False, separators=(",", ":")).encode()) + 16)
+
+    def test_the_nonce_comes_from_the_operating_systems_random_source(self):
+        privacy = load_privacy()
+        privacy.load_key = lambda: bytes(range(32))
+        drawn = []
+
+        def urandom(size):
+            drawn.append(size)
+            return bytes([len(drawn)]) * size
+
+        with unittest.mock.patch.object(privacy.os, "urandom", urandom):
+            first, second = self.sealed_box(privacy), self.sealed_box(privacy)
+        self.assertEqual(drawn, [12, 12])
+        self.assertEqual((first[:12], second[:12]), (b"\x01" * 12, b"\x02" * 12))
 
 
 if __name__ == "__main__":

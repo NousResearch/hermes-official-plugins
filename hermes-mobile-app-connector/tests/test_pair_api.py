@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -760,7 +761,8 @@ def test_a_profile_with_its_own_gateway_is_reconciled_there_only(monkeypatch, cl
     fake = _install_control_socket(monkeypatch, _FakeControlSocket({work: _RECONCILED, clean_env: _RECONCILED}))
     client, _ = _make_client()
     assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
-    assert fake.calls == [(work, "reconcile-platforms", {"home": str(work)}, 15.0)]
+    # 2 s of the one 15 s deadline stay back for the multiplexer's socket, unused here.
+    assert fake.calls == [(work, "reconcile-platforms", {"home": str(work)}, 13.0)]
 
 
 def test_a_bound_profile_dashboard_reconciles_its_own_profile(monkeypatch, clean_env):
@@ -817,23 +819,100 @@ def test_without_a_hermes_control_socket_pairing_still_works(monkeypatch, clean_
     assert client.delete(PAIR).status_code == 200
 
 
-def test_the_fallback_socket_shares_one_bounded_budget(monkeypatch, clean_env):
-    """A slow profile socket leaves the multiplexer's the rest of the budget, never less than 2 s."""
-    clock = [1000.0]
+def _slow_control_socket(clock, first_takes):
+    """A control socket where the first ask (the profile's) moves *clock* on by *first_takes(timeout)*."""
     fake = _FakeControlSocket()
     original = fake.query_gateway_control
 
     def slow(home, verb, *, params=None, timeout=2.0):
         answer = original(home, verb, params=params, timeout=timeout)
-        clock[0] += timeout - 0.5 if len(fake.calls) == 1 else 0.0
+        clock[0] += first_takes(timeout) if len(fake.calls) == 1 else 0.0
         return answer
 
     fake.query_gateway_control = slow
-    _install_control_socket(monkeypatch, fake)
+    return fake
+
+
+@pytest.mark.parametrize("first_takes,expected", [
+    (lambda timeout: timeout, [13.0, 2.0]),        # a silent profile socket: the reserved 2 s remain
+    (lambda timeout: 0.0, [13.0, 15.0]),           # no profile socket: the multiplexer gets it all
+    (lambda timeout: timeout - 4.0, [13.0, 6.0]),  # a refusal after 9 s: the rest of the deadline
+])
+def test_the_fallback_socket_shares_one_deadline(monkeypatch, clean_env, first_takes, expected):
+    """Both sockets fit one 15 s deadline: the profile's is capped so the multiplexer's keeps a slice."""
+    clock = [1000.0]
+    fake = _install_control_socket(monkeypatch, _slow_control_socket(clock, first_takes))
     _, api = _make_client()
     monkeypatch.setattr(api.pair_api, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
     assert api.pair_api.reconcile_running_gateway(clean_env / "profiles" / "work") is None
-    assert [call[3] for call in fake.calls] == [15.0, 2.0]
+    assert [call[3] for call in fake.calls] == expected
+    assert clock[0] - 1000.0 + fake.calls[-1][3] == 15.0
+
+
+def test_a_spent_deadline_skips_the_fallback_socket(monkeypatch, clean_env):
+    """A first ask that overran the whole deadline leaves the multiplexer's socket unasked."""
+    clock = [1000.0]
+    fake = _install_control_socket(monkeypatch, _slow_control_socket(clock, lambda timeout: 15.0))
+    _, api = _make_client()
+    monkeypatch.setattr(api.pair_api, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    assert api.pair_api.reconcile_running_gateway(clean_env / "profiles" / "work") is None
+    assert [call[0] for call in fake.calls] == [clean_env / "profiles" / "work"]
+
+
+def _real_control_socket_module():
+    try:
+        import gateway.control_socket as module
+        return module if hasattr(module, "query_gateway_control") else None
+    except Exception:
+        return None
+
+
+def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_env):
+    """Real Hermes client, two listeners that accept and never answer: the whole nudge ends by the
+    deadline (scaled to 1.5 s with a 0.5 s reserve to keep the suite fast), having asked both."""
+    import socket
+    import tempfile
+    import threading
+    import time
+
+    real = _real_control_socket_module()
+    if real is None:
+        pytest.skip("Hermes gateway.control_socket is not importable here")
+    work = clean_env / "profiles" / "work"
+    short = Path(tempfile.mkdtemp(prefix="hmcs"))  # AF_UNIX paths stay under ~104 bytes
+    if len(str(short)) > 80:
+        short = Path(tempfile.mkdtemp(prefix="hmcs", dir="/tmp"))
+    accepted, listeners = [], []
+    try:
+        for name, home in (("p", work), ("r", clean_env)):
+            path = short / f"{name}.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(path))
+            server.listen(4)
+            listeners.append(server)
+            (home / "gateway.sock.path").write_text(str(path), encoding="utf-8")
+
+            def serve(server=server, name=name):
+                with contextlib.suppress(OSError):
+                    conn, _ = server.accept()
+                    accepted.append((name, conn))  # held open, never answered
+
+            threading.Thread(target=serve, daemon=True).start()
+        monkeypatch.setitem(sys.modules, "gateway.control_socket", real)
+        _, api = _make_client()
+        monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 1.5)
+        monkeypatch.setattr(api.pair_api, "_RECONCILE_FALLBACK_RESERVE_SECS", 0.5)
+        started = time.monotonic()
+        assert api.pair_api.reconcile_running_gateway(work) is None
+        elapsed = time.monotonic() - started
+        assert sorted(name for name, _ in accepted) == ["p", "r"]
+        assert 1.4 <= elapsed <= 1.5 + 0.25, elapsed
+    finally:
+        for server in listeners:
+            server.close()
+        for _, conn in accepted:
+            conn.close()
+        shutil.rmtree(short, ignore_errors=True)
 
 
 @pytest.mark.parametrize("body,status", [

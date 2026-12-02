@@ -47,6 +47,9 @@ INSTALL_KEY_ENV = "HERMES_MOBILE_PUSH_INSTALL_KEY"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 RELAY_URL_RULE = "The push relay URL must start with https:// (http:// only for localhost)."
 RELAY_URL_USERINFO_RULE = "The push relay URL must not carry a user name or password (user:pass@)."
+RELAY_URL_QUERY_RULE = "The push relay URL must not carry a query string (?) or fragment (#)."
+RELAY_URL_PORT_RULE = "The push relay URL's port must be a number from 1 to 65535."
+RELAY_URL_CHARACTERS_RULE = "The push relay URL must not contain spaces, tabs, line breaks or other control characters."
 
 # URL-safe capability token (secrets.token_urlsafe(32) is 43 chars of [A-Za-z0-9_-]).
 _INSTALL_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}\Z")
@@ -148,6 +151,35 @@ def relay_url_has_userinfo(relay_url) -> bool:
         return "@" in urlsplit(str(relay_url or "").strip()).netloc
     except ValueError:
         return False
+
+
+def relay_url_problem(relay_url) -> str | None:
+    """Why *relay_url* cannot be paired, as a rule to show; None when it can.
+
+    Stricter than :func:`relay_url_allowed`, which still decides whether an operator-configured
+    URL is used: a URL the app sends must be plain ``scheme://host[:port][/path]``, so nothing
+    the relay or a proxy would read differently is stored and reported ready."""
+    if not isinstance(relay_url, str) or not relay_url:
+        return RELAY_URL_RULE
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in relay_url):
+        return RELAY_URL_CHARACTERS_RULE
+    try:
+        parts = urlsplit(relay_url)
+    except ValueError:
+        return RELAY_URL_RULE
+    try:
+        port = parts.port
+    except ValueError:
+        return RELAY_URL_PORT_RULE
+    if not relay_url_allowed(relay_url):
+        return RELAY_URL_RULE
+    if relay_url_has_userinfo(relay_url):
+        return RELAY_URL_USERINFO_RULE
+    if "?" in relay_url or "#" in relay_url:
+        return RELAY_URL_QUERY_RULE
+    if port == 0 or parts.netloc.endswith(":"):
+        return RELAY_URL_PORT_RULE
+    return None
 
 
 def public_relay_url(relay_url: str) -> str:
@@ -419,11 +451,10 @@ def pair_install(
     conflict."""
     if not isinstance(relay_url, str):
         raise PairingInvalidError(RELAY_URL_RULE, field="relay_url")
-    requested_url = relay_url.strip().rstrip("/")
-    if not requested_url or not relay_url_allowed(requested_url):
-        raise PairingInvalidError(RELAY_URL_RULE, field="relay_url")
-    if relay_url_has_userinfo(requested_url):
-        raise PairingInvalidError(RELAY_URL_USERINFO_RULE, field="relay_url")
+    requested_url = relay_url.rstrip("/")
+    problem = relay_url_problem(requested_url)
+    if problem:
+        raise PairingInvalidError(problem, field="relay_url")
 
     provided_key: str | None = None
     if install_key is not None:

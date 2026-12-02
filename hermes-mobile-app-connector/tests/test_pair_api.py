@@ -558,19 +558,96 @@ def test_operator_relay_url_userinfo_is_hidden_in_responses(monkeypatch, clean_e
         assert "hunter2pass" not in resp.text
 
 
-def test_a_token_in_the_relay_urls_query_is_never_shown(clean_env):
-    """A relay URL may carry a token in its query string or fragment: it is stored and used as given,
-    and every response shows scheme, host and path only."""
+def test_a_relay_url_with_a_query_or_fragment_is_refused_and_never_echoed(clean_env):
+    """A relay URL the app sends may not carry a query string or fragment: it would be stored and
+    reported ready while a token in it rides along to the relay. The answer is a 400 naming the field."""
     client, _ = _make_client()
-    url = "https://relay.example/push?token=QueryTokenNeverShown#FragmentNeverShown"
-    posted = client.post(PAIR, json={"relay_url": url})
-    assert posted.status_code == 200
-    status = client.get(PAIR)
-    for resp in (posted, status):
-        assert resp.json()["relay_url"] == "https://relay.example/push"
+    for url in ("https://relay.example/push?token=QueryTokenNeverShown",
+                "https://relay.example/push#FragmentNeverShown",
+                "https://relay.example/push?token=QueryTokenNeverShown#FragmentNeverShown",
+                "https://relay.example/push?"):
+        resp = client.post(PAIR, json={"relay_url": url})
+        assert resp.status_code == 400, url
+        assert "relay_url" in resp.json()["detail"]
         assert "QueryTokenNeverShown" not in resp.text and "FragmentNeverShown" not in resp.text
-    stored = json.loads((clean_env / "plugin-data" / "hermes-mobile-push" / "pairing.json").read_text())
-    assert stored["relay_url"].startswith("https://relay.example/push?token=QueryTokenNeverShown")
+    assert not (clean_env / "plugin-data" / "hermes-mobile-push" / "pairing.json").exists()
+    assert client.get(PAIR).json()["notifications_ready"] is False
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://relay.example:99999",
+    "https://relay.example:0",
+    "https://relay.example:port",
+    "https://relay.example:",
+    "https://relay.example/push\r\nX-Injected: 1",
+    "https://relay.example/\npush",
+    "https://relay.example/\tpush",
+    "https://relay .example",
+    " https://relay.example",
+    "https://relay.example/ ",
+    "https://relay.example/\x00",
+    "javascript:alert(1)",
+    "wss://relay.example",
+])
+def test_post_pair_rejects_malformed_relay_url_with_400(clean_env, bad_url):
+    client, _ = _make_client()
+    resp = client.post(PAIR, json={"relay_url": bad_url})
+    assert resp.status_code == 400, bad_url
+    assert resp.json()["detail"].startswith("Invalid relay_url.")
+    assert not (clean_env / "plugin-data" / "hermes-mobile-push" / "pairing.json").exists()
+    assert client.get(PAIR).json()["notifications_ready"] is False
+
+
+@pytest.mark.parametrize("good_url,shown", [
+    ("https://relay.example:8443/base/", "https://relay.example:8443/base"),
+    ("https://[2001:db8::1]:443/push", "https://[2001:db8::1]:443/push"),
+    ("http://localhost:8787", "http://localhost:8787"),
+])
+def test_post_pair_accepts_plain_relay_urls(clean_env, good_url, shown):
+    client, _ = _make_client()
+    resp = client.post(PAIR, json={"relay_url": good_url})
+    assert resp.status_code == 200, good_url
+    assert resp.json()["relay_url"] == shown
+    assert resp.json()["notifications_ready"] is True
+
+
+def test_an_operator_relay_url_query_is_used_but_never_shown(monkeypatch, clean_env):
+    """An operator-configured URL may carry a token in its query string or fragment: it is used as
+    configured, and every response shows scheme, host and path only."""
+    env_key = "EnvConfiguredKey_0123456789abcdefghijklmno"
+    _make_hermes_stubs(monkeypatch, clean_env, clean_env, secrets={
+        "HERMES_MOBILE_PUSH_RELAY_URL": "https://relay.example/push?token=QueryTokenNeverShown#FragmentNeverShown",
+        "HERMES_MOBILE_PUSH_INSTALL_KEY": env_key,
+    })
+    client, _ = _make_client()
+    status = client.get(PAIR)
+    posted = client.post(PAIR, json={"relay_url": "https://phone.example"})
+    assert posted.status_code == 200
+    for resp in (status, posted):
+        assert resp.json()["relay_url"] == "https://relay.example/push"
+        assert resp.json()["notifications_ready"] is True
+        assert "QueryTokenNeverShown" not in resp.text and "FragmentNeverShown" not in resp.text
+
+
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-www-form-urlencoded",
+                                          "multipart/form-data; boundary=x", "text/json"])
+def test_post_pair_that_is_not_json_is_a_415(clean_env, content_type):
+    client, _ = _make_client()
+    headers = {} if content_type is None else {"Content-Type": content_type}
+    body = json.dumps({"relay_url": "https://relay.example"}).encode()
+    resp = client.post(PAIR, content=body, headers=headers)
+    assert resp.status_code == 415, content_type
+    assert "application/json" in resp.json()["detail"]
+    assert not (clean_env / "plugin-data" / "hermes-mobile-push" / "pairing.json").exists()
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "application/json; charset=utf-8",
+                                          "Application/JSON", "application/merge-patch+json"])
+def test_post_pair_accepts_json_content_types(clean_env, content_type):
+    client, _ = _make_client()
+    body = json.dumps({"relay_url": "https://relay.example"}).encode()
+    resp = client.post(PAIR, content=body, headers={"Content-Type": content_type})
+    assert resp.status_code == 200, content_type
 
 
 @pytest.mark.parametrize("secrets_set", [False, True])

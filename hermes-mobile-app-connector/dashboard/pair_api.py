@@ -81,6 +81,12 @@ def _invalid(field: str, rule: str = "") -> HTTPException:
     return HTTPException(400, f"Invalid {field}." + (f" {rule}" if rule else ""))
 
 
+def _is_json_media_type(content_type: str | None) -> bool:
+    """Whether a Content-Type header names JSON (``application/json`` or ``application/*+json``)."""
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or (media_type.startswith("application/") and media_type.endswith("+json"))
+
+
 def _pair_fields(raw: bytes) -> tuple[str, str | None]:
     """``relay_url`` and ``install_key`` from a JSON object body, validated here rather than by
     FastAPI, whose 422 answer would echo the request body (and so the install key) back."""
@@ -107,6 +113,8 @@ def get_pair(profile: str | None = None):
 @router.post("/pair")
 async def post_pair(request: Request, profile: str | None = None):
     target_home = home(profile)
+    if not _is_json_media_type(request.headers.get("content-type")):
+        raise HTTPException(415, "The request body must be JSON sent as Content-Type: application/json.")
     relay_url, install_key = _pair_fields(await request.body())
     try:
         return await run_in_threadpool(

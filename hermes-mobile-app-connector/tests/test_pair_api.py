@@ -586,6 +586,8 @@ def test_a_relay_url_with_a_query_or_fragment_is_refused_and_never_echoed(clean_
     " https://relay.example",
     "https://relay.example/ ",
     "https://relay.example/\x00",
+    "https://relay.example/push\x80",
+    "https://relay.example/café",
     "javascript:alert(1)",
     "wss://relay.example",
 ])
@@ -630,7 +632,8 @@ def test_an_operator_relay_url_query_is_used_but_never_shown(monkeypatch, clean_
 
 
 @pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-www-form-urlencoded",
-                                          "multipart/form-data; boundary=x", "text/json"])
+                                          "multipart/form-data; boundary=x", "text/json",
+                                          "application/+json"])
 def test_post_pair_that_is_not_json_is_a_415(clean_env, content_type):
     client, _ = _make_client()
     headers = {} if content_type is None else {"Content-Type": content_type}

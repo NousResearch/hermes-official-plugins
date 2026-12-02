@@ -84,7 +84,11 @@ def _invalid(field: str, rule: str = "") -> HTTPException:
 def _is_json_media_type(content_type: str | None) -> bool:
     """Whether a Content-Type header names JSON (``application/json`` or ``application/*+json``)."""
     media_type = (content_type or "").split(";", 1)[0].strip().lower()
-    return media_type == "application/json" or (media_type.startswith("application/") and media_type.endswith("+json"))
+    return media_type == "application/json" or (
+        media_type.startswith("application/")
+        and media_type.endswith("+json")
+        and len(media_type) > len("application/+json")
+    )
 
 
 def _pair_fields(raw: bytes) -> tuple[str, str | None]:

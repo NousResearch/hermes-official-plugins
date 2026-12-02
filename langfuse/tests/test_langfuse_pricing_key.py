@@ -138,16 +138,29 @@ def test_usage_is_exported_when_the_config_backend_is_down(endpoint, monkeypatch
 
 
 def test_a_core_without_the_key_lookup_prices_without_a_key(endpoint, monkeypatch):
-    """A core without ``main_endpoint_pricing_key``: the plugin prices without a key, as before."""
+    """A core without ``main_endpoint_pricing_key``: the plugin prices without a key, as before.
+
+    Removing the lookup from a current core does not make it an old core: since Hermes 0.23.6 core's
+    ``/models`` probe sends the main endpoint's configured key itself when its caller passes none. So
+    this checks what the plugin hands core, and that nothing reaches another host.
+    """
     main, seen = endpoint
     mod = _fresh_plugin()
     import agent.aux_accounting as aux_accounting
+    import agent.usage_pricing as usage_pricing
 
     monkeypatch.delattr(aux_accounting, "main_endpoint_pricing_key", raising=False)
+    keys: list[object] = []
+    estimate = usage_pricing.estimate_usage_cost
 
-    usage_details, cost_details = _export(mod, f"{main}/v1")
+    def recording_estimate(*args, **kwargs):
+        keys.append(kwargs.get("api_key"))
+        return estimate(*args, **kwargs)
 
-    assert seen and seen[0][0] == f"{main}/v1/models"
-    assert all(auth == "" for _, auth in seen)
+    monkeypatch.setattr(usage_pricing, "estimate_usage_cost", recording_estimate)
+
+    usage_details, _cost_details = _export(mod, f"{main}/v1")
+
+    assert keys == [""]
+    assert seen and all(url == f"{main}/v1/models" for url, _ in seen)
     assert usage_details == {"input": 1000, "output": 500}
-    assert cost_details == {}

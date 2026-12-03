@@ -33,6 +33,8 @@ ONBOARD_API_TIMEOUT = 10.0
 MAX_MESSAGE_LENGTH = 4000
 DEDUP_WINDOW_SECONDS = 86400  # 24h so WebSocket Resume replays & restarts don't double-reply
 DEDUP_MAX_SIZE = 1000
+# Per-chat bound on remembered sent message ids (recall via delete_message).
+SENT_IDS_MAXLEN = 50
 
 # QQ Bot message types / file media types
 MSG_TYPE_TEXT = 0

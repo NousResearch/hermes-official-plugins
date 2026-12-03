@@ -6,6 +6,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from gateway.config import Platform
 from qqbot_plugin.constants import (
     MEDIA_TYPE_FILE,
@@ -133,6 +135,34 @@ def _token_ok():
         return SimpleNamespace(status_code=200, json=lambda: {"access_token": "at-1"})
 
     return _post
+
+
+@pytest.mark.parametrize(("endpoint", "extra", "expected"), [
+    ("/channels/", {}, {"content": "**notice**"}),
+    ("/v2/users/", {}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),
+    ("/v2/users/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
+    ("/v2/groups/", {"markdown_support": True}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),
+    ("/v2/groups/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
+])
+async def test_standalone_text_payload(endpoint, extra, expected):
+    from qqbot_plugin.register import standalone_send
+
+    def post(url, payload):
+        if "getAppAccessToken" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"access_token": "at-1"})
+        if endpoint not in url:
+            return SimpleNamespace(status_code=404)
+        posted.append(payload)
+        return SimpleNamespace(status_code=200, json=lambda: {"id": "text-mid"})
+
+    posted = []
+    config = _pconfig()
+    config.extra.update(extra)
+    with patch.dict("sys.modules", {"httpx": _token_client(post)}):
+        result = await standalone_send(config, "openid-1", "**notice**")
+
+    assert result["message_id"] == "text-mid"
+    assert posted == [expected]
 
 
 class TestSendQqbotMedia:

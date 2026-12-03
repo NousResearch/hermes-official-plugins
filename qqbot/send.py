@@ -227,8 +227,13 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                 last_result = None
                 text = (message or "").strip()
                 warnings: list[str] = []
-                if text and not (caption and caption.strip()):
-                    text_result = await _qqbot_send_text_message(client, headers, chat_id, text, outcome)
+                # QQ msg_type=7 renders ONLY the media field; a caption riding the
+                # media bubble's `content` is silently dropped (official docs:
+                # msg_type decides which content field is effective). Deliver the
+                # caption as a standalone text message, like the gateway does.
+                standalone_text = text or (caption or "").strip()
+                if standalone_text:
+                    text_result = await _qqbot_send_text_message(client, headers, chat_id, standalone_text, outcome)
                     if isinstance(text_result, dict) and text_result.get("error"):
                         return text_result
                     last_result = text_result
@@ -236,9 +241,9 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                 for index, (media_path, is_voice) in enumerate(media_files):
                     if not media_path:
                         continue
-                    # Caption applies to the first bubble only (single-file
-                    # caption split already enforced by the caller).
-                    media_caption = caption if index == 0 else None
+                    # Caption already delivered as standalone text above; QQ ignores
+                    # `content` on msg_type=7, so don't double-attach it.
+                    media_caption = None
                     if not await asyncio.to_thread(os.path.exists, media_path):
                         from urllib.parse import urlparse as _urlparse
                         if _urlparse(str(media_path)).scheme not in {"http", "https"}:

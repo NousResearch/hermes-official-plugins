@@ -10,8 +10,9 @@ Hermes browses with a local anti-detection browser and no cloud dependency.
 
 It registers the browser tools skills already call, in the `camofox` toolset:
 `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_scroll`,
-`browser_back`, `browser_press`, `browser_get_images`, `browser_vision` and `browser_console`, plus
-`browser_import_cookies` when a Camofox API key is set.
+`browser_back`, `browser_press`, `browser_get_images`, `browser_vision`, `browser_console` and
+`browser_get_downloads`, plus `browser_import_cookies` when a Camofox API key is set and
+`browser_upload_file` when an uploads folder is configured.
 
 **If you already used Camofox with Hermes, you don't need to change anything:** `CAMOFOX_URL`, the
 other `CAMOFOX_*` variables and every `browser.camofox.*` config key work as before, and with
@@ -216,6 +217,36 @@ never logged. Imported cookies belong to the session's Camofox user: with
 `browser.camofox.managed_persistence: true` later navigations keep that identity; with the default
 ephemeral identity they last only while the same Camofox session lives.
 
+## Files: uploads and downloads
+
+`browser_get_downloads` saves what the tab downloaded (a click on a download link or button) under
+the Hermes document cache (`cache/documents`) and returns each file's path as the agent's file
+tools see it, so the agent can read it or send it on. Each download is returned once; the Camofox
+server keeps downloads 15 minutes and at most 50 MB each. A PDF that opens in the browser's viewer
+is not a download: `current_pdf: true` saves the PDF the tab is displaying.
+
+`browser_upload_file` attaches a file to the page's file input, or to the picker a button opens
+(`ref`). The Camofox server only reads uploads from its own `CAMOFOX_UPLOADS_DIR`, so the tool is
+offered once Hermes knows that folder:
+
+```yaml
+browser:
+  camofox:
+    uploads_dir: ~/.camofox/uploads           # the folder, as Hermes sees it
+    server_uploads_dir: /data/uploads         # the same folder, as the server sees it (Docker only)
+```
+
+Native install: start the server with `CAMOFOX_UPLOADS_DIR` set to the same folder and leave
+`server_uploads_dir` out. Docker: mount it, e.g.
+`-v ~/.camofox/uploads:/data/uploads -e CAMOFOX_UPLOADS_DIR=/data/uploads`.
+
+The agent can attach only files under a Hermes cache folder (received attachments, generated files,
+downloads) or `uploads_dir` itself; any other path, including a symlink out of those folders, is
+refused, so a page cannot talk the agent into uploading `.env` or an SSH key. Files from the cache
+are copied into a `hermes-<id>/` subfolder of `uploads_dir`, removed after 24 hours. Needs a
+camofox-browser release with the `/upload`, `/downloads` and `/fetch-current-resource` routes
+(1.19.0 has them).
+
 ## Configuration reference
 
 | Key | Default | Meaning |
@@ -227,6 +258,8 @@ ephemeral identity they last only while the same Camofox session lives.
 | `browser.restrict_evaluate` | `false` | Refuse `browser_console(expression=...)` that names sensitive primitives (cookies, storage, network calls). `browser.allow_unsafe_evaluate: true` overrides it. |
 | `browser.camofox.allow_insecure_transport` | `false` | Let `browser_vault` send a password over plain HTTP to a non-loopback `CAMOFOX_URL`. Only `true` (a YAML boolean) enables it. |
 | `browser.camofox.cookies_dir` | `~/.camofox/cookies` | Where `browser_import_cookies` reads cookie files. |
+| `browser.camofox.uploads_dir` | — | Folder the Camofox server reads uploads from, as Hermes sees it; enables `browser_upload_file`. |
+| `browser.camofox.server_uploads_dir` | `uploads_dir` | The same folder as the server sees it (Docker). |
 | `browser.camofox.durable_agent_identity` | `false` | Give each scheduled agent (cron job) a Camofox profile of its own, derived from the job id. Off by default: see "Scheduled agents keep their own identity". |
 | `auxiliary.camofox_vision.*` | inherits `auxiliary.vision` | Model used by `browser_vision`. |
 

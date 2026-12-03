@@ -98,6 +98,9 @@ class FakeCamofox:
         self.no_session_users: set[str] = set()    # userIds GET storage_state must 404 for
         self.evaluate_result = "Example Domain"
         self.navigate_title: str | None = None
+        self.downloads: list[dict] = []           # what GET /tabs/<id>/downloads lists
+        self.download_bodies: dict[str, bytes] = {}
+        self.current_pdf: bytes | None = None     # what fetch-current-resource captures; None = 415
         self._next = 0
         fake = self
 
@@ -125,7 +128,7 @@ class FakeCamofox:
                     return self._send(*override)
                 status, payload = fake.route(method, url.path, parse_qs(url.query), body or {})
                 if isinstance(payload, bytes):
-                    return self._send(status, payload, "image/png")
+                    return self._send(status, payload, "application/octet-stream" if "/downloads/" in url.path else "image/png")
                 return self._send(status, payload)
 
             def do_GET(self):
@@ -169,6 +172,9 @@ class FakeCamofox:
             if user in self.no_session_users or user not in self.storage_states:
                 return 404, {"error": f'No active session for userId="{user}"'}
             return 200, self.storage_states[user]
+        if method == "GET" and parts[0] == "tabs" and len(parts) == 5 and parts[2] == "downloads":
+            body = self.download_bodies.get(parts[3])
+            return (200, body) if body is not None else (404, {"error": "Download not found"})
         if parts[0] == "tabs" and len(parts) == 3:
             tid, action = parts[1], parts[2]
             tab = self.tabs.get(tid)
@@ -184,6 +190,18 @@ class FakeCamofox:
                 return 200, {"url": tab["url"], "snapshot": self.snapshot, "refsCount": self.snapshot.count("[e")}
             if action == "screenshot":
                 return 200, b"\x89PNG\r\n\x1a\nfake"
+            if action == "upload":
+                return 200, {"ok": True, "attached": [body.get("path")], "via": "direct_input"}
+            if action == "downloads":
+                return 200, {"tabId": tid, "downloads": self.downloads}
+            if action == "fetch-current-resource":
+                if self.current_pdf is None:
+                    return 415, {"error": "Current resource is not a PDF"}
+                did = f"pdf-{len(self.downloads)}"
+                self.downloads.append({"id": did, "filename": "document.pdf", "state": "completed",
+                                       "mimeType": "application/pdf", "url": tab["url"]})
+                self.download_bodies[did] = self.current_pdf
+                return 200, {"tabId": tid, "download": {"id": did}}
             if action == "evaluate":
                 return 200, {"ok": True, "result": self.evaluate_result}
             return 200, {"ok": True, "url": tab["url"]}

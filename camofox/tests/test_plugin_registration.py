@@ -11,7 +11,7 @@ import camofox_plugin
 EXPECTED_TOOLS = {
     "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_scroll",
     "browser_back", "browser_press", "browser_get_images", "browser_vision", "browser_console",
-    "browser_import_cookies",
+    "browser_import_cookies", "browser_upload_file", "browser_get_downloads",
 }
 
 
@@ -69,6 +69,16 @@ def test_tools_are_offered_only_once_camofox_url_is_set(monkeypatch):
     check = ctx.tools["browser_navigate"]["check_fn"]
     assert check() is False
     monkeypatch.setenv("CAMOFOX_URL", "http://localhost:9377")
+    assert check() is True
+
+
+def test_upload_needs_the_uploads_dir_too(monkeypatch, write_config, tmp_path):
+    ctx = _Ctx()
+    camofox_plugin.register(ctx)
+    check = ctx.tools["browser_upload_file"]["check_fn"]
+    monkeypatch.setenv("CAMOFOX_URL", "http://localhost:9377")
+    assert check() is False
+    write_config(f"browser:\n  camofox:\n    uploads_dir: {tmp_path}\n")
     assert check() is True
 
 

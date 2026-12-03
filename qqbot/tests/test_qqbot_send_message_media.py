@@ -174,6 +174,7 @@ class TestSendQqbotMedia:
             status_code=200,
             json=lambda: {"access_token": "at-1"},
         )
+        text_posts = []
 
         class _Client:
             def __init__(self, *args, **kwargs):
@@ -186,8 +187,12 @@ class TestSendQqbotMedia:
                 return False
 
             async def post(self, url, json=None, headers=None):
-                assert "getAppAccessToken" in url or url.endswith("getAppAccessToken")
-                return token_resp
+                if "getAppAccessToken" in url:
+                    return token_resp
+                # Standalone text endpoint: the caption is delivered as text,
+                # because QQ msg_type=7 renders only the media field.
+                text_posts.append((url, json))
+                return SimpleNamespace(status_code=200, json=lambda: {"id": "t-1"})
 
         class _HttpxMod:
             AsyncClient = _Client
@@ -217,11 +222,13 @@ class TestSendQqbotMedia:
             )
 
         assert result["success"] is True
+        # Caption goes out as a standalone text message before the media...
+        assert len(text_posts) == 1
+        assert text_posts[0][1]["content"] == "see this"
         deliver.assert_awaited_once()
         _args, kwargs = deliver.await_args
-        assert kwargs.get("caption") == "see this" or (
-            len(_args) >= 6 and _args[5] == "see this"
-        )
+        # ...and no longer rides the media bubble (QQ drops content on msg_type=7).
+        assert kwargs.get("caption") is None
         # chat_id + path
         assert "user-openid" in _args
         assert str(img) in _args

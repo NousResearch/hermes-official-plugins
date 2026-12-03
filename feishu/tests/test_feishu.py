@@ -2470,6 +2470,107 @@ def test_bot_sender_name_is_fetched_via_basic_batch_and_cached(fake_lark_request
     assert requests[0].queries == [("bot_ids", "ou_peer")]
 
 
+def test_sender_name_falls_back_to_union_id_when_tenant_user_id_is_denied(fake_lark_requests):
+    """A tenant ``user_id`` lookup needs ``contact:user.employee_id:readonly``. On an install
+    that granted only the base scope the Contact API answers 99991672, so the sender used to
+    arrive nameless even though the same person resolves through ``union_id``."""
+    adapter = _plain_feishu_adapter()
+    lookups = []
+
+    def _get(request):
+        lookups.append((request.user_id, request.user_id_type))
+        if request.user_id_type == "user_id":
+            return SimpleNamespace(success=lambda: False)      # 99991672: missing scope
+        user = SimpleNamespace(name="张三", display_name=None, nickname=None, en_name=None)
+        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(user=user))
+
+    adapter._client = SimpleNamespace(
+        contact=SimpleNamespace(v3=SimpleNamespace(user=SimpleNamespace(get=_get))))
+
+    sender = SimpleNamespace(open_id="ou_zhangsan", user_id="zhangsan01",
+                             union_id="on_zhangsan")
+
+    profile = asyncio.run(adapter._resolve_sender_profile(sender))
+
+    assert profile["user_name"] == "张三"
+    assert lookups == [("zhangsan01", "user_id"), ("on_zhangsan", "union_id")]
+
+    # The fallback result is cached under the primary id too: no repeated double lookup.
+    lookups.clear()
+    assert asyncio.run(adapter._resolve_sender_profile(sender))["user_name"] == "张三"
+    assert lookups == []
+
+
+def test_sender_name_falls_back_to_open_id_when_every_user_id_tier_fails(fake_lark_requests):
+    adapter = _plain_feishu_adapter()
+    lookups = []
+
+    def _get(request):
+        lookups.append((request.user_id, request.user_id_type))
+        if request.user_id_type in {"user_id", "union_id"}:
+            return SimpleNamespace(success=lambda: False)
+        user = SimpleNamespace(name="李四", display_name=None, nickname=None, en_name=None)
+        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(user=user))
+
+    adapter._client = SimpleNamespace(
+        contact=SimpleNamespace(v3=SimpleNamespace(user=SimpleNamespace(get=_get))))
+
+    sender = SimpleNamespace(open_id="ou_lisi", user_id="lisi01", union_id="on_lisi")
+
+    assert asyncio.run(adapter._resolve_sender_profile(sender))["user_name"] == "李四"
+    assert [tier for _, tier in lookups] == ["user_id", "union_id", "open_id"]
+
+
+def test_duplicate_aliases_do_not_cost_extra_lookups(fake_lark_requests):
+    """A caller that passes the same tier twice (or repeats the primary id) must not double
+    the API pressure: every tier is looked up at most once."""
+    adapter = _plain_feishu_adapter()
+    lookups = []
+
+    def _get(request):
+        lookups.append((request.user_id, request.user_id_type))
+        if request.user_id_type != "union_id":
+            return SimpleNamespace(success=lambda: False)
+        user = SimpleNamespace(name="王五", display_name=None, nickname=None, en_name=None)
+        return SimpleNamespace(success=lambda: True, data=SimpleNamespace(user=user))
+
+    adapter._client = SimpleNamespace(
+        contact=SimpleNamespace(v3=SimpleNamespace(user=SimpleNamespace(get=_get))))
+
+    sender = SimpleNamespace(open_id="ou_wangwu", user_id="wangwu01", union_id="on_wangwu")
+
+    assert asyncio.run(adapter._resolve_sender_name_from_api(
+        "wangwu01", aliases=("on_wangwu", "on_wangwu", "wangwu01"))) == "王五"
+    assert lookups == [("wangwu01", "user_id"), ("on_wangwu", "union_id")]
+
+
+def test_bot_names_never_use_the_human_alias_fallback(fake_lark_requests):
+    """Bots resolve through bot/v3/bots/basic_batch only — the alias tiers are humans-only."""
+    adapter = _plain_feishu_adapter()
+    requests = []
+    body = {"code": 0, "msg": "", "data": {"bots": {"ou_bot": {"bot_id": "ou_bot", "name": "Bot"}}}}
+
+    def _request(req):
+        requests.append(req)
+        return SimpleNamespace(raw=SimpleNamespace(content=json.dumps(body).encode()))
+
+    contact_calls = []
+
+    def _get(request):
+        contact_calls.append(request)
+        return SimpleNamespace(success=lambda: False)
+
+    adapter._client = SimpleNamespace(request=_request,
+                                     contact=SimpleNamespace(v3=SimpleNamespace(
+                                         user=SimpleNamespace(get=_get))))
+
+    sender = SimpleNamespace(open_id="ou_bot", user_id="bot01", union_id="on_bot")
+    profile = asyncio.run(adapter._resolve_sender_profile(sender, is_bot=True))
+
+    assert profile["user_name"] == "Bot"
+    assert contact_calls == [], "bots must not hit the Contact API"
+
+
 def test_human_sender_name_is_fetched_from_contact_api_and_cached(fake_lark_requests):
     adapter = _plain_feishu_adapter()
     lookups = []

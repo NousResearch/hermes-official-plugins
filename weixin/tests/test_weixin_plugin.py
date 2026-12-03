@@ -606,6 +606,42 @@ class TestWeixinContentDedup:
         event = adapter.handle_message.await_args[0][0]
         assert event.text == "hello world"
 
+    @pytest.mark.parametrize("text", ["/approve", "/deny"])
+    @pytest.mark.parametrize(
+        "deliveries,expected_ids",
+        [
+            (
+                [("first", 1), ("same-id", 1), ("first", 2), ("second", 2)],
+                ["first", "second"],
+            ),
+            ([("first", None), ("second", 2)], ["first"]),
+            ([("first", 1), ("replay", None), ("second", 2)], ["first", "second"]),
+        ],
+        ids=["new-message-and-retries", "missing-first-timestamp", "missing-retry-timestamp"],
+    )
+    def test_approval_reply_dedup(self, text, deliveries, expected_ids):
+        adapter = _make_adapter()
+        adapter._poll_session = object()
+        adapter.handle_message = AsyncMock()
+
+        async def deliver():
+            for message_id, created_at in deliveries:
+                message = {
+                    "from_user_id": "wxid_user1",
+                    "message_id": message_id,
+                    "item_list": [{"type": weixin.ITEM_TEXT, "text_item": {"text": text}}],
+                }
+                if created_at is not None:
+                    message["create_time_ms"] = 1_790_000_000_000 + created_at
+                await adapter._process_message(message)
+
+        asyncio.run(deliver())
+
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert [(event.message_id, event.text) for event in events] == [
+            (message_id, text) for message_id in expected_ids
+        ]
+
 
 class TestWeixinTextDebounce:
     """Text-debounce batching for rapid multi-message bursts (issue #35301).

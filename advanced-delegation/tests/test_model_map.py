@@ -295,3 +295,16 @@ def test_a_misconfigured_daybreak_route_is_skipped_with_a_warning(provider, capl
 def test_daybreak_false_is_a_plain_route(provider, daybreak_env):
     route = _pick(provider, _config(options=[{**DAYBREAK, "daybreak": False}]), "daybreak")
     assert "request_overrides" not in route and daybreak_env["calls"] == []
+
+
+def test_route_instructions_and_toolset_cap_ride_the_route_and_fail_closed_on_an_older_core(provider, monkeypatch):
+    """A route's standing instructions and toolset cap reach core's route; a core that would drop the cap (so the
+    child got every parent tool) refuses the task instead."""
+    from agent import delegation_provider as dp
+    scout = {"name": "scout", "description": "Read-only recon.", "provider": "openrouter", "model": "m",
+             "instructions": "Never edit files.", "toolsets": ["file", "web"]}
+    route = provider.route_task({"goal": "g", "index": 0, "option": "scout"}, _config(options=[scout]))
+    assert route["instructions"] == "Never edit files." and route["toolsets"] == ["file", "web"]
+    monkeypatch.setattr(dp, "ROUTE_KEYS", dp.ROUTE_KEYS - {"toolsets", "instructions"})
+    with pytest.raises(dp.DelegationRouteError, match="does not support"):
+        provider.route_task({"goal": "g", "index": 0, "option": "scout"}, _config(options=[scout]))

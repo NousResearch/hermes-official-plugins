@@ -753,11 +753,14 @@ class Admission:
         # Ask the API to stream tool arguments; off for a conversation whose streamed arguments came back invalid.
         self.eager = True
         self.auth_retry_used = False
+        self.transport_retry_used = False
+        self.forwarded = False
         self.request_id = None
         self.status = None
         self.reset_at = None
         self.plan_window = None
         self.failure = None
+        self.failure_source = None
         self.unrestored = None
         self.capture = Capture()
         self.error_body = b''
@@ -894,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
         (rate limit, 5xx, stall) and any other body shape stay denied as before.
         """
         gate = self.server.admission
-        if gate.auth_retry_used or gate.status != 401:
+        if gate.auth_retry_used or gate.transport_retry_used or gate.status != 401:
             return False
         try:
             answer = json.loads(gate.error_body.decode('utf-8', errors='replace').strip())
@@ -905,6 +908,26 @@ class Handler(BaseHTTPRequestHandler):
             return False
         gate.auth_retry_used = True
         gate.error_body = b''  # The retry's own answer is the one Hermes reports.
+        gate.failure_source = None
+        return True
+
+    def _allows_transport_retry(self):
+        """One extra upstream round for native to retry a transport failure before delivery.
+
+        Upstream-side only, and only before the first body byte reached the client.
+        """
+        gate = self.server.admission
+        if (gate.transport_retry_used or gate.auth_retry_used or gate.cancelled or gate.forwarded
+                or gate.failure_source not in ('upstream_connect', 'upstream_send', 'upstream_read')):
+            return False
+        gate.transport_retry_used = True
+        gate.failure = None
+        gate.failure_source = None
+        gate.status = None
+        gate.request_id = None
+        gate.reset_at = gate.plan_window = None
+        gate.error_body = b''
+        gate.capture = Capture()
         return True
 
     def do_POST(self):
@@ -915,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         with gate.lock:
-            if gate.cancelled or (gate.used and not self._allows_auth_retry()):
+            if gate.cancelled or (gate.used and not self._allows_auth_retry() and not self._allows_transport_retry()):
                 gate.denied += 1
                 body = b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_MODEL_ADMISSION_CONSUMED"}}'
                 self.send_response(400)
@@ -927,6 +950,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.used = True
         conn = None
         upstream_socket = None
+        stage = 'request'
         try:
             self.connection.settimeout(gate.timeout)
             payload = self.rfile.read(int(self.headers['Content-Length']))
@@ -944,6 +968,7 @@ class Handler(BaseHTTPRequestHandler):
             if gate.eager:
                 payload = stream_tool_input(payload)
             target = gate.upstream
+            stage = 'upstream_connect'
             conn, upstream_socket = self._connect_upstream()
             if conn is None:
                 return
@@ -956,7 +981,9 @@ class Handler(BaseHTTPRequestHandler):
             if compressed:
                 pad = b'\n' + bytes(secrets.choice(b' \t') for _ in range(secrets.randbelow(257)))
                 wire = gzip.compress(payload + pad, compresslevel=3, mtime=0)
+            stage = 'upstream_send'
             conn.request('POST', route, wire, {**headers, 'Content-Encoding': 'gzip'} if compressed else headers)
+            stage = 'upstream_read'
             response = conn.getresponse()
             prefix = b''
             if compressed and response.status in (400, 403, 415):
@@ -980,7 +1007,9 @@ class Handler(BaseHTTPRequestHandler):
                     conn, upstream_socket = self._connect_upstream()
                     if conn is None:
                         return
+                    stage = 'upstream_send'
                     conn.request('POST', route, payload, headers)
+                    stage = 'upstream_read'
                     response = conn.getresponse()
                     prefix = b''
             del headers, payload, wire
@@ -988,6 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.status = response.status
             gate.reset_at = rejected_window_reset(response)
             gate.plan_window = rejected_window_headers(response)
+            stage = 'client_write'
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in ('connection','transfer-encoding','server','date'):
@@ -998,6 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
             if not response.isclosed():
                 upstream_socket.settimeout(idle)
             while True:
+                stage = 'upstream_read'
                 try:
                     chunk = prefix or response.read1(65536)
                     prefix = b''
@@ -1005,14 +1036,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise UpstreamIdle(f'no upstream bytes for {idle:g} s') from exc
                 if not chunk:
                     break
+                stage = 'response'
                 if response.status == 200:
                     gate.capture.feed(chunk)
                 elif len(gate.error_body) < 65536:
                     gate.error_body += chunk  # The rejection reason ("prompt is too long", "adaptive thinking is not supported"), bounded.
+                stage = 'client_write'
+                gate.forwarded = True
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             gate.failure = failure_label(exc)
+            gate.failure_source = stage
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            gate.failure = failure_label(exc)
+            gate.failure_source = 'request'
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)

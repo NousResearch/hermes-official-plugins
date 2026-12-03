@@ -29,6 +29,9 @@ SSE = START + b''.join([
 ])
 
 
+BODY_BYTE_READ = threading.Event()
+
+
 def _rst(connection):
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
     connection.close()
@@ -56,7 +59,8 @@ class Peer(BaseHTTPRequestHandler):
             self.end_headers()
             if self.server.flush_before_reset:
                 self.wfile.write(START)
-            self.wfile.flush()
+                self.wfile.flush()
+                BODY_BYTE_READ.wait(5)  # Windows discards unread bytes on an RST; let the client read first.
             _rst(self.connection)
             self.close_connection = True
             return
@@ -73,6 +77,7 @@ def peer():
     server = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
     server.calls = []
     server.flush_before_reset = False
+    BODY_BYTE_READ.clear()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -148,6 +153,8 @@ def test_a_reset_after_a_body_byte_keeps_the_gate_closed(peer):
     try:
         conn, response = _post(gate)
         assert response.status == 200
+        assert response.read1(65536)  # a body byte reached the client before the reset
+        BODY_BYTE_READ.set()
         _drain(response)
         conn.close()
         _wait_for(lambda: gate.failure is not None)

@@ -1,4 +1,6 @@
-"""QQ Bot chunked upload flow (files 10 MB..~100 MB; inline uploads cap at ~10 MB):
+"""QQ Bot chunked upload flow (official limits 2026-12, bot.q.qq.com: video soft
+30 MB / hard 200 MB, file 200 MB; over-soft auto-downgrades to a file card;
+inline binary uploads cap at ~5 MB):
 1. POST .../upload_prepare → upload_id, block_size, pre-signed COS part URLs;
 2. per part: PUT bytes to COS, then POST .../upload_part_finish;
 3. POST .../files with {"upload_id"} → ``file_info`` for a RichMedia message.
@@ -21,6 +23,10 @@ from .constants import FILE_UPLOAD_TIMEOUT
 logger = logging.getLogger(__name__)
 
 _BIZ_CODE_DAILY_LIMIT = 40093002  # upload_prepare: daily cumulative limit
+# Official size-limit error code and hard limit (bot.q.qq.com rich-media docs):
+# makes the adapter's UploadFileTooLargeError catch actionable instead of dead.
+_BIZ_CODE_FILE_TOO_LARGE = 850031  # upload_prepare: file exceeds platform size limit
+_PLATFORM_HARD_LIMIT_BYTES = 200 * 1024 * 1024  # all file types (bot.q.qq.com, 2026-12)
 _BIZ_CODE_PART_RETRYABLE = 40093001  # upload_part_finish: transient
 _DEFAULT_CONCURRENT_PARTS = 1
 _MAX_CONCURRENT_PARTS = 10
@@ -171,6 +177,8 @@ class ChunkedUploader:
         except RuntimeError as exc:
             if f"{_BIZ_CODE_DAILY_LIMIT}" in str(exc):
                 raise UploadDailyLimitExceededError(file_name, job.file_size, str(exc)) from exc
+            if f"{_BIZ_CODE_FILE_TOO_LARGE}" in str(exc):
+                raise UploadFileTooLargeError(file_name, job.file_size, _PLATFORM_HARD_LIMIT_BYTES, str(exc)) from exc
             raise
         return _parse_prepare_response(raw)
 

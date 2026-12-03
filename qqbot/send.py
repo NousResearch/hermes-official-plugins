@@ -119,16 +119,26 @@ async def _qqbot_send_media_message(client, headers, chat_type, chat_id, file_in
     return await _qqbot_api_json(client, headers, "POST", path, body)
 
 
-async def _qqbot_send_text_message(client, headers, chat_id, message: str, outcome=None) -> dict:
-    """Try channel → C2C → group text endpoints (pre-media standalone behavior). ``outcome`` (a
+async def _qqbot_send_text_message(
+    client, headers, chat_id, message: str, outcome=None, *, markdown_support: bool,
+) -> dict:
+    """Try guild with plain content, then C2C and group with the configured format. ``outcome`` (a
     ``DeliveryOutcome``) records the receipt, and every 5xx: the server may have committed the
     message before failing, so the next endpoint's failure cannot prove nothing was sent."""
-    payload = {"content": (message or "")[:4000], "msg_type": 0}
+    from .constants import MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
+
+    content = (message or "")[:4000]
+    channel_payload = {"content": content}
+    if markdown_support:
+        fallback_payload = {"markdown": {"content": content}, "msg_type": MSG_TYPE_MARKDOWN}
+    else:
+        fallback_payload = {"content": content, "msg_type": MSG_TYPE_TEXT}
     endpoints = (("channel", f"https://api.sgroup.qq.com/channels/{chat_id}/messages"),
                  ("c2c", f"https://api.sgroup.qq.com/v2/users/{chat_id}/messages"),
                  ("group", f"https://api.sgroup.qq.com/v2/groups/{chat_id}/messages"))
     statuses = []
     for kind, url in endpoints:
+        payload = channel_payload if kind == "channel" else fallback_payload
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code in {200, 201}:
             message_id = resp.json().get("id")
@@ -197,6 +207,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
     from gateway.platforms._shared import get_scoped_secret
     from .constants import FILE_UPLOAD_TIMEOUT
     extra = pconfig.extra or {}
+    markdown_support = bool(extra.get("markdown_support", True))
     appid = extra.get("app_id") or get_scoped_secret("QQ_APP_ID", "")
     secret = pconfig.token or extra.get("client_secret") or get_scoped_secret("QQ_CLIENT_SECRET", "")
     if not appid or not secret:
@@ -228,7 +239,8 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                 text = (message or "").strip()
                 warnings: list[str] = []
                 if text and not (caption and caption.strip()):
-                    text_result = await _qqbot_send_text_message(client, headers, chat_id, text, outcome)
+                    text_result = await _qqbot_send_text_message(
+                        client, headers, chat_id, text, outcome, markdown_support=markdown_support)
                     if isinstance(text_result, dict) and text_result.get("error"):
                         return text_result
                     last_result = text_result
@@ -264,7 +276,8 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                     if not fallback_text:
                         return {"error": "QQBot: no deliverable media attachments",
                                 **({"warnings": warnings} if warnings else {})}
-                    text_result = await _qqbot_send_text_message(client, headers, chat_id, fallback_text, outcome)
+                    text_result = await _qqbot_send_text_message(
+                        client, headers, chat_id, fallback_text, outcome, markdown_support=markdown_support)
                     if isinstance(text_result, dict) and text_result.get("error"):
                         return {**text_result, **({"warnings": warnings} if warnings else {})}
                     last_result = text_result
@@ -273,7 +286,8 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                 return last_result
 
             # --- Text-only path: first 2xx wins (pre-media behavior) ---
-            return await _qqbot_send_text_message(client, headers, chat_id, message or "", outcome)
+            return await _qqbot_send_text_message(
+                client, headers, chat_id, message or "", outcome, markdown_support=markdown_support)
     except Exception as e:
         logger.debug("QQBot standalone send failed", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction('https://bots.qq.com', 'https://api.sgroup.qq.com'))))
         # Nothing sent only before any message request, or for a text send whose last request never

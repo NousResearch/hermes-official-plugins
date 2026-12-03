@@ -214,6 +214,13 @@ delegation:
           provider: openai-codex
           model: gpt-6-sol               # the real base model
           daybreak: true                 # OpenAI Daybreak trusted access for this route only
+        - name: scout
+          description: "Read-only recon: give it one question about the repo."
+          provider: openrouter
+          model: google/gemini-3-flash-preview
+          instructions: |                # optional: standing instructions for every task on this route
+            Never create, edit or delete files. Answer with path:line anchors.
+          toolsets: [file, web]          # optional: narrows the subagent's tools, never adds one
       default: fast                      # optional: route for tasks that pick none
 ```
 
@@ -222,6 +229,13 @@ Route keys: `name` and `description` (required), `model` (required), `provider` 
 and `api_mode`, the last five each meaning the same as the matching `delegation.*` key. Prefer `provider:` over `api_key:`: provider
 credentials stay in `.env` / `auth.json`, while an `api_key` here is stored in `config.yaml` in plain
 text. Malformed routes and repeated names are skipped with a warning in `hermes logs`.
+
+`instructions` and `toolsets` turn a route into a named specialist. `instructions` goes into the system
+prompt of every subagent on the route, so its brief is written once instead of in every task.
+`toolsets` is intersected with the delegating agent's toolsets: a route can take tools away, never add
+one, and a list that leaves the subagent no tool refuses the task. Both need a Hermes core whose
+delegation routes carry them; on an older core a task on such a route is refused (so a cap is never
+silently dropped), and every other route keeps working.
 
 `daybreak: true` runs the route with OpenAI's Daybreak trusted-access program
 (`access_programs.cyber: daybreak_blue`), the request field Hermes sends when the Daybreak switch is

@@ -491,15 +491,29 @@ def delete_preset(name: str) -> None:
 
 # --- display ----------------------------------------------------------------------------------
 
+def _codex_provider(provider: str) -> bool:
+    """Whether ``provider`` normalizes to ``openai-codex``, the only provider Daybreak routes run on."""
+    if not provider:
+        return False
+    try:
+        from hermes_cli.models import normalize_provider
+    except ImportError:
+        return provider.strip().lower() == "openai-codex"
+    return normalize_provider(provider) == "openai-codex"
+
+
 def route_summary(route: Mapping[str, Any]) -> str:
     """``provider · model [· reasoning X] [· tier]`` for one route. A route that runs on a model_aliases entry shows
-    the entry's current provider (or endpoint) and model; one whose model names no entry shows the model alone."""
+    the entry's current provider (or endpoint) and model, and a ``daybreak`` flag only when that provider still
+    allows it; one whose model names no entry shows the model alone."""
     where, model = _text(route.get("provider")) or _text(route.get("base_url")), _text(route.get("model"))
     if not where and model:
         target, _ = alias_route(model)
         if not target:
             return model  # runs nowhere: no provider for the route ledger to read as one
         where, model = _text(target.get("provider")), _text(target.get("model"))
+        if route.get("daybreak") is True and not _codex_provider(where):
+            return model  # delegate_task refuses this option: Daybreak needs openai-codex
     parts = [where, model]
     if _text(route.get("reasoning_effort")):
         parts.append(f"reasoning {_text(route.get('reasoning_effort'))}")

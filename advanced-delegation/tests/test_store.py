@@ -213,3 +213,9 @@ def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_an_a
     # A route with its own provider keeps the existing rule: its fallbacks are checked merged with it.
     explicit = {**route, "provider": "openrouter", "fallback_providers": [{"model": "backup"}]}
     store._snapshot({"options": [explicit], "default": ""}, runtime=True)
+
+
+def test_route_summary_drops_daybreak_when_the_alias_moves_off_openai_codex(home):
+    # delegate_task refuses the option in that state, so the ledger must not list it as a route.
+    _write(home, "model_aliases:\n  sol:\n    model: gpt-6-sol\n    provider: openrouter\n")
+    assert store.route_summary({"model": "sol", "daybreak": True}) == "gpt-6-sol"

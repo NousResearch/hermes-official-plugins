@@ -163,6 +163,8 @@ def parse_options_json(data: Any, warnings: Optional[List[str]] = None, *,
         where = _text(item.get("provider")) or _text(item.get("base_url"))
         if model and not where and _NAME_RE.match(name):
             # `--show` prints the entry's current provider and model, so the fingerprint follows the entry.
+            # It also drops an entry delegate_task would refuse, such as a Daybreak route whose alias moved off
+            # openai-codex, so the ledger never lists a route that cannot run.
             if defer_alias_routes:
                 raise ValueError(f"route {name!r} may run on a model_aliases entry; read `hermes delegation config --show`")
             warnings.append(_malformed(i, name, "no provider or base_url; if its model is a model_aliases entry, "

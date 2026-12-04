@@ -867,6 +867,7 @@ def _real_control_socket_module():
         return None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="listens on a Unix socket; Hermes talks to its gateway over a named pipe on Windows")
 def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_env):
     """Real Hermes client, two listeners that accept and never answer: the whole nudge ends by the
     deadline (scaled to 1.5 s with a 0.5 s reserve to keep the suite fast), having asked both."""
@@ -915,6 +916,7 @@ def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_
         shutil.rmtree(short, ignore_errors=True)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="listens on a Unix socket; Hermes talks to its gateway over a named pipe on Windows")
 def test_a_trickling_gateway_answer_stays_within_the_wall_clock_deadline(monkeypatch, clean_env):
     """Real Hermes client, a profile socket that trickles a byte just inside each read timeout and
     never ends its line: core's client restarts its read timeout per chunk, yet the nudge returns by

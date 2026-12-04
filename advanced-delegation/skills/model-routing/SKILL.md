@@ -79,7 +79,8 @@ descriptions and `provider:model@effort[+tier][+daybreak]` (never keys or URL cr
 `routes.json` beside the ledger. Use `--from FILE` to read saved output of either command (UTF-8,
 or UTF-16 with a BOM), `--hermes PATH` when `hermes` is not on PATH. Malformed routes are skipped
 with a warning. A route that runs on a `model_aliases` entry is read from `--show`, which prints the
-entry's current provider and model, so repointing the entry starts a fresh history for that route.
+entry's current provider and model, so pointing the entry at another provider or model starts a fresh
+history for that route.
 
 ## Quick Reference
 

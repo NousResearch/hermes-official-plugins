@@ -390,3 +390,18 @@ def test_daybreak_route_survives_a_preset_round_trip(config_file, monkeypatch):
     current = section(config_file)
     assert current["backends"]["model_map"]["options"] == [daybreak]
     assert store.active_preset(current) == "codex"
+
+
+def test_a_preset_on_a_mapping_whose_provider_was_removed_is_refused_without_a_write(config_file, monkeypatch):
+    data = yaml.safe_load(config_file.read_text())
+    data["model_aliases"] = {"coder": {"model": "m", "provider": "custom:removed"}}
+    data["delegation"]["backends"]["model_map"]["presets"] = [
+        {"name": "mapped", "options": [{"name": "coder", "description": "Writes code.", "model": "coder"}],
+         "default": "coder"}]
+    config_file.write_text(yaml.safe_dump(data))
+    original = store._provider_known
+    monkeypatch.setattr(store, "_provider_known", lambda p: p != "custom:removed" and original(p))
+    before = config_file.read_bytes()
+    with pytest.raises(ValueError, match="Unknown provider 'custom:removed'"):
+        store.use_preset("mapped")
+    assert config_file.read_bytes() == before

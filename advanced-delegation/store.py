@@ -255,9 +255,10 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         elif runtime and model and not target:
             problems.append(f"A route needs a provider or a base_url, unless its model names a model_aliases entry "
                             f"({model!r} is not one).")
-        # Tier and Daybreak are checked against the mapping's model and provider, the route the spawn runs on.
+        # Provider, tier and Daybreak are checked against the mapping's model and provider, the route the spawn runs on.
         route = {**route, **target}
-    elif runtime and provider and not _provider_known(provider):
+        provider = _text(route.get("provider"))
+    if runtime and provider and not problems and not _provider_known(provider):
         problems.append(f"Unknown provider {provider!r} (see `hermes model` for the providers Hermes knows).")
     effort = route.get("reasoning_effort")
     if effort not in (None, ""):

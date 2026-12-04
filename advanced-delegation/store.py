@@ -515,9 +515,10 @@ def route_summary(route: Mapping[str, Any]) -> str:
         fallbacks = route.get("fallback_providers")
         bare_fallback = any(isinstance(item, Mapping) and not (_text(item.get("provider")) or _text(item.get("base_url")))
                             for item in fallbacks) if isinstance(fallbacks, list) else False
-        if bare_fallback or (route.get("daybreak") is True and not _codex_provider(where)):
-            # delegate_task refuses both: a fallback entry is handed to its provider as written, and Daybreak needs
-            # openai-codex. The model alone makes the route ledger skip the option instead of listing one that cannot run.
+        bad_daybreak = "daybreak" in route and route.get("daybreak") not in (True, False)
+        if bare_fallback or bad_daybreak or (route.get("daybreak") is True and not _codex_provider(where)):
+            # delegate_task refuses all three: a fallback entry is handed to its provider as written, daybreak must be
+            # a boolean, and Daybreak needs openai-codex. The model alone makes the route ledger skip the option.
             return model
     parts = [where, model]
     if _text(route.get("reasoning_effort")):

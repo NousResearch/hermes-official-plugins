@@ -227,3 +227,10 @@ def test_route_summary_drops_an_alias_route_whose_fallback_has_no_provider(home)
     route = {"model": "coder", "fallback_providers": [{"model": "backup"}]}
     assert store.route_summary(route) == "some/model"
     assert "openrouter" in store.route_summary({"model": "coder", "fallback_providers": [{"provider": "openrouter", "model": "backup"}]})
+
+
+def test_route_summary_drops_an_alias_route_with_a_non_boolean_daybreak(home):
+    # A quoted YAML value such as daybreak: "false" is a string; delegate_task refuses it.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert store.route_summary({"model": "coder", "daybreak": "false"}) == "some/model"
+    assert "openrouter" in store.route_summary({"model": "coder", "daybreak": False})

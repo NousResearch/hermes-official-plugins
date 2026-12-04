@@ -179,3 +179,16 @@ def test_validate_route_names_each_daybreak_problem(catalog, change, problem):
 def test_route_summary_marks_daybreak():
     assert store.route_summary(DAYBREAK) == "openai-codex · gpt-6-sol · daybreak"
     assert "daybreak" not in store.route_summary({**DAYBREAK, "daybreak": False})
+
+
+def test_validate_route_accepts_a_route_whose_model_names_a_mapping_and_refuses_one_that_does_not(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"name": "coder", "description": "Writes code.", "model": "coder"}
+    assert store.validate_route(route, others=[]) == []
+    problems = store.validate_route({**route, "model": "codr"}, others=[])
+    assert problems == ["A route needs a provider or a base_url, unless its model names a model_aliases entry "
+                        "('codr' is not one)."]
+
+
+def test_route_summary_marks_a_mapping_backed_route():
+    assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "model_aliases · coder · reasoning high"

@@ -155,12 +155,13 @@ def parse_options_json(data: Any, warnings: Optional[List[str]] = None) -> List[
             warnings.append(_malformed(i, "", "not a mapping"))
             continue
         name = _text(item.get("name"))
-        where = _text(item.get("provider")) or _text(item.get("base_url"))
         model = _text(item.get("model"))
+        # A route with neither runs on the model_aliases entry its model names, as `--show` prints it.
+        where = _text(item.get("provider")) or _text(item.get("base_url")) or ("model_aliases" if model else "")
         if not _NAME_RE.match(name):
             warnings.append(_malformed(i, name, "invalid name"))
         elif not where or not model:
-            warnings.append(_malformed(i, name, "needs a provider or base_url and a model"))
+            warnings.append(_malformed(i, name, "needs a model"))
         else:
             out.append(_route(name, _text(item.get("description")), where, model,
                               _text(item.get("reasoning_effort")), _text(item.get("service_tier")),

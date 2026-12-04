@@ -26,12 +26,22 @@ Settings live in ``delegation.backends.model_map`` of config.yaml::
               provider: openai-codex        # Daybreak needs the ChatGPT/Codex subscription route
               model: gpt-6-sol              # the real base model, never a *-daybreak-* alias
               daybreak: true                # sends access_programs.cyber: daybreak_blue
+            - name: coder
+              description: Writes and debugs code.
+              model: coder                  # a model_aliases name: its model, provider and endpoint
+              reasoning_effort: high
           default: fast                     # optional: option for tasks that set none
 
 ``delegate_task`` gains a per-task ``option`` enum of those names. A task that sets one runs on that
 entry's route; a task without one runs on ``default`` when set, else on the parent's own route
 (in this mode ``delegation.model`` / ``delegation.provider`` are inactive). The raw
 provider/model/endpoint/key never become model-facing parameters.
+
+An entry with neither ``provider`` nor ``base_url`` must name a ``model_aliases`` entry in its
+``model``. It then runs on that mapping's model, provider and endpoint, read from the live config
+when the task is routed, so editing the mapping moves every option that names it. A mapping with a
+``base_url`` must carry its own ``api_key`` or ``key_env``: the child never borrows the parent's key
+for another endpoint.
 
 ``daybreak: true`` runs that route's model with OpenAI's Daybreak trusted-access program
 (``access_programs.cyber: daybreak_blue``), the same request field core sends when the Daybreak switch
@@ -48,6 +58,8 @@ import logging
 from typing import Any, Mapping, Optional
 
 from agent.delegation_provider import DelegationProvider
+
+from .store import alias_route
 
 logger = logging.getLogger(__name__)
 
@@ -73,21 +85,33 @@ def _text(entry: Mapping[str, Any], key: str) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
-def _entry_problem(entry: Any) -> str:
+def _entry_route(entry: Any) -> tuple[dict[str, Any], str]:
+    """``(route, problem)`` for one option. An option with neither ``provider`` nor ``base_url`` runs on the
+    ``model_aliases`` entry its ``model`` names; any other model needs one of them."""
     if not isinstance(entry, Mapping):
-        return "is not a mapping"
+        return {}, "is not a mapping"
     if not _text(entry, "name") or not _text(entry, "description"):
-        return "needs a name and a description"
+        return {}, "needs a name and a description"
     if not _text(entry, "model"):
-        return "needs a model"
-    if not (_text(entry, "provider") or _text(entry, "base_url")):
-        return "needs a provider or a base_url"
+        return {}, "needs a model"
+    route = {key: entry[key].strip() for key in ROUTE_FIELDS
+             if isinstance(entry.get(key), str) and entry[key].strip()}
+    if isinstance(entry.get("fallback_providers"), list):
+        route["fallback_providers"] = list(entry["fallback_providers"])
+    if not (route.get("provider") or route.get("base_url")):
+        target, problem = alias_route(route["model"])
+        if problem:
+            return {}, f"{problem}; add one to the alias, or set provider or base_url on this option"
+        if not target:
+            return {}, (f"has no provider or base_url, and its model {route['model']!r} is not a model_aliases "
+                        f"entry; set provider or base_url, or name a model_aliases entry")
+        route.update(target)
     daybreak = entry.get(DAYBREAK_KEY)
     if daybreak not in (None, True, False):
-        return f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
-    if daybreak is True and not _is_codex(_text(entry, "provider")):
-        return f"sets {DAYBREAK_KEY}: true, which needs provider: openai-codex"
-    return ""
+        return {}, f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
+    if daybreak is True and not _is_codex(route.get("provider", "")):
+        return {}, f"sets {DAYBREAK_KEY}: true, which needs provider: openai-codex"
+    return route, ""
 
 
 def _is_codex(provider: str) -> bool:
@@ -100,7 +124,7 @@ def _is_codex(provider: str) -> bool:
 def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """``{name: entry}`` from the backend settings' ``options`` in config order, skipping malformed
     entries and repeated names (each skipped entry is warned once). Each entry keeps its description
-    plus the non-empty route fields."""
+    plus the non-empty route fields, with a ``model_aliases`` name already resolved to its mapping."""
     raw = settings.get("options")
     if raw is None:
         return {}
@@ -110,7 +134,7 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         return {}
     options: dict[str, dict[str, Any]] = {}
     for i, entry in enumerate(raw):
-        problem = _entry_problem(entry)
+        route, problem = _entry_route(entry)
         if problem:
             _warn_once("%s.options[%d] %s; skipped.", SETTINGS_PATH, i, problem)
             continue
@@ -118,10 +142,6 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         if name in options:
             _warn_once("%s.options[%d] repeats option %r; skipped.", SETTINGS_PATH, i, name)
             continue
-        route = {key: entry[key].strip() for key in ROUTE_FIELDS
-                 if isinstance(entry.get(key), str) and entry[key].strip()}
-        if isinstance(entry.get("fallback_providers"), list):
-            route["fallback_providers"] = list(entry["fallback_providers"])
         options[name] = {"description": _text(entry, "description"), "route": route,
                          "daybreak": entry.get(DAYBREAK_KEY) is True}
     return options

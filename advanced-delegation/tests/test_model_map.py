@@ -84,7 +84,7 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
         {"name": "a", "provider": "openrouter", "model": "m"},                    # no description
         {"description": "d", "provider": "openrouter", "model": "m"},             # no name
         {"name": "b", "description": "d", "provider": "openrouter"},              # no model
-        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url
+        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url/mapping
         {"name": "ok", "description": "d", "provider": "openrouter", "model": "m"},
         {"name": "ok", "description": "again", "base_url": "http://x/v1", "model": "m2"},  # duplicate
     ])
@@ -94,7 +94,8 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
     assert params["option"]["enum"] == ["ok"]
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 6  # one per skipped entry, not repeated by the later route_task
-    assert "delegation.backends.model_map.options[4] needs a provider or a base_url; skipped." in warnings
+    assert ("delegation.backends.model_map.options[4] has no provider or base_url, and its model 'm' is not a "
+            "model_aliases entry; set provider or base_url, or name a model_aliases entry; skipped.") in warnings
     assert "delegation.backends.model_map.options[6] repeats option 'ok'; skipped." in warnings
 
 
@@ -295,3 +296,83 @@ def test_a_misconfigured_daybreak_route_is_skipped_with_a_warning(provider, capl
 def test_daybreak_false_is_a_plain_route(provider, daybreak_env):
     route = _pick(provider, _config(options=[{**DAYBREAK, "daybreak": False}]), "daybreak")
     assert "request_overrides" not in route and daybreak_env["calls"] == []
+
+
+# --- options that name a model_aliases entry --------------------------------------------------
+
+ALIASES = {
+    "coder": {"model": "vendor/coder-model", "provider": "openrouter"},
+    "local": {"model": "qwen3-coder", "provider": "custom", "base_url": "http://localhost:8080/v1",
+              "key_env": "LOCAL_ALIAS_KEY"},
+    "keyless": {"model": "qwen3-coder", "provider": "custom", "base_url": "http://localhost:8080/v1"},
+}
+
+
+@pytest.fixture
+def aliases(tmp_path):
+    """Write ``model_aliases`` into the test's profile config; returns a function that rewrites it."""
+    import hermes_yaml as yaml
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+
+    def write(entries):
+        path.write_text(yaml.safe_dump({"model_aliases": entries}), encoding="utf-8")
+
+    write(ALIASES)
+    return write
+
+
+def _role(name, model, **extra):
+    return {"name": name, "description": f"{name} role.", "model": model, **extra}
+
+
+def test_an_option_naming_a_mapping_needs_no_provider_and_runs_on_the_mappings_route(provider, aliases):
+    config = _config(options=[_role("coder", "coder", reasoning_effort="high")])
+    assert provider.task_parameters(config)["option"]["enum"] == ["coder"]
+    assert _pick(provider, config, "coder") == {
+        "model": "vendor/coder-model", "provider": "openrouter", "reasoning_effort": "high", "label": "coder"}
+
+
+def test_a_mapping_is_matched_case_insensitively_like_model(provider, aliases):
+    assert _pick(provider, _config(options=[_role("c", "Coder")]), "c")["model"] == "vendor/coder-model"
+
+
+def test_editing_the_mapping_moves_the_option_without_touching_it(provider, aliases):
+    config = _config(options=[_role("coder", "coder")])
+    assert _pick(provider, config, "coder")["model"] == "vendor/coder-model"
+    aliases({**ALIASES, "coder": {"model": "claude-opus-5", "provider": "anthropic"}})
+    assert _pick(provider, config, "coder") == {"model": "claude-opus-5", "provider": "anthropic", "label": "coder"}
+
+
+def test_a_mapping_with_an_endpoint_carries_its_own_key(provider, aliases, monkeypatch):
+    monkeypatch.setenv("LOCAL_ALIAS_KEY", "alias-key")
+    route = _pick(provider, _config(options=[_role("local", "local")]), "local")
+    assert (route["model"], route["base_url"], route["api_key"]) == (
+        "qwen3-coder", "http://localhost:8080/v1", "alias-key")
+
+
+def test_a_mapping_with_an_endpoint_but_no_key_is_refused(provider, aliases, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[_role("local", "keyless")])) == {}
+    assert "options[0] names model alias 'keyless', whose base_url has no api_key or key_env" in caplog.text
+
+
+@pytest.mark.parametrize("model", ["vendor/raw-model-id", "codr"])  # a raw model ID, an unknown mapping name
+def test_an_option_without_provider_whose_model_is_no_mapping_is_refused(provider, aliases, caplog, model):
+    config = _config(options=[_role("x", model), OPTIONS[0]])
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(config)["option"]["enum"] == ["fast"]
+    assert (f"options[0] has no provider or base_url, and its model {model!r} is not a model_aliases entry"
+            in caplog.text)
+
+
+def test_a_provider_on_the_option_keeps_the_model_raw(provider, aliases):
+    # An option that sets provider or base_url is routed as written, even when its model is also a mapping name.
+    route = _pick(provider, _config(options=[_role("c", "coder", provider="anthropic")]), "c")
+    assert route == {"model": "coder", "provider": "anthropic", "label": "c"}
+
+
+def test_daybreak_is_checked_against_the_mappings_provider(provider, aliases, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[_role("d", "coder", daybreak=True)])) == {}
+    assert "needs provider: openai-codex" in caplog.text

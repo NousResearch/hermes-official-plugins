@@ -137,6 +137,29 @@ def save_profiles(entries: list[dict[str, Any]], default: str = "") -> None:
 
 # --- validation -------------------------------------------------------------------------------
 
+def alias_route(model: str) -> tuple[dict[str, str], str]:
+    """``(route, problem)`` for a ``model_aliases`` name: the mapping's model, provider, endpoint and own key, read
+    from the live config the way ``/model`` resolves it. ``({}, "")`` when ``model`` names no mapping."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.model_switch import _load_direct_aliases, direct_alias_runtime_request
+    except ImportError:  # a core without config-snapshot alias resolution: no mapping can back a route
+        return {}, ""
+    alias = _load_direct_aliases(dict(load_config_readonly() or {})).get(model.strip().lower())
+    if alias is None or not str(alias.model or "").strip():
+        return {}, ""
+    provider, api_key = direct_alias_runtime_request(alias)
+    route: dict[str, str] = {"model": alias.model.strip(), "provider": provider}
+    if alias.base_url:
+        if not api_key:
+            # The child would inherit the parent's key on this endpoint. Refuse rather than send it elsewhere.
+            return {}, f"names model alias {model!r}, whose base_url has no api_key or key_env of its own"
+        route.update(base_url=alias.base_url.strip(), api_key=api_key)
+    elif api_key:
+        route["api_key"] = api_key
+    return route, ""
+
+
 def _provider_known(provider: str) -> bool:
     from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
     from hermes_cli.providers import resolve_provider_full
@@ -223,7 +246,16 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         problems.append("A route needs a model.")
     provider = _text(route.get("provider"))
     if not provider and not _text(route.get("base_url")):
-        problems.append("A route needs a provider or a base_url.")
+        # A saved preset is checked for shape only; whether its model names a mapping is read at save/use.
+        model = _text(route.get("model"))
+        target, problem = alias_route(model) if runtime and model else ({}, "")
+        if problem:
+            problems.append(f"This route {problem}; add one to the alias, or set a provider or base_url.")
+        elif runtime and model and not target:
+            problems.append(f"A route needs a provider or a base_url, unless its model names a model_aliases entry "
+                            f"({model!r} is not one).")
+        # Tier and Daybreak are checked against the mapping's model and provider, the route the spawn runs on.
+        route = {**route, **target}
     elif runtime and provider and not _provider_known(provider):
         problems.append(f"Unknown provider {provider!r} (see `hermes model` for the providers Hermes knows).")
     effort = route.get("reasoning_effort")
@@ -435,8 +467,9 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier]`` for one route."""
-    where = _text(route.get("provider")) or _text(route.get("base_url"))
+    """``provider · model [· reasoning X] [· tier]`` for one route (``model_aliases · <name>`` for a route that
+    runs on a model_aliases entry)."""
+    where = _text(route.get("provider")) or _text(route.get("base_url")) or "model_aliases"
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):
         parts.append(f"reasoning {_text(route.get('reasoning_effort'))}")

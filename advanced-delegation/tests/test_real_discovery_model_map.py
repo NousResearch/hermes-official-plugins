@@ -35,7 +35,7 @@ def _delegation(**settings):
     return {"backend": "model_map", "backends": {"model_map": settings}}
 
 
-def _load(tmp_path, monkeypatch, plugin_root, delegation):
+def _load(tmp_path, monkeypatch, plugin_root, delegation, extra=None):
     from hermes_cli import plugins as plugins_mod
     from hermes_cli.plugins import PluginManager
 
@@ -43,7 +43,7 @@ def _load(tmp_path, monkeypatch, plugin_root, delegation):
     shutil.copytree(plugin_root, home / "plugins" / PLUGIN,
                     ignore=shutil.ignore_patterns("tests", "__pycache__", ".pytest_cache"))
     (home / "config.yaml").write_text(yaml.safe_dump(
-        {"plugins": {"enabled": [PLUGIN]}, "delegation": delegation}), encoding="utf-8")
+        {"plugins": {"enabled": [PLUGIN]}, "delegation": delegation, **(extra or {})}), encoding="utf-8")
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-key")
     empty_bundled = tmp_path / "bundled"
     empty_bundled.mkdir()
@@ -194,3 +194,24 @@ def test_in_this_mode_delegation_model_and_provider_do_not_route_a_task_without_
                    [{"goal": "a task with no option set"}])
     ((plain, _),) = children
     assert plain["model"] is None and plain["override_provider"] is None  # the parent's route
+
+
+def test_an_option_naming_a_mapping_reaches_the_child_on_the_mappings_provider(tmp_path, monkeypatch, plugin_root,
+                                                                                children):
+    from tools.delegate_tool import delegate_task
+
+    role = {"name": "coder", "description": "Writes code.", "model": "coder", "reasoning_effort": "high"}
+    raw = {"name": "raw", "description": "A raw model ID with no provider.", "model": "vendor/raw-model"}
+    manager = _load(tmp_path, monkeypatch, plugin_root, _delegation(options=[role, raw]),
+                    {"model_aliases": {"coder": {"model": "deep-model", "provider": "openrouter"}}})
+    try:
+        task_props = _definition()["parameters"]["properties"]["tasks"]["items"]["properties"]
+        out = json.loads(delegate_task(tasks=[{"goal": "write the parser", "option": "coder"}], parent_agent=_parent()))
+    finally:
+        manager.unload()
+    assert task_props["option"]["enum"] == ["coder"]  # the raw-ID option without a provider is refused
+    assert [r["status"] for r in out["results"]] == ["completed"]
+    ((built, child),) = children
+    assert (built["model"], built["override_provider"], built["override_api_key"]) == (
+        "deep-model", "openrouter", "openrouter-key")
+    assert built["override_reasoning_effort"] == "high" and child._delegate_route["label"] == "coder"

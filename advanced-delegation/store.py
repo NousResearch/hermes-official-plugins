@@ -142,14 +142,14 @@ def load_aliases() -> Mapping[str, Any]:
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.model_switch import _load_direct_aliases
-    except ImportError:  # a core without config-snapshot alias resolution: no mapping can back a route
+    except ImportError:  # a core without config-snapshot alias resolution: no alias can back a route
         return {}
     return _load_direct_aliases(dict(load_config_readonly() or {}))
 
 
 def alias_route(model: str, aliases: Optional[Mapping[str, Any]] = None) -> tuple[dict[str, str], str]:
-    """``(route, problem)`` for a ``model_aliases`` name: the mapping's model, provider, endpoint and own key.
-    ``({}, "")`` when ``model`` names no mapping. ``aliases`` is a ``load_aliases()`` table; the live config is read
+    """``(route, problem)`` for a ``model_aliases`` name: the alias's model, provider, endpoint and own key.
+    ``({}, "")`` when ``model`` names no alias. ``aliases`` is a ``load_aliases()`` table; the live config is read
     when it is omitted."""
     alias = (load_aliases() if aliases is None else aliases).get(model.strip().lower())
     if alias is None or not str(alias.model or "").strip():
@@ -191,9 +191,19 @@ def _tier_problem(route: Mapping[str, Any]) -> str:
     return ""
 
 
+def resolved(route: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The route a spawn runs on: ``route`` itself, or for one with neither provider nor base_url, the route with
+    the ``model_aliases`` entry its model names (its model, provider and endpoint) merged in."""
+    if _text(route.get("provider")) or _text(route.get("base_url")) or not _text(route.get("model")):
+        return route
+    target, _ = alias_route(_text(route.get("model")))
+    return {**route, **target}
+
+
 def offered_tier(route: Mapping[str, Any], tier: str) -> bool:
     """Whether the route's model/provider offers ``tier`` (``priority`` or ``ultrafast``), by the same
     gate as ``/fast``. Core re-checks at spawn (for ultrafast also against the Codex account)."""
+    route = resolved(route)
     from hermes_cli.models import resolve_fast_mode_overrides
     return bool(resolve_fast_mode_overrides(
         _text(route.get("model")) or None, provider=_text(route.get("provider")) or None,
@@ -204,6 +214,7 @@ def offered_daybreak(route: Mapping[str, Any]) -> bool:
     """Whether Daybreak (OpenAI's ``daybreak_blue`` trusted-access program) is offered for the route's model:
     the ``openai-codex`` route and this account's Codex catalog listing it, by the same check as the Desktop
     switch. False on a Hermes without Daybreak support or when the catalog cannot be read."""
+    route = resolved(route)
     try:
         from agent.codex_service_tiers import daybreak_offered
     except ImportError:
@@ -254,7 +265,7 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         problems.append("A route needs a model.")
     provider = _text(route.get("provider"))
     if not provider and not _text(route.get("base_url")):
-        # A saved preset is checked for shape only; whether its model names a mapping is read at save/use.
+        # A saved preset is checked for shape only; whether its model names an alias is read at save/use.
         model = _text(route.get("model"))
         target, problem = alias_route(model) if runtime and model else ({}, "")
         if problem:
@@ -262,7 +273,7 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         elif runtime and model and not target:
             problems.append(f"A route needs a provider or a base_url, unless its model names a model_aliases entry "
                             f"({model!r} is not one).")
-        # Provider, tier and Daybreak are checked against the mapping's model and provider, the route the spawn runs on.
+        # Provider, tier and Daybreak are checked against the alias's model and provider, the route the spawn runs on.
         route = {**route, **target}
         provider = _text(route.get("provider"))
     if runtime and provider and not problems and not _provider_known(provider):
@@ -341,8 +352,8 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                 if any(value is not None and not isinstance(value, str)
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
-                # Core hands each fallback to its provider as written: a mapping-backed route's fallback cannot borrow
-                # the provider its route takes from the mapping. Checked at save/use only.
+                # Core hands each fallback to its provider as written: an alias-backed route's fallback cannot borrow
+                # the provider its route takes from the alias. Checked at save/use only.
                 mapped = not (_text(entry.get("provider")) or _text(entry.get("base_url")))
                 if runtime and mapped and not (_text(item.get("provider")) or _text(item.get("base_url"))):
                     raise ValueError("A fallback route needs its own provider or base_url.")

@@ -84,7 +84,7 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
         {"name": "a", "provider": "openrouter", "model": "m"},                    # no description
         {"description": "d", "provider": "openrouter", "model": "m"},             # no name
         {"name": "b", "description": "d", "provider": "openrouter"},              # no model
-        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url/mapping
+        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url/alias
         {"name": "ok", "description": "d", "provider": "openrouter", "model": "m"},
         {"name": "ok", "description": "again", "base_url": "http://x/v1", "model": "m2"},  # duplicate
     ])
@@ -326,39 +326,39 @@ def _role(name, model, **extra):
     return {"name": name, "description": f"{name} role.", "model": model, **extra}
 
 
-def test_an_option_naming_a_mapping_needs_no_provider_and_runs_on_the_mappings_route(provider, aliases):
+def test_an_option_naming_an_alias_needs_no_provider_and_runs_on_the_alias_route(provider, aliases):
     config = _config(options=[_role("coder", "coder", reasoning_effort="high")])
     assert provider.task_parameters(config)["option"]["enum"] == ["coder"]
     assert _pick(provider, config, "coder") == {
         "model": "vendor/coder-model", "provider": "openrouter", "reasoning_effort": "high", "label": "coder"}
 
 
-def test_a_mapping_is_matched_case_insensitively_like_model(provider, aliases):
+def test_an_alias_is_matched_case_insensitively_like_model(provider, aliases):
     assert _pick(provider, _config(options=[_role("c", "Coder")]), "c")["model"] == "vendor/coder-model"
 
 
-def test_editing_the_mapping_moves_the_option_without_touching_it(provider, aliases):
+def test_editing_the_alias_moves_the_option_without_touching_it(provider, aliases):
     config = _config(options=[_role("coder", "coder")])
     assert _pick(provider, config, "coder")["model"] == "vendor/coder-model"
     aliases({**ALIASES, "coder": {"model": "claude-opus-5", "provider": "anthropic"}})
     assert _pick(provider, config, "coder") == {"model": "claude-opus-5", "provider": "anthropic", "label": "coder"}
 
 
-def test_a_mapping_with_an_endpoint_carries_its_own_key(provider, aliases, monkeypatch):
+def test_an_alias_with_an_endpoint_carries_its_own_key(provider, aliases, monkeypatch):
     monkeypatch.setenv("LOCAL_ALIAS_KEY", "alias-key")
     route = _pick(provider, _config(options=[_role("local", "local")]), "local")
     assert (route["model"], route["base_url"], route["api_key"]) == (
         "qwen3-coder", "http://localhost:8080/v1", "alias-key")
 
 
-def test_a_mapping_with_an_endpoint_but_no_key_is_refused(provider, aliases, caplog):
+def test_an_alias_with_an_endpoint_but_no_key_is_refused(provider, aliases, caplog):
     with caplog.at_level(logging.WARNING):
         assert provider.task_parameters(_config(options=[_role("local", "keyless")])) == {}
     assert "options[0] names model alias 'keyless', whose base_url has no api_key or key_env" in caplog.text
 
 
-@pytest.mark.parametrize("model", ["vendor/raw-model-id", "codr"])  # a raw model ID, an unknown mapping name
-def test_an_option_without_provider_whose_model_is_no_mapping_is_refused(provider, aliases, caplog, model):
+@pytest.mark.parametrize("model", ["vendor/raw-model-id", "codr"])  # a raw model ID, an unknown alias name
+def test_an_option_without_provider_whose_model_is_no_alias_is_refused(provider, aliases, caplog, model):
     config = _config(options=[_role("x", model), OPTIONS[0]])
     with caplog.at_level(logging.WARNING):
         assert provider.task_parameters(config)["option"]["enum"] == ["fast"]
@@ -367,23 +367,23 @@ def test_an_option_without_provider_whose_model_is_no_mapping_is_refused(provide
 
 
 def test_a_provider_on_the_option_keeps_the_model_raw(provider, aliases):
-    # An option that sets provider or base_url is routed as written, even when its model is also a mapping name.
+    # An option that sets provider or base_url is routed as written, even when its model is also an alias name.
     route = _pick(provider, _config(options=[_role("c", "coder", provider="anthropic")]), "c")
     assert route == {"model": "coder", "provider": "anthropic", "label": "c"}
 
 
-def test_daybreak_is_checked_against_the_mappings_provider(provider, aliases, caplog):
+def test_daybreak_is_checked_against_the_alias_provider(provider, aliases, caplog):
     with caplog.at_level(logging.WARNING):
         assert provider.task_parameters(_config(options=[_role("d", "coder", daybreak=True)])) == {}
     assert "needs provider: openai-codex" in caplog.text
 
 
-def test_an_option_level_key_never_follows_the_mapping_to_its_provider(provider, aliases):
+def test_an_option_level_key_never_follows_the_alias_to_its_provider(provider, aliases):
     route = _pick(provider, _config(options=[_role("coder", "coder", api_key="option-key")]), "coder")
     assert "api_key" not in route and route["provider"] == "openrouter"
 
 
-def test_the_mapping_table_is_read_once_per_routing_decision(provider, aliases, monkeypatch):
+def test_the_alias_table_is_read_once_per_routing_decision(provider, aliases, monkeypatch):
     from advanced_delegation_plugin import model_map, store
 
     reads = []
@@ -391,3 +391,11 @@ def test_the_mapping_table_is_read_once_per_routing_decision(provider, aliases, 
     config = _config(options=[_role("a", "coder"), _role("b", "coder"), _role("c", "local")])
     assert set(provider.task_parameters(config)["option"]["enum"]) >= {"a", "b"}
     assert len(reads) == 1
+
+
+def test_an_alias_backed_option_needs_fallbacks_with_their_own_provider(provider, aliases, caplog):
+    bad = _role("bad", "coder", fallback_providers=[{"model": "backup"}])
+    good = _role("good", "coder", fallback_providers=[{"provider": "anthropic", "model": "backup"}])
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[bad, good]))["option"]["enum"] == ["good"]
+    assert "each of its fallback_providers needs its own provider or base_url" in caplog.text

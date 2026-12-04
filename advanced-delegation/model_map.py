@@ -38,8 +38,8 @@ entry's route; a task without one runs on ``default`` when set, else on the pare
 provider/model/endpoint/key never become model-facing parameters.
 
 An entry with neither ``provider`` nor ``base_url`` must name a ``model_aliases`` entry in its
-``model``. It then runs on that mapping's model, provider and endpoint, read from the live config
-when the task is routed, so editing the mapping moves every option that names it. A mapping with a
+``model``. It then runs on that alias's model, provider and endpoint, read from the live config
+when the task is routed, so editing the alias moves every option that names it. An alias with a
 ``base_url`` must carry its own ``api_key`` or ``key_env``: the child never borrows the parent's key
 for another endpoint.
 
@@ -105,7 +105,11 @@ def _entry_route(entry: Any, aliases: Callable[[], Mapping[str, Any]]) -> tuple[
         if not target:
             return {}, (f"has no provider or base_url, and its model {route['model']!r} is not a model_aliases "
                         f"entry; set provider or base_url, or name a model_aliases entry")
-        # The key comes only from the mapping: an option-level key would follow the mapping to another provider.
+        if any(isinstance(item, Mapping) and not (_text(item, "provider") or _text(item, "base_url"))
+               for item in route.get("fallback_providers") or []):
+            # Core hands each fallback to its provider as written; it cannot borrow the alias's.
+            return {}, "names a model_aliases entry, so each of its fallback_providers needs its own provider or base_url"
+        # The key comes only from the alias: an option-level key would follow the alias to another provider.
         route.pop("api_key", None)
         route.update(target)
     daybreak = entry.get(DAYBREAK_KEY)
@@ -126,7 +130,7 @@ def _is_codex(provider: str) -> bool:
 def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """``{name: entry}`` from the backend settings' ``options`` in config order, skipping malformed
     entries and repeated names (each skipped entry is warned once). Each entry keeps its description
-    plus the non-empty route fields, with a ``model_aliases`` name already resolved to its mapping."""
+    plus the non-empty route fields, with a ``model_aliases`` name already resolved to its target."""
     raw = settings.get("options")
     if raw is None:
         return {}
@@ -137,7 +141,7 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
     options: dict[str, dict[str, Any]] = {}
     table: list[Mapping[str, Any]] = []
 
-    def aliases() -> Mapping[str, Any]:  # read once per call, and only when an option names a mapping
+    def aliases() -> Mapping[str, Any]:  # read once per call, and only when an option names an alias
         if not table:
             table.append(load_aliases())
         return table[0]

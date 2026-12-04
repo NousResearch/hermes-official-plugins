@@ -181,7 +181,7 @@ def test_route_summary_marks_daybreak():
     assert "daybreak" not in store.route_summary({**DAYBREAK, "daybreak": False})
 
 
-def test_validate_route_accepts_a_route_whose_model_names_a_mapping_and_refuses_one_that_does_not(home):
+def test_validate_route_accepts_a_route_whose_model_names_an_alias_and_refuses_one_that_does_not(home):
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     route = {"name": "coder", "description": "Writes code.", "model": "coder"}
     assert store.validate_route(route, others=[]) == []
@@ -190,10 +190,10 @@ def test_validate_route_accepts_a_route_whose_model_names_a_mapping_and_refuses_
                         "('codr' is not one)."]
 
 
-def test_route_summary_shows_the_mappings_current_provider_and_model(home):
+def test_route_summary_shows_the_alias_current_provider_and_model(home):
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "openrouter · some/model · reasoning high"
-    assert store.route_summary({"model": "codr", "reasoning_effort": "high"}) == "codr"  # no mapping, no route
+    assert store.route_summary({"model": "codr", "reasoning_effort": "high"}) == "codr"  # no alias, no route
 
 
 def test_route_summary_shows_a_mapped_endpoints_provider_not_its_url(home):
@@ -202,8 +202,8 @@ def test_route_summary_shows_a_mapped_endpoints_provider_not_its_url(home):
     assert store.route_summary({"model": "local"}) == "custom · m"
 
 
-def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_a_mapping(home):
-    # Core hands a fallback entry to its provider as written, so a mapping name there would never be expanded.
+def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_an_alias(home):
+    # Core hands a fallback entry to its provider as written, so an alias name there would never be expanded.
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     route = {"name": "coder", "description": "Writes code.", "model": "coder"}
     store._snapshot({"options": [route], "default": ""}, runtime=True)

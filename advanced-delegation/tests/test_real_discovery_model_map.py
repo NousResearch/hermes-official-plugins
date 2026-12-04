@@ -196,7 +196,7 @@ def test_in_this_mode_delegation_model_and_provider_do_not_route_a_task_without_
     assert plain["model"] is None and plain["override_provider"] is None  # the parent's route
 
 
-def test_an_option_naming_a_mapping_reaches_the_child_on_the_mappings_provider(tmp_path, monkeypatch, plugin_root,
+def test_an_option_naming_an_alias_reaches_the_child_on_the_alias_provider(tmp_path, monkeypatch, plugin_root,
                                                                                 children):
     from tools.delegate_tool import delegate_task
 

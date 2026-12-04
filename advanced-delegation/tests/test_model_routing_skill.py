@@ -545,7 +545,7 @@ def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_curren
 
     path = tmp_path / "os-home" / ".hermes" / "config.yaml"
     options = [{"name": "coder", "description": "Writes code.", "model": "coder", "reasoning_effort": "high"},
-               {"name": "typo", "description": "Names no mapping.", "model": "codr", "reasoning_effort": "high"}]
+               {"name": "typo", "description": "Names no alias.", "model": "codr", "reasoning_effort": "high"}]
     section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
 
     def sync(target):

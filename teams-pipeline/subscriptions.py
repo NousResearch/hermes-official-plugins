@@ -54,12 +54,21 @@ def is_managed_subscription(store: TeamsPipelineStore, subscription_payload: dic
     return bool(expected_client_state_value and candidate_state == expected_client_state_value)
 
 
+def _positive_hours(value: Any, default: int = 24) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 async def maintain_graph_subscriptions(
     *, client: MicrosoftGraphClient, store: TeamsPipelineStore, renew_within_hours: int = 24, extend_hours: int = 24,
     dry_run: bool = False, client_state: str | None = None,
 ) -> dict[str, Any]:
-    threshold_hours = max(1, int(renew_within_hours))
-    extend_hours = max(1, int(extend_hours))
+    threshold_hours = _positive_hours(renew_within_hours, 24)
+    extend_hours = _positive_hours(extend_hours, 24)
     managed_client_state = expected_client_state(client_state)
     now = _utc_now()
     remote_subscriptions = await client.collect_paginated("/subscriptions")

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 #: ``delegation.backend`` value -> the name users see.
 MODES: dict[str, str] = {"default": "Default", "model_map": "Model routes", "profile_routes": "Profile routes"}
@@ -137,17 +137,24 @@ def save_profiles(entries: list[dict[str, Any]], default: str = "") -> None:
 
 # --- validation -------------------------------------------------------------------------------
 
-def alias_route(model: str) -> tuple[dict[str, str], str]:
-    """``(route, problem)`` for a ``model_aliases`` name: the mapping's model, provider, endpoint and own key, read
-    from the live config the way ``/model`` resolves it. ``({}, "")`` when ``model`` names no mapping."""
+def load_aliases() -> Mapping[str, Any]:
+    """The ``model_aliases`` table from the live config, keyed by lowercase name, the way ``/model`` reads it."""
     try:
         from hermes_cli.config import load_config_readonly
-        from hermes_cli.model_switch import _load_direct_aliases, direct_alias_runtime_request
+        from hermes_cli.model_switch import _load_direct_aliases
     except ImportError:  # a core without config-snapshot alias resolution: no mapping can back a route
-        return {}, ""
-    alias = _load_direct_aliases(dict(load_config_readonly() or {})).get(model.strip().lower())
+        return {}
+    return _load_direct_aliases(dict(load_config_readonly() or {}))
+
+
+def alias_route(model: str, aliases: Optional[Mapping[str, Any]] = None) -> tuple[dict[str, str], str]:
+    """``(route, problem)`` for a ``model_aliases`` name: the mapping's model, provider, endpoint and own key.
+    ``({}, "")`` when ``model`` names no mapping. ``aliases`` is a ``load_aliases()`` table; the live config is read
+    when it is omitted."""
+    alias = (load_aliases() if aliases is None else aliases).get(model.strip().lower())
     if alias is None or not str(alias.model or "").strip():
         return {}, ""
+    from hermes_cli.model_switch import direct_alias_runtime_request
     provider, api_key = direct_alias_runtime_request(alias)
     route: dict[str, str] = {"model": alias.model.strip(), "provider": provider}
     if alias.base_url:
@@ -334,9 +341,10 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                 if any(value is not None and not isinstance(value, str)
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
-                # Core hands each fallback to its provider as written and drops one without its own provider. Checked
-                # at save/use only, so a preset file saved before this check still loads.
-                if runtime and not (_text(item.get("provider")) or _text(item.get("base_url"))):
+                # Core hands each fallback to its provider as written: a mapping-backed route's fallback cannot borrow
+                # the provider its route takes from the mapping. Checked at save/use only.
+                mapped = not (_text(entry.get("provider")) or _text(entry.get("base_url")))
+                if runtime and mapped and not (_text(item.get("provider")) or _text(item.get("base_url"))):
                     raise ValueError("A fallback route needs its own provider or base_url.")
                 problems = _validate_route(
                     {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime)

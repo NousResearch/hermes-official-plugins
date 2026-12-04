@@ -55,11 +55,11 @@ never run without the program.
 from __future__ import annotations
 
 import logging
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from agent.delegation_provider import DelegationProvider
 
-from .store import alias_route
+from .store import alias_route, load_aliases
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ def _text(entry: Mapping[str, Any], key: str) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
-def _entry_route(entry: Any) -> tuple[dict[str, Any], str]:
+def _entry_route(entry: Any, aliases: Callable[[], Mapping[str, Any]]) -> tuple[dict[str, Any], str]:
     """``(route, problem)`` for one option. An option with neither ``provider`` nor ``base_url`` runs on the
     ``model_aliases`` entry its ``model`` names; any other model needs one of them."""
     if not isinstance(entry, Mapping):
@@ -99,7 +99,7 @@ def _entry_route(entry: Any) -> tuple[dict[str, Any], str]:
     if isinstance(entry.get("fallback_providers"), list):
         route["fallback_providers"] = list(entry["fallback_providers"])
     if not (route.get("provider") or route.get("base_url")):
-        target, problem = alias_route(route["model"])
+        target, problem = alias_route(route["model"], aliases())
         if problem:
             return {}, f"{problem}; add one to the alias, or set provider or base_url on this option"
         if not target:
@@ -135,8 +135,15 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
                    "ignoring it.", SETTINGS_PATH)
         return {}
     options: dict[str, dict[str, Any]] = {}
+    table: list[Mapping[str, Any]] = []
+
+    def aliases() -> Mapping[str, Any]:  # read once per call, and only when an option names a mapping
+        if not table:
+            table.append(load_aliases())
+        return table[0]
+
     for i, entry in enumerate(raw):
-        route, problem = _entry_route(entry)
+        route, problem = _entry_route(entry, aliases)
         if problem:
             _warn_once("%s.options[%d] %s; skipped.", SETTINGS_PATH, i, problem)
             continue

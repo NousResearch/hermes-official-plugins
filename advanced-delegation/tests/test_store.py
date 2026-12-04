@@ -207,7 +207,9 @@ def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_a_ma
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     route = {"name": "coder", "description": "Writes code.", "model": "coder"}
     store._snapshot({"options": [route], "default": ""}, runtime=True)
-    for parent in (route, {**route, "provider": "openrouter"}):
-        with pytest.raises(ValueError, match="A fallback route needs its own provider or base_url"):
-            store._snapshot({"options": [{**parent, "fallback_providers": [{"model": "coder"}]}], "default": ""},
-                            runtime=True)
+    with pytest.raises(ValueError, match="A fallback route needs its own provider or base_url"):
+        store._snapshot({"options": [{**route, "fallback_providers": [{"model": "coder"}]}], "default": ""},
+                        runtime=True)
+    # A route with its own provider keeps the existing rule: its fallbacks are checked merged with it.
+    explicit = {**route, "provider": "openrouter", "fallback_providers": [{"model": "backup"}]}
+    store._snapshot({"options": [explicit], "default": ""}, runtime=True)

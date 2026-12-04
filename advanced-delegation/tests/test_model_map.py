@@ -381,3 +381,13 @@ def test_daybreak_is_checked_against_the_mappings_provider(provider, aliases, ca
 def test_an_option_level_key_never_follows_the_mapping_to_its_provider(provider, aliases):
     route = _pick(provider, _config(options=[_role("coder", "coder", api_key="option-key")]), "coder")
     assert "api_key" not in route and route["provider"] == "openrouter"
+
+
+def test_the_mapping_table_is_read_once_per_routing_decision(provider, aliases, monkeypatch):
+    from advanced_delegation_plugin import model_map, store
+
+    reads = []
+    monkeypatch.setattr(model_map, "load_aliases", lambda: reads.append(1) or store.load_aliases())
+    config = _config(options=[_role("a", "coder"), _role("b", "coder"), _role("c", "local")])
+    assert set(provider.task_parameters(config)["option"]["enum"]) >= {"a", "b"}
+    assert len(reads) == 1

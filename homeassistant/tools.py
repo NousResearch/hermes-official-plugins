@@ -875,10 +875,15 @@ def _dispatch(coro, log_name: str, fail_msg: str) -> str:
 
 def _handle_list_entities(args: dict, **kw) -> str:
     max_entities = args.get("max")
-    if isinstance(max_entities, str):
-        try:
-            max_entities = int(max_entities)
-        except ValueError:
+    if max_entities is not None:
+        if isinstance(max_entities, bool):
+            return tool_error(f"Invalid 'max' value: {max_entities!r} (expected a positive integer)")
+        if isinstance(max_entities, str):
+            try:
+                max_entities = int(max_entities)
+            except ValueError:
+                return tool_error(f"Invalid 'max' value: {max_entities!r} (expected a positive integer)")
+        if not isinstance(max_entities, int) or max_entities <= 0:
             return tool_error(f"Invalid 'max' value: {max_entities!r} (expected a positive integer)")
     return _dispatch(
         _async_list_entities(

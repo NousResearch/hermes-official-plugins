@@ -270,14 +270,17 @@ def read_from_hermes(hermes: str) -> tuple:
     if got.returncode == 0:
         try:
             parsed = json.loads(got.stdout.strip() or "null")
-            mode = run("config", "get", "delegation.backend").stdout.strip()
-            if mode and mode != "model_map":
+            mode_run = run("config", "get", "delegation.backend")
+            mode = mode_run.stdout.strip() if mode_run.returncode == 0 else ""
+            if mode == "model_map":
+                # --show prints what a providerless entry runs on, so it can follow the model_aliases entry.
+                return parse_options_json(parsed, warnings, defer_alias_routes=True), "hermes config get delegation.backends.model_map.options --json", warnings
+            if mode:
                 warnings.append(f"delegation mode is {mode!r}, so delegate_task offers no routes yet; switch with "
                                 "`hermes config set delegation.backend model_map` (or /delegation model_map)")
-                # --show only lists routes in model_map mode, so a providerless entry is skipped with a warning
-                # rather than holding back the explicit routes.
-                return parse_options_json(parsed, warnings), "hermes config get delegation.backends.model_map.options --json", warnings
-            return parse_options_json(parsed, warnings, defer_alias_routes=True), "hermes config get delegation.backends.model_map.options --json", warnings
+            # --show only lists routes in model_map mode, so a providerless entry is skipped with a warning
+            # rather than holding back the explicit routes.
+            return parse_options_json(parsed, warnings), "hermes config get delegation.backends.model_map.options --json", warnings
         except ValueError:
             warnings.clear()
     shown = run("delegation", "config", "--show")

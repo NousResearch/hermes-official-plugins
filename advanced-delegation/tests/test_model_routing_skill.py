@@ -379,6 +379,21 @@ def test_sync_prefers_config_get_and_warns_outside_model_routes(rl, ledger, monk
     assert "delegation mode is 'default'" in capsys.readouterr().err
 
 
+def test_sync_keeps_explicit_routes_when_the_backend_lookup_fails(rl, ledger, monkeypatch, capsys):
+    """A failed backend lookup must not drop the explicit routes for one providerless entry."""
+    options = OPTIONS + [{"name": "coder", "description": "Writes code.", "model": "coder"}]
+
+    def fake_run(cmd, timeout=None):
+        if cmd[1:3] == ["config", "get"] and cmd[3].endswith("options"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(options), stderr="")
+        return SimpleNamespace(returncode=2, stdout="", stderr="config read failed")
+
+    monkeypatch.setattr(rl, "_run", fake_run)
+    rl.cmd_sync_routes(SimpleNamespace(source=None, hermes="hermes"))
+    assert [r["name"] for r in rl.load_ladder()] == ["fast", "standard", "deep"]
+    assert "#4 (coder)" in capsys.readouterr().err
+
+
 def test_sync_falls_back_to_show_on_an_older_core(rl, ledger, monkeypatch):
     def fake_run(cmd, timeout=None):
         if cmd[1] == "config":

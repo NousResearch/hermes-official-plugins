@@ -80,7 +80,16 @@ class SpotifyClient:
         if response.status_code == 204 or not response.content:
             return empty_response or {"success": True, "status_code": response.status_code, "empty": True}
         if "application/json" in response.headers.get("content-type", ""):
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as exc:
+                err = SpotifyAPIError(
+                    f"Spotify returned malformed JSON (HTTP {response.status_code}).",
+                    status_code=response.status_code,
+                    response_body=response.text.strip(),
+                )
+                err.path = path
+                raise err from exc
         return {"success": True, "text": response.text}
 
     # -- player: reads return an explanatory payload instead of a bare 204 --------

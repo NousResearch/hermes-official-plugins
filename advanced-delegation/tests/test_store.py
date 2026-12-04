@@ -219,3 +219,11 @@ def test_route_summary_drops_daybreak_when_the_alias_moves_off_openai_codex(home
     # delegate_task refuses the option in that state, so the ledger must not list it as a route.
     _write(home, "model_aliases:\n  sol:\n    model: gpt-6-sol\n    provider: openrouter\n")
     assert store.route_summary({"model": "sol", "daybreak": True}) == "gpt-6-sol"
+
+
+def test_route_summary_drops_an_alias_route_whose_fallback_has_no_provider(home):
+    # delegate_task refuses the option: core hands each fallback to its provider as written.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"model": "coder", "fallback_providers": [{"model": "backup"}]}
+    assert store.route_summary(route) == "some/model"
+    assert "openrouter" in store.route_summary({"model": "coder", "fallback_providers": [{"provider": "openrouter", "model": "backup"}]})

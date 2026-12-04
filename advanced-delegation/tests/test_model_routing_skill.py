@@ -586,6 +586,21 @@ def test_a_blank_summary_before_a_valid_alias_route_skips_only_itself(rl, tmp_pa
     assert len(warnings) == 1 and "blank" in warnings[0]
 
 
+def test_a_descriptionless_sibling_is_left_out_of_the_ledger(rl, tmp_path):
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "fast", "description": "Cheap.", "provider": "openrouter", "model": "m1"},
+               {"name": "nodesc", "provider": "openrouter", "model": "m2"},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+    path.write_text(yaml.safe_dump({"model_aliases": {"coder": {"model": "model-a", "provider": "provider-a"}}}),
+                    encoding="utf-8")
+    routes = rl.parse_show(store.describe(section), [])
+    assert [r["name"] for r in routes] == ["fast", "coder"]
+
+
 def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_current_target(rl, tmp_path, monkeypatch):
     """The ledger fingerprints what the route runs on, so repointing the entry changes the route's fingerprint."""
     import hermes_yaml as yaml

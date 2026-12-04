@@ -543,8 +543,9 @@ def describe(section: Mapping[str, Any]) -> str:
         if active:
             lines.append(f"  Active preset: {active}")
         options, default = routes(section), route_default(section)
-        # A nameless entry cannot be a route; counting it would make the ledger abort the whole list.
-        shown = [option for option in options if _text(option.get("name"))]
+        # A route needs a name and a description; counting one without either would list a route
+        # delegate_task refuses, or abort the ledger's whole sync.
+        shown = [option for option in options if _text(option.get("name")) and _text(option.get("description"))]
         lines.append(f"  Model routes ({len(shown)}){f', default: {default}' if default else ''}:")
         width = max((len(_text(o.get('name'))) for o in shown), default=0)
         for option in shown:

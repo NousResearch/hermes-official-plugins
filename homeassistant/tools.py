@@ -344,7 +344,12 @@ async def _api_json(method: str, path: str, timeout: float, payload: Any = None)
                 raise aiohttp.ClientResponseError(
                     resp.request_info, resp.history, status=resp.status,
                     message=text or (resp.reason or ""))
-            return await resp.json()
+            if resp.status == 204:
+                return None
+            raw = await resp.read()
+            if not raw or not raw.strip():
+                return None
+            return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 # ── async helpers (called from sync handlers via _run_async) ─────────────────

@@ -234,3 +234,10 @@ def test_route_summary_drops_an_alias_route_with_a_non_boolean_daybreak(home):
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     assert store.route_summary({"model": "coder", "daybreak": "false"}) == "some/model"
     assert "openrouter" in store.route_summary({"model": "coder", "daybreak": False})
+
+
+def test_route_summary_keeps_an_alias_route_with_no_daybreak_key_and_drops_a_numeric_one(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert "openrouter" in store.route_summary({"model": "coder"})              # absent, as delegate_task treats it
+    assert "openrouter" in store.route_summary({"model": "coder", "daybreak": None})
+    assert store.route_summary({"model": "coder", "daybreak": 1}) == "some/model"  # 1 == True, but not a boolean

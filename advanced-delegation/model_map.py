@@ -113,7 +113,7 @@ def _entry_route(entry: Any, aliases: Callable[[], Mapping[str, Any]]) -> tuple[
         route.pop("api_key", None)
         route.update(target)
     daybreak = entry.get(DAYBREAK_KEY)
-    if daybreak not in (None, True, False):
+    if daybreak is not None and type(daybreak) is not bool:  # type-strict: 1 == True, but it is not a boolean
         return {}, f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
     if daybreak is True and not _is_codex(route.get("provider", "")):
         return {}, f"sets {DAYBREAK_KEY}: true, which needs provider: openai-codex"

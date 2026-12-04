@@ -285,6 +285,7 @@ def test_a_default_daybreak_route_is_gated_too(provider, daybreak_env):
     ({"provider": "openrouter"}, "needs provider: openai-codex"),
     ({"provider": None, "base_url": "https://chatgpt.com/backend-api/codex"}, "needs provider: openai-codex"),
     ({"daybreak": "yes"}, "use true or false"),
+    ({"daybreak": 1}, "use true or false"),  # 1 == True, but it is not a boolean
 ])
 def test_a_misconfigured_daybreak_route_is_skipped_with_a_warning(provider, caplog, change, problem):
     with caplog.at_level(logging.WARNING):

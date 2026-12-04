@@ -226,6 +226,10 @@ def parse_show(text: str, warnings: Optional[List[str]] = None) -> List[Dict[str
             else:
                 out.append(_route(pending[0], pending[1], parts[0], parts[1], effort, tier, "daybreak" in extras))
             pending = None
+    if pending:
+        # A name header with no summary line: skip it rather than aborting the whole list.
+        seen += 1
+        warnings.append(_malformed(seen, pending[0], "no route line"))
     if seen != expected:
         raise ValueError(f"parsed {seen} of {expected} routes from `--show`; the output format may have changed")
     return out

@@ -515,7 +515,7 @@ def route_summary(route: Mapping[str, Any]) -> str:
         fallbacks = route.get("fallback_providers")
         bare_fallback = any(isinstance(item, Mapping) and not (_text(item.get("provider")) or _text(item.get("base_url")))
                             for item in fallbacks) if isinstance(fallbacks, list) else False
-        bad_daybreak = "daybreak" in route and route.get("daybreak") not in (True, False)
+        bad_daybreak = route.get("daybreak") is not None and type(route.get("daybreak")) is not bool
         if bare_fallback or bad_daybreak or (route.get("daybreak") is True and not _codex_provider(where)):
             # delegate_task refuses all three: a fallback entry is handed to its provider as written, daybreak must be
             # a boolean, and Daybreak needs openai-codex. The model alone makes the route ledger skip the option.
@@ -543,9 +543,11 @@ def describe(section: Mapping[str, Any]) -> str:
         if active:
             lines.append(f"  Active preset: {active}")
         options, default = routes(section), route_default(section)
-        lines.append(f"  Model routes ({len(options)}){f', default: {default}' if default else ''}:")
-        width = max((len(_text(o.get('name'))) for o in options), default=0)
-        for option in options:
+        # A nameless entry cannot be a route; counting it would make the ledger abort the whole list.
+        shown = [option for option in options if _text(option.get("name"))]
+        lines.append(f"  Model routes ({len(shown)}){f', default: {default}' if default else ''}:")
+        width = max((len(_text(o.get('name'))) for o in shown), default=0)
+        for option in shown:
             name = _text(option.get("name"))
             mark = "  (default)" if name == default else ""
             lines.append(f"    {name.ljust(width)}  {_text(option.get('description'))}")

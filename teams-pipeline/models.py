@@ -148,7 +148,11 @@ class MeetingArtifact(_Model):
             raise ValueError("MeetingArtifact.artifact_type must be transcript, recording, or call_record.")
         super().__post_init__()
         if self.size_bytes is not None:
+            if isinstance(self.size_bytes, bool):
+                raise ValueError("MeetingArtifact.size_bytes must be a non-negative integer.")
             self.size_bytes = int(self.size_bytes)
+            if self.size_bytes < 0:
+                raise ValueError("MeetingArtifact.size_bytes must be a non-negative integer.")
 
 
 @dataclass

@@ -297,7 +297,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             token = data.get("access_token")
             if not token:
                 raise RuntimeError(f"QQ Bot token response missing access_token: {data}")
-            expires_in = int(data.get("expires_in", 7200))
+            raw_exp = data.get("expires_in")
+            try:
+                expires_in = max(0, int(raw_exp)) if raw_exp is not None and not isinstance(raw_exp, bool) else 7200
+            except (TypeError, ValueError):
+                expires_in = 7200
             self._access_token = token
             self._token_expires_at = time.time() + expires_in
             logger.info("[%s] Access token refreshed, expires in %ds", self._log_tag, expires_in)

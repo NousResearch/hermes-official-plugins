@@ -88,7 +88,7 @@ class _MtimeCache:
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             logger.warning("[Feishu-Rules] Failed to read %s, using empty config", path)
             data = {}
         data = data if isinstance(data, dict) else {}
@@ -123,8 +123,9 @@ def load_config() -> CommentsConfig:
         return CommentsConfig()
     raw_docs = raw.get("documents", {})
     documents = {str(key): _parse_document_rule(rule_raw) for key, rule_raw in (raw_docs.items() if isinstance(raw_docs, dict) else ()) if isinstance(rule_raw, dict)}
+    enabled_raw = raw.get("enabled")
     return CommentsConfig(
-        enabled=raw.get("enabled", True), policy=_parse_policy(raw.get("policy", "pairing"), "pairing"),
+        enabled=True if enabled_raw is None else bool(enabled_raw), policy=_parse_policy(raw.get("policy", "pairing"), "pairing"),
         allow_from=_parse_frozenset(raw.get("allow_from")) or frozenset(), documents=documents,
     )
 

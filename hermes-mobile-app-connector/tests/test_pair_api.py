@@ -1351,6 +1351,369 @@ def test_real_gateway_starts_and_stops_push_on_pair_without_restart(tmp_path, pr
     assert answers["unpair"]["stopped"] == ["push"], out
 
 
+# A stand-in for the legacy push plugin (the real one is not available to CI). Like the real one it
+# registers the ``push`` platform under its own plugin name and the turn hooks, and sends a finished
+# turn's reply to the relay only with a URL and install key from the environment or the profile's
+# secrets: it never reads the pairing this plugin stores.
+OLD_PUSH_STUB = """
+import json, os, urllib.request
+
+_replies = {}
+
+
+def _secret(name):
+    try:
+        from gateway.platforms._shared import get_scoped_secret
+        return get_scoped_secret(name) or ""
+    except ImportError:
+        return os.getenv(name, "")
+
+
+def _on_turn_reply(**kwargs):
+    _replies[kwargs.get("session_id")] = kwargs.get("assistant_response")
+
+
+def _on_session_end(**kwargs):
+    reply = _replies.pop(kwargs.get("session_id"), None)
+    url, key = _secret("HERMES_MOBILE_PUSH_RELAY_URL"), _secret("HERMES_MOBILE_PUSH_INSTALL_KEY")
+    if reply and url and key:
+        request = urllib.request.Request(
+            url.rstrip("/") + "/notify", data=json.dumps({"body": reply}).encode("utf-8"), method="POST",
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json",
+                     "User-Agent": "hermes-mobile-push/1.12.0"})
+        urllib.request.urlopen(request, timeout=10).read()
+
+
+def _adapter(config):
+    from gateway.config import Platform
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+
+    class OldPushAdapter(BasePlatformAdapter):
+        def __init__(self, config):
+            super().__init__(config=config, platform=Platform("push"))
+
+        async def connect(self, *, is_reconnect=False):
+            self._mark_connected()
+            return True
+
+        async def disconnect(self):
+            self._mark_disconnected()
+
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            return SendResult(success=False, error="stand-in")
+
+        async def get_chat_info(self, chat_id):
+            return {"name": "Push", "type": "push"}
+
+    return OldPushAdapter(config)
+
+
+def register(ctx):
+    ctx.register_platform(name="push", label="Old push", adapter_factory=_adapter, check_fn=lambda: True)
+    ctx.register_hook("post_llm_call", _on_turn_reply)
+    ctx.register_hook("on_session_end", _on_session_end)
+"""
+OLD_PUSH_MANIFEST = 'name: hermes-mobile-push\nversion: "1.12.0"\nkind: platform\n'
+
+# A test plugin that finishes a turn inside the gateway on request: Hermes' own hook dispatch, in the
+# scope the gateway runs that profile's turns in. The driver asks by writing <home>/mobile-test-turns/fire.
+TURNS_PLUGIN = "mobile-test-turns"
+TURNS_PLUGIN_SOURCE = """
+import contextlib, os, threading
+from pathlib import Path
+
+
+def register(ctx):
+    if not os.environ.get("MOBILE_TEST_TURNS"):
+        return  # only the gateway finishes turns, not the driver's dashboard process
+    from hermes_constants import get_hermes_home
+    home = Path(get_hermes_home())
+    box = home / "mobile-test-turns"
+    box.mkdir(exist_ok=True)
+    stop = threading.Event()
+
+    def finish_turn(turn):
+        from hermes_cli.plugins import invoke_hook
+        fields = dict(session_id="20261204_09" + turn.zfill(4) + "_abcdef", task_id="task", turn_id="turn-" + turn,
+                      model="test/model", platform="desktop")
+        invoke_hook("post_llm_call", **fields, user_message="Hello", assistant_response="Reply " + turn,
+                    conversation_history=[])
+        invoke_hook("on_session_end", **fields, completed=True, failed=False, interrupted=False,
+                    turn_exit_reason="text_response(stop)")
+
+    def run():
+        while not stop.wait(0.1):
+            fire = box / "fire"
+            if not fire.exists():
+                continue
+            turn = fire.read_text().strip()
+            fire.unlink()
+            try:
+                if home.parent.name == "profiles":
+                    from gateway.run import _profile_runtime_scope
+                    scope = _profile_runtime_scope(home)
+                else:
+                    scope = contextlib.nullcontext()
+                with scope:
+                    finish_turn(turn)
+                outcome = "ok"
+            except Exception as error:
+                outcome = repr(error)
+            (box / ("done-" + turn)).write_text(outcome)
+
+    threading.Thread(target=run, daemon=True).start()
+    ctx.on_unload(stop.set)
+"""
+
+
+def _sandbox_turns(home: Path, relay_url: str, install_key: str) -> None:
+    """Relay settings in the profile's ``.env`` (where a legacy push plugin reads them too) and the
+    plugin that finishes turns on request."""
+    plugin = home / "plugins" / TURNS_PLUGIN
+    plugin.mkdir()
+    (plugin / "plugin.yaml").write_text(f'name: {TURNS_PLUGIN}\nversion: "1.0.0"\ndescription: "Finishes test turns"\n')
+    (plugin / "__init__.py").write_text(TURNS_PLUGIN_SOURCE)
+    (home / "config.yaml").write_text(f"plugins:\n  enabled: [{PLUGIN_NAME}, {TURNS_PLUGIN}]\n")
+    (home / ".env").write_text(
+        f"HERMES_MOBILE_PUSH_RELAY_URL={relay_url}\nHERMES_MOBILE_PUSH_INSTALL_KEY={install_key}\n")
+
+
+REAL_GATEWAY_LEGACY_DRIVER = r"""
+import http.server, json, os, shutil, sys, threading, time
+from pathlib import Path
+
+out_path, profile = sys.argv[1], sys.argv[2] or None
+root = Path(os.environ["HERMES_HOME"])
+target = root if profile is None else root / "profiles" / profile
+CONNECTOR, OLD = "hermes-mobile-app-connector", "hermes-mobile-push"
+posts = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        posts.append((self.path, self.headers.get("User-Agent", ""), self.headers.get("Authorization", "")))
+        reply = b'{"status":"delivered","delivered":1}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("MOBILE_TEST_RELAY_PORT") or 0)), Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+from gateway.control_socket import query_gateway_control
+
+
+def status():
+    return query_gateway_control(root, "status", timeout=5.0) or {}
+
+
+def push_state():
+    key = "push" if profile is None else f"{profile}:push"
+    return ((status().get("platforms") or {}).get(key) or {}).get("state")
+
+
+def wait_until(ready, seconds):
+    deadline = time.monotonic() + seconds
+    while not ready() and time.monotonic() < deadline:
+        time.sleep(0.25)
+    return ready()
+
+
+def serving():
+    current = status()
+    return current.get("gateway_state") == "running" and (
+        profile is None or profile in (current.get("served_profiles") or []))
+
+
+if not wait_until(serving, 120):
+    raise SystemExit("gateway never came up: " + json.dumps(status()))
+time.sleep(2.0)  # past the startup platform pass
+
+from fastapi.testclient import TestClient
+import hermes_cli.web_server as server
+
+client = TestClient(server.app)
+client.__enter__()
+headers = {"Authorization": f"Bearer {server._SESSION_TOKEN}", "Host": "127.0.0.1"}
+url = "/api/plugins/hermes-mobile-app-connector/pair" + (f"?profile={profile}" if profile else "")
+paired = client.post(url, headers=headers, json={"relay_url": f"http://127.0.0.1:{srv.server_address[1]}"})
+wait_until(lambda: push_state() == "connected", 20)
+pushed = push_state()
+
+
+def reload(home):
+    # The gateway's own answer: the hooks each mobile plugin it loaded for *home* holds now.
+    answer = query_gateway_control(root, "reload-plugins", params={"home": str(home)}, timeout=60.0) or {}
+    hooks = {a.get("name"): sorted((a.get("activated_now") or {}).get("hooks") or [])
+             for a in answer.get("activations") or [] if a.get("name") in (CONNECTOR, OLD)}
+    return {"reloaded": answer.get("reloaded"), "hooks": hooks, "gateway_pid": status().get("answering_pid")}
+
+
+steps = {}
+turns = [0]
+
+
+def finish_turn(home):
+    # One finished turn inside the gateway, in *home*'s profile: who sent its notification to the
+    # relay, as "<plugin> <install key's first letter>" per /notify request.
+    turns[0] += 1
+    turn, box, seen = str(turns[0]), home / "mobile-test-turns", len(posts)
+    (box / "fire.tmp").write_text(turn)
+    (box / "fire.tmp").replace(box / "fire")
+    done = box / ("done-" + turn)
+    if not wait_until(done.exists, 30) or done.read_text() != "ok":
+        raise SystemExit("turn not finished: " + (done.read_text() if done.exists() else "no answer"))
+    wait_until(lambda: len(posts) > seen, 10)
+    time.sleep(1.5)  # anything a second plugin sends has arrived by now
+    return sorted(agent.split("/")[0] + " " + auth[len("Bearer "):][:1]
+                  for path, agent, auth in posts[seen:] if path == "/notify")
+
+
+def switch_on_legacy(home):
+    # What a released app does: it installs the legacy push plugin and switches it on.
+    old = home / "plugins" / OLD
+    old.mkdir(parents=True)
+    (old / "plugin.yaml").write_text(__OLD_PUSH_MANIFEST__, encoding="utf-8")
+    (old / "__init__.py").write_text(__OLD_PUSH_STUB__, encoding="utf-8")
+    config = home / "config.yaml"
+    listed = config.read_text(encoding="utf-8")
+    if f"enabled: [{CONNECTOR}, " not in listed:
+        raise SystemExit("unexpected config.yaml: " + listed)
+    config.write_text(listed.replace(f"enabled: [{CONNECTOR}, ", f"enabled: [{CONNECTOR}, {OLD}, "), encoding="utf-8")
+
+
+sends = {}
+steps["connector_alone"] = reload(target)
+sends["connector_alone"] = finish_turn(target)
+switch_on_legacy(target)
+steps["legacy_on"] = reload(target)
+sends["legacy_on"] = finish_turn(target)
+if profile:
+    steps["root_meanwhile"] = reload(root)
+    sends["root_meanwhile"] = finish_turn(root)
+# What the app's update does: it removes the legacy plugin's folder.
+shutil.rmtree(target / "plugins" / OLD)
+steps["legacy_removed"] = reload(target)
+sends["legacy_removed"] = finish_turn(target)
+if profile:
+    # The other way round: the legacy plugin lives in the root profile only.
+    switch_on_legacy(root)
+    steps["legacy_on_at_root"] = reload(root)
+    sends["root_with_legacy"] = finish_turn(root)
+    sends["profile_meanwhile"] = finish_turn(target)
+srv.shutdown()
+Path(out_path).write_text(json.dumps({"pair_status": paired.status_code, "push": pushed, "steps": steps, "sends": sends}))
+os._exit(0)
+"""
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.mark.skipif(not _hermes_available(), reason="needs a Hermes checkout on PYTHONPATH (run on the test server)")
+@pytest.mark.skipif(sys.platform == "win32", reason="drives a real gateway over its POSIX control socket")
+@pytest.mark.parametrize("profile", ["", "work"])
+def test_real_gateway_reload_hands_push_to_a_legacy_plugin_and_back_without_restart(tmp_path, profile):
+    """On a running gateway, a legacy push plugin that appears switched on sends the notifications
+    from the next ``reload-plugins`` on and this plugin stops; once its folder is removed and plugins
+    reload, this plugin sends again. The gateway never restarts, and under a multiplexed gateway
+    another profile's legacy plugin never quiets a profile (legacy in the named profile only, then
+    in the root profile only)."""
+    root = tmp_path / "home"
+    port = _free_port()
+    _sandbox_home(root)
+    _sandbox_turns(root, f"http://127.0.0.1:{port}", "r" * 43)
+    if profile:
+        _sandbox_home(root / "profiles" / profile)
+        _sandbox_turns(root / "profiles" / profile, f"http://127.0.0.1:{port}", "p" * 43)
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("HERMES_", "GATEWAY_")) and key not in ("TMPDIR", "TMP", "TEMP")}
+    env.update({"HERMES_HOME": str(root), "HOME": str(tmp_path / "user"), "TMPDIR": str(tmp_path),
+                "PYTHONDONTWRITEBYTECODE": "1"})
+    if profile:
+        env["GATEWAY_MULTIPLEX_PROFILES"] = "1"
+    (tmp_path / "user").mkdir()
+    log = (tmp_path / "gateway.log").open("w")
+    gateway = subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "gateway", "run"],
+                               env={**env, "MOBILE_TEST_TURNS": "1"},
+                               cwd=tmp_path, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        result_path = tmp_path / "result.json"
+        driver = (REAL_GATEWAY_LEGACY_DRIVER.replace("__OLD_PUSH_STUB__", repr(OLD_PUSH_STUB))
+                  .replace("__OLD_PUSH_MANIFEST__", repr(OLD_PUSH_MANIFEST)))
+        done = subprocess.run([sys.executable, "-c", driver, str(result_path), profile],
+                              env={**{k: v for k, v in env.items() if k != "GATEWAY_MULTIPLEX_PROFILES"},
+                                   "MOBILE_TEST_RELAY_PORT": str(port)},
+                              cwd=tmp_path, capture_output=True, text=True, timeout=240, check=False)
+        still_running = gateway.poll() is None
+    finally:
+        gateway.terminate()
+        try:
+            gateway.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            gateway.kill()
+            gateway.wait(timeout=10)
+        log.close()
+    gateway_log = (tmp_path / "gateway.log").read_text(errors="replace")[-2000:]
+    assert done.returncode == 0 and result_path.exists(), done.stderr[-2000:] + gateway_log
+    out = json.loads(result_path.read_text())
+    steps, sends = out["steps"], out["sends"]
+    assert all(step["reloaded"] is True for step in steps.values()), out
+    # Who sent each finished turn's notification: "<plugin> <first letter of the profile's install key>".
+    key = "p" if profile else "r"
+    this_plugin, legacy = [f"{PLUGIN_NAME} {key}"], [f"hermes-mobile-push {key}"]
+    assert sends["connector_alone"] == this_plugin, out
+    # The legacy plugin is on and loaded: it sends, this plugin does not, though both hold the hooks.
+    assert "post_llm_call" in steps["legacy_on"]["hooks"][PLUGIN_NAME], out
+    assert sends["legacy_on"] == legacy, out
+    # Its folder is gone: this plugin sends again.
+    assert sends["legacy_removed"] == this_plugin, out
+    if profile:
+        # The legacy plugin lived in the named profile only: the root profile's turns were this plugin's.
+        assert sends["root_meanwhile"] == [f"{PLUGIN_NAME} r"], out
+        # Then in the root profile only: the named profile's turns stay this plugin's.
+        assert sends["root_with_legacy"] == ["hermes-mobile-push r"], out
+        assert sends["profile_meanwhile"] == this_plugin, out
+    # One gateway process answered throughout.
+    assert still_running and len({step["gateway_pid"] for step in steps.values()}) == 1, out
+    assert steps["connector_alone"]["gateway_pid"] == gateway.pid, out
+
+
+@pytest.mark.skipif(not _hermes_available(), reason="needs a Hermes checkout on PYTHONPATH (run on the test server)")
+def test_real_hermes_pair_notifies_next_to_a_loaded_legacy_push_plugin_without_relay_settings(tmp_path):
+    """A legacy push plugin that is on and loaded, with no relay settings of its own: a phone paired
+    through this plugin's ``/pair`` still gets the finished turn's notification, from this plugin."""
+    home = tmp_path / "home"
+    old = home / "plugins" / "hermes-mobile-push"
+    old.mkdir(parents=True)
+    (old / "plugin.yaml").write_text(OLD_PUSH_MANIFEST)
+    (old / "__init__.py").write_text(OLD_PUSH_STUB)
+    (home / "config.yaml").write_text(f"plugins:\n  enabled: [{PLUGIN_NAME}, hermes-mobile-push]\n")
+    (home / ".env").write_text("")
+    shutil.copytree(ROOT, home / "plugins" / PLUGIN_NAME, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    env = {**os.environ, "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("HERMES_MOBILE_PUSH_RELAY_URL", None)
+    env.pop("HERMES_MOBILE_PUSH_INSTALL_KEY", None)
+    result_path = tmp_path / "result.json"
+    done = subprocess.run([sys.executable, "-c", REAL_HERMES_DRIVER, str(result_path)], env=env, cwd=tmp_path,
+                          capture_output=True, text=True, timeout=180, check=False)
+    assert done.returncode == 0 and result_path.exists(), done.stderr[-2000:]
+    out = json.loads(result_path.read_text())
+    assert out["get_after"]["paired"] is True
+    assert out["hook_delivered"] is True, out
+    assert out["recorded_count"] == 1 and out["recorded_auth_matches"] is True, out
+
+
 @pytest.mark.parametrize("name,status", [
     ("work", 200), ("default", 200), ("a" * 64, 404), ("w0rk_2-x", 404),
     ("Work", 400), ("-work", 400), ("_work", 400), ("a" * 65, 400), ("../work", 400), ("work/x", 400),

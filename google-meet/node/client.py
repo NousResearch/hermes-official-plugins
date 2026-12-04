@@ -18,7 +18,12 @@ class NodeClient:
             raise ValueError("token must be a non-empty string")
         self.url = url
         self.token = token
-        self.timeout = float(timeout)
+        if isinstance(timeout, bool):
+            raise ValueError("timeout must be a positive finite number")
+        parsed_timeout = float(timeout)
+        if not __import__("math").isfinite(parsed_timeout) or parsed_timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        self.timeout = parsed_timeout
 
     def _rpc(self, type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Send one request, return its payload dict; RuntimeError on error envelope / id mismatch."""

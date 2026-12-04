@@ -82,7 +82,7 @@ def validate_card_action(
 
 
 def pop_validated_prompt_state(
-    adapter: Any, *, states: dict[int, dict[str, str]], ident: Any, label: str, open_id: str, chat_id: str,
+    adapter: Any, *, states: dict[Any, dict[str, str]], ident: Any, label: str, open_id: str, chat_id: str,
     unauthorized_fmt: str, operator_repr: str, user_id: str = "", union_id: str = "",
 ) -> Optional[dict[str, str]]:
     """Re-validate on the loop thread (state may have changed since the callback) and pop."""

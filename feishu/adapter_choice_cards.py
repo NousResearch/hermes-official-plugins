@@ -32,6 +32,7 @@ class FeishuChoiceCardsMixin:
         ("hermes_update_prompt_action", "_handle_update_prompt_card_action"),
         ("hermes_clarify_action", "_handle_clarify_card_action"),
         ("hermes_choice_picker_action", "_handle_choice_picker_card_action"),
+        ("hermes_slash_confirm", "_handle_slash_confirm_card_action"),
     )
 
     def _init_choice_card_state(self) -> None:

@@ -1465,6 +1465,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._approval_counter = prompt_id_counter()
         self._update_prompt_state: dict[int, dict[str, str]] = {}
         self._update_prompt_counter = prompt_id_counter()
+        self._slash_confirm_state: dict[str, dict[str, str]] = {}
         self._init_choice_card_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
@@ -1941,7 +1942,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     async def _send_interactive_card(
         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
-        state_map: dict[int, dict[str, str]], state_id: int, session_key: str, extra_state: Optional[dict[str, str]] = None,
+        state_map: dict[Any, dict[str, str]], state_id: Any, session_key: str, extra_state: Optional[dict[str, str]] = None,
     ) -> SendResult:
         """Send a button card and, on success, remember where it went (plus *extra_state*) so a click can be validated."""
         response = await self._feishu_send_with_retry(
@@ -2011,6 +2012,53 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         title = t("platform.feishu.update_prompt.answered_title", icon="✅" if yes else "❌",
                   answer=t("platform.feishu.update_prompt.word_yes" if yes else "platform.feishu.update_prompt.word_no"))
         return _card(title, "green" if yes else "red", t("platform.feishu.update_prompt.answered_by", user=user_name))
+
+    @staticmethod
+    def _build_slash_confirm_card(*, title: str, message: str, confirm_id: str) -> dict[str, Any]:
+        def _btn(label: str, choice: str, btn_type: str) -> dict:
+            return _card_button(label, btn_type, {"hermes_slash_confirm": choice, "confirm_id": confirm_id})
+
+        actions = [
+            _btn(t("platform.feishu.slash_confirm.approve_once"), "once", "primary"),
+            _btn(t("platform.feishu.slash_confirm.always_approve"), "always", "default"),
+            _btn(t("platform.feishu.slash_confirm.cancel"), "cancel", "danger"),
+        ]
+        return _card(title, "orange", message, actions=actions)
+
+    async def send_slash_confirm(
+        self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Approve Once / Always / Cancel buttons; ``confirm_id`` is caller-supplied.
+
+        The buttons carry ``hermes_slash_confirm`` and ``confirm_id`` so the click callback
+        routes back through ``approval.slash_confirm.resolve``. Button-UI adapters resolve via
+        ``send_slash_confirm``; the gateway falls back to text prompts when this returns a
+        non-success ``SendResult``.
+        """
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        try:
+            card = self._build_slash_confirm_card(title=title, message=message, confirm_id=confirm_id)
+            return await self._send_interactive_card(
+                chat_id, card, metadata, "send_slash_confirm failed",
+                state_map=self._slash_confirm_state, state_id=confirm_id, session_key=session_key,
+            )
+        except Exception as exc:
+            logger.warning("[Feishu] send_slash_confirm failed: %s", shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc))
+            return SendResult(success=False, error=shown)
+
+    @staticmethod
+    def _build_resolved_slash_confirm_card(*, choice: str) -> dict[str, Any]:
+        """Raw card JSON shown in place of the buttons once a slash-confirm is resolved."""
+        icon = "✅" if choice in ("once", "always") else "❌"
+        label_key = {
+            "once": "platform.feishu.slash_confirm.resolved_once",
+            "always": "platform.feishu.slash_confirm.resolved_always",
+            "cancel": "platform.feishu.slash_confirm.resolved_cancel",
+        }.get(choice, "platform.feishu.slash_confirm.resolved_cancel")
+        label = t(label_key)
+        return _card(f"{icon} {label}", "green" if choice in ("once", "always") else "red", f"{icon} **{label}**")
 
     @staticmethod
     def _write_update_prompt_response(answer: str) -> None:
@@ -2457,6 +2505,29 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return self._card_response()
         return self._card_response(self._build_resolved_update_prompt_card(answer=answer, user_name=user_name))
 
+    def _handle_slash_confirm_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
+        """Schedule slash-confirm resolution and build the synchronous callback response."""
+        confirm_id = action_value.get("confirm_id")
+        choice = str(action_value.get("hermes_slash_confirm", "") or "")
+        if not confirm_id or choice not in {"once", "always", "cancel"}:
+            logger.debug("[Feishu] Card action has invalid slash-confirm choice=%r confirm_id=%r", choice, confirm_id)
+            return self._card_response()
+        state = self._slash_confirm_state.get(confirm_id)
+        if not state:
+            logger.debug("[Feishu] Slash-confirm %s already resolved or unknown", confirm_id)
+            return self._card_response()
+        checked = validate_card_action(self, event=event, state=state, label="slash confirm", ident=confirm_id)
+        if checked is None:
+            return self._card_response()
+        open_id, chat_id, user_name, user_id, union_id = checked
+        coro = self._resolve_slash_confirm(
+            confirm_id=confirm_id, choice=choice, user_name=user_name,
+            open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id,
+        )
+        if not self._submit_on_loop(loop, coro):
+            return self._card_response()
+        return self._card_response(self._build_resolved_slash_confirm_card(choice=choice))
+
     async def _resolve_approval(
         self, approval_id: Any, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
         user_id: str = "", union_id: str = "",
@@ -2514,6 +2585,49 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
         except Exception as exc:
             logger.error("Failed to resolve Feishu update prompt: %s", exc)
+
+    async def _resolve_slash_confirm(
+        self, confirm_id: str, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
+        user_id: str = "", union_id: str = "",
+    ) -> None:
+        """Pop slash-confirm state and resolve the pending confirm via ``approval.slash_confirm``."""
+        state = pop_validated_prompt_state(
+            self, states=self._slash_confirm_state, ident=confirm_id, label="Slash-confirm", open_id=open_id,
+            chat_id=chat_id, unauthorized_fmt="[Feishu] Unauthorized slash-confirm click by %s for %s",
+            operator_repr=open_id or "<unknown>", user_id=user_id, union_id=union_id,
+        )
+        if not state:
+            return
+        try:
+            from approval.slash_confirm import resolve as _resolve_slash_confirm_mod
+            result = await _resolve_slash_confirm_mod(
+                session_key=state["session_key"], confirm_id=confirm_id, choice=choice,
+            )
+            if result:
+                logger.info(
+                    "Feishu slash-confirm resolved for session %s (choice=%s): %s",
+                    state["session_key"], choice, result,
+                )
+                # Send the handler's result message to the user, like WhatsApp does. Without this
+                # the "✨ Session reset! Current model: ..." banner disappears silently after card
+                # confirmation.
+                _chat = str(state.get("chat_id", "") or chat_id or "")
+                if _chat:
+                    try:
+                        await self._feishu_send_with_retry(
+                            chat_id=_chat, msg_type="text",
+                            payload=json.dumps({"text": result}, ensure_ascii=False),
+                            reply_to=None, metadata=None,
+                        )
+                    except Exception as send_exc:
+                        logger.warning("[Feishu] Failed to send slash-confirm resolution message: %s", send_exc)
+            else:
+                logger.info(
+                    "Feishu slash-confirm resolved for session %s (choice=%s) — stale or no-op",
+                    state["session_key"], choice,
+                )
+        except Exception as exc:
+            logger.error("Failed to resolve slash confirm from Feishu button: %s", exc)
 
     def _is_card_action_duplicate(self, token: str) -> bool:
         """Return True if this card action token was already processed within the dedup window."""

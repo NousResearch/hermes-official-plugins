@@ -1585,9 +1585,15 @@ def switch_on_legacy(home):
     (old / "__init__.py").write_text(__OLD_PUSH_STUB__, encoding="utf-8")
     config = home / "config.yaml"
     listed = config.read_text(encoding="utf-8")
-    if f"enabled: [{CONNECTOR}, " not in listed:
+    flow, item = f"enabled: [{CONNECTOR}, ", f"- {CONNECTOR}\n"
+    if flow in listed:
+        listed = listed.replace(flow, f"enabled: [{CONNECTOR}, {OLD}, ")
+    elif item in listed:  # Hermes wrote the selection back as a block list
+        indent = listed[:listed.index(item)].rsplit("\n", 1)[-1]
+        listed = listed.replace(item, item + indent + f"- {OLD}\n", 1)
+    else:
         raise SystemExit("unexpected config.yaml: " + listed)
-    config.write_text(listed.replace(f"enabled: [{CONNECTOR}, ", f"enabled: [{CONNECTOR}, {OLD}, "), encoding="utf-8")
+    config.write_text(listed, encoding="utf-8")
 
 
 sends = {}
@@ -1640,8 +1646,9 @@ def test_real_gateway_reload_hands_push_to_a_legacy_plugin_and_back_without_rest
         _sandbox_turns(root / "profiles" / profile, f"http://127.0.0.1:{port}", "p" * 43)
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("HERMES_", "GATEWAY_")) and key not in ("TMPDIR", "TMP", "TEMP")}
+    # No default-plugin fetch at gateway start: it rewrites plugins.enabled under the driver's own edit.
     env.update({"HERMES_HOME": str(root), "HOME": str(tmp_path / "user"), "TMPDIR": str(tmp_path),
-                "PYTHONDONTWRITEBYTECODE": "1"})
+                "PYTHONDONTWRITEBYTECODE": "1", "HERMES_DISABLE_LAZY_INSTALLS": "1"})
     if profile:
         env["GATEWAY_MULTIPLEX_PROFILES"] = "1"
     (tmp_path / "user").mkdir()

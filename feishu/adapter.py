@@ -4350,6 +4350,12 @@ def app_credentials(extra: dict[str, Any]) -> tuple[str, str]:
 
 
 def _is_connected(config) -> bool:
-    """Feishu counts as connected once app_id is configured."""
+    """Feishu counts as connected once app_id (and env app_secret when env-only) is configured."""
     extra = getattr(config, "extra", {}) or {}
-    return bool(extra.get("app_id"))
+    if extra.get("app_id"):
+        return True
+    from gateway.platforms._shared import extra_or_secret
+    return bool(
+        extra_or_secret(extra, "app_id", "FEISHU_APP_ID")
+        and extra_or_secret(extra, "app_secret", "FEISHU_APP_SECRET")
+    )

@@ -153,6 +153,14 @@ _MAX_TEXT_INJECT_BYTES = 100 * 1024
 _FEISHU_CONNECT_ATTEMPTS = 3
 _FEISHU_SEND_ATTEMPTS = 3
 _FEISHU_APP_LOCK_SCOPE = "feishu-app-id"
+# --- Send-channel breaker ---
+# 发送链自愈断路器：SDK HTTP 调用在网络挂起时可能无限等待（requests 超时不覆盖 DNS
+# 解析时间），线程池线程被占满后所有发送永久阻塞、无自愈。断路器：连续超时 →
+# 健康探测 → 失败则 fatal error → Gateway 重连适配器（重建线程池 = 真正的恢复）。
+_FEISHU_SEND_BREAKER_THRESHOLD = 3       # consecutive send timeouts before escalation
+_FEISHU_SEND_BREAKER_COOLDOWN = 60.0     # seconds between breaker trips (prevents hot reconnect loop)
+_FEISHU_SEND_SDK_TIMEOUT = 45.0          # send-path SDK call timeout (seconds)
+_FEISHU_HEALTH_CHECK_TIMEOUT = 10.0      # send-channel health probe timeout (seconds)
 _DEFAULT_TEXT_BATCH_DELAY_SECONDS = 0.6
 _DEFAULT_TEXT_BATCH_MAX_MESSAGES = 8
 _DEFAULT_TEXT_BATCH_MAX_CHARS = 4000
@@ -1339,6 +1347,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
+        # Send-channel breaker state: consecutive send timeouts trip the breaker;
+        # a successful send or a healthy probe resets the counter.
+        self._send_timeout_count: int = 0
+        self._last_send_timeout_at: float = 0.0
+        self._last_breaker_trip_at: float = 0.0
         self._text_batch_state = FeishuBatchState()
         self._pending_text_batches = self._text_batch_state.events
         self._pending_text_batch_tasks = self._text_batch_state.tasks
@@ -1473,15 +1486,33 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 self._sdk_executor = executor
             return executor
 
-    async def _run_blocking(self, func, *args):
+    async def _run_blocking(self, func, *args, timeout: Optional[float] = None, _count_timeout: bool = True):
         """Run a blocking Feishu SDK call on the adapter-owned thread pool.
 
         ``copy_context().run`` mirrors ``asyncio.to_thread``: the worker sees the caller's
         profile HERMES_HOME override / secret scope (multiplexed dedup flush, thread lookup).
+
+        ``timeout`` bounds the SDK call (send-channel breaker): every send timeout
+        increments ``_send_timeout_count``; consecutive timeouts trip the breaker (health
+        probe → fatal error → gateway reconnect watcher rebuilds the adapter, recreating the
+        SDK thread pool).  ``_count_timeout=False`` lets the health probe itself run without
+        re-arming the breaker.
         """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        awaitable = loop.run_in_executor(
             self._get_sdk_executor(), contextvars.copy_context().run, func, *args)
+        if timeout is None:
+            return await awaitable
+        try:
+            return await asyncio.wait_for(awaitable, timeout=timeout)
+        except TimeoutError:
+            if _count_timeout:
+                self._count_send_timeout()
+            # bare asyncio.TimeoutError has an empty str(), which breaks base.py's
+            # _is_timeout_error keyword matching → the timeout is misclassified as a plain
+            # error and sent via the text fallback path.  Re-raise with a recognizable
+            # description so the upstream retry/fallback classification works.
+            raise TimeoutError(f"Feishu SDK call timed out after {timeout:.0f}s") from None
 
     def _shutdown_sdk_executor(self) -> None:
         """Stop the adapter-owned SDK executor without touching the loop default."""
@@ -1513,6 +1544,77 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             await self._notify_fatal_error()
         except Exception:
             logger.debug("[Feishu] fatal-error notify failed", exc_info=True)
+
+    def _count_send_timeout(self) -> None:
+        """Increment the send-channel timeout counter and arm the breaker.
+
+        Successful sends reset the counter (see ``_feishu_send_with_retry``), so the breaker
+        only trips on *consecutive* failures — a few transient slow messages across the day
+        cannot accumulate into a false trip.
+        """
+        self._send_timeout_count += 1
+        self._last_send_timeout_at = time.time()
+        logger.error(
+            "[Feishu] Send-channel timeout #%d (breaker threshold %d)",
+            self._send_timeout_count,
+            _FEISHU_SEND_BREAKER_THRESHOLD,
+        )
+        if self._send_timeout_count >= _FEISHU_SEND_BREAKER_THRESHOLD:
+            try:
+                asyncio.get_running_loop().create_task(
+                    self._health_check_and_escalate()
+                )
+            except RuntimeError:
+                # No running loop (e.g. teardown) — counters are still observable via logs.
+                pass
+
+    async def _health_check_and_escalate(self) -> None:
+        """Probe the send channel after repeated timeouts.
+
+        - Probe OK: the channel is alive; the timeouts were slow messages, not a dead channel
+          → reset the counter so a slow period cannot keep the breaker armed.
+        - Probe failed/timeout: set a fatal error so the gateway reconnect watcher restarts
+          the adapter — rebuilding the SDK thread pool is the actual recovery for wedged
+          threads.
+
+        Cooldown prevents a hot reconnect loop during network flapping: the breaker can only
+        trip once per ``_FEISHU_SEND_BREAKER_COOLDOWN``.
+        """
+        now = time.time()
+        if now - self._last_breaker_trip_at < _FEISHU_SEND_BREAKER_COOLDOWN:
+            return
+        try:
+            await self._health_check_send_channel()
+            self._last_breaker_trip_at = now
+            self._send_timeout_count = 0
+            logger.warning(
+                "[Feishu] Send-channel probe OK — channel alive, breaker counter reset"
+            )
+        except Exception:
+            self._last_breaker_trip_at = now
+            self._set_fatal_error(
+                "send_channel_exhausted",
+                "Send channel unhealthy after repeated timeouts (breaker tripped)",
+                retryable=True,
+            )
+            await self._notify_fatal_error_safe()
+
+    async def _health_check_send_channel(self) -> None:
+        """Minimal health probe via /bot/v3/info (no user-visible side effects).
+
+        Uses a 10s timeout — if the REST channel is alive this returns quickly.  Raises on
+        timeout / error so the caller can escalate.
+        """
+        if not self._client:
+            raise RuntimeError("No Feishu client available for health check")
+        await asyncio.wait_for(
+            self._run_blocking(
+                self._client.request,
+                _tenant_get_request("/open-apis/bot/v3/info"),
+                _count_timeout=False,
+            ),
+            timeout=_FEISHU_HEALTH_CHECK_TIMEOUT,
+        )
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
@@ -3637,7 +3739,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
             )
             request = self._build_reply_message_request(effective_reply_to, body)
-            return await self._run_blocking(self._client.im.v1.message.reply, request)
+            return await self._run_blocking(self._client.im.v1.message.reply, request, timeout=_FEISHU_SEND_SDK_TIMEOUT)
         if thread_id:
             # reply→create fallback inside a topic: thread_id as receive_id keeps it in the topic.
             receive_id, receive_id_type = thread_id, "thread_id"
@@ -3649,7 +3751,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=str(uuid.uuid4()),
         )
         request = self._build_create_message_request(receive_id_type, body)
-        return await self._run_blocking(self._client.im.v1.message.create, request)
+        return await self._run_blocking(self._client.im.v1.message.create, request, timeout=_FEISHU_SEND_SDK_TIMEOUT)
 
     @staticmethod
     def _response_succeeded(response: Any) -> bool:
@@ -3837,6 +3939,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         active_reply_to = None
                         response = await _raw(None)
+                # send-channel breaker: a successful send proves the channel is alive — reset the breaker
+                # counter so only *consecutive* timeouts can trip it.
+                if self._response_succeeded(response):
+                    self._send_timeout_count = 0
                 return response
             except Exception as exc:
                 last_error = exc

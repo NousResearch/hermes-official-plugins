@@ -2584,3 +2584,72 @@ class TestFatalErrorNotifyPairing(unittest.TestCase):
         self.assertFalse(connected)
         mock_notify.assert_awaited_once()
         self.assertEqual(adapter._fatal_error_code, "feishu_connect_error")
+
+
+class TestSendChannelBreaker(unittest.TestCase):
+    """P4: consecutive send timeouts trip a self-healing breaker.
+
+    The breaker counts send-path timeouts; once ``_FEISHU_SEND_BREAKER_THRESHOLD``
+    consecutive timeouts are seen it probes the send channel and, when the probe also
+    fails, sets a fatal error (which the gateway reconnect watcher heals by rebuilding the
+    adapter and its SDK thread pool).  A healthy probe resets the counter, and a successful
+    send resets it too (so only *consecutive* timeouts can trip the breaker).
+    """
+
+    @staticmethod
+    def _make_adapter():
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+        return FeishuAdapter(PlatformConfig())
+
+    def test_send_timeout_below_threshold_does_not_escalate(self):
+        from feishu_plugin.adapter import _FEISHU_SEND_BREAKER_THRESHOLD
+
+        adapter = self._make_adapter()
+        captured = {}
+
+        async def _drive():
+            with patch.object(adapter, "_health_check_and_escalate", new=AsyncMock()) as mock_escalate:
+                captured["escalate"] = mock_escalate
+                for _ in range(_FEISHU_SEND_BREAKER_THRESHOLD - 1):
+                    adapter._count_send_timeout()
+                await asyncio.sleep(0)
+
+        asyncio.run(_drive())
+        self.assertEqual(adapter._send_timeout_count, _FEISHU_SEND_BREAKER_THRESHOLD - 1)
+        captured["escalate"].assert_not_called()
+
+    def test_send_timeout_reaches_threshold_triggers_fatal_escalation(self):
+        from feishu_plugin.adapter import _FEISHU_SEND_BREAKER_THRESHOLD
+
+        adapter = self._make_adapter()
+        captured = {}
+
+        async def _drive():
+            with (
+                patch.object(adapter, "_health_check_send_channel",
+                             new=AsyncMock(side_effect=RuntimeError("probe down"))),
+                patch.object(adapter, "_notify_fatal_error", new=AsyncMock()) as mock_notify,
+            ):
+                captured["notify"] = mock_notify
+                for _ in range(_FEISHU_SEND_BREAKER_THRESHOLD):
+                    adapter._count_send_timeout()
+                # Drain the loop so the scheduled _health_check_and_escalate task runs.
+                pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+        asyncio.run(_drive())
+        self.assertEqual(adapter._fatal_error_code, "send_channel_exhausted")
+        captured["notify"].assert_awaited_once()
+
+    def test_health_check_success_resets_counter(self):
+        adapter = self._make_adapter()
+        adapter._send_timeout_count = 5
+
+        async def _drive():
+            with patch.object(adapter, "_health_check_send_channel", new=AsyncMock()):
+                await adapter._health_check_and_escalate()
+
+        asyncio.run(_drive())
+        self.assertEqual(adapter._send_timeout_count, 0)

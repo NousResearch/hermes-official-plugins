@@ -130,7 +130,7 @@ class BubblewrapProvider(TerminalEnvironmentProvider):
                      "(credential stores, agent sockets and HERMES_HOME are hidden; not an exhaustive list)")]
         try:
             ver = subprocess.run([bwrap, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=5)
+                                 errors="replace", stdin=subprocess.DEVNULL, timeout=5)
             version = (ver.stdout or ver.stderr).strip() or "version unknown"
         except (OSError, subprocess.TimeoutExpired):
             version = "version unknown"

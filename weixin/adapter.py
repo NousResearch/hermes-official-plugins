@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid
+import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid, wave
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -692,6 +692,34 @@ _file_item, _image_item = partial(_media_item, ITEM_FILE), partial(_media_item, 
 _video_item, _voice_item = partial(_media_item, ITEM_VIDEO), partial(_media_item, ITEM_VOICE)
 
 
+def _transcode_silk_to_wav_bytes(silk_data: bytes, sample_rate: int = 24000) -> Optional[bytes]:
+    """Decode Weixin SILK v3 bytes to 16-bit mono WAV bytes using ``pilk`` when available."""
+    try:
+        import pilk  # type: ignore[import-not-found]
+    except ImportError:
+        logger.warning("[Weixin] No SILK decoder available (install pilk); keeping raw .silk voice audio")
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="weixin_silk_") as tmpdir:
+            silk_path = os.path.join(tmpdir, "in.silk")
+            pcm_path = os.path.join(tmpdir, "out.pcm")
+            with open(silk_path, "wb") as f:
+                f.write(silk_data)
+            pilk.decode(silk_path, pcm_path)
+            with open(pcm_path, "rb") as f:
+                pcm_bytes = f.read()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm_bytes)
+        return buf.getvalue()
+    except Exception as exc:
+        logger.warning("[Weixin] Failed to transcode SILK voice to WAV: %s", exc)
+        return None
+
+
 # Inbound media dispatch: item type -> (item key, download timeout, cache fn, mime or None (= guess from
 # file_name), log label). Cache fns are lambdas so monkeypatching the module names takes effect at call time.
 _INBOUND_MEDIA: dict[int, tuple[str, float, Callable[[bytes, str], Awaitable[str]], Optional[str], str]] = {
@@ -959,6 +987,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             data = await _download_and_decrypt_media(
                 self._poll_session, cdn_base_url=self._cdn_base_url, encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=aes_key_b64, full_url=media.get("full_url"), timeout_seconds=timeout_seconds)
+            if item_key == "voice_item":
+                wav_data = await asyncio.to_thread(_transcode_silk_to_wav_bytes, data)
+                if wav_data is not None:
+                    return await cache_audio_from_bytes_async(wav_data, ".wav"), "audio/wav"
             return await cache_fn(data, filename), mime
         except Exception as exc:
             logger.warning("[%s] %s download failed: %s", self.name, label, exc)

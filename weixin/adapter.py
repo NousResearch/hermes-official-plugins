@@ -829,9 +829,16 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             await asyncio.sleep(BACKOFF_DELAY_SECONDS if streak_done else RETRY_DELAY_SECONDS)
             return 0 if streak_done else consecutive_failures
 
+        last_success_ts = time.monotonic()
+        self._last_poll_success_ts = last_success_ts
+
         while self._running:
             try:
-                response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms)
+                poll_ceiling = (timeout_ms / 1000.0) + 30.0
+                response = await asyncio.wait_for(
+                    _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms),
+                    timeout=poll_ceiling,
+                )
                 suggested_timeout = response.get("longpolling_timeout_ms")
                 if isinstance(suggested_timeout, int) and suggested_timeout > 0:
                     timeout_ms = suggested_timeout
@@ -848,6 +855,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     consecutive_failures = await backoff()
                     continue
                 consecutive_failures = 0
+                last_success_ts = time.monotonic()
+                self._last_poll_success_ts = last_success_ts
                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
                 for message in response.get("msgs") or []:
@@ -861,7 +870,18 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 break
             except Exception as exc:
                 consecutive_failures += 1
-                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                if isinstance(exc, asyncio.TimeoutError):
+                    logger.warning("[%s] getUpdates exceeded %.1fs ceiling; recycling poll session", self.name, (timeout_ms / 1000.0) + 30.0)
+                    await self._recycle_poll_session()
+                    last_success_ts = time.monotonic()
+                else:
+                    logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                watchdog_limit = max((timeout_ms / 1000.0) * 3.0 + 60.0, 120.0)
+                if time.monotonic() - last_success_ts >= watchdog_limit:
+                    logger.warning("[%s] Poll liveness watchdog: no successful getUpdates for %.0fs; recycling poll session",
+                                   self.name, time.monotonic() - last_success_ts)
+                    await self._recycle_poll_session()
+                    last_success_ts = time.monotonic()
                 consecutive_failures = await backoff()
                 if consecutive_failures == 0:
                     # Full failure streak: recycle the session. Failed connects through a local proxy (e.g.

@@ -140,11 +140,27 @@ Read off the code at this commit (paths are in this directory):
 | Remote node mode: requests (Meet URL, guest name, duration, `meet_say` text) and replies (status, transcript lines) | The node you approved, over a plain WebSocket (`ws://`, no TLS built in) with the shared token in every request. The node then does all of the above from its own machine | `node/client.py`, `node/protocol.py`, `node/server.py` |
 | Installation | `hermes meet install` downloads Chromium through Hermes and, with `--realtime`, asks before running `apt-get` or `brew` for audio tools | `cli.py` `_cmd_install` |
 
+## Caption language
+
+Meet picks a caption language for each participant. Set the exact name shown in Meet's English
+caption settings (for example, `French`) in the profile that runs Chromium. For a remote node,
+set it in the node's Hermes profile.
+
+```yaml
+plugins:
+  entries:
+    google-meet:
+      settings:
+        caption_language: French
+```
+
+Leave it blank to use Meet's default. If the bot cannot select the requested language,
+`meet_status` reports `captionLanguageError` and the bot uses Meet's current language.
+
 ## Known limitations
 
 - **Meet's UI is matched in English.** The bot opens Meet with `hl=en`; the waiting-room, caption,
-  call-ended and removed checks read Meet's English labels. Caption language is Meet's own
-  per-participant setting and is not changed.
+  call-ended and removed checks read Meet's English labels.
 - **Remote nodes run transcribe mode only.** The node server passes `url`, `guest_name`, `duration`,
   `headed`, `auth_state`, `session_id` and `out_dir` to the bot, not `mode`, so `mode='realtime'` with
   `node=` starts a listen-only bot and `meet_say` text is queued but never spoken

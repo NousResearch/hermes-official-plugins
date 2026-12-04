@@ -227,10 +227,13 @@ def _load_channel_directory() -> dict:
 
 def _coerce_int(value, *, default: int, minimum: int, maximum: int) -> int:
     """Clamped int for MCP tool boundaries; *default* when the client sent an unconvertible value."""
-    try:
-        coerced = int(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         coerced = default
+    else:
+        try:
+            coerced = int(value)
+        except (TypeError, ValueError):
+            coerced = default
     return max(minimum, min(coerced, maximum))
 
 

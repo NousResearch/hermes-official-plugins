@@ -1499,6 +1499,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         except TypeError:
             executor.shutdown(wait=False)
 
+    async def _notify_fatal_error_safe(self) -> None:
+        """Pair a recorded fatal error with gateway notification, tolerating notify failures.
+
+        ``_set_fatal_error()`` only *records* the fatal state — it does not notify the
+        gateway.  Without ``_notify_fatal_error()`` the reconnect handler never runs, the
+        platform is never queued into ``_failed_platforms``, and a wedged adapter never
+        self-heals.  Every other platform adapter pairs the two.  A notify failure is
+        non-fatal here: the fatal state is already recorded and observable via runtime
+        status.
+        """
+        try:
+            await self._notify_fatal_error()
+        except Exception:
+            logger.debug("[Feishu] fatal-error notify failed", exc_info=True)
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
         self._sdk_executor_closing = False  # re-arm the SDK executor after a prior disconnect
@@ -1532,6 +1547,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 )
                 logger.error("[Feishu] %s", message)
                 self._set_fatal_error("feishu_app_lock", message, retryable=False)
+                await self._notify_fatal_error_safe()
                 return False
 
             self._loop = asyncio.get_running_loop()
@@ -1548,6 +1564,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             await self._release_app_lock()
             message = f"Feishu startup failed: {exc}"
             self._set_fatal_error("feishu_connect_error", message, retryable=True)
+            await self._notify_fatal_error_safe()
             logger.error("[Feishu] Failed to connect: %s", exc, exc_info=True)
             return False
 

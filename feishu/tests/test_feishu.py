@@ -2538,3 +2538,49 @@ def test_processing_failure_skips_cross_mark_when_typing_removal_fails(fake_lark
     assert tracker.created == ["Typing"]
     assert tracker.deleted == ["r_typing"]
     assert adapter._pending_processing_reactions["om_msg"] == "r_typing"
+
+
+class TestFatalErrorNotifyPairing(unittest.TestCase):
+    """P7: every ``_set_fatal_error`` call site must pair with ``_notify_fatal_error``.
+
+    ``_set_fatal_error`` only *records* the fatal state — it does not notify the gateway.
+    Without the paired ``_notify_fatal_error`` the reconnect handler never runs, the
+    platform is never queued into ``_failed_platforms``, and a wedged adapter never
+    self-heals.
+    """
+
+    @_clean_env(FEISHU_APP_ID="cli_app", FEISHU_APP_SECRET="secret_app")
+    def test_app_lock_fatal_error_notifies_gateway(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        with (
+            patch("feishu_plugin.adapter.FEISHU_AVAILABLE", True),
+            patch("feishu_plugin.adapter.acquire_scoped_lock", return_value=(False, {"pid": 123})),
+            patch.object(adapter, "_notify_fatal_error", new=AsyncMock()) as mock_notify,
+        ):
+            connected = asyncio.run(adapter.connect())
+
+        self.assertFalse(connected)
+        mock_notify.assert_awaited_once()
+        self.assertEqual(adapter._fatal_error_code, "feishu_app_lock")
+
+    @_clean_env(FEISHU_APP_ID="cli_app", FEISHU_APP_SECRET="secret_app")
+    def test_connect_error_fatal_error_notifies_gateway(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        with (
+            patch("feishu_plugin.adapter.FEISHU_AVAILABLE", True),
+            patch("feishu_plugin.adapter.acquire_scoped_lock", return_value=(True, None)),
+            patch("feishu_plugin.adapter.release_scoped_lock"),
+            patch.object(adapter, "_connect_with_retry", new=AsyncMock(side_effect=RuntimeError("boom"))),
+            patch.object(adapter, "_notify_fatal_error", new=AsyncMock()) as mock_notify,
+        ):
+            connected = asyncio.run(adapter.connect())
+
+        self.assertFalse(connected)
+        mock_notify.assert_awaited_once()
+        self.assertEqual(adapter._fatal_error_code, "feishu_connect_error")

@@ -360,7 +360,12 @@ def verify_fresh(path: str) -> dict:
         return {"pass": False, "error": "verification timed out"}
     for line in r.stdout.splitlines():
         if line.startswith("HANDOFF_VERIFY "):
-            data = json.loads(line[len("HANDOFF_VERIFY "):])
+            try:
+                data = json.loads(line[len("HANDOFF_VERIFY "):])
+            except ValueError as exc:
+                return {"pass": False, "error": f"malformed verify output: {exc}"}
+            if not isinstance(data, dict):
+                return {"pass": False, "error": "malformed verify output: expected JSON object"}
             missing = [i["name"] for i in data.get("image_list", []) if not i.get("has_data")]
             data["pass"] = bool(data.pop("ok", False)) and data.get("triangles", 0) > 0 and not missing
             if missing:

@@ -332,9 +332,24 @@ def generate(args: dict, settings: Callable[[str], Any], session_id: str = "") -
         return tool_error("ElevenLabs returned an empty audio response")
     if not _is_audio(audio, output_format):
         content_type = headers.get("content-type", "missing Content-Type").split(";", 1)[0]
+        # Try to surface a JSON error detail from a misrouted 2xx response
+        try:
+            payload = json.loads(audio)
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            if isinstance(detail, dict):
+                detail_msg = detail.get("message") or detail.get("status") or str(detail)
+            elif isinstance(detail, str):
+                detail_msg = detail
+            elif isinstance(detail, list) and detail:
+                detail_msg = "; ".join(str(d) for d in detail[:3])
+            else:
+                detail_msg = None
+        except (ValueError, AttributeError):
+            detail_msg = None
+        suffix = f": {detail_msg}" if detail_msg else ""
         return tool_error(
             f"ElevenLabs returned HTTP 200 with {content_type}, but the response is not recognizable "
-            f"{FORMATS[output_format]} audio")
+            f"{FORMATS[output_format]} audio{suffix}")
     sound_id = uuid.uuid4().hex[:12]
     path = _save(audio, body["text"], output_format, sound_id)
     requested = body.get("duration_seconds")

@@ -1255,18 +1255,29 @@ def _recording_query(home, verb, **kwargs):
 
 control_socket.query_gateway_control = _recording_query
 
+def settled_push_state(expected, seconds=20.0):
+    # The reconcile answers once the adapter is starting or stopping; the status follows a moment
+    # later ("connecting" first). Wait, bounded, for the expected state, and report the last one read.
+    deadline = time.monotonic() + seconds
+    state = push_state()
+    while state != expected and time.monotonic() < deadline:
+        time.sleep(0.25)
+        state = push_state()
+    return state
+
+
 url = "/api/plugins/hermes-mobile-app-connector/pair" + (f"?profile={profile}" if profile else "")
 pairing = target / "plugin-data" / "hermes-mobile-push" / "pairing.json"
 steps = {}
-for name, call in (
-    ("pair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url})),
-    ("repair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url + "/v2"})),
-    ("unpair", lambda: client.delete(url, headers=headers)),
+for name, call, expected in (
+    ("pair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url}), "connected"),
+    ("repair", lambda: client.post(url, headers=headers, json={"relay_url": relay_url + "/v2"}), "connected"),
+    ("unpair", lambda: client.delete(url, headers=headers), "disabled"),
 ):
     seen = len(asks)
     resp = call()
-    steps[name] = {"status": resp.status_code, "push": push_state(), "paired_file": pairing.is_file(),
-                   "asks": asks[seen:]}
+    steps[name] = {"status": resp.status_code, "push": settled_push_state(expected),
+                   "paired_file": pairing.is_file(), "asks": asks[seen:]}
 srv.shutdown()
 Path(out_path).write_text(json.dumps({"before": before, "steps": steps, "root": str(root), "target": str(target)}))
 os._exit(0)

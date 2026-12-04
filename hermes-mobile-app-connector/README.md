@@ -12,7 +12,11 @@ Requires Hermes 0.23.6 or later (`requires_hermes` in `plugin.yaml`), which prov
 
 ### Replacing the legacy plugins
 
-This plugin replaces the separate `hermes-mobile-push` and `hermes-mobile-device-access` plugins. If either is still installed in the profile's `plugins/` directory, this plugin logs a warning at registration naming it: the legacy copy can register the `push` platform first (shadowing `platforms.push`) and fire duplicate hooks (double notifications). Remove the legacy plugin directory, and keep `<profile>/plugin-data/`, which holds the push pairing, preview key and device queue this plugin goes on using. This plugin never removes or edits a legacy plugin or its config itself; the mobile app's update does that cleanup.
+This plugin replaces the separate `hermes-mobile-push` and `hermes-mobile-device-access` plugins. Released Hermes Agent apps still install those two and rely on them, so this plugin stays out of their way without giving anything up. It always registers in full: the `push` platform, its hooks and the device tools. Where a legacy plugin loads as well, Hermes gives the `push` platform and each tool name to one plugin, so only the notification hooks would run twice.
+
+Those hooks decide each time Hermes calls them. They do nothing while the legacy push plugin is really sending in the profile the hook fires in: it owns the `push` platform in Hermes' registry, and the relay URL and install key are set where it reads them (the environment or the profile's secrets, with a URL it accepts). A pairing stored through this plugin's `/pair` does not count, because the legacy plugin never reads it. In every other case this plugin sends: a legacy plugin that is installed but not switched on, switched on but not loaded, or loaded without relay settings, and any error while checking. One log line says when the hooks first stand down after a plugin load, and one when they send again.
+
+Once the legacy plugin is gone from the registry (the plugin reload or gateway restart after its directory is removed), this plugin sends again, with the data in `<profile>/plugin-data/`: the push pairing, preview key and device queue. Keep that directory. This plugin never removes or edits a legacy plugin or its config itself; the mobile app's update does that cleanup.
 
 ## What it does
 

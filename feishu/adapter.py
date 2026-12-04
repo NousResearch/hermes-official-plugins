@@ -23,6 +23,7 @@ import asyncio
 import collections
 import concurrent.futures
 import contextvars
+import functools
 import hashlib
 import itertools
 import json
@@ -30,6 +31,7 @@ import logging
 import mimetypes
 import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -104,6 +106,21 @@ from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _shared_extra_or_secret,
     get_scoped_secret as _get_scoped_secret, secrets_match, send_error, timestamp_fresh
 )
+from .dns_guard import (
+    DNS_PRE_RESOLVE_TIMEOUT,
+    FeishuDnsGuard,
+    activate_dns_thread,
+    first_ipv4,
+    getaddrinfo_bounded,
+    install as _install_dns_guard,
+    run_with_dns_override,
+)
+
+
+# Install the pass-through DNS wrapper once per process.  It is a no-op for every
+# thread that is not a Feishu DNS context, so other platforms in the shared gateway
+# process are unaffected (see dns_guard.py).
+_install_dns_guard()
 
 
 logger = logging.getLogger(__name__)
@@ -1115,12 +1132,30 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
         _WS_ISOLATION_INSTALLED = True
 
 
+def _bounded_loop_getaddrinfo(loop: asyncio.AbstractEventLoop):
+    """A ``loop.getaddrinfo`` replacement that bounds each resolution to 4s.
+
+    The WS client resolves the connection host through asyncio's ``loop.getaddrinfo``,
+    which offloads to the default executor with no timeout.  ``getaddrinfo_bounded`` runs
+    the real resolver on its own daemon thread under a hard wall-clock cap, so a wedged
+    glibc lookup cannot hold the WS connect/reconnect path open.
+    """
+    async def _bounded(host, port, *, family=0, type=0, proto=0, flags=0):
+        return await loop.run_in_executor(
+            None, getaddrinfo_bounded, host, port, family, type, proto, flags)
+
+    return _bounded
+
+
 def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
     """Run the official Lark WS client in its own thread-local loop (see isolation notes above)."""
     import lark_oapi.ws.client as ws_client_module
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
+    # Bound the WS client's own loop resolution so a stuck resolver
+    # during websockets.connect fails fast instead of wedging the WS thread.
+    loop.getaddrinfo = _bounded_loop_getaddrinfo(loop)
     adapter._ws_thread_loop = loop
     original_configure = getattr(ws_client, "_configure", None)
 
@@ -1315,6 +1350,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._sdk_executor_lock = threading.Lock()
         self._sdk_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._sdk_executor_closing = False  # set on disconnect so a real teardown isn't resurrected
+        # Per-adapter host -> IPv4 cache with TTL (send-path pre-resolve).
+        self._dns_guard = FeishuDnsGuard()
         self._ws_client = self._ws_future = self._ws_supervisor = self._ws_thread_loop = None
         self._ws_restart_backoff = 5.0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -1469,19 +1506,64 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 raise RuntimeError("Feishu adapter is shutting down; SDK executor unavailable")
             executor = getattr(self, "_sdk_executor", None)
             if executor is None or getattr(executor, "_shutdown", False):
-                executor = concurrent.futures.ThreadPoolExecutor(max_workers=10, thread_name_prefix="hermes-feishu-sdk")
+                executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=10, thread_name_prefix="hermes-feishu-sdk",
+                    initializer=activate_dns_thread,
+                )
                 self._sdk_executor = executor
             return executor
 
-    async def _run_blocking(self, func, *args):
+    async def _run_blocking(self, func, *args, pre_resolve: bool = False):
         """Run a blocking Feishu SDK call on the adapter-owned thread pool.
 
         ``copy_context().run`` mirrors ``asyncio.to_thread``: the worker sees the caller's
         profile HERMES_HOME override / secret scope (multiplexed dedup flush, thread lookup).
+
+        DNS pre-resolution: ``requests``/``urllib3`` timeouts do not cover DNS
+        resolution time, so a stuck resolver can hold a pool thread forever.  When
+        ``pre_resolve`` is set (real SDK network calls), resolve the SDK API host up front
+        with a short wall-clock cap, cache the IPv4 and inject it via the thread-local
+        override so the executor thread skips a second resolution.  Non-network offloads
+        (dedup flush, context reads) leave ``pre_resolve`` unset to skip the pointless lookup.
         """
         loop = asyncio.get_running_loop()
+        host: Optional[str] = None
+        cached_ip: Optional[str] = None
+        if pre_resolve:
+            host = self._resolve_sdk_host()
+            if host:
+                cached_ip = self._dns_guard.get(host)
+                if cached_ip is None:
+                    try:
+                        infos = await asyncio.wait_for(
+                            asyncio.to_thread(socket.getaddrinfo, host, 443, socket.AF_INET),
+                            timeout=DNS_PRE_RESOLVE_TIMEOUT,
+                        )
+                    except (TimeoutError, OSError):
+                        # A stuck resolver (wait_for timeout, or a bounded gaierror) fails
+                        # fast here instead of wedging a pool thread; EAI_NONAME (host absent
+                        # or the test network fence) is not a hang, so skip the injection and
+                        # let the SDK call fail normally.
+                        infos = None
+                    if infos is not None:
+                        cached_ip = first_ipv4(infos)
+                        if cached_ip:
+                            self._dns_guard.set(host, cached_ip)
+        runner = func
+        if cached_ip and host:
+            runner = functools.partial(run_with_dns_override, func, host, cached_ip)
         return await loop.run_in_executor(
-            self._get_sdk_executor(), contextvars.copy_context().run, func, *args)
+            self._get_sdk_executor(), contextvars.copy_context().run, runner, *args)
+
+    def _resolve_sdk_host(self) -> Optional[str]:
+        """Return the SDK API host (scheme/path stripped) used for DNS pre-resolution."""
+        try:
+            domain = _sdk_domain(self._domain_name)
+            if domain:
+                return str(domain).replace("https://", "").rstrip("/")
+        except Exception:
+            pass
+        return None
 
     def _shutdown_sdk_executor(self) -> None:
         """Stop the adapter-owned SDK executor without touching the loop default."""
@@ -3620,7 +3702,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
             )
             request = self._build_reply_message_request(effective_reply_to, body)
-            return await self._run_blocking(self._client.im.v1.message.reply, request)
+            return await self._run_blocking(self._client.im.v1.message.reply, request, pre_resolve=True)
         if thread_id:
             # reply→create fallback inside a topic: thread_id as receive_id keeps it in the topic.
             receive_id, receive_id_type = thread_id, "thread_id"
@@ -3632,7 +3714,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=str(uuid.uuid4()),
         )
         request = self._build_create_message_request(receive_id_type, body)
-        return await self._run_blocking(self._client.im.v1.message.create, request)
+        return await self._run_blocking(self._client.im.v1.message.create, request, pre_resolve=True)
 
     @staticmethod
     def _response_succeeded(response: Any) -> bool:

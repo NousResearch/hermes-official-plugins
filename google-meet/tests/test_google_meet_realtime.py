@@ -97,24 +97,23 @@ def test_connect_sends_session_update_with_voice_and_instructions(monkeypatch):
     )
     sess.connect()
 
-    # Auth + beta headers set.
+    # Auth header set.
     assert captured["url"].startswith("wss://api.openai.com/v1/realtime")
     assert "model=gpt-realtime" in captured["url"]
     headers = captured["headers"] or []
     hdict = dict(headers)
     assert hdict.get("Authorization") == "Bearer sk-test"
-    assert hdict.get("OpenAI-Beta") == "realtime=v1"
 
     # First frame sent must be session.update with the right shape.
     assert len(ws.sent) == 1
     update = ws.sent[0]
     assert update["type"] == "session.update"
     s = update["session"]
-    assert s["voice"] == "verse"
     assert s["instructions"] == "Be brief."
     assert set(s["modalities"]) == {"audio", "text"}
-    assert s["output_audio_format"] == "pcm16"
-    assert s["input_audio_format"] == "pcm16"
+    audio_out = s["audio"]["output"]
+    assert audio_out["voice"] == "verse"
+    assert audio_out["format"]["type"] == "audio/pcm"
 
 
 # ---------------------------------------------------------------------------
@@ -130,8 +129,8 @@ def test_speak_sends_create_and_response_and_writes_audio(monkeypatch, tmp_path)
 
     recv_frames = [
         {"type": "response.created"},
-        {"type": "response.audio.delta", "delta": b64},
-        {"type": "response.audio.delta", "delta": base64.b64encode(b"more").decode()},
+        {"type": "response.output_audio.delta", "delta": b64},
+        {"type": "response.output_audio.delta", "delta": base64.b64encode(b"more").decode()},
         {"type": "response.done"},
     ]
     ws = _FakeWS(recv_frames=recv_frames)
@@ -152,7 +151,7 @@ def test_speak_sends_create_and_response_and_writes_audio(monkeypatch, tmp_path)
     assert item["content"][0]["text"] == "Hello everyone."
 
     resp = ws.sent[2]["response"]
-    assert resp["modalities"] == ["audio"]
+    assert resp["output_modalities"] == ["audio"]
 
     # Audio file got decoded + appended bytes.
     data = sink.read_bytes()

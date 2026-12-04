@@ -11,6 +11,7 @@ Hermes internals are imported lazily, inside the functions, from the modules tha
 from __future__ import annotations
 
 import logging
+import math
 import os
 import ssl
 import uuid
@@ -20,7 +21,14 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlencode, urlparse
 
-logger = logging.getLogger(__name__)
+def _valid_timeout(raw: Any, default: float) -> float:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) and val > 0 else default
 
 PROVIDER = "spotify"
 DEFAULT_ACCOUNTS_BASE_URL = "https://accounts.spotify.com"
@@ -497,7 +505,7 @@ def login(args) -> None:
         print("Browser opened for Spotify authorization." if opened
               else "Could not open the browser automatically; use the URL above.")
 
-    callback = _wait_for_callback(redirect_uri, timeout_seconds=float(getattr(args, "timeout", None) or 180.0))
+    callback = _wait_for_callback(redirect_uri, timeout_seconds=_valid_timeout(getattr(args, "timeout", None), 180.0))
     if callback.get("error"):
         raise SystemExit(f"Spotify authorization failed: {callback.get('error_description') or callback['error']}")
     if callback.get("state") != state_nonce:
@@ -509,7 +517,7 @@ def login(args) -> None:
             "client_id": client_id, "grant_type": "authorization_code",
             "code": str(callback.get("code") or ""), "redirect_uri": redirect_uri, "code_verifier": code_verifier,
         },
-        timeout_seconds=float(getattr(args, "timeout", None) or 20.0),
+        timeout_seconds=_valid_timeout(getattr(args, "timeout", None), 20.0),
         what="token exchange", failed_code="spotify_token_exchange_failed",
         invalid_code="spotify_token_exchange_invalid",
         invalid_message="Spotify token response did not include an access_token.",

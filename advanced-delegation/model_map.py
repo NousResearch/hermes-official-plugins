@@ -105,6 +105,8 @@ def _entry_route(entry: Any) -> tuple[dict[str, Any], str]:
         if not target:
             return {}, (f"has no provider or base_url, and its model {route['model']!r} is not a model_aliases "
                         f"entry; set provider or base_url, or name a model_aliases entry")
+        # The key comes only from the mapping: an option-level key would follow the mapping to another provider.
+        route.pop("api_key", None)
         route.update(target)
     daybreak = entry.get(DAYBREAK_KEY)
     if daybreak not in (None, True, False):

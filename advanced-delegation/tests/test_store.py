@@ -193,7 +193,13 @@ def test_validate_route_accepts_a_route_whose_model_names_a_mapping_and_refuses_
 def test_route_summary_shows_the_mappings_current_provider_and_model(home):
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "openrouter · some/model · reasoning high"
-    assert store.route_summary({"model": "codr"}) == "codr"  # no mapping: no provider to show
+    assert store.route_summary({"model": "codr", "reasoning_effort": "high"}) == "codr"  # no mapping, no route
+
+
+def test_route_summary_shows_a_mapped_endpoints_provider_not_its_url(home):
+    _write(home, "model_aliases:\n  local:\n    model: m\n    provider: custom\n"
+                 "    base_url: http://user:secret@localhost:8080/v1?token=t\n    api_key: k\n")
+    assert store.route_summary({"model": "local"}) == "custom · m"
 
 
 def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_a_mapping(home):
@@ -201,6 +207,7 @@ def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_a_ma
     _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
     route = {"name": "coder", "description": "Writes code.", "model": "coder"}
     store._snapshot({"options": [route], "default": ""}, runtime=True)
-    with pytest.raises(ValueError, match="needs a provider or a base_url"):
-        store._snapshot({"options": [{**route, "fallback_providers": [{"model": "coder"}]}], "default": ""},
-                        runtime=True)
+    for parent in (route, {**route, "provider": "openrouter"}):
+        with pytest.raises(ValueError, match="A fallback route needs its own provider or base_url"):
+            store._snapshot({"options": [{**parent, "fallback_providers": [{"model": "coder"}]}], "default": ""},
+                            runtime=True)

@@ -376,3 +376,8 @@ def test_daybreak_is_checked_against_the_mappings_provider(provider, aliases, ca
     with caplog.at_level(logging.WARNING):
         assert provider.task_parameters(_config(options=[_role("d", "coder", daybreak=True)])) == {}
     assert "needs provider: openai-codex" in caplog.text
+
+
+def test_an_option_level_key_never_follows_the_mapping_to_its_provider(provider, aliases):
+    route = _pick(provider, _config(options=[_role("coder", "coder", api_key="option-key")]), "coder")
+    assert "api_key" not in route and route["provider"] == "openrouter"

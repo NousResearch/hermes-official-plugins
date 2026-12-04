@@ -231,11 +231,9 @@ def validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]]
     return _validate_route(route, others, runtime=True)
 
 
-def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]], *, runtime: bool,
-                    alias_target: bool = True) -> list[str]:
-    """Structural checks always apply; provider/tier availability only applies at save/use. ``alias_target`` lets a
-    route with neither provider nor base_url run on the model_aliases entry its model names (a top-level option;
-    core hands a fallback entry to its provider as written, so a fallback needs its own)."""
+def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]], *, runtime: bool) -> list[str]:
+    """Structural checks always apply; provider/tier availability only applies at save/use. A route with neither
+    provider nor base_url runs on the model_aliases entry its model names."""
     problems: list[str] = []
     name = _text(route.get("name"))
     if not _NAME_RE.match(name):
@@ -251,10 +249,8 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
     if not provider and not _text(route.get("base_url")):
         # A saved preset is checked for shape only; whether its model names a mapping is read at save/use.
         model = _text(route.get("model"))
-        target, problem = alias_route(model) if alias_target and runtime and model else ({}, "")
-        if not alias_target:
-            problems.append("A route needs a provider or a base_url.")
-        elif problem:
+        target, problem = alias_route(model) if runtime and model else ({}, "")
+        if problem:
             problems.append(f"This route {problem}; add one to the alias, or set a provider or base_url.")
         elif runtime and model and not target:
             problems.append(f"A route needs a provider or a base_url, unless its model names a model_aliases entry "
@@ -337,9 +333,12 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                 if any(value is not None and not isinstance(value, str)
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
+                # Core hands each fallback to its provider as written and drops one without its own provider. Checked
+                # at save/use only, so a preset file saved before this check still loads.
+                if runtime and not (_text(item.get("provider")) or _text(item.get("base_url"))):
+                    raise ValueError("A fallback route needs its own provider or base_url.")
                 problems = _validate_route(
-                    {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime,
-                    alias_target=False)
+                    {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime)
                 if problems:
                     raise ValueError(" ".join(problems))
         seen.append(entry)
@@ -478,8 +477,9 @@ def route_summary(route: Mapping[str, Any]) -> str:
     where, model = _text(route.get("provider")) or _text(route.get("base_url")), _text(route.get("model"))
     if not where and model:
         target, _ = alias_route(model)
-        where = _text(target.get("base_url")) or _text(target.get("provider"))
-        model = _text(target.get("model")) if where else model
+        if not target:
+            return model  # runs nowhere: no provider for the route ledger to read as one
+        where, model = _text(target.get("provider")), _text(target.get("model"))
     parts = [where, model]
     if _text(route.get("reasoning_effort")):
         parts.append(f"reasoning {_text(route.get('reasoning_effort'))}")

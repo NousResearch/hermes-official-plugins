@@ -49,21 +49,27 @@ def _qqbot_media_file_type(media_path: str, is_voice: bool) -> int:
     return MEDIA_TYPE_FILE
 
 
+def _safe_json_dict(resp) -> dict:
+    """Parse ``resp.json()`` into a dict, returning ``{}`` on empty/non-JSON bodies."""
+    try:
+        data = resp.json() if getattr(resp, "content", b"1") else {}
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 async def _qqbot_api_json(client, headers: dict, method: str, path: str,
                           body: dict | None = None, *, timeout: float = 30.0) -> dict:
     """POST/GET JSON against ``api.sgroup.qq.com``; raise RuntimeError on failure."""
     from .constants import API_BASE
 
     resp = await client.request(method, f"{API_BASE}{path}", json=body, headers=headers, timeout=timeout)
-    try:
-        data = resp.json() if resp.content else {}
-    except Exception:
-        data = {}
+    data = _safe_json_dict(resp)
     if resp.status_code >= 400:
         raise RuntimeError(
             f"QQ Bot API error [{resp.status_code}] {path}: "
             f"{data.get('message', data) or resp.text[:200]}")
-    return data if isinstance(data, dict) else {}
+    return data
 
 
 async def _qqbot_upload_local_file(client, headers, chat_type, chat_id, media_path, file_type) -> dict:
@@ -131,7 +137,7 @@ async def _qqbot_send_text_message(client, headers, chat_id, message: str, outco
     for kind, url in endpoints:
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code in {200, 201}:
-            message_id = resp.json().get("id")
+            message_id = _safe_json_dict(resp).get("id")
             if outcome is not None:
                 outcome.landed(message_id)
             return _success("qqbot", chat_id, message_id=message_id)
@@ -215,7 +221,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
             # No message request has gone out before the access token is in hand.
             if token_resp.status_code != 200:
                 return {**_error(f"QQBot token request failed: {token_resp.status_code}"), "retryable": True}
-            access_token = token_resp.json().get("access_token")
+            access_token = _safe_json_dict(token_resp).get("access_token")
             if not access_token:
                 return {**_error("QQBot: no access_token in response"), "retryable": True}
             sent_any = True  # from here a failure may follow a delivered text or media bubble

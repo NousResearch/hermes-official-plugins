@@ -539,7 +539,7 @@ def test_skill_loads_through_the_real_plugin_manager(tmp_path, plugin_root):
 
 
 def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_current_target(rl, tmp_path, monkeypatch):
-    """The ledger fingerprints what the route runs on, so repointing the entry starts a fresh history."""
+    """The ledger fingerprints what the route runs on, so repointing the entry changes the route's fingerprint."""
     import hermes_yaml as yaml
     from advanced_delegation_plugin import store
 
@@ -559,4 +559,13 @@ def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_curren
     (route,), _ = sync({"model": "model-b", "provider": "provider-b"})
     assert route["fingerprint"] == "provider-b:model-b@high"
     with pytest.raises(ValueError, match="model_aliases entry"):
-        rl.parse_options_json(options)  # only Hermes resolves the entry: the JSON read defers to --show
+        rl.parse_options_json(options, defer_alias_routes=True)  # only Hermes resolves the entry: defer to --show
+
+
+def test_a_saved_json_export_keeps_explicit_routes_and_warns_on_a_providerless_one(rl):
+    options = [{"name": "fast", "description": "Cheap.", "provider": "openrouter", "model": "m1"},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    warnings = []
+    routes = rl.parse_any(json.dumps(options), warnings)
+    assert [r["name"] for r in routes] == ["fast"]
+    assert len(warnings) == 1 and "#2 (coder)" in warnings[0] and "--show" in warnings[0]

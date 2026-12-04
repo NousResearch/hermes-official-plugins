@@ -160,6 +160,16 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
     return options
 
 
+def _stale_option_problem(settings: Mapping[str, Any], name: str) -> str:
+    """Why the configured option called ``name`` cannot run, or ``""`` when no option has that name."""
+    raw = settings.get("options")
+    for entry in raw if isinstance(raw, list) else []:
+        if isinstance(entry, Mapping) and _text(entry, "name") == name:
+            _, problem = _entry_route(entry, load_aliases)
+            return problem or "cannot run"
+    return ""
+
+
 def _gateway_owner_chat() -> Optional[bool]:
     """The gateway's verdict on the turn's chat: ``True`` for the owner's own, ``False`` for any other chat it judged
     (a hosted room, an A2A peer, a ``/bg`` task from one), ``None`` when nothing judged it (classic CLI, the TUI
@@ -264,6 +274,12 @@ class ModelMapDelegationProvider(DelegationProvider):
         if chosen not in options:
             # The enum is pinned when the session is built but settings are live: a config edit can
             # remove an option a task still names. Fall back to the default route instead of raising.
+            # An option still configured under that name but no longer valid (say its alias lost its key)
+            # is refused instead, so the task never runs on a route it did not ask for.
+            problem = _stale_option_problem(settings, chosen)
+            if problem:
+                from agent.delegation_provider import DelegationRouteError
+                raise DelegationRouteError(f"Option {chosen!r} {problem}. Fix it in config or pick another option.")
             _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
             return {}
         route = options[chosen]["route"]

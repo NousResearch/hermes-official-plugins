@@ -399,3 +399,13 @@ def test_an_alias_backed_option_needs_fallbacks_with_their_own_provider(provider
     with caplog.at_level(logging.WARNING):
         assert provider.task_parameters(_config(options=[bad, good]))["option"]["enum"] == ["good"]
     assert "each of its fallback_providers needs its own provider or base_url" in caplog.text
+
+
+def test_an_alias_that_breaks_after_the_enum_was_built_refuses_the_task(provider, aliases):
+    from agent.delegation_provider import DelegationRouteError
+
+    config = _config(options=[_role("coder", "coder")])
+    assert provider.task_parameters(config)["option"]["enum"] == ["coder"]
+    aliases({**ALIASES, "coder": ALIASES["keyless"]})  # the alias moves to an endpoint with no key of its own
+    with pytest.raises(DelegationRouteError, match="'coder' names model alias 'coder'"):
+        provider.route_task({"goal": "g", "index": 0, "option": "coder"}, config)

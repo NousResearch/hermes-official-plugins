@@ -143,9 +143,13 @@ def _malformed(position: int, name: str, why: str) -> str:
     return f"skipped malformed route #{position} ({name or 'no name'}): {why}"
 
 
-def parse_options_json(data: Any, warnings: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+def parse_options_json(data: Any, warnings: Optional[List[str]] = None, *,
+                       defer_alias_routes: bool = False) -> List[Dict[str, Any]]:
     """Routes from ``hermes config get delegation.backends.model_map.options --json`` (a list of dicts).
-    Malformed routes are skipped (core skips them too) and reported in *warnings*."""
+    Malformed routes are skipped (core skips them too) and reported in *warnings*. A route with a model but neither
+    provider nor base_url may run on a ``model_aliases`` entry, which only Hermes resolves: with
+    ``defer_alias_routes`` it raises ``ValueError`` so the caller reads ``--show`` instead; otherwise it is skipped
+    with a warning naming ``--show``."""
     if not isinstance(data, list):
         raise ValueError("expected a JSON list of model_map routes")
     warnings = [] if warnings is None else warnings
@@ -158,9 +162,12 @@ def parse_options_json(data: Any, warnings: Optional[List[str]] = None) -> List[
         model = _text(item.get("model"))
         where = _text(item.get("provider")) or _text(item.get("base_url"))
         if model and not where and _NAME_RE.match(name):
-            # It runs on the model_aliases entry its model names, which only Hermes resolves: `--show` prints the
-            # entry's current provider and model, so the fingerprint follows the entry when it changes.
-            raise ValueError(f"route {name!r} runs on a model_aliases entry; read `hermes delegation config --show`")
+            # `--show` prints the entry's current provider and model, so the fingerprint follows the entry.
+            if defer_alias_routes:
+                raise ValueError(f"route {name!r} may run on a model_aliases entry; read `hermes delegation config --show`")
+            warnings.append(_malformed(i, name, "no provider or base_url; if its model is a model_aliases entry, "
+                                                "sync from `hermes delegation config --show` output instead"))
+            continue
         if not _NAME_RE.match(name):
             warnings.append(_malformed(i, name, "invalid name"))
         elif not where or not model:
@@ -262,7 +269,7 @@ def read_from_hermes(hermes: str) -> tuple:
         return [], "hermes config get delegation.backends.model_map.options --json", warnings
     if got.returncode == 0:
         try:
-            found = parse_options_json(json.loads(got.stdout.strip() or "null"), warnings)
+            found = parse_options_json(json.loads(got.stdout.strip() or "null"), warnings, defer_alias_routes=True)
             mode = run("config", "get", "delegation.backend").stdout.strip()
             if mode and mode != "model_map":
                 warnings.append(f"delegation mode is {mode!r}, so delegate_task offers no routes yet; switch with "

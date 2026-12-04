@@ -156,12 +156,15 @@ def parse_options_json(data: Any, warnings: Optional[List[str]] = None) -> List[
             continue
         name = _text(item.get("name"))
         model = _text(item.get("model"))
-        # A route with neither runs on the model_aliases entry its model names, as `--show` prints it.
-        where = _text(item.get("provider")) or _text(item.get("base_url")) or ("model_aliases" if model else "")
+        where = _text(item.get("provider")) or _text(item.get("base_url"))
+        if model and not where and _NAME_RE.match(name):
+            # It runs on the model_aliases entry its model names, which only Hermes resolves: `--show` prints the
+            # entry's current provider and model, so the fingerprint follows the entry when it changes.
+            raise ValueError(f"route {name!r} runs on a model_aliases entry; read `hermes delegation config --show`")
         if not _NAME_RE.match(name):
             warnings.append(_malformed(i, name, "invalid name"))
         elif not where or not model:
-            warnings.append(_malformed(i, name, "needs a model"))
+            warnings.append(_malformed(i, name, "needs a provider or base_url and a model"))
         else:
             out.append(_route(name, _text(item.get("description")), where, model,
                               _text(item.get("reasoning_effort")), _text(item.get("service_tier")),

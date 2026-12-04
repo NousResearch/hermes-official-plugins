@@ -190,5 +190,17 @@ def test_validate_route_accepts_a_route_whose_model_names_a_mapping_and_refuses_
                         "('codr' is not one)."]
 
 
-def test_route_summary_marks_a_mapping_backed_route():
-    assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "model_aliases · coder · reasoning high"
+def test_route_summary_shows_the_mappings_current_provider_and_model(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "openrouter · some/model · reasoning high"
+    assert store.route_summary({"model": "codr"}) == "codr"  # no mapping: no provider to show
+
+
+def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_a_mapping(home):
+    # Core hands a fallback entry to its provider as written, so a mapping name there would never be expanded.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"name": "coder", "description": "Writes code.", "model": "coder"}
+    store._snapshot({"options": [route], "default": ""}, runtime=True)
+    with pytest.raises(ValueError, match="needs a provider or a base_url"):
+        store._snapshot({"options": [{**route, "fallback_providers": [{"model": "coder"}]}], "default": ""},
+                        runtime=True)

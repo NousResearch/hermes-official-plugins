@@ -536,3 +536,27 @@ def test_skill_loads_through_the_real_plugin_manager(tmp_path, plugin_root):
         assert (Path(entry["path"]).parent / "scripts" / "route_ledger.py").is_file()
     finally:
         manager.unload()
+
+
+def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_current_target(rl, tmp_path, monkeypatch):
+    """The ledger fingerprints what the route runs on, so repointing the entry starts a fresh history."""
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "coder", "description": "Writes code.", "model": "coder", "reasoning_effort": "high"},
+               {"name": "typo", "description": "Names no mapping.", "model": "codr"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+
+    def sync(target):
+        path.write_text(yaml.safe_dump({"model_aliases": {"coder": target}}), encoding="utf-8")
+        warnings = []
+        return rl.parse_show(store.describe(section), warnings), warnings
+
+    (route,), warnings = sync({"model": "model-a", "provider": "provider-a"})
+    assert route["fingerprint"] == "provider-a:model-a@high"
+    assert warnings == ["skipped malformed route #2 (typo): needs a provider or base_url and a model"]
+    (route,), _ = sync({"model": "model-b", "provider": "provider-b"})
+    assert route["fingerprint"] == "provider-b:model-b@high"
+    with pytest.raises(ValueError, match="model_aliases entry"):
+        rl.parse_options_json(options)  # only Hermes resolves the entry: the JSON read defers to --show

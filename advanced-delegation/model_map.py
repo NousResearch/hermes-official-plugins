@@ -160,14 +160,22 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
     return options
 
 
-def _stale_option_problem(settings: Mapping[str, Any], name: str) -> str:
-    """Why the configured option called ``name`` cannot run, or ``""`` when no option has that name."""
+def _broken_alias_option(settings: Mapping[str, Any], name: str) -> None:
+    """Raise :class:`DelegationRouteError` when the configured option ``name`` runs on a ``model_aliases`` entry
+    (neither provider nor base_url) and no longer resolves, say because its alias lost its key. Falling back to
+    the parent's route would run the task on a provider it never asked for. Other invalid or removed options keep
+    the default-route fallback."""
     raw = settings.get("options")
     for entry in raw if isinstance(raw, list) else []:
-        if isinstance(entry, Mapping) and _text(entry, "name") == name:
-            _, problem = _entry_route(entry, load_aliases)
-            return problem or "cannot run"
-    return ""
+        if not (isinstance(entry, Mapping) and _text(entry, "name") == name):
+            continue
+        if _text(entry, "provider") or _text(entry, "base_url") or not _text(entry, "model"):
+            return
+        _, problem = _entry_route(entry, load_aliases)
+        if problem:
+            from agent.delegation_provider import DelegationRouteError
+            raise DelegationRouteError(f"Option {name!r} {problem}. Fix it in config or pick another option.")
+        return
 
 
 def _gateway_owner_chat() -> Optional[bool]:
@@ -266,6 +274,7 @@ class ModelMapDelegationProvider(DelegationProvider):
             default = settings.get("default")
             chosen = default.strip() if isinstance(default, str) else ""
             if chosen and chosen not in options:
+                _broken_alias_option(settings, chosen)
                 _warn_once("%s.default %r is not an option in %s.options; tasks without an option use the "
                            "default route.", SETTINGS_PATH, chosen, SETTINGS_PATH)
                 chosen = ""
@@ -274,12 +283,8 @@ class ModelMapDelegationProvider(DelegationProvider):
         if chosen not in options:
             # The enum is pinned when the session is built but settings are live: a config edit can
             # remove an option a task still names. Fall back to the default route instead of raising.
-            # An option still configured under that name but no longer valid (say its alias lost its key)
-            # is refused instead, so the task never runs on a route it did not ask for.
-            problem = _stale_option_problem(settings, chosen)
-            if problem:
-                from agent.delegation_provider import DelegationRouteError
-                raise DelegationRouteError(f"Option {chosen!r} {problem}. Fix it in config or pick another option.")
+            # An alias-backed option still configured under that name but no longer resolving is refused instead.
+            _broken_alias_option(settings, chosen)
             _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
             return {}
         route = options[chosen]["route"]

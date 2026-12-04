@@ -404,8 +404,14 @@ def test_an_alias_backed_option_needs_fallbacks_with_their_own_provider(provider
 def test_an_alias_that_breaks_after_the_enum_was_built_refuses_the_task(provider, aliases):
     from agent.delegation_provider import DelegationRouteError
 
-    config = _config(options=[_role("coder", "coder")])
-    assert provider.task_parameters(config)["option"]["enum"] == ["coder"]
+    config = _config(options=[_role("coder", "coder"), OPTIONS[0]], default="coder")
+    assert provider.task_parameters(config)["option"]["enum"] == ["coder", "fast"]
     aliases({**ALIASES, "coder": ALIASES["keyless"]})  # the alias moves to an endpoint with no key of its own
-    with pytest.raises(DelegationRouteError, match="'coder' names model alias 'coder'"):
-        provider.route_task({"goal": "g", "index": 0, "option": "coder"}, config)
+    for task in ({"option": "coder"}, {}):  # picked by name, and reached through `default`
+        with pytest.raises(DelegationRouteError, match="'coder' names model alias 'coder'"):
+            provider.route_task({"goal": "g", "index": 0, **task}, config)
+
+
+def test_an_explicit_route_that_turns_invalid_still_falls_back(provider, aliases):
+    config = _config(options=[OPTIONS[0], {**OPTIONS[1], "description": ""}])
+    assert provider.route_task({"goal": "g", "index": 0, "option": OPTIONS[1]["name"]}, config) == {}

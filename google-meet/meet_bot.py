@@ -10,6 +10,7 @@ Debug: ``HERMES_MEET_URL=... HERMES_MEET_OUT_DIR=./meet-out HERMES_MEET_HEADED=1
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -621,14 +622,19 @@ _DURATION_UNITS = {"h": 3600.0, "m": 60.0, "s": 1.0}
 
 def _parse_duration(raw: str) -> Optional[float]:
     """Parse ``30m`` / ``2h`` / ``90`` (seconds) → float seconds, or None."""
-    if not raw:
+    if not raw or not isinstance(raw, str):
         return None
     raw = raw.strip().lower()
+    if not raw:
+        return None
     mult = _DURATION_UNITS.get(raw[-1:])
     try:
-        return float(raw[:-1]) * mult if mult else float(raw)
+        val = float(raw[:-1]) * mult if mult else float(raw)
     except ValueError:
         return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
 
 
 if __name__ == "__main__":  # pragma: no cover — subprocess entry point

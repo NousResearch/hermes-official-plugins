@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli.browser_runtime import chromium_executable
-from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
 from . import process_manager as pm
@@ -31,7 +30,24 @@ from .tools import resolve_node
 
 
 def _auth_state_path() -> Path:
-    return Path(get_hermes_home()) / "workspace" / "meetings" / "auth.json"
+    return pm.auth_state_path()
+
+
+def _describe_saved_auth(auth_path: Path) -> str:
+    """Summarize saved Google auth file presence without claiming live session validity or echoing secrets."""
+    if not auth_path.is_file():
+        return "not saved — run: hermes meet auth"
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return f"saved file unreadable or invalid JSON ({auth_path}) — re-run: hermes meet auth"
+    cookies = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(cookies, list) or not cookies:
+        return f"saved file missing cookies ({auth_path}) — re-run: hermes meet auth"
+    return (
+        f"saved ({auth_path}; file present, live session validity not verified — "
+        "re-run `hermes meet auth` if Meet asks to verify your account)"
+    )
 
 
 # ``hermes meet <sub>`` in help order.
@@ -114,7 +130,7 @@ def _cmd_setup() -> int:
             chromium_msg = f"probe failed: {e}"
     print(f"  chromium       : {chromium_msg}")
     auth_path = _auth_state_path()
-    print("  google auth    : " + (f"ok ({auth_path})" if auth_path.is_file() else "not saved — run: hermes meet auth"))
+    print("  google auth    : " + _describe_saved_auth(auth_path))
     print()
     all_ok = system_ok and pw_ok and chromium_ok
     print("ready. Join a meeting:  hermes meet join https://meet.google.com/abc-defg-hij" if all_ok

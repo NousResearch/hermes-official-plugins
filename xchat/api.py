@@ -145,7 +145,12 @@ class XChatApi:
             )
             if resp.status_code >= 300:
                 raise XChatApiError(resp.status_code, resp.text[:300])
-            tok = resp.json()
+            try:
+                tok = resp.json()
+            except ValueError as exc:
+                raise XChatApiError(resp.status_code, "OAuth2 token refresh returned non-JSON response") from exc
+            if not isinstance(tok, dict):
+                raise XChatApiError(resp.status_code, "OAuth2 token refresh returned non-object JSON")
             self._access_token = tok.get("access_token") or self._access_token
             # X rotates refresh tokens on every use — always adopt the new one.
             new_refresh = tok.get("refresh_token")

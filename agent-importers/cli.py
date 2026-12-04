@@ -89,7 +89,8 @@ def _profile_cli(*args: str) -> subprocess.CompletedProcess:
     home = get_hermes_home()
     env = dict(os.environ, HERMES_HOME=str(home), HOME=str(Path.home()), USERPROFILE=str(Path.home()))
     argv = [sys.executable, "-P", "-m", "hermes_cli.main", "profile", *args]
-    return subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
+    return subprocess.run(argv, capture_output=True, text=True, check=False, env=env,
+                          stdin=subprocess.DEVNULL, timeout=30)
 
 
 def _profile_home(profile: str) -> Optional[Path]:

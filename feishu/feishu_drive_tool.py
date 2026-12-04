@@ -29,7 +29,10 @@ def _comment_op(keys, missing_msg, label, method, uri, queries=None, body=None, 
     """
     def _handler(args: dict, **kwargs) -> str:
         client = get_client()
-        values = tuple(args.get(k, "").strip() for k in keys)
+        values = tuple(
+            v.strip() if isinstance(v := (args.get(k) if isinstance(args, dict) else None), str) else ""
+            for k in keys
+        )
         if client is None:
             return tool_error("Feishu client not available")
         if not all(values):
@@ -51,8 +54,9 @@ def _paged_queries(args: dict, *extra) -> list:
     """Query params shared by the listing endpoints; page_token goes last (after any extra)."""
     queries = [
         ("file_type", _file_type(args)), ("user_id_type", "open_id"),
-        ("page_size", str(args.get("page_size", 100))), *extra]
-    page_token = args.get("page_token", "")
+        ("page_size", str(args.get("page_size") or 100)), *extra]
+    raw_pt = args.get("page_token")
+    page_token = raw_pt.strip() if isinstance(raw_pt, str) else ""
     if page_token:
         queries.append(("page_token", page_token))
     return queries

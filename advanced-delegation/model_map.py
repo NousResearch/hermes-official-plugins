@@ -127,18 +127,21 @@ def _is_codex(provider: str) -> bool:
     return normalize_provider(provider) == "openai-codex"
 
 
-def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """``{name: entry}`` from the backend settings' ``options`` in config order, skipping malformed
-    entries and repeated names (each skipped entry is warned once). Each entry keeps its description
-    plus the non-empty route fields, with a ``model_aliases`` name already resolved to its target."""
+def configured_options(settings: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """``({name: entry}, {name: problem})`` from the backend settings' ``options`` in config order, skipping
+    malformed entries and repeated names (each skipped entry is warned once). Each entry keeps its description
+    plus the non-empty route fields, with a ``model_aliases`` name already resolved to its target. The second
+    map holds providerless options whose ``model_aliases`` entry no longer resolves: routing them through the
+    parent's route would send the task to a provider it never asked for, so the caller refuses them."""
     raw = settings.get("options")
     if raw is None:
-        return {}
+        return {}, {}
     if not isinstance(raw, list):
         _warn_once("%s.options must be a list of {name, description, provider/base_url, model} entries; "
                    "ignoring it.", SETTINGS_PATH)
-        return {}
+        return {}, {}
     options: dict[str, dict[str, Any]] = {}
+    refused: dict[str, str] = {}  # providerless options whose model_aliases entry no longer resolves
     table: list[Mapping[str, Any]] = []
 
     def aliases() -> Mapping[str, Any]:  # read once per call, and only when an option names an alias
@@ -150,6 +153,9 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         route, problem = _entry_route(entry, aliases)
         if problem:
             _warn_once("%s.options[%d] %s; skipped.", SETTINGS_PATH, i, problem)
+            # Falling back to the parent's route would run the task on a provider it never asked for.
+            if isinstance(entry, Mapping) and not (_text(entry, "provider") or _text(entry, "base_url")) and _text(entry, "model"):
+                refused.setdefault(_text(entry, "name"), problem)
             continue
         name = _text(entry, "name")
         if name in options:
@@ -157,25 +163,15 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
             continue
         options[name] = {"description": _text(entry, "description"), "route": route,
                          "daybreak": entry.get(DAYBREAK_KEY) is True}
-    return options
+    return options, refused
 
 
-def _broken_alias_option(settings: Mapping[str, Any], name: str) -> None:
-    """Raise :class:`DelegationRouteError` when the configured option ``name`` runs on a ``model_aliases`` entry
-    (neither provider nor base_url) and no longer resolves, say because its alias lost its key. Falling back to
-    the parent's route would run the task on a provider it never asked for. Other invalid or removed options keep
-    the default-route fallback."""
-    raw = settings.get("options")
-    for entry in raw if isinstance(raw, list) else []:
-        if not (isinstance(entry, Mapping) and _text(entry, "name") == name):
-            continue
-        if _text(entry, "provider") or _text(entry, "base_url") or not _text(entry, "model"):
-            return
-        _, problem = _entry_route(entry, load_aliases)
-        if problem:
-            from agent.delegation_provider import DelegationRouteError
-            raise DelegationRouteError(f"Option {name!r} {problem}. Fix it in config or pick another option.")
+def _refuse_broken_alias(name: str, problem: str) -> None:
+    """A ``model_aliases`` entry that no longer resolves must never fall back to the parent's route."""
+    if not problem:
         return
+    from agent.delegation_provider import DelegationRouteError
+    raise DelegationRouteError(f"Option {name!r} {problem}. Fix it in config or pick another option.")
 
 
 def _gateway_owner_chat() -> Optional[bool]:
@@ -252,7 +248,7 @@ class ModelMapDelegationProvider(DelegationProvider):
         return (DAYBREAK_KEY,)
 
     def task_parameters(self, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-        options = configured_options(self.settings(config))
+        options, _ = configured_options(self.settings(config))
         if not options:
             return {}
         lines = [
@@ -262,19 +258,19 @@ class ModelMapDelegationProvider(DelegationProvider):
         return {PARAMETER: {"type": "string", "enum": list(options), "description": "\n".join(lines)}}
 
     def description(self, config: Mapping[str, Any]) -> str:
-        if not configured_options(self.settings(config)):
+        if not configured_options(self.settings(config))[0]:
             return ""
         return "Each task may set `option` to run that subagent on one of the listed models."
 
     def route_task(self, task: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
         settings = self.settings(config)
-        options = configured_options(settings)
+        options, refused = configured_options(settings)  # one config read: options and refusals share it
         chosen = task.get(PARAMETER)
         if not chosen:
             default = settings.get("default")
             chosen = default.strip() if isinstance(default, str) else ""
             if chosen and chosen not in options:
-                _broken_alias_option(settings, chosen)
+                _refuse_broken_alias(chosen, refused.get(chosen, ""))
                 _warn_once("%s.default %r is not an option in %s.options; tasks without an option use the "
                            "default route.", SETTINGS_PATH, chosen, SETTINGS_PATH)
                 chosen = ""
@@ -284,7 +280,7 @@ class ModelMapDelegationProvider(DelegationProvider):
             # The enum is pinned when the session is built but settings are live: a config edit can
             # remove an option a task still names. Fall back to the default route instead of raising.
             # An alias-backed option still configured under that name but no longer resolving is refused instead.
-            _broken_alias_option(settings, chosen)
+            _refuse_broken_alias(chosen, refused.get(chosen, ""))
             _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
             return {}
         route = options[chosen]["route"]

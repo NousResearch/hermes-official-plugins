@@ -909,3 +909,254 @@ def test_brief_drop_out_and_early_join_do_not_end_the_meeting(tmp_path):
     # Nobody ever comes: no "alone" exit (only the duration backstop would end it).
     reason, _ = _sit_in_call(tmp_path / "empty", {0: "alone"}, end_at=1200)
     assert reason is None
+
+
+# ---------------------------------------------------------------------------
+# Same-account pre-join ("Switch here" → "Other ways to join" → "Join here too"),
+# explicit opt-in use_saved_auth, and preflight auth presence-vs-validity wording (#671)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("join_here_role", ["button", "menuitem"])
+@pytest.mark.parametrize("menu_delay", [0.0, 0.5])
+def test_join_same_account_uses_join_here_too_never_switch_here(tmp_path, join_here_role, menu_delay):
+    """When the saved account is already in the call, Meet shows 'Switch here' instead of 'Join now'.
+    _join must mute A/V, expand 'Other ways to join', wait for 'Join here too', never click 'Switch here',
+    and keep camera + mic muted after admission in transcribe mode."""
+    import time
+    from types import SimpleNamespace
+
+    from google_meet_plugin import meet_bot
+    from google_meet_plugin.meet_bot import _ADMISSION_PROBE_JS, _BotConfig, _BotState, _DENIED_PROBE_JS, _drain_loop, _join
+
+    class _SameAccountPage:
+        def __init__(self, stop):
+            self.clock = 0.0
+            self.stop = stop
+            self.devices = {"camera": True, "microphone": True}
+            self.menu_opened_at = None
+            self.joined = False
+            self.captions_on = False
+            self.clicked = []
+
+        def _toggle_device(self, device):
+            self.devices[device] = not self.devices[device]
+
+        def _open_other_ways(self):
+            # Toggle behavior: clicking a second time would close the menu.
+            self.menu_opened_at = self.clock if self.menu_opened_at is None else None
+
+        def _join_here_too(self):
+            self.joined = True
+
+        def _switch_here(self):
+            raise AssertionError("Switch here must never be clicked")
+
+        def _match(self, role, name):
+            items = {}
+            if not self.joined:
+                items[("button", "Switch here")] = self._switch_here
+                items[("button", "Other ways to join")] = self._open_other_ways
+                if self.menu_opened_at is not None and self.clock >= self.menu_opened_at + menu_delay:
+                    items[(join_here_role, "Join here too")] = self._join_here_too
+            for device, live in self.devices.items():
+                items[("button", f"Turn {'off' if live else 'on'} {device}")] = (
+                    lambda d=device: self._toggle_device(d)
+                )
+            if self.joined:
+                items[("button", f"Turn {'off' if self.captions_on else 'on'} captions")] = (
+                    lambda: setattr(self, "captions_on", not self.captions_on)
+                )
+            for (item_role, label), action in items.items():
+                if item_role != role:
+                    continue
+                if name.search(label) if hasattr(name, "search") else label == name:
+                    return label, action
+            return None
+
+        def get_by_role(self, role, name=None, exact=False):
+            page = self
+
+            class _RoleElem(_Toggle):
+                def click(self, timeout=None):
+                    found = page._match(role, name)
+                    page.clicked.append(found[0])
+                    found[1]()
+
+            return _RoleElem(self, lambda: self._match(role, name) is not None, name)
+
+        def get_by_text(self, text):
+            return _Toggle(self, lambda: False, text)
+
+        def locator(self, sel):
+            if "name" in sel:
+                return _Toggle(self, lambda: False, sel)
+            return self.get_by_role(
+                "button",
+                name=re.compile(re.escape(sel.split('*="')[1].split('"')[0]), re.IGNORECASE),
+            )
+
+        def evaluate(self, js):
+            if js is _ADMISSION_PROBE_JS:
+                return self.joined
+            if js is _DENIED_PROBE_JS:
+                return False
+            return []
+
+        def is_closed(self):
+            return False
+
+        def sleep(self, seconds):
+            self.clock += seconds
+            if self.clock >= 15.0:
+                self.stop["stop"] = True
+
+    stop = {"stop": False}
+    page = _SameAccountPage(stop)
+    state = _BotState(tmp_path / "out", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    clock = SimpleNamespace(
+        time=lambda: page.clock, sleep=page.sleep, strftime=time.strftime, localtime=time.localtime
+    )
+    with patch.object(meet_bot, "time", clock):
+        _join(page, _BotConfig(guest_name="Bot"), state, timeout=10.0, keep_mic=False)
+        _drain_loop(page, _BotConfig(guest_name="Bot", duration_s=0, lobby_timeout=30), state,
+                    {"session": None, "enabled": False}, stop)
+
+    assert "Switch here" not in page.clicked
+    assert page.clicked.count("Other ways to join") == 1
+    assert page.clicked.count("Join here too") == 1
+    # Camera and microphone were muted before expanding "Other ways to join".
+    other_idx = page.clicked.index("Other ways to join")
+    assert "Turn off camera" in page.clicked[:other_idx]
+    assert "Turn off microphone" in page.clicked[:other_idx]
+    assert page.clicked.index("Join here too") > other_idx
+    assert state.in_call is True and state.joined_at is not None
+    assert state.lobby_waiting is False and state.error is None
+    assert state.mic_state == "muted"
+    assert page.devices == {"camera": False, "microphone": False}
+
+
+def test_join_ignores_other_ways_to_join_without_switch_here(tmp_path):
+    """Normal pre-join screens also offer 'Other ways to join'; only expand it when 'Switch here' is present."""
+    import time
+    from types import SimpleNamespace
+
+    from google_meet_plugin import meet_bot
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _NormalDelayedPage:
+        def __init__(self):
+            self.clock = 0.0
+            self.clicked = []
+
+        def _visible_label(self, role, name):
+            if role != "button":
+                return False
+            if name == "Other ways to join":
+                return True
+            if name == "Join now":
+                return self.clock >= 0.5
+            return False
+
+        def get_by_role(self, role, name=None, exact=False):
+            return _Toggle(self, lambda: self._visible_label(role, name), name)
+
+        def locator(self, sel):
+            return _Toggle(self, lambda: False, sel)
+
+        def sleep(self, seconds):
+            self.clock += seconds
+
+    page = _NormalDelayedPage()
+    state = _BotState(tmp_path / "out", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    clock = SimpleNamespace(
+        time=lambda: page.clock, sleep=page.sleep, strftime=time.strftime, localtime=time.localtime
+    )
+    with patch.object(meet_bot, "time", clock):
+        _join(page, _BotConfig(guest_name="Bot"), state, timeout=5.0, keep_mic=False)
+
+    assert page.clicked == ["Join now"]
+
+
+def test_meet_join_use_saved_auth_opt_in_and_guards():
+    """meet_join stays guest-only by default, opts into local auth.json only with use_saved_auth=True,
+    rejects missing files / remote nodes / non-boolean values, and never leaks auth file contents."""
+    from google_meet_plugin import process_manager as pm
+    from google_meet_plugin.tools import MEET_JOIN_SCHEMA, handle_meet_join
+
+    assert "use_saved_auth" in MEET_JOIN_SCHEMA["parameters"]["properties"]
+    assert MEET_JOIN_SCHEMA["parameters"]["properties"]["use_saved_auth"]["type"] == "boolean"
+
+    url = "https://meet.google.com/abc-defg-hij"
+    auth_path = pm.auth_state_path()
+
+    # Non-boolean value rejected before starting.
+    with patch.object(pm, "start") as start_mock:
+        bad_type = json.loads(handle_meet_join({"url": url, "use_saved_auth": "true"}))
+    assert bad_type["success"] is False
+    assert "boolean" in bad_type["error"].lower()
+    start_mock.assert_not_called()
+
+    # Remote node + use_saved_auth rejected without touching resolve_node or pm.start.
+    with patch("google_meet_plugin.tools.resolve_node") as resolve_mock, patch.object(pm, "start") as start_mock:
+        remote_err = json.loads(handle_meet_join({"url": url, "use_saved_auth": True, "node": "my-mac"}))
+    assert remote_err["success"] is False
+    assert "remote" in remote_err["error"].lower()
+    resolve_mock.assert_not_called()
+    start_mock.assert_not_called()
+
+    # Missing auth file rejected when use_saved_auth=True.
+    with patch("google_meet_plugin.tools.check_meet_requirements", return_value=True), \
+            patch.object(pm, "start") as start_mock:
+        missing_err = json.loads(handle_meet_join({"url": url, "use_saved_auth": True}))
+    assert missing_err["success"] is False
+    assert "hermes meet auth" in missing_err["error"]
+    start_mock.assert_not_called()
+
+    # Create a synthetic saved auth file; verify default still joins as guest, while opt-in passes path.
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    sentinel = "synthetic-cookie-value-must-not-echo"
+    auth_path.write_text(json.dumps({"cookies": [{"name": "SID", "value": sentinel}], "origins": []}),
+                         encoding="utf-8")
+
+    with patch("google_meet_plugin.tools.check_meet_requirements", return_value=True), \
+            patch.object(pm, "start", return_value={"ok": True, "meeting_id": "abc-defg-hij"}) as start_mock:
+        guest_raw = handle_meet_join({"url": url})
+        auth_raw = handle_meet_join({"url": url, "use_saved_auth": True})
+
+    assert json.loads(guest_raw)["success"] is True
+    assert json.loads(auth_raw)["success"] is True
+    assert sentinel not in auth_raw
+    assert start_mock.call_args_list[0].kwargs["auth_state"] is None
+    assert start_mock.call_args_list[1].kwargs["auth_state"] == str(auth_path)
+
+
+def test_cmd_setup_distinguishes_auth_file_presence_from_validity(monkeypatch, capsys):
+    """hermes meet setup must not report saved auth as unconditionally ok based solely on file existence."""
+    from google_meet_plugin import cli as meet_cli
+
+    monkeypatch.setattr(meet_cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(meet_cli.importlib.util, "find_spec", lambda _name: None)
+
+    auth_path = meet_cli._auth_state_path()
+    # 1. Absent file
+    meet_cli._cmd_setup()
+    out_absent = capsys.readouterr().out
+    assert "google auth    : not saved" in out_absent
+
+    # 2. Invalid / empty JSON
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text('{"cookies": []}', encoding="utf-8")
+    meet_cli._cmd_setup()
+    out_empty = capsys.readouterr().out
+    assert "google auth    : saved file missing cookies" in out_empty
+
+    # 3. Valid structure — reports presence without claiming live validity or echoing cookie data
+    sentinel = "synthetic-cookie-token-do-not-print"
+    auth_path.write_text(json.dumps({"cookies": [{"name": "SID", "value": sentinel}], "origins": []}),
+                         encoding="utf-8")
+    meet_cli._cmd_setup()
+    out_present = capsys.readouterr().out
+    assert "google auth    : saved (" in out_present
+    assert "google auth    : ok" not in out_present
+    assert "validity not verified" in out_present
+    assert sentinel not in out_present

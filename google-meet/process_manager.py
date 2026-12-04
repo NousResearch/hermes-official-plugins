@@ -30,6 +30,10 @@ def _root() -> Path:
     return Path(get_hermes_home()) / "workspace" / "meetings"
 
 
+def auth_state_path() -> Path:
+    return _root() / "auth.json"
+
+
 def _active_file() -> Path:
     return _root() / ".active.json"
 

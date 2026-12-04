@@ -428,9 +428,20 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+def _visible_join_here_too(page):
+    """Find Meet's 'Join here too' action (rendered as a button or menuitem under 'Other ways to join')."""
+    for role in ("button", "menuitem"):
+        target = _visible(page.get_by_role(role, name="Join here too", exact=False))
+        if target is not None:
+            return target
+    return None
+
+
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
     """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' (the latter → lobby_waiting).
+    'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
+    'Join here too' when Meet shows 'Switch here' because the same account is already in the call
+    (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
     *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
     deadline = time.time() + timeout
@@ -446,6 +457,25 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
                 return
+        join_here = _visible_join_here_too(page)
+        if join_here is not None:
+            _mute_local_av(page, keep_mic=keep_mic)
+            if _quiet(lambda: (join_here.click(timeout=3_000), True)):
+                return
+        if _visible(page.get_by_role("button", name="Switch here", exact=False)) is not None:
+            other_ways = _visible(page.get_by_role("button", name="Other ways to join", exact=False))
+            if other_ways is not None:
+                # Mute before expanding the menu so camera/mic clicks don't dismiss the popup.
+                _mute_local_av(page, keep_mic=keep_mic)
+                if _quiet(lambda: (other_ways.click(timeout=3_000), True)):
+                    menu_deadline = min(deadline, time.time() + 5.0)
+                    while True:
+                        join_here = _visible_join_here_too(page)
+                        if join_here is not None and _quiet(lambda: (join_here.click(timeout=3_000), True)):
+                            return
+                        if time.time() >= menu_deadline:
+                            break
+                        time.sleep(0.25)
         if time.time() >= deadline:
             return
         time.sleep(0.5)

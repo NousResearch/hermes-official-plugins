@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import importlib.util
+import math
 import re
 import sys
 import threading
@@ -645,14 +646,24 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     }
 
 
+def _safe_ts(value, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
 def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
     """One daily-log bucket per local message day; a message-less session lands on its start day."""
 
-    session_started = float(session.get("started_at") or _first_timestamp(session, messages))
+    session_started = _safe_ts(session.get("started_at"), _first_timestamp(session, messages))
     messages_by_day: dict[str, list[dict]] = {}
     for message in messages:
         timestamp = message.get("timestamp")
-        day_key = _date_key(float(timestamp) if timestamp is not None else session_started)
+        day_key = _date_key(_safe_ts(timestamp, session_started) if timestamp is not None else session_started)
         messages_by_day.setdefault(day_key, []).append(message)
     if not messages_by_day:
         messages_by_day[_date_key(session_started)] = []
@@ -660,7 +671,7 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
     buckets = []
     for day_key, day_messages in messages_by_day.items():
         timestamps = [
-            float(message["timestamp"])
+            _safe_ts(message["timestamp"])
             for message in day_messages
             if message.get("timestamp") is not None
         ]
@@ -687,32 +698,37 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
 
 
 def _session_info(session: dict) -> dict:
+    started = _safe_ts(session.get("started_at"), 0.0)
     return {
         "id": session.get("id"),
         "title": session.get("title"),
         "source": session.get("source"),
-        "started_at": float(session.get("started_at") or 0),
-        "last_active": float(session.get("last_active") or session.get("started_at") or 0),
+        "started_at": started,
+        "last_active": _safe_ts(session.get("last_active"), started),
         "preview": session.get("preview") or "",
     }
 
 
 def _first_timestamp(session: dict, messages: list[dict]) -> float:
-    values = [float(m["timestamp"]) for m in messages if m.get("timestamp") is not None]
-    values.append(float(session.get("started_at") or 0))
+    values = [_safe_ts(m["timestamp"]) for m in messages if m.get("timestamp") is not None]
+    values.append(_safe_ts(session.get("started_at"), 0.0))
     return min(values)
 
 
 def _last_timestamp(session: dict, messages: list[dict]) -> float:
-    values = [float(m["timestamp"]) for m in messages if m.get("timestamp") is not None]
-    values.append(float(session.get("last_active") or session.get("started_at") or 0))
+    values = [_safe_ts(m["timestamp"]) for m in messages if m.get("timestamp") is not None]
+    started = _safe_ts(session.get("started_at"), 0.0)
+    values.append(_safe_ts(session.get("last_active"), started))
     return max(values)
 
 
 def _date_key(timestamp: float) -> str:
     """Return the local-calendar date key for ``timestamp``."""
 
-    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d")
+    try:
+        return datetime.fromtimestamp(_safe_ts(timestamp, 0.0)).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        return datetime.fromtimestamp(0).strftime("%Y-%m-%d")
 
 
 def _message_text(message: dict) -> str:
@@ -826,7 +842,7 @@ def _work_item(session: dict, message: dict, kind: str, text: str) -> dict:
         "session_id": session.get("id"),
         "kind": kind,
         "text": " ".join(text.split())[:240],
-        "timestamp": float(message.get("timestamp") or session.get("started_at") or 0),
+        "timestamp": _safe_ts(message.get("timestamp"), _safe_ts(session.get("started_at"), 0.0)),
     }
 
 

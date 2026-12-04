@@ -204,6 +204,12 @@ def parse_show(text: str, warnings: Optional[List[str]] = None) -> List[Dict[str
     seen = 0
     pending: Optional[tuple] = None
     for line in lines[start + 1:]:
+        if pending and not line.strip():
+            # A name header with an empty summary line: skip it and keep reading the siblings.
+            seen += 1
+            warnings.append(_malformed(seen, pending[0], "no route line"))
+            pending = None
+            continue
         if not line.strip() or re.match(r"^ {0,3}\S", line):
             break  # back at the section's indent: the routes block ended
         head = re.match(r"^ {4}(\S(?:\S| (?! ))*)(?:\s{2,}(.*))?$", line)  # a name may hold single spaces

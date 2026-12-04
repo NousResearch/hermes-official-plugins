@@ -392,6 +392,20 @@ def test_daybreak_route_survives_a_preset_round_trip(config_file, monkeypatch):
     assert store.active_preset(current) == "codex"
 
 
+def test_activating_a_preset_with_a_numeric_daybreak_leaves_the_config_unchanged(config_file, monkeypatch):
+    """YAML `daybreak: 1` equals True but is not a boolean, so activation must refuse without writing."""
+    import hermes_yaml as yaml
+    data = yaml.safe_load(config_file.read_text())
+    data["delegation"]["backends"]["model_map"]["presets"] = [
+        {"name": "db", "options": [{"name": "sol", "description": "Daybreak.", "provider": "openai-codex",
+                                    "model": "gpt-6-sol", "daybreak": 1}], "default": "sol"}]
+    config_file.write_text(yaml.safe_dump(data), encoding="utf-8")
+    before = config_file.read_bytes()
+    with pytest.raises(ValueError, match="daybreak must be true or false"):
+        store.use_preset("db")
+    assert config_file.read_bytes() == before
+
+
 def test_a_preset_on_an_alias_whose_provider_was_removed_is_refused_without_a_write(config_file, monkeypatch):
     data = yaml.safe_load(config_file.read_text())
     data["model_aliases"] = {"coder": {"model": "m", "provider": "custom:removed"}}

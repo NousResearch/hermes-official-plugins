@@ -225,7 +225,7 @@ def offered_daybreak(route: Mapping[str, Any]) -> bool:
 
 def _daybreak_shape_problem(route: Mapping[str, Any]) -> str:
     daybreak = route.get("daybreak")
-    if daybreak not in (None, True, False):
+    if daybreak is not None and type(daybreak) is not bool:
         return f"daybreak must be true or false, not {daybreak!r}."
     return ""
 

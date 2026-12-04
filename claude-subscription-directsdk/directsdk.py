@@ -1233,6 +1233,8 @@ class Client:
                 def read(process=p):
                     try:
                         for line in process.stdout:
+                            if not line.strip():
+                                continue
                             events.put(json.loads(line))
                     except Exception as error:
                         events.put(error)

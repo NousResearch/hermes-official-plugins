@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A relay transport failure before the first body byte (a reset mid-stream, or a 180 s idle stall) no longer consumes the one-per-call admission gate: Claude Code's own retry of the same request reaches upstream once, instead of Hermes ending the turn and re-running the whole call. A failure after a body byte reached the client, or on the client write itself, still keeps the gate closed, and the error now names the stage the relay failed at (#664).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

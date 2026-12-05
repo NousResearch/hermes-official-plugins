@@ -17,11 +17,11 @@ OLD_DEVICE = "hermes-mobile-device-access"
 RELAY_URL_ENV = "HERMES_MOBILE_PUSH_RELAY_URL"
 INSTALL_KEY_ENV = "HERMES_MOBILE_PUSH_INSTALL_KEY"
 KEY = "k" * 43
-# Every hook the push half registers, and its unload callback.
+# Every hook the push half registers.
 HOOKS = ("pre_approval_request", "pre_api_request", "post_llm_call", "on_session_end", "pre_tool_call",
          "post_tool_call", "on_stream_start", "post_approval_response", "on_human_input_request",
          "on_human_input_resolved", "on_session_prompt", "on_session_prompt_settled")
-EVERYTHING = [*HOOKS, "unload"]
+EVERYTHING = list(HOOKS)
 
 
 class Context:
@@ -176,6 +176,7 @@ def test_every_hook_stands_down_while_the_legacy_push_plugin_owns_push_and_has_r
     _relay_in_environment(monkeypatch)
     plugin = load(owner=OLD_PUSH)
     assert plugin.fire() == []
+    assert plugin.fire(["unload"]) == ["unload"]  # teardown stays unwrapped so local state always cleans up
     assert plugin.legacy.legacy_plugin_active(OLD_PUSH) is True
     assert plugin.legacy.legacy_plugin_active(OLD_DEVICE) is False
     # A standing-down hook answers nothing: a policy hook blocks nothing.

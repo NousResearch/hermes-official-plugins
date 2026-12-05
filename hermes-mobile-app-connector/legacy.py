@@ -129,8 +129,8 @@ class _LegacyPushGate:
 
 
 class _PushContext:
-    """The plugin context as the push half sees it: every hook and unload callback it registers
-    goes through one gate; everything else is the context Hermes gave."""
+    """The plugin context as the push half sees it: every hook it registers goes through one gate;
+    everything else (including ``on_unload``, so teardown always cleans up) is the context Hermes gave."""
 
     def __init__(self, ctx, gate):
         self._ctx = ctx
@@ -141,8 +141,6 @@ class _PushContext:
         if name == "register_hook":
             return lambda hook_name, callback, *args, **kwargs: value(
                 hook_name, self._gate.wrap(callback), *args, **kwargs)
-        if name == "on_unload":
-            return lambda callback, *args, **kwargs: value(self._gate.wrap(callback), *args, **kwargs)
         return value
 
 

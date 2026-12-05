@@ -11,6 +11,9 @@ pinned catalog rather than failing setup.
 """
 import atexit
 import base64
+import contextlib
+import contextvars
+import fnmatch
 import ipaddress
 import json
 import logging
@@ -133,6 +136,8 @@ POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or 
                  f"{PLUGIN_ID}`), and Hermes does not fall back to another account.")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
+CONFIG_DIR_BY_MODEL_SETTING = "claude_config_dir_by_model"
+_REQUEST_MODEL = contextvars.ContextVar("claude_directsdk_request_model", default=None)
 # The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
 # using the login the Hermes process inherited (#313). Off by default: one person's profiles share one subscription.
 ISOLATE_LOGINS_SETTING = "isolate_profile_logins"
@@ -279,12 +284,63 @@ def max_concurrent():
     return MAX_CONCURRENT_DEFAULT
 
 
+@contextlib.contextmanager
+def request_model(model):
+    """Scope the model of the request whose child env is prepared inside the block."""
+    token = _REQUEST_MODEL.set(model)
+    try:
+        yield
+    finally:
+        _REQUEST_MODEL.reset(token)
+
+
+def _model_names(model):
+    """Lower-cased ids a request's model goes by: as typed and native's route, each with and without [1m]."""
+    typed = model.strip().lower()
+    names = {typed}
+    try:
+        names.add(native_model(model.strip()).lower())
+    except ValueError:
+        pass
+    return names | {name.removesuffix("[1m]") for name in names}
+
+
+def _is_catch_all(pattern):
+    return isinstance(pattern, str) and bool(pattern.strip()) and set(pattern.strip()) <= {"*"}
+
+
+def model_config_dir(model):
+    """The ``claude_config_dir_by_model`` directory for ``model``, or None.
+
+    Keys are case-insensitive globs matched against the requested id and the route native receives, with and
+    without ``[1m]``. Specific patterns run in mapping order; catch-all ``*`` entries run last so they cannot
+    swallow narrower patterns. Non-string or blank entries are ignored.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return None
+    mapping = _setting(CONFIG_DIR_BY_MODEL_SETTING)
+    if not isinstance(mapping, Mapping):
+        return None
+    names = _model_names(model)
+    entries = sorted(enumerate(mapping.items()), key=lambda item: (_is_catch_all(item[1][0]), item[0]))
+    for _, (pattern, directory) in entries:
+        if not isinstance(pattern, str) or not pattern.strip() or not isinstance(directory, str) or not directory.strip():
+            continue
+        if any(fnmatch.fnmatchcase(name, pattern.strip().lower()) for name in names):
+            return directory.strip()
+    return None
+
+
 def apply_config_dir(env):
     """Select the active profile's Claude config directory on a child env, in place. A directory that is Claude
     Code's own default (``~/.claude`` under the child's home) is not exported: with ``CLAUDE_CONFIG_DIR`` set,
     Claude Code looks for its macOS Keychain login under a name derived from the directory, so the default login
     would read as logged out."""
     override = env.pop("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", None)
+    pinned = model_config_dir(_REQUEST_MODEL.get())
+    if pinned:
+        _select_config_dir(env, pinned)
+        return env
     setting = _setting(CONFIG_DIR_SETTING)
     config = (setting.strip() if isinstance(setting, str) else "") or override or env.get("CLAUDE_CONFIG_DIR")
     if config:
@@ -517,7 +573,8 @@ def apply_profile_credential(env):
         elif routed:
             env.pop(name, None)
     setting = _setting(CONFIG_DIR_SETTING)
-    selected = setting.strip() if isinstance(setting, str) else ""
+    pinned = model_config_dir(_REQUEST_MODEL.get())
+    selected = pinned or (setting.strip() if isinstance(setting, str) else "")
     if selected and not (get_secret and _scoped(get_secret, OAUTH_TOKEN_ENV)):
         env.pop(OAUTH_TOKEN_ENV, None)
     if routed and not selected:

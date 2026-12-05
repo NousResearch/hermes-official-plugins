@@ -25,6 +25,15 @@ config_schema:
     default: ""
     label: Claude login config directory
     description: Select this profile's logged-in Claude config directory, overriding process environment directories.
+  claude_config_dir_by_model:
+    type: dict
+    default: {}
+    label: Claude config directory by model
+    description: >-
+      Optional mapping of model-id glob patterns (for example, `claude-opus-*: ~/.claude-work`) to logged-in Claude
+      config directories. Matches against the requested model id (and resolved route alias) case-insensitively;
+      catch-all `*` entries are evaluated last. Takes precedence over `claude_config_dir` for matching requests while
+      leaving model-less probes (`auth status`, picker, `/usage`) on the profile's default login.
   isolate_profile_logins:
     type: bool
     default: false

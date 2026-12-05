@@ -96,6 +96,27 @@ def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
     assert load_pool(PLUGIN_NAME).entries() == []
 
 
+@pytest.mark.parametrize("value", ["session-cookie-" + "x" * 40, "claude-wrok"])
+def test_an_invalid_login_is_refused_without_echoing_it(profile, tmp_path, value):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    raw = value if value.startswith("session-") else str(tmp_path / value)
+    with pytest.raises(SystemExit, match="Check the path") as excinfo:
+        login_pool.parse_login(raw)
+    message = str(excinfo.value)
+    assert raw not in message
+    assert os.path.abspath(raw) not in message
+    with pytest.raises(SystemExit) as excinfo:
+        profile.auth_handler("add", SimpleNamespace(api_key=raw, label=None, priority=None))
+    message = str(excinfo.value)
+    assert "Check the path" in message
+    assert raw not in message
+    assert os.path.abspath(raw) not in message
+    assert load_pool(PLUGIN_NAME).entries() == []
+
+
 def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tmp_path, monkeypatch, capsys):
     login_pool = sys.modules[profile.auth_handler.__module__]
     if not login_pool.pool_supported():

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `hermes auth add` no longer echoes a secret-looking value or expanded path when refusing an invalid Claude login
+  (#651, thanks @100yenadmin).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

@@ -18,7 +18,7 @@ _schema_lock = threading.RLock()
 # Legacy data dir name kept so existing device pairings and queued requests survive.
 LEGACY_DATA_DIR_NAME = "hermes-mobile-device-access"
 NAME = LEGACY_DATA_DIR_NAME
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 OPERATIONS = {
     "calendar.events": "calendar.read", "calendar.create": "calendar.write",

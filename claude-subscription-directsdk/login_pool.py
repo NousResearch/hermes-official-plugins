@@ -15,13 +15,15 @@ import time
 import uuid
 
 try:
-    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
-                                  read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
+                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                  drop_api_credentials, pool_login, read_auth_status, scrub_hermes_internal_env,
+                                  subscription_verdict)
 except ImportError:
-    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
-                                 read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
+                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                 drop_api_credentials, pool_login, read_auth_status, scrub_hermes_internal_env,
+                                 subscription_verdict)
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -45,10 +47,9 @@ def parse_login(value):
     value = (value or "").strip()
     if not value:
         raise SystemExit("No Claude login given.")
-    if value.startswith("sk-ant-api"):
+    if value.startswith(CONSOLE_API_KEY_PREFIX):
         # A Console key would ride as CLAUDE_CODE_OAUTH_TOKEN and fail every request: it bills the API, not a plan.
-        raise SystemExit("That is an Anthropic Console API key, not a Claude subscription login. Add a `claude "
-                         "setup-token` token (sk-ant-oat…) or a Claude config directory you are signed in to.")
+        raise SystemExit(CONSOLE_KEY_HINT)
     if value.startswith(TOKEN_KEY_PREFIX):
         return value
     path = os.path.abspath(os.path.expanduser(value))
@@ -122,6 +123,11 @@ def add_login(args):
     if any(entry.access_token == key for entry in pool.entries()):
         raise SystemExit(f"That Claude login is already in this profile's pool (`hermes auth list {PLUGIN_ID}`).")
     status = login_status(login)
+    if not status["known"]:
+        raise SystemExit(
+            f"Not added: could not verify Claude login billing ({status['detail']}). "
+            "Check that `claude auth status` succeeds and try again."
+        )
     if status["metered"]:
         raise SystemExit(f"Not added: {status['detail']}")
     count = len(pool.entries())

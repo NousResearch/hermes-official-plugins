@@ -201,3 +201,57 @@ def test_usage_with_every_pooled_login_out_never_reports_another_account(profile
     snapshot = fetch_account_usage(PLUGIN_NAME)
     assert snapshot.windows == () and "rate-limited or signed out" in (snapshot.unavailable_reason or "")
     assert spawned == []
+
+
+FAKE_LOGIN = FAKE_STATUS + r"""
+if sys.argv[1:3] == ['auth', 'login']:
+    open(os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'signed-in'), 'w').close()
+"""
+
+
+def _expired_single_login(profile, tmp_path, monkeypatch, typed):
+    """A profile whose one login is the ``claude_config_dir`` setting, at the `hermes auth add` prompt on a terminal."""
+    from hermes_cli.config import get_config_path
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    script, login = tmp_path / "claude.py", tmp_path / "claude-private"
+    script.write_text(FAKE_LOGIN, encoding="utf-8")
+    login.mkdir()
+    get_config_path().write_text("plugins:\n  enabled: []\n  entries:\n    %s:\n      settings:\n        claude_config_dir: %s\n"
+                                 % (PLUGIN_NAME, json.dumps(str(login))), encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(login_pool.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(login_pool.getpass, "getpass", lambda prompt: typed)
+    return login_pool, login
+
+
+def test_hermes_auth_add_signs_an_expired_single_login_in_again(profile, tmp_path, monkeypatch, capsys):
+    # Desktop's "sign in again" dialog sends the user here. Enter at the prompt renews the profile's own login with
+    # Claude Code's browser login, in the configured directory, and enrolls nothing: a pool row would replace it.
+    login_pool, login = _expired_single_login(profile, tmp_path, monkeypatch, typed="")
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    assert profile.auth_handler("add", SimpleNamespace(api_key=None, label=None, priority=None))
+    out = capsys.readouterr().out
+    assert f"This profile's Claude login ({login}) is signed out" in out and "Signed in again" in out
+    assert (login / "signed-in").exists() and load_pool(PLUGIN_NAME).entries() == []
+    # Signed in: the prompt is the pool prompt alone, and Enter is no login.
+    with pytest.raises(SystemExit, match="No Claude login given"):
+        profile.auth_handler("add", SimpleNamespace(api_key=None, label=None, priority=None))
+    assert "signed out" not in capsys.readouterr().out
+
+
+def test_hermes_auth_add_still_pools_a_typed_login_while_the_single_login_is_signed_out(profile, tmp_path, monkeypatch,
+                                                                                         capsys):
+    work = tmp_path / "claude-work"
+    work.mkdir()
+    (work / "signed-in").write_text("")
+    login_pool, login = _expired_single_login(profile, tmp_path, monkeypatch, typed=str(work))
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    assert profile.auth_handler("add", SimpleNamespace(api_key=None, label=None, priority=None))
+    assert [row.access_token for row in load_pool(PLUGIN_NAME).entries()] == ["claude-config-dir:" + str(work)]
+    assert not (login / "signed-in").exists() and "is signed out. Press Enter" in capsys.readouterr().out

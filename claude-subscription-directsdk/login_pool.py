@@ -10,22 +10,25 @@ token: a directory row only points at a login Claude Code keeps.
 """
 import getpass
 import os
+import subprocess
 import sys
 import time
 import uuid
 
 try:
-    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+    from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _child_env,
+                                  _resolve, apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
                                   read_auth_status, scrub_hermes_internal_env, subscription_verdict)
 except ImportError:
-    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+    from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _child_env,
+                                 _resolve, apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
                                  read_auth_status, scrub_hermes_internal_env, subscription_verdict)
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
-PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token: "
+PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token (typing is hidden): "
+RELOGIN_NOTICE = ("This profile's Claude login ({0}) is signed out. Press Enter to sign it in again now (runs `claude auth "
+                  "login` for that login and adds nothing to the pool), or type a login to add to the pool instead.")
 NEEDS_CORE = (f"`hermes auth add {PLUGIN_ID}` needs a Hermes release whose credential pool serves external-process "
               "providers (agent.credential_pool_plugin.external_process_pool_key). Update Hermes, or keep one login per "
               "profile with the claude_config_dir setting or CLAUDE_CODE_OAUTH_TOKEN.")
@@ -111,14 +114,75 @@ def _record(pool, entry, status):
         pool.reset_status(entry.id)
 
 
+def _profile_login(timeout=20):
+    """``(resolved CLI, child env, auth status)`` for the profile's one login, or None when Claude Code is missing,
+    the profile's login cannot be resolved, or `auth status` gave no answer."""
+    env = dict(os.environ)
+    resolved = _resolve(None, env)
+    if resolved is None:
+        return None
+    try:
+        child = _child_env(env)
+    except Exception:  # an unscoped secret, an isolated profile with no login: not a login a sign-in renews
+        return None
+    auth = read_auth_status(resolved, child, timeout)
+    return None if auth is None else (resolved, child, auth)
+
+
+def signed_out_profile_login():
+    """``(login argv, env, where)`` when the profile's one login (no pool row) is a Claude Code login that is signed
+    out, else None. Desktop's "sign in again" dialog names `hermes auth add <provider>` for every provider with an
+    auth_handler, so a user whose login expired lands at the pool prompt: this is the login they came to renew. The
+    env is the user's own with only the profile's config directory selected, as in the README's
+    ``CLAUDE_CONFIG_DIR=<dir> claude auth login``. None when a token is the profile's login (no sign-in renews it),
+    when the login bills API usage, and when Claude Code could not answer."""
+    found = _profile_login()
+    if found is None:
+        return None
+    resolved, child, auth = found
+    logged_in, _plan, metered = subscription_verdict(auth)
+    if logged_in or metered or child.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return None
+    env = dict(os.environ)
+    for name in ("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", "CLAUDE_CONFIG_DIR"):
+        env.pop(name, None)
+    config_dir = child.get("CLAUDE_CONFIG_DIR")
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = config_dir
+    return resolved + ["auth", "login"], env, config_dir or "Claude Code's default login"
+
+
+def _sign_in_again(relogin):
+    """Run Claude Code's own browser login for the profile's login, on the user's terminal. No pool row is added."""
+    command, env, where = relogin
+    try:
+        subprocess.run(command, env=env, check=False)
+    except (KeyboardInterrupt, OSError):
+        raise SystemExit("Login cancelled or failed.") from None
+    found = _profile_login()
+    logged_in, plan, _metered = subscription_verdict(found[2]) if found else (False, "", None)
+    if not logged_in:
+        raise SystemExit(f"Still signed out ({where}). Run `claude auth login` for that login, then try again.")
+    print(f"Signed in again ({where}{', ' + plan if plan else ''}). No login was added to the pool; this profile "
+          "keeps using this one.")
+    return True
+
+
 def add_login(args):
     from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
     if not pool_supported():
         raise SystemExit(NEEDS_CORE)
-    value = getattr(args, "api_key", None) or (getpass.getpass(PROMPT) if sys.stdin.isatty() else "")
+    pool = load_pool(PLUGIN_ID)
+    value = getattr(args, "api_key", None)
+    if not value and sys.stdin.isatty():
+        relogin = None if pool.entries() else signed_out_profile_login()
+        if relogin:
+            print(RELOGIN_NOTICE.format(relogin[2]))
+        value = getpass.getpass(PROMPT)
+        if relogin and not value.strip():
+            return _sign_in_again(relogin)
     key = parse_login(value)
     login = pool_login(key)
-    pool = load_pool(PLUGIN_ID)
     if any(entry.access_token == key for entry in pool.entries()):
         raise SystemExit(f"That Claude login is already in this profile's pool (`hermes auth list {PLUGIN_ID}`).")
     status = login_status(login)

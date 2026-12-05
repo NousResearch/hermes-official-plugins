@@ -60,6 +60,7 @@ def register(ctx) -> None:
         (s.BROWSER_GET_IMAGES, t.handle_get_images, "🖼️"),
         (s.BROWSER_VISION, t.make_vision_handler(lambda: ctx.llm), "👁️"),
         (s.BROWSER_CONSOLE, t.handle_console, "🖥️"),
+        (s.BROWSER_GET_DOWNLOADS, t.handle_get_downloads, "📥"),
     )
     for schema, handler, emoji in tools:
         ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
@@ -67,6 +68,9 @@ def register(ctx) -> None:
     # Offered only with CAMOFOX_API_KEY set: the server's cookie route checks that bearer token.
     ctx.register_tool(name=s.BROWSER_IMPORT_COOKIES["name"], toolset=TOOLSET, schema=s.BROWSER_IMPORT_COOKIES,
                       handler=t.handle_import_cookies, check_fn=t.check_cookie_import_available, emoji="🍪")
+    # Offered only with browser.camofox.uploads_dir set: the server reads files from that shared folder.
+    ctx.register_tool(name=s.BROWSER_UPLOAD_FILE["name"], toolset=TOOLSET, schema=s.BROWSER_UPLOAD_FILE,
+                      handler=t.handle_upload_file, check_fn=t.check_upload_available, emoji="📎")
 
     # Core cleaned the task's Camofox session after every turn (cleanup_task_resources), except with
     # browser.headed on, where someone watches the window; a teardown without a final turn (CLI quit,

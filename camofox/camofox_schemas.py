@@ -151,7 +151,42 @@ BROWSER_IMPORT_COOKIES = {
     }
 }
 
+BROWSER_UPLOAD_FILE = {
+    "name": "browser_upload_file",
+    "description": "Attach a file to a file-upload field on the current page, then submit the form as usual with browser_click. Without 'ref' the page's file input is used; give 'ref' when a button or drop zone opens the file picker. The file must be under the Hermes cache (received attachments, generated files: cache/documents, cache/images, ...). Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Path of the file to attach, as your file tools see it (e.g. a received attachment under cache/documents)"
+            },
+            "ref": {
+                "type": "string",
+                "description": "Optional. The element from the snapshot that opens the file picker (e.g. '@e7')"
+            }
+        },
+        "required": ["path"]
+    }
+}
+
+BROWSER_GET_DOWNLOADS = {
+    "name": "browser_get_downloads",
+    "description": "Save the files the current tab downloaded (after browser_click on a download link or button) into the Hermes document cache and return their paths, which you can read or share with the user by including MEDIA:<path> in your response. Each download is returned once. Set 'current_pdf' when a PDF is displayed in the tab instead of being downloaded. Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "current_pdf": {
+                "type": "boolean",
+                "description": "Also save the PDF the tab is displaying (default false)"
+            }
+        },
+        "required": []
+    }
+}
+
 ALL_SCHEMAS = (
     BROWSER_NAVIGATE, BROWSER_SNAPSHOT, BROWSER_CLICK, BROWSER_TYPE, BROWSER_SCROLL, BROWSER_BACK,
     BROWSER_PRESS, BROWSER_GET_IMAGES, BROWSER_VISION, BROWSER_CONSOLE, BROWSER_IMPORT_COOKIES,
+    BROWSER_UPLOAD_FILE, BROWSER_GET_DOWNLOADS,
 )

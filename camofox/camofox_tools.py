@@ -11,11 +11,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 
@@ -381,6 +382,134 @@ def browser_vision(question: str, task_id: Optional[str] = None, *, llm: Any = N
     return _with_tab(task_id, body, read_only=True)
 
 
+# ---- Files: upload into a page, save what the tab downloaded ----
+
+_UPLOAD_STAGING_PREFIX = "hermes-"
+_UPLOAD_STAGING_TTL_S = 24 * 3600
+_UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def _uploads_dirs() -> tuple[str, str]:
+    """``(hermes_side, server_side)`` of the folder the server reads uploads from (its
+    ``CAMOFOX_UPLOADS_DIR``); ``("", "")`` while ``browser.camofox.uploads_dir`` is unset."""
+    cfg = client.get_camofox_config()
+    local = str(cfg.get("uploads_dir") or "").strip()
+    if not local:
+        return "", ""
+    local = os.path.normpath(os.path.expanduser(local))
+    return local, str(cfg.get("server_uploads_dir") or "").strip() or local
+
+
+def _upload_source(path: str, uploads_dir: str) -> str:
+    """Host path of a file the agent may attach: one under a Hermes cache dir (received attachments,
+    generated files) or the uploads dir. Anything else is refused, so a page cannot talk the agent
+    into sending ``.env`` or ``~/.ssh``."""
+    from tools.credential_files import from_agent_visible_cache_path, get_cache_directory_mounts
+    host = os.path.realpath(from_agent_visible_cache_path(os.path.expanduser(path)))
+    roots = [m["host_path"] for m in get_cache_directory_mounts()] + [uploads_dir]
+    if not any(host.startswith(os.path.realpath(root) + os.sep) for root in roots):
+        raise ValueError("path must be a file under the Hermes cache (cache/documents, cache/images, ...) "
+                         "or browser.camofox.uploads_dir")
+    if not os.path.isfile(host):
+        raise FileNotFoundError(f"File not found: {path}")
+    return host
+
+
+def _stage_upload(host_path: str, uploads_dir: str) -> str:
+    """The file's path relative to the uploads dir, copying it into a fresh ``hermes-<id>/`` subdir
+    when it lives elsewhere. Copies are kept 24 h: the page may read the file only when the form is
+    sent."""
+    real_dir = os.path.realpath(uploads_dir)
+    if not os.path.isdir(real_dir):
+        raise FileNotFoundError(f"browser.camofox.uploads_dir does not exist: {uploads_dir}")
+    if host_path.startswith(real_dir + os.sep):
+        return os.path.relpath(host_path, real_dir)
+    now = time.time()
+    for entry in os.scandir(real_dir):
+        if (entry.name.startswith(_UPLOAD_STAGING_PREFIX) and entry.is_dir(follow_symlinks=False)
+                and now - entry.stat(follow_symlinks=False).st_mtime > _UPLOAD_STAGING_TTL_S):
+            shutil.rmtree(entry.path, ignore_errors=True)
+    staging = os.path.join(real_dir, _UPLOAD_STAGING_PREFIX + uuid.uuid4().hex[:12])
+    os.mkdir(staging)
+    target = os.path.join(staging, os.path.basename(host_path))
+    shutil.copyfile(host_path, target)
+    return os.path.relpath(target, real_dir)
+
+
+def browser_upload_file(path: str, ref: Optional[str] = None, task_id: Optional[str] = None) -> str:
+    """Attach ``path`` to the page's file input (or the picker ``ref`` opens) via ``/tabs/<id>/upload``."""
+    local_dir, server_dir = _uploads_dirs()
+    if not local_dir:
+        return _fail("File upload is off: set browser.camofox.uploads_dir to the folder the Camofox "
+                     "server reads uploads from (its CAMOFOX_UPLOADS_DIR).")
+    try:
+        relative = _stage_upload(_upload_source(path, local_dir), local_dir)
+    except (ValueError, OSError) as exc:
+        return _fail(str(exc))
+    body: dict[str, Any] = {"path": server_dir.rstrip("/\\") + "/" + relative.replace(os.sep, "/")}
+    if ref:
+        body["ref"] = ref.lstrip("@")
+    return _tab_action(task_id, "upload", body, lambda data: {
+        "success": True, "uploaded": os.path.basename(path), "via": data.get("via", "")})
+
+
+def _save_download(filename: Any, content: bytes) -> str:
+    """Write a download under ``cache/documents`` without overwriting; return the agent-visible path."""
+    from hermes_constants import get_hermes_dir
+    from tools.credential_files import to_agent_visible_cache_path
+    folder = get_hermes_dir("cache/documents", "document_cache")
+    folder.mkdir(parents=True, exist_ok=True)
+    name = _UNSAFE_FILENAME.sub("_", str(filename or "")).strip().lstrip(".")[:200] or "download"
+    stem, ext = os.path.splitext(name)
+    for candidate in (name, f"{stem}-{uuid.uuid4().hex[:8]}{ext}"):
+        try:
+            with open(folder / candidate, "xb") as fh:
+                fh.write(content)
+            return to_agent_visible_cache_path(str(folder / candidate))
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not pick a free name for {name}")
+
+
+def browser_get_downloads(current_pdf: bool = False, task_id: Optional[str] = None) -> str:
+    """Save the tab's new downloads (``/tabs/<id>/downloads``) into ``cache/documents``; with
+    ``current_pdf`` first capture the PDF the tab displays (``/tabs/<id>/fetch-current-resource``)."""
+    def body(session):
+        if current_pdf:
+            client.post(client.tab_path(session, "fetch-current-resource"), {"userId": session["user_id"]})
+        listed = client.get(client.tab_path(session, "downloads"), params=client.user_params(session))
+        seen = session.setdefault("saved_downloads", set())  # the server keeps a download 15 min
+        files, pending, failed = [], [], []
+        for item in listed.get("downloads") or []:
+            download_id = str(item.get("id") or "")
+            if not download_id or download_id in seen:
+                continue
+            filename = item.get("filename") or item.get("suggestedFilename") or ""
+            if item.get("failure") or item.get("state") == "failed":
+                seen.add(download_id)
+                failed.append({"filename": filename, "error": str(item.get("failure") or "failed")})
+            elif item.get("state") == "completed":
+                resp = client.get_raw(client.tab_path(session, f"downloads/{quote(download_id, safe='')}/content"),
+                                      params=client.user_params(session))
+                saved = _save_download(filename, resp.content)
+                seen.add(download_id)
+                files.append({"path": saved, "filename": os.path.basename(saved), "bytes": len(resp.content),
+                              "mime_type": item.get("mimeType", ""), "url": item.get("url", "")})
+            else:
+                pending.append(filename)
+        result: dict[str, Any] = {"success": True, "files": policy.redact_output(files)}
+        if pending:
+            result["in_progress"] = pending
+            result["note"] = "Some downloads are still running: call browser_get_downloads again shortly."
+        if failed:
+            result["failed"] = failed
+        if not (files or pending or failed):
+            result["note"] = ("No new download on this tab. Click the download link or button first, or pass "
+                              "current_pdf=true when the PDF is displayed in the tab.")
+        return _dumps(result)
+    return _with_tab(task_id, body, read_only=not current_pdf)
+
+
 # ---- Cookie import ----
 
 _COOKIE_MAX_BYTES = 5 * 1024 * 1024
@@ -476,6 +605,11 @@ def check_cookie_import_available() -> bool:
     """Cookie import needs the server URL and the bearer token the server's cookie route checks."""
     url = client.get_camofox_url()
     return bool(url) and bool(client._env("CAMOFOX_API_KEY")) and secret_transport_ok(url)
+
+
+def check_upload_available() -> bool:
+    """Upload needs the server URL and the shared uploads folder."""
+    return check_camofox_configured() and bool(_uploads_dirs()[0])
 
 
 def check_camofox_configured() -> bool:
@@ -661,6 +795,15 @@ def handle_import_cookies(args: dict, **kw: Any) -> str:
     suffix = args.get("domain_suffix")
     return browser_import_cookies(str(args.get("cookies_path", "")), None if suffix is None else str(suffix),
                                   task_id=_kw_task(kw))
+
+
+def handle_upload_file(args: dict, **kw: Any) -> str:
+    ref = args.get("ref")
+    return browser_upload_file(str(args.get("path", "")), None if ref is None else str(ref), task_id=_kw_task(kw))
+
+
+def handle_get_downloads(args: dict, **kw: Any) -> str:
+    return browser_get_downloads(str(args.get("current_pdf")).lower() == "true", task_id=_kw_task(kw))
 
 
 def make_vision_handler(llm_source: Callable[[], Any]) -> Callable[..., str]:

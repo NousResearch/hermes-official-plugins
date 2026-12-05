@@ -51,6 +51,25 @@ The same keys work under `platforms.weixin.extra` in `config.yaml`.
 QR login connects an iLink bot identity (e.g. `...@im.bot`), not a scriptable personal account. Ordinary
 WeChat groups usually cannot invite it, so DMs are the reliable channel.
 
+## Quoted replies
+
+When someone replies to an earlier message, iLink delivers the reply-to as `ref_msg` and the adapter
+prefixes the inbound message text so the agent can tell the message was a reply:
+
+| `ref_msg` contents | prefix |
+|---|---|
+| quoted body inline, as text | `[引用: <title \| body>]` |
+| quoted media | `[引用媒体: <title>]` |
+| `title` only, no body | `[引用: <title>]` |
+| an id only (`message_item.msg_id` or `ref_msg.svr_id`) | `[引用: msg <id>]` |
+| a `ref_msg` with nothing usable | `[引用: 内容不可用]` |
+
+The id-only rows are a deliberate degradation, not a missing feature: iLink exposes no endpoint
+(`getupdates`, `sendmessage`, `sendtyping`) that resolves a `msg_id` back to the quoted body, so the
+marker names the quote instead of restating it. Only the first `ITEM_TEXT` item's `ref_msg` is
+inspected. The degraded path never logs the quoted title or body — one debug line records the shape
+(`item_type`, whether an id and a title exist) and nothing else.
+
 ## Tests
 
 ```bash

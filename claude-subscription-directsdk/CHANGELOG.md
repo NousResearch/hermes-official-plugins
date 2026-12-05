@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `hermes auth add claude-subscription-directsdk-experimental` on a terminal now notices when the profile's one Claude login (no pool row) is signed out, names it (the `claude_config_dir` directory, or Claude Code's default login) and offers to sign it in again: Enter runs `claude auth login` for that login and adds nothing to the pool. Hermes Desktop's "sign in again" dialog names this command after a login expires; until now it showed only the pool prompt, opened no browser, and a typed directory became a pool row that replaced the profile's login while leaving it signed out. The prompt also says that typing is hidden.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

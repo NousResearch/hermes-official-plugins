@@ -573,7 +573,13 @@ def _extract_text(item_list: list[dict[str, Any]]) -> str:
     return ""
 
 
-_MIME_PREFIX_TYPES = (("image/", MessageType.PHOTO), ("video/", MessageType.VIDEO), ("audio/", MessageType.VOICE))
+# An audio MIME alone is an audio *file* (an ITEM_FILE song or recording); only a native ITEM_VOICE is dictation,
+# which _process_message marks per attachment and as the message type.
+_MIME_PREFIX_TYPES = (("image/", MessageType.PHOTO), ("video/", MessageType.VIDEO), ("audio/", MessageType.AUDIO))
+
+# Per-attachment voice intent (``MessageEvent.media_is_voice``) exists only on a core that carries it; an older core
+# still gets the message-level VOICE/AUDIO split.
+_EVENT_HAS_VOICE_FLAGS = "media_is_voice" in getattr(MessageEvent, "__dataclass_fields__", {})
 
 
 def _message_type_from_media(media_types: list[str], text: str) -> MessageType:
@@ -916,16 +922,21 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
         media_paths: list[str] = []
         media_types: list[str] = []
+        voice_flags: list[bool] = []
         for item in item_list:
             ref_item = (item.get("ref_msg") or {}).get("message_item")
             for candidate in (item, ref_item) if isinstance(ref_item, dict) else (item,):
+                before = len(media_paths)
                 await self._collect_media(candidate, media_paths, media_types)
+                voice_flags.extend([candidate.get("type") == ITEM_VOICE] * (len(media_paths) - before))
         if not text and not media_paths:
             return
         source = self.build_source(chat_id=effective_chat_id, chat_type=chat_type, user_id=sender_id, user_name=sender_id)
+        voice_kwargs = {"media_is_voice": voice_flags} if _EVENT_HAS_VOICE_FLAGS else {}
         event = MessageEvent(
-            text=text, message_type=_message_type_from_media(media_types, text), source=source, raw_message=message,
-            message_id=message_id or None, media_urls=media_paths, media_types=media_types, timestamp=datetime.now())
+            text=text, message_type=MessageType.VOICE if any(voice_flags) else _message_type_from_media(media_types, text),
+            source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
+            media_types=media_types, timestamp=datetime.now(), **voice_kwargs)
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
         if event.message_type == MessageType.TEXT:
             self._enqueue_text_event(event)

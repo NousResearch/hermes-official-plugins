@@ -617,12 +617,25 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     across both the subject and the daily-log aggregations. ``day_key`` is
     derived here in local time; cached units keep their day bucket until the
     session's next write, which is an acceptable staleness window.
+
+    Non-conversation sources (``cron``, ``subagent``) are excluded from the
+    subject index (#379) and read only by daily logs (via ``session`` and
+    ``days``), so their units omit top-level ``candidates`` and
+    ``snippets_by_slug`` instead of caching dead-weight subject data (#678).
     """
 
-    candidates = extract_subject_candidates(session, messages)
+    is_non_conversation = session.get("source") in NON_CONVERSATION_SOURCES
+    if is_non_conversation:
+        candidates: list[SubjectCandidate] = []
+        snippets_by_slug: dict[str, list[dict]] = {}
+        session_candidates = None
+    else:
+        candidates = extract_subject_candidates(session, messages)
+        # No fallback snippet: a subject shows only snippets that mention it, so a title-only
+        # subject is not padded with an unrelated first message (#48).
+        snippets_by_slug = _snippets_for_candidates(session, messages, candidates) if candidates else {}
+        session_candidates = candidates
     first_ts = _first_timestamp(session, messages)
-    # No fallback snippet: a subject shows only snippets that mention it, so a title-only
-    # subject is not padded with an unrelated first message (#48).
     return {
         "session": _session_info(session),
         "candidates": [
@@ -638,14 +651,17 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
         "first_seen": first_ts,
         "last_seen": _last_timestamp(session, messages),
         "message_count": len(messages),
-        "snippets_by_slug": (
-            _snippets_for_candidates(session, messages, candidates) if candidates else {}
-        ),
-        "days": _day_buckets(session, messages),
+        "snippets_by_slug": snippets_by_slug,
+        "days": _day_buckets(session, messages, session_candidates=session_candidates),
     }
 
 
-def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
+def _day_buckets(
+    session: dict,
+    messages: list[dict],
+    *,
+    session_candidates: list[SubjectCandidate] | None = None,
+) -> list[dict]:
     """One daily-log bucket per local message day; a message-less session lands on its start day."""
 
     session_started = float(session.get("started_at") or _first_timestamp(session, messages))
@@ -657,6 +673,7 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
     if not messages_by_day:
         messages_by_day[_date_key(session_started)] = []
 
+    reuse_session_candidates = session_candidates is not None and len(messages_by_day) == 1
     buckets = []
     for day_key, day_messages in messages_by_day.items():
         timestamps = [
@@ -664,6 +681,11 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
             for message in day_messages
             if message.get("timestamp") is not None
         ]
+        day_candidates = (
+            session_candidates
+            if reuse_session_candidates
+            else extract_subject_candidates(session, day_messages)
+        )
         buckets.append(
             {
                 "day_key": day_key,
@@ -678,9 +700,11 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
                         "source": candidate.source,
                         "user_supported": candidate.user_supported,
                     }
-                    for candidate in extract_subject_candidates(session, day_messages)
+                    for candidate in day_candidates
                 ],
-                "work_items": _work_items_for_session(session, day_messages),
+                "work_items": _work_items_for_session(
+                    session, day_messages, candidates=day_candidates
+                ),
             }
         )
     return buckets
@@ -802,10 +826,16 @@ def _finalize_subject(subject: dict) -> dict:
     return result
 
 
-def _work_items_for_session(session: dict, messages: list[dict]) -> list[dict]:
+def _work_items_for_session(
+    session: dict,
+    messages: list[dict],
+    *,
+    candidates: list[SubjectCandidate] | None = None,
+) -> list[dict]:
     users = []
     support = []
-    candidates = extract_subject_candidates(session, messages)
+    if candidates is None:
+        candidates = extract_subject_candidates(session, messages)
     for message in messages:
         role = message.get("role")
         text = _message_text(message)

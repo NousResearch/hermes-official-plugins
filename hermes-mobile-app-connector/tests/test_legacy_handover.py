@@ -203,11 +203,99 @@ def test_a_sending_legacy_push_plugin_sends_alone(hermes, caplog):
                 if record.levelno >= logging.WARNING and record.name.endswith("legacy")]
 
 
-def test_unloading_next_to_a_sending_legacy_push_plugin_posts_no_activity(hermes):
+def test_unloading_next_to_a_sending_legacy_push_plugin_posts_no_activity(hermes, caplog):
+    with caplog.at_level(logging.INFO):
+        hermes.load([CONNECTOR, OLD_PUSH], install=[OLD_PUSH])
+        assert hermes.finish_turn() == OLD_SENDS
+        caplog.clear()
+        hermes.plugins.get_plugin_manager().unload()
+    assert hermes.activity == [] and hermes.sent == []
+    assert not [record for record in caplog.records
+                if "sends them again" in record.getMessage() and record.name.endswith("legacy")]
+
+
+def test_targeted_unload_cleans_up_prior_activity_even_after_legacy_starts_sending(hermes, monkeypatch):
+    """If this plugin tracked a turn before legacy had relay settings, a targeted unload still clears
+    its local state and posts an idle snapshot for its own Live Activity source."""
+    monkeypatch.delenv(RELAY_URL_ENV)
+    monkeypatch.delenv(INSTALL_KEY_ENV)
+    hermes.pair_through_this_plugin()
+    hermes.load([CONNECTOR, OLD_PUSH], install=[OLD_PUSH])
+    activity_mod = sys.modules[hermes.adapter.activity.__name__]
+    posts = []
+    tracker = activity_mod.Tracker(post=lambda relay, snap: posts.append(snap))
+    hermes.adapter._activity_tracker = tracker
+    fields = dict(session_id="20261204_090001_abcdef", task_id="task", turn_id="turn-1",
+                  model="test/model", platform="desktop")
+    hermes.plugins.invoke_hook("pre_api_request", **fields)
+    tracker.flush()
+    hermes.adapter._platform_settings[str(hermes.home)] = {"active_seconds": 60}
+    assert len(posts) == 1 and len(posts[-1]["agents"]) == 1
+    # Legacy env settings arrive so legacy is now sending, then only this plugin unloads.
+    monkeypatch.setenv(RELAY_URL_ENV, "https://relay.example")
+    monkeypatch.setenv(INSTALL_KEY_ENV, "k" * 43)
+    hermes.plugins.get_plugin_manager().unload(CONNECTOR)
+    assert tracker._sessions == {}
+    assert hermes.adapter._platform_settings == {}
+    assert len(posts) == 2 and posts[-1]["agents"] == []
+
+
+def test_unloading_without_a_legacy_plugin_cleans_up_and_says_idle(hermes):
+    hermes.load([CONNECTOR])
+    activity_mod = sys.modules[hermes.adapter.activity.__name__]
+    posts = []
+    tracker = activity_mod.Tracker(post=lambda relay, snap: posts.append(snap))
+    hermes.adapter._activity_tracker = tracker
+    hermes.plugins.invoke_hook("pre_api_request", session_id="20261204_090001_abcdef", task_id="task",
+                               turn_id="turn-1", model="test/model", platform="desktop")
+    tracker.flush()
+    hermes.adapter._platform_settings[str(hermes.home)] = {"active_seconds": 60}
+    assert len(posts) == 1 and len(posts[-1]["agents"]) == 1
+    hermes.plugins.get_plugin_manager().unload()
+    assert tracker._sessions == {} and hermes.adapter._platform_settings == {}
+    assert len(posts) == 2 and posts[-1]["agents"] == []
+
+
+def _handover_lines(caplog):
+    return [record.getMessage() for record in caplog.records if record.name.endswith("legacy")
+            and ("sends them again" in record.getMessage() or "leaves push notifications" in record.getMessage())]
+
+
+@pytest.mark.parametrize("first", [OLD_PUSH, CONNECTOR])
+def test_unloading_one_at_a_time_next_to_a_sending_legacy_push_plugin_posts_and_logs_nothing(
+        hermes, caplog, first):
+    with caplog.at_level(logging.INFO):
+        hermes.load([CONNECTOR, OLD_PUSH], install=[OLD_PUSH])
+        assert hermes.finish_turn() == OLD_SENDS
+        caplog.clear()
+        manager = hermes.plugins.get_plugin_manager()
+        for name in (first, OLD_PUSH if first == CONNECTOR else CONNECTOR):
+            manager.unload(name)
+    assert hermes.activity == [] and hermes.sent == []
+    assert _handover_lines(caplog) == []
+
+
+def test_reloading_next_to_a_sending_legacy_push_plugin_stands_down_again(hermes, caplog):
+    with caplog.at_level(logging.INFO):
+        hermes.load([CONNECTOR, OLD_PUSH], install=[OLD_PUSH])
+        assert hermes.finish_turn() == OLD_SENDS
+        hermes.plugins.get_plugin_manager().unload()
+        hermes.load([CONNECTOR, OLD_PUSH])
+        assert hermes.finish_turn() == OLD_SENDS
+    assert hermes.activity == []
+    # One stand-down line per load, and no claim during teardown that this plugin sends again.
+    lines = _handover_lines(caplog)
+    assert len(lines) == 2 and all("leaves push notifications" in line for line in lines), lines
+
+
+def test_reloading_after_the_legacy_push_plugin_is_removed_sends_again(hermes):
     hermes.load([CONNECTOR, OLD_PUSH], install=[OLD_PUSH])
     assert hermes.finish_turn() == OLD_SENDS
     hermes.plugins.get_plugin_manager().unload()
-    assert hermes.activity == [] and hermes.sent == []
+    shutil.rmtree(hermes.home / "plugins" / OLD_PUSH)
+    hermes.load([CONNECTOR])
+    assert hermes.push_owner() == CONNECTOR
+    assert hermes.finish_turn() == CONNECTOR_SENDS
 
 
 @pytest.mark.parametrize("shape", ["manifest only", "import raises", "register raises"])

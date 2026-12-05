@@ -3116,7 +3116,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         union_id = getattr(sender_id, "union_id", None) or None
         primary_id = user_id or open_id
         name_lookup_id = open_id if is_bot else (primary_id or union_id)  # bots/basic_batch only takes open_id
-        display_name = await self._resolve_sender_name_from_api(name_lookup_id, is_bot=is_bot)
+        display_name = await self._resolve_sender_name_from_api(
+            name_lookup_id, is_bot=is_bot,
+            # A tenant user_id lookup needs contact:user.employee_id:readonly, a scope most
+            # installs never grant; open_id / union_id need only contact:user.base:readonly.
+            # Retry with those before reporting a nameless sender.
+            aliases=() if is_bot else (union_id, open_id),
+        )
         return {"user_id": primary_id, "user_name": display_name, "user_id_alt": union_id}
 
     def _get_cached_sender_name(self, sender_id: Optional[str]) -> Optional[str]:
@@ -3130,7 +3136,45 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._sender_name_cache.pop(sender_id, None)
         return None
 
-    async def _resolve_sender_name_from_api(self, sender_id: Optional[str], *, is_bot: bool = False) -> Optional[str]:
+    async def _resolve_sender_name_from_api(
+        self,
+        sender_id: Optional[str],
+        *,
+        is_bot: bool = False,
+        aliases: tuple[Optional[str], ...] = (),
+    ) -> Optional[str]:
+        """Resolve a sender's display name, retrying with *aliases* before giving up.
+
+        ``sender_id`` is the id tier this platform treats as primary — for a tenant member
+        that is the tenant ``user_id``, whose Contact API lookup requires
+        ``contact:user.employee_id:readonly``. Installs that grant only the base scope get
+        ``99991672`` and an empty name, even though the *same* person resolves fine through
+        their ``union_id`` / ``open_id``. Those tiers arrive as ``aliases`` so the sender
+        still shows a name instead of a raw id.
+
+        Failures stay silent — this never blocks the message pipeline.
+        """
+        name = await self._lookup_sender_name(sender_id, is_bot=is_bot)
+        if name or is_bot:
+            return name                     # bots have exactly one lookup tier
+        primary = (sender_id or "").strip()
+        seen = {primary} if primary else set()
+        for alias in aliases:
+            alias = (alias or "").strip()
+            if not alias or alias in seen:
+                continue                     # dedupe: a repeated alias must not cost a lookup
+            seen.add(alias)
+            name = await self._lookup_sender_name(alias, is_bot=False)
+            if name:
+                if primary:
+                    # Cache under the primary id too: the fallback then costs one extra
+                    # lookup once, not on every message.
+                    self._sender_name_cache[primary] = (
+                        name, time.time() + _FEISHU_SENDER_NAME_TTL_SECONDS)
+                return name
+        return None
+
+    async def _lookup_sender_name(self, sender_id: Optional[str], *, is_bot: bool = False) -> Optional[str]:
         """Bots go via bot/basic_batch (contact API has no bot names). Failures are silent — never block the pipeline."""
         trimmed = sender_id.strip() if sender_id and self._client else ""
         if not trimmed:

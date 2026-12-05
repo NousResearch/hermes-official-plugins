@@ -67,7 +67,8 @@ def _estimate(seconds: float | None) -> float:
 
 
 def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:48] or "track"
+    cleaned = re.sub(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]", "", (text or "").lower())
+    return re.sub(r"[^a-z0-9\u0621-\u064a\u0660-\u0669]+", "-", cleaned).strip("-")[:48] or "track"
 
 
 def _save(audio: bytes, prefix: str, label: str, ext: str, track_id: str) -> Path:

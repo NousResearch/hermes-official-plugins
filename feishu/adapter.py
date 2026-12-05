@@ -195,6 +195,14 @@ async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> byt
 
 
 _FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003})  # reply target withdrawn/missing → create fallback
+# Feishu's create-message API rejects ``receive_id_type='thread_id'`` with 99992402 for *every*
+# msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
+# chat_id). A topic send therefore has to go through the reply API anchored on a message that
+# already lives in the thread.
+_FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+# thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
+# does not accumulate one entry per topic forever.
+_FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
 
 # Feishu reactions render as prominent badges, unlike Discord/Telegram's
 # small footer emoji — a success badge on every message would add noise, so
@@ -1330,6 +1338,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
         self._webhook_anomaly_counts: dict[str, tuple[int, str, float]] = {}  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
+        # thread_id → newest message_id in that topic (LRU). Feishu rejects
+        # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
+        # is routed through the reply API using this anchor.
+        self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -1812,12 +1824,22 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
         result = self._finalize_send_result(response, failure_message)
         if result.success:
-            state_map[state_id] = {
+            state = {
                 "session_key": session_key,
                 "message_id": result.message_id or "",
                 "chat_id": chat_id,
                 **(extra_state or {}),
             }
+            # Where the card went is also where follow-ups (e.g. the expired-approval notice)
+            # must go: keep the topic routing so they cannot land in the parent chat.
+            thread_metadata = (
+                {k: metadata[k] for k in ("thread_id", "reply_to_message_id") if metadata.get(k)}
+                if metadata else {}
+            )
+            if thread_metadata:
+                state["thread_metadata"] = thread_metadata
+                self._remember_thread_anchor(thread_metadata.get("thread_id"), result.message_id)
+            state_map[state_id] = state
         return result
 
     @staticmethod
@@ -2336,7 +2358,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 _chat = str(state.get("chat_id", "") or chat_id or "")
                 if _chat:
                     try:
-                        await self.send(_chat, t("platform.shared.approval_expired"))
+                        await self.send(
+                            _chat,
+                            t("platform.shared.approval_expired"),
+                            metadata=state.get("thread_metadata"),
+                        )
                     except Exception:
                         logger.debug("[Feishu] expired-approval notice failed", exc_info=True)
         except Exception as exc:
@@ -2511,6 +2537,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # too, so using it as a fallback (#19711) turned ordinary quote replies into topic
         # sessions and pushed the bot's answer into a fresh thread (#20548).
         thread_id = getattr(message, "thread_id", None) or None
+        # Feishu rejects receive_id_type='thread_id', so every reply into this topic needs a
+        # message already inside it: the inbound message is the freshest anchor we have.
+        self._remember_thread_anchor(thread_id, message_id)
         reply_to_message_id = (
             getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
             or getattr(message, "root_id", None) or None
@@ -3553,27 +3582,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 key_msg_type=resolved_message_type, key_payload=key_payload,
                 media_tag={"tag": "media", "file_key": file_key, "file_name": display_name},
             )
-            # Audio may fail with 99992402 under thread_id routing: retry as a reply to the
-            # thread's last message, then fall back to a plain chat_id send.
-            if (not caption
-                    and not self._response_succeeded(message_response)
-                    and getattr(message_response, "code", None) == 99992402
-                    and resolved_message_type == "audio"
-                    and (metadata or {}).get("thread_id")):
-                payload = json.dumps(key_payload, ensure_ascii=False)
-                thread_msg_id = (metadata or {}).get("reply_to_message_id")
-                if not thread_msg_id:
-                    thread_msg_id = await self._fetch_last_message_in_thread((metadata or {}).get("thread_id"))
-                if thread_msg_id:
-                    logger.info("[Feishu] Audio: retrying via reply API in thread")
-                    message_response = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type="audio", payload=payload, reply_to=thread_msg_id, metadata=metadata,
-                    )
-                if not self._response_succeeded(message_response):
-                    logger.warning("[Feishu] Audio send failed in thread, retrying with chat_id")
-                    message_response = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type="audio", payload=payload, reply_to=None, metadata=None,
-                    )
+            # 99992402 recovery for topic sends lives in _feishu_send_with_retry and covers every
+            # msg_type; it never degrades to a parent-chat send (that would escape the topic).
             return self._finalize_send_result(message_response, "file send failed")
         except Exception as exc:
             logger.error("[Feishu] Failed to send file %s: %s", file_path, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
@@ -3595,12 +3605,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
-        """Fetch the last message_id in a thread for reply-based routing."""
+        """Fetch the newest message_id in a thread, for reply-based routing."""
         if not self._client or not thread_id:
             return None
         try:
             from lark_oapi.api.im.v1 import ListMessageRequest
-            request = ListMessageRequest.builder().container_id_type("thread").container_id(thread_id).page_size(1).build()
+            request = ListMessageRequest.builder().container_id_type("thread").container_id(thread_id).page_size(1).sort_type("ByCreateTimeDesc").build()
             response = await self._run_blocking(self._client.im.v1.message.list, request)
             if self._response_succeeded(response):
                 items = getattr(getattr(response, "data", None), "items", None)
@@ -3610,11 +3620,45 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.debug("[Feishu] Failed to fetch last message in thread %s: %s", thread_id, exc)
         return None
 
+    @property
+    def _thread_anchor_cache(self) -> collections.OrderedDict[str, str]:
+        """thread_id → newest message_id; created lazily so adapters built via ``__new__`` work too."""
+        cache = getattr(self, "_thread_anchors", None)
+        if cache is None:
+            cache = self._thread_anchors = collections.OrderedDict()
+        return cache
+
+    def _remember_thread_anchor(self, thread_id: Optional[str], message_id: Optional[str]) -> None:
+        """Remember the newest message in a topic so later sends can reply into it."""
+        if not thread_id or not message_id:
+            return
+        anchors = self._thread_anchor_cache
+        anchors[str(thread_id)] = str(message_id)
+        anchors.move_to_end(str(thread_id))
+        while len(anchors) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            anchors.popitem(last=False)
+
+    async def _thread_anchor_for(self, thread_id: str) -> Optional[str]:
+        """Anchor message id to reply to for a topic send: cache first, then the API."""
+        anchors = self._thread_anchor_cache
+        anchor = anchors.get(str(thread_id))
+        if anchor:
+            anchors.move_to_end(str(thread_id))
+            return anchor
+        anchor = await self._fetch_last_message_in_thread(str(thread_id))
+        if anchor:
+            self._remember_thread_anchor(thread_id, anchor)
+        return anchor
+
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         thread_id = (metadata or {}).get("thread_id")
-        effective_reply_to = reply_to or ((metadata or {}).get("reply_to_message_id") if thread_id else None)
+        effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
+        if thread_id and not effective_reply_to:
+            # receive_id_type='thread_id' is rejected with 99992402 by the create API, so a topic
+            # send must be a reply anchored on a message already inside the thread.
+            effective_reply_to = await self._thread_anchor_for(thread_id)
         if effective_reply_to:
             body = self._build_reply_message_body(
                 content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
@@ -3802,6 +3846,26 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         for attempt in range(_FEISHU_SEND_ATTEMPTS):
             try:
                 response = await _raw(active_reply_to)
+                # receive_id_type='thread_id' is not valid (99992402): a topic send whose create
+                # path was still attempted has to be re-sent as a reply anchored in the thread.
+                thread_id = (metadata or {}).get("thread_id")
+                if (not self._response_succeeded(response)
+                        and getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE):
+                    if thread_id:
+                        anchor = await self._thread_anchor_for(thread_id)
+                        if anchor and anchor != active_reply_to:
+                            logger.info(
+                                "[Feishu] thread_id is not a valid receive_id_type; re-sending via the reply API in thread %s",
+                                thread_id,
+                            )
+                            active_reply_to = anchor
+                            continue
+                        logger.warning(
+                            "[Feishu] Thread %s send rejected (99992402) with no reply anchor available; "
+                            "not falling back to the parent chat so the reply cannot escape its topic",
+                            thread_id,
+                        )
+                        return response
                 # Reply target withdrawn/missing → post a new message to the chat instead.
                 if active_reply_to and not self._response_succeeded(response):
                     code = getattr(response, "code", None)
@@ -3820,6 +3884,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         active_reply_to = None
                         response = await _raw(None)
+                if self._response_succeeded(response) and thread_id:
+                    # Keep the anchor fresh: the next send in this topic replies to this message.
+                    self._remember_thread_anchor(thread_id, self._extract_response_field(response, "message_id"))
                 return response
             except Exception as exc:
                 last_error = exc

@@ -292,12 +292,58 @@ def apply_config_dir(env):
     return env
 
 
+_DEFAULT_PROBE = {"at": 0.0, "dir": None, "explicit": False}
+_DEFAULT_PROBE_TTL_S = 600
+
+
+def _auth_logged_in(env, config_dir):
+    """True when ``claude auth status`` reports a login with CLAUDE_CONFIG_DIR unset (None) or set to ``config_dir``."""
+    if os.environ.get("CLAUDE_DIRECTSDK_AUTH_PROBE") == "0":
+        return False
+    resolved = _resolve(None, env)
+    if resolved is None:
+        return False
+    child = dict(env)
+    child.setdefault("USER", os.environ.get("USER") or os.path.basename(os.path.expanduser("~")))
+    child.pop("CLAUDE_CONFIG_DIR", None)
+    if config_dir:
+        child["CLAUDE_CONFIG_DIR"] = config_dir
+    auth = read_auth_status(resolved, child, 20)
+    return bool(auth and auth.get("loggedIn") is True)
+
+
+def _default_login_needs_explicit_dir(env):
+    """Whether the default ~/.claude login is only found with CLAUDE_CONFIG_DIR=~/.claude set explicitly.
+
+    Some Claude Code builds on macOS report ``loggedIn: false`` for the default login when ``CLAUDE_CONFIG_DIR``
+    is unset, and ``loggedIn: true`` when it is exported as the explicit ``~/.claude`` path. Older builds were the
+    other way round, so ask the CLI itself (offline ``auth status``, no Messages request) and cache the answer.
+    Unset stays the preferred form; explicit is exported only when unset reads as logged out and explicit reads as
+    logged in.
+    """
+    now = time.time()
+    default_dir = os.path.normpath(os.path.abspath(str(_config_dir(env))))
+    if now - _DEFAULT_PROBE["at"] < _DEFAULT_PROBE_TTL_S and _DEFAULT_PROBE["dir"] == default_dir:
+        return _DEFAULT_PROBE["explicit"]
+    explicit = False
+    try:
+        if not _auth_logged_in(env, None):
+            explicit = _auth_logged_in(env, default_dir)
+    except Exception:
+        explicit = False
+    _DEFAULT_PROBE.update(at=now, dir=default_dir, explicit=explicit)
+    return explicit
+
+
 def _select_config_dir(env, config):
-    """Point ``env`` at the login in ``config`` (``~`` expanded), leaving Claude Code's default unexported."""
+    """Point ``env`` at the login in ``config`` (``~`` expanded), leaving Claude Code's default unexported unless
+    the CLI itself only finds the default login with an explicit CLAUDE_CONFIG_DIR."""
     env.pop("CLAUDE_CONFIG_DIR", None)
     path = os.path.expanduser(config)
     if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(_config_dir(env))):
         env["CLAUDE_CONFIG_DIR"] = path
+    elif _default_login_needs_explicit_dir(env):
+        env["CLAUDE_CONFIG_DIR"] = os.path.normpath(path)
 
 
 OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"

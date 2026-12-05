@@ -33,7 +33,7 @@ try:
     from .directsdk_setup import (
         ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_login, apply_pool_login, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        reap_orphaned_refresh_lock, relay, request_model, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
@@ -41,7 +41,7 @@ except ImportError:
     from directsdk_setup import (
         ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_login, apply_pool_login, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        reap_orphaned_refresh_lock, relay, request_model, resolve_upstream, scrub_hermes_internal_env, Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -1148,12 +1148,13 @@ class Client:
                 resolved = resolve_claude(self.command, env)
                 if resolved is None:
                     raise ClaudeCodeMissing(INSTALL_HINT)
-                apply_config_dir(env)
-                if self._login:
-                    apply_pool_login(env, self._login)
-                elif self.env is None:
-                    # The serving profile's own token, or none when its claude_config_dir picks the login.
-                    apply_login(env)
+                with request_model(kwargs.get('model')):
+                    apply_config_dir(env)
+                    if self._login:
+                        apply_pool_login(env, self._login)
+                    elif self.env is None:
+                        # The serving profile's own token, or none when its claude_config_dir picks the login.
+                        apply_login(env)
                 # A refresh lock an earlier native left mid-refresh would fail this request (claude-code#95236).
                 reap_orphaned_refresh_lock(env)
                 # Anthropic or the profile's opted-in gateway; an explicit Client(env=...) fixture may name its own.

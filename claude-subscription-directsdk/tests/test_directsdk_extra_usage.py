@@ -130,3 +130,82 @@ def _usage_probe(monkeypatch, answer):
         return SimpleNamespace(stdout=answer, returncode=0)
     monkeypatch.setattr(directsdk_setup.subprocess, "Popen", popen_from_run(fake_run, turns=directsdk_setup.subprocess.Popen))
     return envs
+
+
+def test_extra_usage_stop_exposes_reset_and_benches_whole_pooled_login(profile, native, capsys):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, STATUS_EXHAUSTED, load_pool
+    from agent.credential_pool_model_cooldowns import account_window_spent, pool_failure_reason
+    from agent.error_classifier import FailoverReason, classify_api_error
+    from extra_usage import ClaudeExtraUsageBlocked
+
+    _settings(extra_usage="stop")
+    native(SPILLING)
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+
+    assert getattr(raised.value, "body", None) == {"resets_at": RESETS}
+    ctx = extract_api_error_context(raised.value)
+    assert ctx.get("reset_at") == RESETS
+    assert account_window_spent(ctx)
+
+    verdict = classify_api_error(raised.value, provider=PLUGIN_NAME, model="sonnet")
+    assert verdict.reason == FailoverReason.billing and not verdict.retryable and not verdict.should_fallback
+    assert verdict.error_context["display_message"] == str(raised.value)
+    assert verdict.error_context.get("reset_at") == RESETS
+
+    pool = load_pool(PLUGIN_NAME)
+    seat1 = pool.add_entry(PooledCredential(
+        provider=PLUGIN_NAME, id="seat1", label="seat1", auth_type=AUTH_TYPE_OAUTH,
+        priority=0, source="manual:claude_config_dir", access_token="claude-config-dir:/tmp/seat1",
+        base_url=f"process://{PLUGIN_NAME}",
+    ))
+    seat2 = pool.add_entry(PooledCredential(
+        provider=PLUGIN_NAME, id="seat2", label="seat2", auth_type=AUTH_TYPE_OAUTH,
+        priority=1, source="manual:claude_config_dir", access_token="claude-config-dir:/tmp/seat2",
+        base_url=f"process://{PLUGIN_NAME}",
+    ))
+    nxt = pool.mark_exhausted_and_rotate(
+        status_code=raised.value.status_code,
+        credential_id=seat1.id,
+        error_context=ctx,
+        failure_reason=pool_failure_reason(verdict.reason, verdict.error_context, False),
+        model="sonnet",
+    )
+    assert nxt is not None and nxt.id == seat2.id
+    updated1 = next(e for e in pool.entries() if e.id == seat1.id)
+    assert updated1.last_status == STATUS_EXHAUSTED
+    assert updated1.last_error_reset_at == pytest.approx(RESETS, abs=2)
+    assert not updated1.model_cooldowns
+
+
+def test_extra_usage_probe_unknown_keeps_reset_and_window_unset(native, monkeypatch):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool_model_cooldowns import account_window_spent
+    from extra_usage import ClaudeExtraUsageBlocked
+
+    _settings(extra_usage="stop")
+    _usage_probe(monkeypatch, "")
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+    assert getattr(raised.value, "body", None) is None
+    assert not account_window_spent(extract_api_error_context(raised.value))
+
+
+def test_extra_usage_probe_weekly_full_exposes_seven_day_window(native, monkeypatch):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool_model_cooldowns import account_window_spent
+    from extra_usage import ClaudeExtraUsageBlocked
+
+    _settings(extra_usage="stop")
+    future = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(RESETS))
+    _usage_probe(monkeypatch, _answer({
+        "extra_usage": {"is_enabled": True},
+        "limits": [{"kind": "weekly_all", "percent": 100, "resets_at": future}],
+    }))
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+    assert getattr(raised.value, "body", None) == {"resets_at": pytest.approx(RESETS, abs=2)}
+    ctx = extract_api_error_context(raised.value)
+    assert ctx.get("subscription_window") == "seven_day"
+    assert account_window_spent(ctx)

@@ -206,11 +206,13 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
 THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
 
 
-def _plan_limit(message):
+def _plan_limit(message, *, resets_at=None):
     # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
     # no fallback: the next provider in the chain may be paid API usage.
-    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
-            'error_context': {'usage_window': True, 'display_message': message}}
+    context = {'usage_window': True, 'display_message': message}
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) and resets_at > 0:
+        context['reset_at'] = resets_at
+    return {'reason': 'billing', 'retryable': False, 'should_fallback': False, 'error_context': context}
 
 
 def classify_api_error(error, **_):
@@ -224,7 +226,7 @@ def classify_api_error(error, **_):
         # The profile's gateway setting is wrong: no retry fixes it, and no provider switch should hide it.
         return {'reason': 'format_error', 'retryable': False, 'should_fallback': False}
     if type(error).__name__ == 'ClaudeExtraUsageBlocked':
-        return _plan_limit(str(error))
+        return _plan_limit(str(error), resets_at=getattr(error, 'resets_at', None))
     if type(error).__name__ == 'ClaudeAPIError' and THIRD_PARTY_EXTRA_USAGE in str(error).lower():
         return _plan_limit(
             'Claude refused this request and would bill it to extra usage ("Third-party apps now draw from your '

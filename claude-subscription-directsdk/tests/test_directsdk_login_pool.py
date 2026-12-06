@@ -201,3 +201,63 @@ def test_usage_with_every_pooled_login_out_never_reports_another_account(profile
     snapshot = fetch_account_usage(PLUGIN_NAME)
     assert snapshot.windows == () and "rate-limited or signed out" in (snapshot.unavailable_reason or "")
     assert spawned == []
+
+
+FAKE_STATUS_AND_USAGE = r"""
+import json, os, sys
+if sys.argv[1:3] == ['auth', 'status']:
+    login = os.environ.get('CLAUDE_CONFIG_DIR', '')
+    print(json.dumps({'loggedIn': os.path.exists(os.path.join(login, 'signed-in')), 'subscriptionType': 'max'}))
+    sys.exit(0)
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get('type') == 'control_request' and req.get('request', {}).get('subtype') == 'get_usage':
+        login = os.environ.get('CLAUDE_CONFIG_DIR', '')
+        path = os.path.join(login, 'usage.json')
+        limits = json.loads(open(path, encoding='utf-8').read()) if os.path.exists(path) else None
+        print(json.dumps({'type': 'control_response', 'response': {
+            'subtype': 'success', 'request_id': req['request_id'],
+            'response': {'rate_limits': limits, 'rate_limits_available': limits is not None}}}), flush=True)
+        break
+"""
+
+
+@pytest.mark.parametrize("limits, expect_reopened", [
+    ({"limits": [{"kind": "session", "percent": 5}, {"kind": "weekly_all", "percent": 12}]}, True),
+    ({"limits": [{"kind": "session", "percent": 10}, {"kind": "weekly_all", "percent": 100}]}, False),
+    ({"limits": []}, False),
+], ids=["reopened", "still-capped", "empty-unknown"])
+def test_hermes_auth_status_lifts_rate_limit_bench_when_usage_reopened(profile, tmp_path, monkeypatch, capsys,
+                                                                      limits, expect_reopened):
+    import time
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import STATUS_EXHAUSTED, load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS_AND_USAGE, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "signed-in").write_text("")
+        profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / name), label=name, priority=None))
+    (tmp_path / "first" / "usage.json").write_text(json.dumps(limits), encoding="utf-8")
+    (tmp_path / "second" / "usage.json").write_text(json.dumps({"limits": [{"kind": "weekly_all", "percent": 20}]}),
+                                                    encoding="utf-8")
+    first = next(row for row in load_pool(PLUGIN_NAME).entries() if row.label == "first")
+    load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=429, credential_id=first.id,
+                                                     error_context={"reset_at": time.time() + 3600})
+    capsys.readouterr()
+    assert profile.auth_handler("status", SimpleNamespace())
+    out = capsys.readouterr().out
+    updated = next(row for row in load_pool(PLUGIN_NAME).entries() if row.label == "first")
+    lines = {line.split()[1]: line for line in out.splitlines() if line.strip().startswith("#")}
+    if expect_reopened:
+        assert updated.last_status != STATUS_EXHAUSTED
+        assert "rate-limited until" not in lines["first"]
+        assert "quota reopened" in lines["first"]
+        assert "Requests use 'first'" in out
+    else:
+        assert updated.last_status == STATUS_EXHAUSTED
+        assert "rate-limited until" in lines["first"]
+        assert "Requests use 'second'" in out

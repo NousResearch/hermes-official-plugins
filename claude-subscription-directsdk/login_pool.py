@@ -16,12 +16,14 @@ import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, fetch_usage, pool_login,
                                   read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from .extra_usage import usage_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, fetch_usage, pool_login,
                                  read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from extra_usage import usage_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -154,6 +156,49 @@ def _bench(entry):
                                                    time.localtime(reset))
 
 
+def _is_rate_limited_bench(entry):
+    from agent.credential_pool import STATUS_EXHAUSTED
+    if entry.last_status != STATUS_EXHAUSTED or entry.last_error_code != 429:
+        return False
+    try:
+        return float(entry.last_error_reset_at or 0) > time.time()
+    except (TypeError, ValueError):
+        return False
+
+
+def _account_windows_open(limits):
+    """True only when ``get_usage`` names at least one account-wide window and all of them are under 100%."""
+    if not isinstance(limits, dict):
+        return False
+    percents = []
+    raw_limits = limits.get("limits")
+    if isinstance(raw_limits, list) and raw_limits:
+        for item in raw_limits:
+            if isinstance(item, dict) and item.get("kind") in ("session", "weekly_all"):
+                pct = usage_percent(item.get("percent"))
+                if pct is None:
+                    return False
+                percents.append(pct)
+    else:
+        for name in ("five_hour", "seven_day"):
+            window = limits.get(name)
+            if isinstance(window, dict):
+                pct = usage_percent(window.get("utilization"), fraction=True)
+                if pct is None:
+                    return False
+                percents.append(pct)
+    return bool(percents) and all(pct < 100.0 for pct in percents)
+
+
+def _quota_reopened(login, command=None, timeout=8):
+    env = dict(os.environ)
+    resolved = _resolve(command, env)
+    if resolved is None:
+        return False
+    limits, _ = fetch_usage(command=resolved, env=env, timeout=timeout, login=login)
+    return _account_windows_open(limits)
+
+
 def report_status(args):
     from agent.credential_pool import load_pool
     pool = load_pool(PLUGIN_ID)
@@ -165,7 +210,13 @@ def report_status(args):
         login = pool_login(entry.access_token)
         status = login_status(login)
         _record(pool, entry, status)
-        print(f"  #{index}  {entry.label}  {_describe(login)}  {_state(status, login, entry.label)}{_bench(entry)}")
+        reopened = False
+        if status["known"] and status["logged_in"] and _is_rate_limited_bench(entry) and _quota_reopened(login):
+            pool.reset_status(entry.id)
+            entry = next((row for row in pool.entries() if row.id == entry.id), entry)
+            reopened = True
+        suffix = ", quota reopened" if reopened else _bench(entry)
+        print(f"  #{index}  {entry.label}  {_describe(login)}  {_state(status, login, entry.label)}{suffix}")
     current = pool.peek()
     if current is not None:
         print(f"  Requests use {current.label!r} until it reaches its plan limit.")

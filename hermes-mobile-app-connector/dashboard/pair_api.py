@@ -104,7 +104,7 @@ def _profile_name(target_home: Path) -> str:
         resolved = target_home.expanduser().resolve(strict=False)
     except OSError:
         resolved = target_home
-    return resolved.name if resolved.parent.name == "profiles" else "default"
+    return resolved.name if resolved.parent.name == "profiles" and not resolved.name.startswith(".") else "default"
 
 
 def reconcile_running_gateway(target_home) -> dict | None:

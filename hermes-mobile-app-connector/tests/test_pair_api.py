@@ -1725,6 +1725,7 @@ def test_profile_name_handles_default_root_under_profiles_parent_and_symlinks(mo
     work_home = default_root / "profiles" / "work"
     work_home.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(profiles_parent))
+    monkeypatch.setenv("USERPROFILE", str(profiles_parent))
     monkeypatch.setenv("HERMES_HOME", str(default_root))
     api = load_dashboard_api("hermes_mobile_pair_api_profile_names").pair_api
     # Works both with hermes_constants (when Hermes is on PYTHONPATH) and on the fallback path.

@@ -52,6 +52,7 @@ from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
+    TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
@@ -180,6 +181,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
+        # Monotonic timestamp of the last op-11 heartbeat ACK, reset on every Hello.
+        # A half-open socket keeps accepting op-1 sends, so its ACK going stale is the
+        # only observable that changes (#19821).
+        self._last_ack_at: Optional[float] = None
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
@@ -328,7 +333,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         await self._close_ws()
         self._session = aiohttp.ClientSession(trust_env=gateway_trust_env())
         self._ws = await self._session.ws_connect(
-            gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS, proxy=_ws_proxy())
+            gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS,
+            proxy=_ws_proxy(), heartbeat=TRANSPORT_HEARTBEAT_SECONDS)
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
 
     async def _listen_loop(self) -> None:
@@ -431,6 +437,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         await asyncio.sleep(delay)
 
         self._heartbeat_interval = 30.0  # reset until Hello
+        self._last_ack_at = None
         try:
             await self._open_gateway_ws()
             self._mark_connected()
@@ -459,13 +466,50 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             elif msg.type in {aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR}:
                 raise RuntimeError("WebSocket closed")
 
+    def _ack_timeout_seconds(self) -> float:
+        """How long an op-1 may go unanswered before the socket is presumed dead.
+
+        Tolerates one lost ACK (2.5x the send interval) but never waits longer than
+        the 60s floor — a deaf adapter is worse than a spurious reconnect.
+        """
+        return max(self._heartbeat_interval * 2.5, 60.0)
+
+    async def _force_reconnect(self) -> None:
+        """Tear down a socket that will not see a clean close.
+
+        A dead peer wedges the WS close handshake, so ``ws.close()`` never returns and
+        ``receive()`` keeps blocking. Abort the transport in that case so the reader
+        raises and ``_listen_loop`` reconnects with Resume.
+        """
+        ws = self._ws
+        if ws is None:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(), 5)
+        if not ws.closed:
+            transport = getattr(getattr(getattr(ws, "_response", None), "connection", None), "transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.abort()
+
     async def _heartbeat_loop(self) -> None:
-        """Send op 1 heartbeats with the latest seq at 80% of the Hello interval."""
+        """Send op 1 heartbeats with the latest seq at 80% of the Hello interval, and
+        reconnect when the server stops ACKing them."""
         with contextlib.suppress(asyncio.CancelledError):
             while self._running:
                 await asyncio.sleep(self._heartbeat_interval)
                 if not self._ws or self._ws.closed:
                     continue
+                if self._last_ack_at is not None:
+                    ack_age = time.monotonic() - self._last_ack_at
+                    if ack_age > self._ack_timeout_seconds():
+                        logger.warning(
+                            "[%s] No heartbeat ACK for %.0fs (interval %.1fs) — forcing reconnect",
+                            self._log_tag, ack_age, self._heartbeat_interval)
+                        # Move the window forward so a slow teardown cannot re-fire.
+                        self._last_ack_at = time.monotonic()
+                        self._create_task(self._force_reconnect())
+                        continue
                 try:
                     await self._ws.send_json({"op": 1, "d": self._last_seq})
                 except Exception as exc:
@@ -528,6 +572,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if op == 10:  # Hello — reply with Resume (have session) or Identify
             interval_ms = (d if isinstance(d, dict) else {}).get("heartbeat_interval", 30000)
             self._heartbeat_interval = interval_ms / 1000.0 * 0.8  # 80% of server interval
+            self._last_ack_at = time.monotonic()  # new connection, fresh ACK window
             logger.debug(
                 "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
                 self._log_tag, interval_ms, self._heartbeat_interval)
@@ -546,8 +591,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._create_task(self._on_interaction(d))
             else:
                 logger.debug("[%s] Unhandled dispatch: %s", self._log_tag, t)
-        elif op == 11:  # Heartbeat ACK
-            pass
+        elif op == 11:  # Heartbeat ACK — proof the socket is still readable
+            self._last_ack_at = time.monotonic()
         elif op == 7:  # Server Reconnect
             logger.info("[%s] Server requested reconnect (op 7)", self._log_tag)
             self._close_ws_soon()

@@ -18,6 +18,9 @@ QR_URL_TEMPLATE = "https://q.qq.com/qqbot/openclaw/connect.html?task_id={task_id
 DEFAULT_API_TIMEOUT = 30.0
 FILE_UPLOAD_TIMEOUT = 120.0
 CONNECT_TIMEOUT_SECONDS = 20.0
+# aiohttp transport-level ping interval (seconds). No pong within 2x this closes the
+# socket, catching a dead peer before the application-level op-11 ACK window does.
+TRANSPORT_HEARTBEAT_SECONDS = 20.0
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 MAX_RECONNECT_ATTEMPTS = 100
 RATE_LIMIT_DELAY = 60  # seconds

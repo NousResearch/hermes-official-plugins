@@ -721,6 +721,22 @@ def subscription_verdict(auth):
     return logged_in and not metered, str(auth.get("subscriptionType") or ""), metered
 
 
+def login_confirmed_signed_in(resolved, env, timeout=10):
+    """True only when a config-dir login's offline ``auth status`` explicitly reports a non-metered login.
+
+    Setup-token (``CLAUDE_CODE_OAUTH_TOKEN``) rows cannot be checked offline, so they always return False.
+    """
+    if env.get(OAUTH_TOKEN_ENV):
+        return False
+    probe_env = dict(env)
+    probe_env.pop("ANTHROPIC_BASE_URL", None)
+    auth = read_auth_status(resolved, probe_env, timeout)
+    if auth is None:
+        return False
+    logged_in, _, metered = subscription_verdict(auth)
+    return bool(logged_in and not metered)
+
+
 def _first_party(env):
     """No inherited auth or backend override: native talks to Anthropic with the CLI's own login."""
     return (not any(env.get(key) for key in BACKEND_OVERRIDES)

@@ -114,3 +114,58 @@ def test_auxiliary_json_object_is_dropped_before_the_request(profile):
 
     extra = {'response_format': {'type': 'json_object'}, 'max_tokens': 5}
     assert without_unsupported_response_format(extra, profile.name, profile.base_url, 'claude-sonnet-5-5') == {'max_tokens': 5}
+
+
+def _auth_failed(tmp_path, auth_json, *, oauth_token=None):
+    import directsdk_setup
+
+    auth_handler = (
+        "import os, sys\n"
+        "if sys.argv[1:3] == ['auth', 'status']:\n"
+        " print(os.environ.get('AUTH_STATUS_JSON', '{\"loggedIn\": false}'))\n"
+        " sys.exit()\n"
+    )
+    script = tmp_path / 'native_auth.py'
+    script.write_text(auth_handler + FAKE, encoding='utf-8')
+    env = {
+        'PATH': os.defpath,
+        'HOME': str(tmp_path),
+        'CLAUDE_CONFIG_DIR': str(tmp_path / 'claude-seat'),
+        'NATIVE_ERROR': 'authentication_failed:Please run /login',
+        'AUTH_STATUS_JSON': auth_json,
+    }
+    if oauth_token:
+        env['CLAUDE_CODE_OAUTH_TOKEN'] = oauth_token
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env)
+    try:
+        with pytest.raises((directsdk_setup.ClaudeCodeLoggedOut, directsdk.ClaudeAPIError)) as raised:
+            client.create(**REQUEST)
+        return raised.value
+    finally:
+        client.close()
+
+
+def test_authentication_failed_stays_transient_when_auth_status_confirms_signed_in(profile, tmp_path):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}')
+    assert isinstance(err, directsdk.ClaudeAPIError)
+    assert not isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert err.status_code == 401
+    assert extract_api_error_context(err).get('reason') != 'invalid_token'
+
+
+@pytest.mark.parametrize('auth_json, oauth_token', [
+    ('{"loggedIn": false}', None),
+    ('{"loggedIn": true, "authMethod": "api_key", "subscriptionType": null}', None),
+    ('{"loggedIn": true, "subscriptionType": "max"}', 'sk-ant-oat01-token'),
+], ids=['signed-out', 'metered-api-key', 'setup-token'])
+def test_authentication_failed_marks_dead_when_unverified_or_logged_out(profile, tmp_path, auth_json, oauth_token):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, auth_json, oauth_token=oauth_token)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert err.status_code == 401
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'

@@ -3,6 +3,7 @@
 Native's own limit text names a clock time (`resets 3:45pm`) that Hermes cannot read, so the 429 has to carry
 the window's reset as data: `body['resets_at']`, the field core reads for its fallback bench and limit notice.
 """
+import json
 import os
 import sys
 import threading
@@ -112,3 +113,62 @@ def test_a_used_up_plan_window_moves_a_pooled_login_on_its_first_429(profile, tm
     # A throttle while the window is open is not a spent allowance: that one keeps core's retry-first rule.
     throttle = extract_api_error_context(_rejected_through_relay(tmp_path, _window(int(time.time()) + 3600, 'allowed')))
     assert not usage_allowance_spent(throttle)
+
+
+def _native_rate_limit_error(tmp_path, native_error, rate_event=None):
+    """Simulate a CLI-answered error (no HTTP relay attempt) optionally preceded by a rate_limit_event."""
+    from test_directsdk import FAKE
+
+    event_snippet = (
+        "if os.environ.get('RATE_EVENT'):\n"
+        " print(json.dumps({'type':'rate_limit_event','rate_limit_info':json.loads(os.environ['RATE_EVENT']),"
+        "'uuid':'u','session_id':'s'}),flush=True)\n"
+    )
+    script = tmp_path / 'native_event.py'
+    script.write_text(
+        FAKE.replace("if os.environ.get('NATIVE_ERROR'):", event_snippet + "if os.environ.get('NATIVE_ERROR'):", 1),
+        encoding='utf-8',
+    )
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'NATIVE_ERROR': native_error}
+    if rate_event is not None:
+        env['RATE_EVENT'] = json.dumps(rate_event)
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env)
+    try:
+        with pytest.raises(directsdk.ClaudeAPIError) as raised:
+            client.create(**REQUEST)
+        return raised.value
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize('multiplier', [1, 1000], ids=['seconds', 'milliseconds'])
+def test_native_rejected_rate_limit_event_carries_reset_and_window(profile, tmp_path, multiplier):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool_model_cooldowns import account_window_spent, usage_allowance_spent
+
+    reset = int(time.time()) + 3 * 3600
+    event = {'status': 'rejected', 'rateLimitType': 'five_hour', 'resetsAt': reset * multiplier}
+    error = _native_rate_limit_error(tmp_path, "rate_limit:You've hit your session limit · resets 3:45pm", event)
+    assert error.status_code == 429
+    assert getattr(error, 'body', None) == {'resets_at': reset}
+    context = extract_api_error_context(error)
+    assert context.get('reset_at') == reset
+    assert usage_allowance_spent(context) and account_window_spent(context)
+
+
+def test_native_allowed_rate_limit_event_is_treated_as_throttle(profile, tmp_path):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.credential_pool_model_cooldowns import usage_allowance_spent
+
+    event = {'status': 'allowed', 'rateLimitType': 'five_hour', 'resetsAt': int(time.time()) + 3600}
+    error = _native_rate_limit_error(tmp_path, 'rate_limit:API Error: 429 Too Many Requests', event)
+    assert error.status_code == 429
+    assert getattr(error, 'body', None) is None
+    assert not usage_allowance_spent(extract_api_error_context(error))
+
+
+def test_native_overloaded_with_rejected_event_carries_no_reset(tmp_path):
+    event = {'status': 'rejected', 'rateLimitType': 'five_hour', 'resetsAt': int(time.time()) + 3600}
+    error = _native_rate_limit_error(tmp_path, 'overloaded:API Error: Overloaded', event)
+    assert error.status_code == 529
+    assert getattr(error, 'body', None) is None

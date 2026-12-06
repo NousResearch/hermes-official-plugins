@@ -1029,59 +1029,33 @@ def _on_session_end(*args, **kwargs):
 
 
 def _webhook_route_delivers_to_push():
-    """Whether the webhook route this turn runs for delivers its reply through push.
+    """Whether the webhook route this turn runs for already delivers its reply through push.
 
-    The webhook platform names the route in the session's user id
-    (``webhook:<route>``); its ``deliver`` is in the profile's config.yaml or,
-    for routes the agent subscribed, ``webhook_subscriptions.json``, config first,
-    as the adapter reads them. A shared listener reads the process's home, so it
-    is consulted after the profile's. When the route cannot be read the turn
-    notifies: a duplicate beats a missed notification.
+    Asks Hermes' ``webhook_delivery_platforms`` seam (``ctx`` first, then
+    ``hermes_cli.plugin_session``), found by attribute. Only a route whose targets
+    include ``push`` skips this reply's push. ``None``, ``()`` (a log-only route),
+    other targets, an error or a Hermes without the seam all notify: a duplicate
+    beats a missed notification. The route's own files are never read.
     """
-    user_id = _session_env("HERMES_SESSION_USER_ID")
-    if not user_id.startswith("webhook:"):
+    targets = _webhook_delivery_platforms()
+    if not isinstance(targets, (list, tuple, set, frozenset)):
         return False
+    return any(isinstance(target, str) and target.strip().lower() == "push" for target in targets)
+
+
+def _webhook_delivery_platforms():
+    """The running webhook turn's delivery targets from Hermes, or ``None`` when it cannot say."""
+    accessor = getattr(_ctx, "webhook_delivery_platforms", None)
+    if not callable(accessor):
+        try:
+            from hermes_cli.plugin_session import webhook_delivery_platforms as accessor
+        except Exception:
+            return None
     try:
-        route = _webhook_route(user_id[len("webhook:"):])
+        return accessor()
     except Exception:
-        logger.debug("Could not read the webhook route", exc_info=True)
-        return False
-    deliver = route.get("deliver") if isinstance(route, dict) else None
-    targets = deliver if isinstance(deliver, (list, tuple)) else [deliver]
-    return any(str(target or "").strip().lower() == "push" for target in targets)
-
-
-def _webhook_route(name):
-    """The webhook route *name* as the profile's, else the process's, Hermes home defines it."""
-    from hermes_constants import get_hermes_home, get_process_hermes_home
-    homes = [Path(get_hermes_home())]
-    if Path(get_process_hermes_home()) != homes[0]:
-        homes.append(Path(get_process_hermes_home()))
-    for home in homes:
-        for routes in (_webhook_config_routes(home), _webhook_subscriptions(home)):
-            if isinstance(routes, dict) and isinstance(routes.get(name), dict):
-                return routes[name]
-    return None
-
-
-def _webhook_config_routes(home):
-    """The routes config.yaml gives the webhook platform, through Hermes' own gateway config loader."""
-    from gateway.config import load_gateway_config
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    token = set_hermes_home_override(home)
-    try:
-        config = load_gateway_config()
-    finally:
-        reset_hermes_home_override(token)
-    webhook = config.platforms.get(Platform("webhook"))
-    return (getattr(webhook, "extra", None) or {}).get("routes")
-
-
-def _webhook_subscriptions(home):
-    path = Path(home) / "webhook_subscriptions.json"
-    if not path.exists():
+        logger.debug("Could not read webhook_delivery_platforms() for the turn", exc_info=True)
         return None
-    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _in_delegated_child(*, include_subprocesses=False):

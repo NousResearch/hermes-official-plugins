@@ -701,8 +701,9 @@ def test_openapi_documents_config_source_and_400s(monkeypatch, clean_env):
 
 # ── reconcile-platforms nudge: a pairing change reaches the running gateway without a restart ──────
 
-class _FakeControlSocket:
-    """``gateway.control_socket`` answering ``query_gateway_control`` from a per-home script."""
+class _FakeReconcileSeam:
+    """``hermes_cli.gateway_platform_live`` answering ``reconcile_running_gateway_platforms`` from a
+    per-home script, recording ``(profile_name, home, timeout)`` and whether an event loop ran."""
 
     def __init__(self, answers=None, raises=None):
         self.calls = []
@@ -710,25 +711,27 @@ class _FakeControlSocket:
         self.raises = raises
         self.loop_running = []
 
-    def query_gateway_control(self, home, verb, *, params=None, timeout=2.0):
+    def reconcile_running_gateway_platforms(self, profile_name, home, *, timeout=15.0):
         import asyncio
         try:
             asyncio.get_running_loop()
             self.loop_running.append(True)
         except RuntimeError:
             self.loop_running.append(False)
-        self.calls.append((Path(home), verb, params, timeout))
+        self.calls.append((profile_name, Path(home), timeout))
         if self.raises is not None:
             raise self.raises
         return self.answers.get(Path(home))
 
 
-def _install_control_socket(monkeypatch, fake):
-    module = types.ModuleType("gateway.control_socket")
-    module.query_gateway_control = fake.query_gateway_control
-    if "gateway" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "gateway", types.ModuleType("gateway"))
-    monkeypatch.setitem(sys.modules, "gateway.control_socket", module)
+def _install_reconcile_seam(monkeypatch, fake):
+    module = types.ModuleType("hermes_cli.gateway_platform_live")
+    module.reconcile_running_gateway_platforms = (
+        lambda profile_name, home, *, timeout=15.0: fake.reconcile_running_gateway_platforms(
+            profile_name, home, timeout=timeout))
+    if "hermes_cli" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_platform_live", module)
     return fake
 
 
@@ -736,44 +739,33 @@ _RECONCILED = {"applied": True, "changed": True, "started": ["push"], "platforms
 
 
 def test_post_pair_reconciles_the_running_gateway_for_the_paired_home(monkeypatch, clean_env):
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     client, _ = _make_client()
     resp = client.post(PAIR, json={"relay_url": "https://relay.example"})
     assert resp.status_code == 200
     assert set(resp.json()) == {"install_key", "install_id", "preview_key", "relay_url", "source", "notifications_ready"}
-    assert fake.calls == [(clean_env, "reconcile-platforms", {"home": str(clean_env)}, 15.0)]
-    assert fake.loop_running == [False]  # a blocking socket call, never on the event loop
+    assert fake.calls == [("default", clean_env, 15.0)]
+    assert fake.loop_running == [False]  # a blocking call, never on the event loop
 
 
-def test_post_pair_for_a_served_profile_falls_back_to_the_multiplexer_socket(monkeypatch, clean_env):
+def test_post_pair_for_a_named_profile_names_that_profile(monkeypatch, clean_env):
+    """The seam finds the gateway serving the profile (its own or the multiplexer); one ask."""
     work = clean_env / "profiles" / "work"
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({work: _RECONCILED}))
     client, _ = _make_client()
     assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
     assert (work / "plugin-data" / "hermes-mobile-push" / "pairing.json").is_file()
-    params = {"home": str(work)}
-    assert [call[:3] for call in fake.calls] == [(work, "reconcile-platforms", params),
-                                                 (clean_env, "reconcile-platforms", params)]
-
-
-def test_a_profile_with_its_own_gateway_is_reconciled_there_only(monkeypatch, clean_env):
-    work = clean_env / "profiles" / "work"
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({work: _RECONCILED, clean_env: _RECONCILED}))
-    client, _ = _make_client()
-    assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
-    # 2 s of the one 15 s deadline stay back for the multiplexer's socket, unused here.
-    assert fake.calls == [(work, "reconcile-platforms", {"home": str(work)}, 13.0)]
+    assert fake.calls == [("work", work, 15.0)]
 
 
 def test_a_bound_profile_dashboard_reconciles_its_own_profile(monkeypatch, clean_env):
     """A dashboard bound to a named profile (no ?profile=) pairs and reconciles that profile."""
     work = clean_env / "profiles" / "work"
     _make_hermes_stubs(monkeypatch, clean_env, clean_env, override=work)
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket())
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam())
     client, _ = _make_client()
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
-    assert [call[0] for call in fake.calls] == [work, clean_env]
-    assert all(call[2] == {"home": str(work)} for call in fake.calls)
+    assert fake.calls == [("work", work, 15.0)]
 
 
 @pytest.mark.parametrize("profile", [None, "work"])
@@ -782,18 +774,16 @@ def test_delete_pair_reconciles_the_running_gateway(monkeypatch, clean_env, prof
     client, _ = _make_client()
     query = "" if profile is None else "?profile=work"
     assert client.post(PAIR + query, json={"relay_url": "https://relay.example"}).status_code == 200
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: {"applied": True}}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({target: {"applied": True}}))
     resp = client.delete(PAIR + query)
     assert resp.status_code == 200 and resp.json()["paired"] is False
     assert not (target / "plugin-data" / "hermes-mobile-push" / "pairing.json").exists()
-    expected = [target] if profile is None else [target, clean_env]
-    assert [call[0] for call in fake.calls] == expected
-    assert all(call[1:3] == ("reconcile-platforms", {"home": str(target)}) for call in fake.calls)
+    assert fake.calls == [(profile or "default", target, 15.0)]
 
 
 @pytest.mark.parametrize("raises", [OSError("connection refused"), TimeoutError("timed out"), RuntimeError("boom")])
 def test_a_failing_gateway_nudge_never_fails_pairing(monkeypatch, clean_env, raises):
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket(raises=raises))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam(raises=raises))
     client, _ = _make_client()
     posted = client.post(PAIR, json={"relay_url": "https://relay.example"})
     assert posted.status_code == 200 and posted.json()["notifications_ready"] is True
@@ -803,60 +793,32 @@ def test_a_failing_gateway_nudge_never_fails_pairing(monkeypatch, clean_env, rai
 
 
 def test_no_running_gateway_is_not_an_error(monkeypatch, clean_env):
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket())  # every socket answers None
-    client, _ = _make_client()
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam())  # every ask answers None
+    client, api = _make_client()
     assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
     assert client.delete(PAIR + "?profile=work").status_code == 200
-    assert len(fake.calls) == 4  # profile socket, then the multiplexer's, per request
+    assert len(fake.calls) == 2  # one ask per request
+    assert api.pair_api.reconcile_running_gateway(clean_env) is None
 
 
-def test_without_a_hermes_control_socket_pairing_still_works(monkeypatch, clean_env):
-    """Standalone (or a stubbed Hermes): no gateway.control_socket to import is not an error."""
-    monkeypatch.setitem(sys.modules, "gateway.control_socket", None)  # import fails
+@pytest.mark.parametrize("module", [None, types.ModuleType("hermes_cli.gateway_platform_live")])
+def test_without_the_reconcile_seam_pairing_still_works(monkeypatch, clean_env, module):
+    """Standalone (or a stubbed Hermes): no seam to import (missing module or name) is not an error."""
+    if "hermes_cli" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.gateway_platform_live", module)  # import fails
     client, api = _make_client()
     assert api.pair_api.reconcile_running_gateway(clean_env) is None
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
     assert client.delete(PAIR).status_code == 200
 
 
-def _slow_control_socket(clock, first_takes):
-    """A control socket where the first ask (the profile's) moves *clock* on by *first_takes(timeout)*."""
-    fake = _FakeControlSocket()
-    original = fake.query_gateway_control
-
-    def slow(home, verb, *, params=None, timeout=2.0):
-        answer = original(home, verb, params=params, timeout=timeout)
-        clock[0] += first_takes(timeout) if len(fake.calls) == 1 else 0.0
-        return answer
-
-    fake.query_gateway_control = slow
-    return fake
-
-
-@pytest.mark.parametrize("first_takes,expected", [
-    (lambda timeout: timeout, [13.0, 2.0]),        # a silent profile socket: the reserved 2 s remain
-    (lambda timeout: 0.0, [13.0, 15.0]),           # no profile socket: the multiplexer gets it all
-    (lambda timeout: timeout - 4.0, [13.0, 6.0]),  # a refusal after 9 s: the rest of the deadline
-])
-def test_the_fallback_socket_shares_one_deadline(monkeypatch, clean_env, first_takes, expected):
-    """Both sockets fit one 15 s deadline: the profile's is capped so the multiplexer's keeps a slice."""
-    clock = [1000.0]
-    fake = _install_control_socket(monkeypatch, _slow_control_socket(clock, first_takes))
+def test_the_reconcile_keeps_its_15_second_deadline_and_never_reads_private_gateway_modules():
+    source = (ROOT / "dashboard" / "pair_api.py").read_text(encoding="utf-8")
+    assert "gateway.control_socket" not in source and "query_gateway_control" not in source
     _, api = _make_client()
-    monkeypatch.setattr(api.pair_api, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
-    assert api.pair_api.reconcile_running_gateway(clean_env / "profiles" / "work") is None
-    assert [call[3] for call in fake.calls] == expected
-    assert clock[0] - 1000.0 + fake.calls[-1][3] == 15.0
-
-
-def test_a_spent_deadline_skips_the_fallback_socket(monkeypatch, clean_env):
-    """A first ask that overran the whole deadline leaves the multiplexer's socket unasked."""
-    clock = [1000.0]
-    fake = _install_control_socket(monkeypatch, _slow_control_socket(clock, lambda timeout: 15.0))
-    _, api = _make_client()
-    monkeypatch.setattr(api.pair_api, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
-    assert api.pair_api.reconcile_running_gateway(clean_env / "profiles" / "work") is None
-    assert [call[0] for call in fake.calls] == [clean_env / "profiles" / "work"]
+    assert api.pair_api._RECONCILE_TIMEOUT_SECS == 15.0
+    assert api.pair_api._RECONCILE_MAX_WORKERS == 4
 
 
 def _real_control_socket_module():
@@ -867,10 +829,20 @@ def _real_control_socket_module():
         return None
 
 
+def _seam_over_real_client(monkeypatch, real):
+    """A reconcile seam that asks the named home's socket through Hermes' real control client."""
+    def reconcile(profile_name, home, *, timeout=15.0):
+        return real.query_gateway_control(Path(home), "reconcile-platforms",
+                                          params={"home": str(home)}, timeout=timeout)
+
+    fake = types.SimpleNamespace(reconcile_running_gateway_platforms=reconcile)
+    return _install_reconcile_seam(monkeypatch, fake)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="listens on a Unix socket; Hermes talks to its gateway over a named pipe on Windows")
-def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_env):
-    """Real Hermes client, two listeners that accept and never answer: the whole nudge ends by the
-    deadline (scaled to 1.5 s with a 0.5 s reserve to keep the suite fast), having asked both."""
+def test_a_silent_gateway_socket_stays_within_the_deadline(monkeypatch, clean_env):
+    """Real Hermes client, a listener that accepts and never answers: the nudge ends by the
+    deadline (scaled to 1.5 s to keep the suite fast)."""
     import socket
     import tempfile
     import threading
@@ -883,36 +855,36 @@ def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_
     short = Path(tempfile.mkdtemp(prefix="hmcs"))  # AF_UNIX paths stay under ~104 bytes
     if len(str(short)) > 80:
         short = Path(tempfile.mkdtemp(prefix="hmcs", dir="/tmp"))
-    accepted, listeners = [], []
+    accepted = []
+    path = short / "p.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen(4)
+    (work / "gateway.sock.path").write_text(str(path), encoding="utf-8")
+
+    def serve():
+        with contextlib.suppress(OSError):
+            conn, _ = server.accept()
+            accepted.append(conn)  # held open, never answered
+
+    threading.Thread(target=serve, daemon=True).start()
     try:
-        for name, home in (("p", work), ("r", clean_env)):
-            path = short / f"{name}.sock"
-            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            server.bind(str(path))
-            server.listen(4)
-            listeners.append(server)
-            (home / "gateway.sock.path").write_text(str(path), encoding="utf-8")
-
-            def serve(server=server, name=name):
-                with contextlib.suppress(OSError):
-                    conn, _ = server.accept()
-                    accepted.append((name, conn))  # held open, never answered
-
-            threading.Thread(target=serve, daemon=True).start()
         monkeypatch.setitem(sys.modules, "gateway.control_socket", real)
+        _seam_over_real_client(monkeypatch, real)
         _, api = _make_client()
         monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 1.5)
-        monkeypatch.setattr(api.pair_api, "_RECONCILE_FALLBACK_RESERVE_SECS", 0.5)
         started = time.monotonic()
         assert api.pair_api.reconcile_running_gateway(work) is None
         elapsed = time.monotonic() - started
-        assert sorted(name for name, _ in accepted) == ["p", "r"]
+        assert len(accepted) == 1
         assert 1.4 <= elapsed <= 1.5 + 0.25, elapsed
     finally:
-        for server in listeners:
-            server.close()
-        for _, conn in accepted:
+        server.close()
+        for conn in accepted:
             conn.close()
+        for thread in threading.enumerate():
+            if thread.name == "hermes-mobile-reconcile":
+                thread.join(3)
         shutil.rmtree(short, ignore_errors=True)
 
 
@@ -920,8 +892,8 @@ def test_two_silent_gateway_sockets_stay_within_one_deadline(monkeypatch, clean_
 def test_a_trickling_gateway_answer_stays_within_the_wall_clock_deadline(monkeypatch, clean_env):
     """Real Hermes client, a profile socket that trickles a byte just inside each read timeout and
     never ends its line: core's client restarts its read timeout per chunk, yet the nudge returns by
-    the deadline (scaled to 2.0 s with a 0.5 s reserve) and drops the answer. Unbounded, the read
-    would end at 2.4 s, after the second chunk."""
+    the deadline (scaled to 2.0 s) and drops the answer. Unbounded, the read would run on as long as
+    the trickle does."""
     import socket
     import tempfile
     import threading
@@ -947,7 +919,7 @@ def test_a_trickling_gateway_answer_stays_within_the_wall_clock_deadline(monkeyp
             with conn:
                 conn.recv(65536)
                 chunk = b'{"ok":true,'
-                while not stop.wait(1.2):  # under the 1.5 s per-read timeout, so reads never time out
+                while not stop.wait(1.2):  # under the 2.0 s per-read timeout, so reads never time out
                     conn.sendall(chunk)
                     chunk = b" "
 
@@ -955,9 +927,9 @@ def test_a_trickling_gateway_answer_stays_within_the_wall_clock_deadline(monkeyp
     feeder.start()
     try:
         monkeypatch.setitem(sys.modules, "gateway.control_socket", real)
+        _seam_over_real_client(monkeypatch, real)
         _, api = _make_client()
         monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 2.0)
-        monkeypatch.setattr(api.pair_api, "_RECONCILE_FALLBACK_RESERVE_SECS", 0.5)
         started = time.monotonic()
         assert api.pair_api.reconcile_running_gateway(work) is None
         elapsed = time.monotonic() - started
@@ -979,16 +951,16 @@ def test_abandoned_nudges_are_capped_and_never_pile_up(monkeypatch, clean_env):
     import threading
 
     release = threading.Event()
-    fake = _FakeControlSocket()
-    original = fake.query_gateway_control
+    fake = _FakeReconcileSeam()
+    original = fake.reconcile_running_gateway_platforms
 
-    def hang(home, verb, *, params=None, timeout=2.0):
-        original(home, verb, params=params, timeout=timeout)
+    def hang(profile_name, home, *, timeout=15.0):
+        original(profile_name, home, timeout=timeout)
         release.wait(10)
         return _RECONCILED
 
-    fake.query_gateway_control = hang
-    _install_control_socket(monkeypatch, fake)
+    fake.reconcile_running_gateway_platforms = hang
+    _install_reconcile_seam(monkeypatch, fake)
     _, api = _make_client()
     monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 0.05)
     monkeypatch.setattr(api.pair_api, "_reconcile_workers", threading.BoundedSemaphore(2))
@@ -1012,7 +984,7 @@ def test_abandoned_nudges_are_capped_and_never_pile_up(monkeypatch, clean_env):
     ({"relay_url": "https://relay.example", "install_key": "\u00e9" * 32}, 400),
 ])
 def test_rejected_pair_requests_do_not_reconcile(monkeypatch, clean_env, body, status):
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     client, _ = _make_client()
     assert client.post(PAIR, json=body).status_code == status
     assert fake.calls == []
@@ -1021,7 +993,7 @@ def test_rejected_pair_requests_do_not_reconcile(monkeypatch, clean_env, body, s
 def test_non_json_and_conflicting_pair_requests_do_not_reconcile(monkeypatch, clean_env):
     client, _ = _make_client()
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     body = json.dumps({"relay_url": "https://relay.example"}).encode()
     assert client.post(PAIR, content=body, headers={"Content-Type": "text/plain"}).status_code == 415
     assert client.post(PAIR, json={"relay_url": "https://relay.example", "install_key": "Q" * 43}).status_code == 409
@@ -1032,7 +1004,7 @@ def test_non_json_and_conflicting_pair_requests_do_not_reconcile(monkeypatch, cl
 
 
 def test_a_storage_failure_does_not_reconcile(monkeypatch, clean_env):
-    fake = _install_control_socket(monkeypatch, _FakeControlSocket({clean_env: _RECONCILED}))
+    fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     client, api = _make_client()
     pairing = api.pair_api._pairing
 
@@ -1743,3 +1715,27 @@ def test_without_hermes_constants_profile_names_follow_the_fallback_rule(monkeyp
     with pytest.raises(HTTPException) as raised:
         api.home(name)
     assert raised.value.status_code == status
+
+
+def test_profile_name_handles_default_root_under_profiles_parent_and_symlinks(monkeypatch, tmp_path):
+    """_profile_name delegates to hermes_constants (so a default root under a directory named
+    'profiles' stays 'default', and symlinks/relative paths to named profiles resolve to their name)."""
+    profiles_parent = tmp_path / "profiles"
+    default_root = profiles_parent / ".hermes"
+    work_home = default_root / "profiles" / "work"
+    work_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(profiles_parent))
+    monkeypatch.setenv("HERMES_HOME", str(default_root))
+    api = load_dashboard_api("hermes_mobile_pair_api_profile_names").pair_api
+    # Works both with hermes_constants (when Hermes is on PYTHONPATH) and on the fallback path.
+    work_link = tmp_path / "work-link"
+    try:
+        work_link.symlink_to(work_home)
+    except OSError:
+        pass
+    else:
+        assert api._profile_name(work_link) == "work"
+    monkeypatch.chdir(default_root / "profiles")
+    assert api._profile_name(Path("work")) == "work"
+    if "hermes_constants" in sys.modules or importlib.util.find_spec("hermes_constants") is not None:
+        assert api._profile_name(default_root) == "default"

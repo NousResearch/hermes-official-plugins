@@ -1379,9 +1379,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 never silently ignored; an empty allowlist admits no one, as the
                 global allowlist default does.
                 """
-                explicit = rule_cfg.get("policy")
-                if explicit is not None:
-                    return str(explicit).strip().lower()
+                if "policy" in rule_cfg:
+                    return str(rule_cfg["policy"]).strip().lower()
                 if "allowlist" in rule_cfg:
                     return "allowlist"
                 if "blacklist" in rule_cfg:

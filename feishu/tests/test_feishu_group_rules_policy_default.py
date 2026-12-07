@@ -46,6 +46,18 @@ def test_allowlist_takes_precedence_when_both_lists_present():
     assert rules["oc_chat"].policy == "allowlist"
 
 
+def test_explicit_null_policy_keeps_the_global_fallback():
+    # `policy:` left empty in YAML is an explicit null: it must keep main's
+    # fallback to the global allowlist, never be derived to "open".
+    from feishu_helpers import make_adapter_skeleton, make_sender
+
+    adapter = make_adapter_skeleton()
+    adapter._allowed_group_users = {"ou_global"}
+    adapter._group_rules = _load({"oc_chat": {"policy": None}})
+    assert adapter._allow_group_message(make_sender(open_id="ou_outsider").sender_id, "oc_chat") is False
+    assert adapter._allow_group_message(make_sender(open_id="ou_global").sender_id, "oc_chat") is True
+
+
 def test_empty_allowlist_admits_no_one():
     # A present-but-empty allowlist is still a restriction (as with the global
     # FEISHU_ALLOWED_USERS default), never a silent fallback to "open".

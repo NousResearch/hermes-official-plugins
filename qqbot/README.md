@@ -5,8 +5,8 @@
 > Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly built into [Hermes Agent](https://github.com/NousResearch/hermes-agent) core (`plugins/platforms/qqbot`); this directory carries its full history.
 
 Connect Hermes to QQ through the **official QQ Bot API (v2)**: private (C2C) chats, group @-mentions and guild
-channels over QQ's bot WebSocket gateway, replies (text, markdown and native media) over the REST API, voice
-transcription, scan-to-configure setup and cron delivery to a home channel.
+channels over QQ's bot WebSocket gateway, replies (text, markdown, inline approval/update buttons and native
+media) over the REST API, voice transcription, scan-to-configure setup and cron delivery to a home channel.
 
 Everything an existing setup relies on is unchanged: platform name `qqbot`, every `QQ_*` / `QQBOT_*` env var
 (including the legacy `QQ_HOME_CHANNEL`), the `platforms.qqbot` config keys and `QQBOT_HOME_CHANNEL`. Hermes
@@ -102,11 +102,55 @@ gateway refuse to start. With an allowlist set, strangers get no pairing codes.
 hermes gateway
 ```
 
+## Inline approvals and update prompts
+
+QQ Bot supports inline keyboards in private (C2C) chats and group chats. Command approval prompts show only the
+choices that prompt allows:
+
+- **允许一次**: approve this operation once. Omitted when the prompt only allows a denial.
+- **始终允许**: always approve this command pattern when persistent approval is available. Omitted when the
+  prompt only permits a one-time decision.
+- **拒绝**: deny the operation. Always shown.
+
+The buttons are mutually exclusive. Clicking a button sends an `INTERACTION_CREATE` event; Hermes acknowledges
+the interaction via `PUT /interactions/{id}` and verifies that the clicking user matches the approval's session
+before applying the decision, resolving the pending request without requiring `/approve` or `/deny`.
+
+Gateway update prompts also use inline buttons:
+
+- **确认**: yes.
+- **取消**: no.
+
+QQ guild/channel chats do not support inline keyboards through this adapter. For command approvals there, use
+the text choices shown in the prompt, such as `/approve` or `/deny` (and `/approve always` only when the prompt
+offers persistent approval).
+
 ## Voice messages
 
 1. **QQ's built-in ASR** is tried first (`asr_refer_text` on the voice attachment, free).
 2. If that has no text, the adapter converts the audio to WAV (`pilk` for SILK, else ffmpeg) and calls the
    configured OpenAI-compatible STT endpoint (`/audio/transcriptions`).
+
+## Outbound media and files
+
+QQ Bot supports native image, voice, video, and file sends for C2C and group chats. Guild channels do not use
+this native upload path.
+
+Hermes chooses the upload strategy from the media source, not the file size:
+
+| Source | Upload path | Notes |
+|---|---|---|
+| HTTP(S) URL | `POST /v2/users/{id}/files` (C2C) or `POST /v2/groups/{id}/files` (group), with `url` | QQ fetches the hosted media directly. |
+| Local file path | Chunked upload: `upload_prepare`, COS part `PUT`s, `upload_part_finish`, then `/files` with `upload_id` | Used for every local file, including small files. There is no size threshold for choosing this path. |
+
+After either upload returns `file_info`, Hermes sends it in a native media message.
+
+If QQ returns the daily cumulative upload quota error (`biz_code=40093002`) during local-file upload
+preparation, Hermes returns a non-retryable send error (`QQ daily upload limit exceeded for <file> (<size>). Retry tomorrow.`).
+Retry the next day rather than repeatedly resending the file.
+
+Uploads remain subject to QQ's media restrictions. If QQ rejects a file because of its size, send a smaller file
+or share a hosted link instead.
 
 ## Troubleshooting
 
@@ -121,7 +165,7 @@ hermes gateway
 
 - The adapter talks to Tencent's QQ Bot endpoints: the access-token API (`https://bots.qq.com/app/getAppAccessToken`,
   App ID + App Secret), the REST API (`https://api.sgroup.qq.com`: messages, media uploads, `/gateway`), and the
-  bot WebSocket URL that `/gateway` returns. Large local files upload in parts to the pre-signed Tencent COS URLs
+  bot WebSocket URL that `/gateway` returns. Local files upload in parts to the pre-signed Tencent COS URLs
   the upload-prepare call hands back.
 - Scan-to-configure setup (only when you choose it) posts to the QQ portal (`https://q.qq.com`, or
   `QQ_PORTAL_HOST`) to create and poll a bind task; the bot's secret comes back encrypted with a key generated

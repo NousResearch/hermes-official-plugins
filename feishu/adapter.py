@@ -1395,17 +1395,18 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         group_rules: dict[str, FeishuGroupRule] = {}
         if isinstance(raw_group_rules, dict):
             def _policy_for(rule_cfg: dict[str, Any]) -> str:
-                """Explicit ``policy`` wins; otherwise an allowlist implies
-                "allowlist" and a blacklist implies "blacklist". Only a rule
-                with neither list falls back to "open", so a configured list
-                is never silently ignored.
+                """Explicit ``policy`` wins; otherwise an allowlist key implies
+                "allowlist" and a blacklist key implies "blacklist". Only a rule
+                with neither key falls back to "open", so a configured list is
+                never silently ignored; an empty allowlist admits no one, as the
+                global allowlist default does.
                 """
                 explicit = rule_cfg.get("policy")
                 if explicit is not None:
                     return str(explicit).strip().lower()
-                if _id_set(rule_cfg.get("allowlist", [])):
+                if "allowlist" in rule_cfg:
                     return "allowlist"
-                if _id_set(rule_cfg.get("blacklist", [])):
+                if "blacklist" in rule_cfg:
                     return "blacklist"
                 return "open"
 

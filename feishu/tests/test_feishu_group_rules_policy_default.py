@@ -46,9 +46,19 @@ def test_allowlist_takes_precedence_when_both_lists_present():
     assert rules["oc_chat"].policy == "allowlist"
 
 
-def test_empty_allowlist_does_not_imply_allowlist_policy():
-    # An explicitly empty list is indistinguishable from "not configured" at
-    # this layer, so it keeps the historical "open" default rather than
-    # flipping a chat into a silent deny-all.
+def test_empty_allowlist_admits_no_one():
+    # A present-but-empty allowlist is still a restriction (as with the global
+    # FEISHU_ALLOWED_USERS default), never a silent fallback to "open".
     rules = _load({"oc_chat": {"allowlist": []}})
-    assert rules["oc_chat"].policy == "open"
+    assert rules["oc_chat"].policy == "allowlist"
+
+
+def test_unlisted_sender_is_rejected_by_allowlist_without_policy():
+    from feishu_helpers import make_adapter_skeleton, make_sender
+
+    adapter = make_adapter_skeleton(group_policy="open")
+    adapter._group_rules = _load({"oc_chat": {"allowlist": ["ou_member"]}})
+    allowed = make_sender(open_id="ou_member").sender_id
+    outsider = make_sender(open_id="ou_outsider").sender_id
+    assert adapter._allow_group_message(allowed, "oc_chat") is True
+    assert adapter._allow_group_message(outsider, "oc_chat") is False

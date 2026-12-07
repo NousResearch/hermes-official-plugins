@@ -572,6 +572,8 @@ platforms:
 | `admin_only` | Only users in the global `admins` list can use the bot in this group |
 | `disabled` | Bot ignores all messages in this group |
 
+When `policy` is omitted, an entry with an `allowlist` key uses `allowlist` (an empty list admits no one except admins), one with only a `blacklist` key uses `blacklist`, and one with neither uses `open`.
+
 Set `require_mention: false` on a `group_rules` entry to skip the @-mention requirement for that specific chat. When omitted, the chat inherits the global `FEISHU_REQUIRE_MENTION` value.
 
 Groups not listed in `group_rules` fall back to `default_group_policy` (defaults to the value of `FEISHU_GROUP_POLICY`).

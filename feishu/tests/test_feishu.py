@@ -2538,3 +2538,74 @@ def test_processing_failure_skips_cross_mark_when_typing_removal_fails(fake_lark
     assert tracker.created == ["Typing"]
     assert tracker.deleted == ["r_typing"]
     assert adapter._pending_processing_reactions["om_msg"] == "r_typing"
+
+class TestQuotedBareMention(unittest.TestCase):
+    """「引用一条消息 + 只 @机器人」要答；引用但没 @机器人 / 无引用的裸 @ 仍丢弃。"""
+
+    def _adapter(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        adapter._bot_open_id = "ou_bot"
+        adapter._dispatch_inbound_event = AsyncMock()
+        adapter._resolve_sender_name_from_api = AsyncMock(return_value="Alex")
+        adapter.get_chat_info = AsyncMock(
+            return_value={"chat_id": "oc_chat", "name": "Group", "type": "group"})
+        adapter._fetch_message_text = AsyncMock(return_value="Please summarize this")
+        return adapter
+
+    def _message(self, content, mentions, parent=None):
+        message = SimpleNamespace(
+            chat_id="oc_chat",
+            thread_id=None,
+            message_type="text",
+            content=content,
+            message_id="om_case",
+            mentions=mentions,
+        )
+        if parent:
+            message.parent_id = parent
+            message.root_id = parent
+        return message
+
+    def _run(self, adapter, message, chat_type="group"):
+        data = SimpleNamespace(event=SimpleNamespace(message=message), sender=None)
+        asyncio.run(
+            adapter._process_inbound_message(
+                data=data,
+                message=message,
+                sender_id=SimpleNamespace(open_id="ou_user", user_id=None, union_id=None),
+                chat_type=chat_type,
+                message_id=message.message_id,
+            )
+        )
+
+    @staticmethod
+    def _mention(open_id):
+        return SimpleNamespace(key="@_user_1", name="Bot",
+                               id=SimpleNamespace(open_id=open_id, user_id=None))
+
+    def test_quoted_bare_mention_is_answered(self):
+        from feishu_plugin.adapter import _QUOTED_BARE_MENTION_TEXT
+
+        adapter = self._adapter()
+        message = self._message('{"text":"@_user_1"}', [self._mention("ou_bot")], parent="om_parent")
+        self._run(adapter, message)
+
+        adapter._dispatch_inbound_event.assert_awaited_once()
+        event = adapter._dispatch_inbound_event.await_args.args[0]
+        self.assertIn(_QUOTED_BARE_MENTION_TEXT, event.text)
+        self.assertEqual(event.source.message_id, "om_case")
+
+    def test_quoted_blank_reply_without_mention_is_dropped(self):
+        adapter = self._adapter()
+        message = self._message('{"text":" "}', [], parent="om_parent")
+        self._run(adapter, message, chat_type="p2p")
+        adapter._dispatch_inbound_event.assert_not_awaited()
+
+    def test_bare_mention_without_quote_is_still_dropped(self):
+        adapter = self._adapter()
+        message = self._message('{"text":"@_user_1"}', [self._mention("ou_bot")])
+        self._run(adapter, message)
+        adapter._dispatch_inbound_event.assert_not_awaited()

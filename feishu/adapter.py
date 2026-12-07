@@ -707,7 +707,9 @@ def normalize_feishu_message(
             raw_type=normalized_type,
             text_content=alt_text if alt_text != FALLBACK_IMAGE_TEXT else "",
             preferred_message_type="photo", image_keys=[image_key] if image_key else [],
-            relation_kind="image", mentions=mention_refs,
+            relation_kind="image",
+            metadata={"placeholder_text": FALLBACK_IMAGE_TEXT},
+            mentions=mention_refs,
         )
     if normalized_type in {"file", "audio", "media"}:
         media_ref = _build_media_ref_from_payload(payload, resource_type=normalized_type)
@@ -1356,6 +1358,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._chat_locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()  # chat_id → lock (per-chat serial processing, LRU-bounded)
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
+        self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
         self._text_batch_state = FeishuBatchState()
         self._pending_text_batches = self._text_batch_state.events
@@ -2530,6 +2533,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             text = _strip_edge_self_mentions(text, mentions)
             if text.startswith("/"):
                 inbound_type = MessageType.COMMAND
+        chat_id = getattr(message, "chat_id", "") or ""
+        # Only a native ``thread_id`` marks a topic. ``root_id`` is present on every quoted reply
+        # too, so using it as a fallback (#19711) turned ordinary quote replies into topic
+        # sessions and pushed the bot's answer into a fresh thread (#20548).
+        thread_id = getattr(message, "thread_id", None) or None
+        reply_to_message_id = (
+            getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
+            or getattr(message, "root_id", None) or None
+        )
+        if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
+            r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
+                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,
+            )
+            if r_urls:
+                media_urls.extend(r_urls)
+                media_types.extend(r_types)
+                media_text_inlined.extend(r_inlined)
+                if r_text:
+                    text = f"{text}\n\n{r_text}" if text else r_text
+                if inbound_type == MessageType.TEXT and not text:
+                    inbound_type = self._resolve_media_message_type(r_types[0] if r_types else "", default=MessageType.PHOTO)
         # Post-strip guard so a pure "@Bot" message (stripped to "") is dropped — unless it is a
         # quoted reply that actually mentions the bot: Feishu sends the quote in ``parent_id`` and
         # the mention as a bare ``@_user_1`` placeholder, so "quote a message + only @me" is a
@@ -2547,23 +2571,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             if hint:
                 text = f"{hint}\n\n{text}" if text else hint
 
-        # Only a native ``thread_id`` marks a topic. ``root_id`` is present on every quoted reply
-        # too, so using it as a fallback (#19711) turned ordinary quote replies into topic
-        # sessions and pushed the bot's answer into a fresh thread (#20548).
-        thread_id = getattr(message, "thread_id", None) or None
         # Feishu rejects receive_id_type='thread_id', so every reply into this topic needs a
         # message already inside it: the inbound message is the freshest anchor we have.
         self._remember_thread_anchor(thread_id, message_id)
-        reply_to_message_id = (
-            getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
-            or getattr(message, "root_id", None) or None
-        )
         reply_to_text = await self._fetch_message_text(reply_to_message_id) if reply_to_message_id else None
         sender_primary = (
             getattr(sender_id, "open_id", None) or getattr(sender_id, "user_id", None)
             or getattr(sender_id, "union_id", None) or "<unknown>"
         )
-        chat_id = getattr(message, "chat_id", "") or ""
         logger.info(
             "[Feishu] Inbound %s message received: id=%s type=%s chat_id=%s sender=%s:%s text_len=%d media=%d",
             "dm" if chat_type == "p2p" else "group", message_id, inbound_type.value, chat_id,
@@ -3279,15 +3294,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.debug("[Feishu] Failed to fetch bot names for %s", bot_ids, exc_info=True)
             return None
 
-    async def _fetch_message_text(self, message_id: str) -> Optional[str]:
-        if not self._client or not message_id:
+    async def _fetch_parent_message(
+        self, message_id: str,
+    ) -> Optional[tuple[Optional[str], Optional[FeishuNormalizedMessage], str]]:
+        client = getattr(self, "_client", None)
+        if not client or not message_id:
             return None
-        if message_id in self._message_text_cache:
-            self._message_text_cache.move_to_end(message_id)
-            return self._message_text_cache[message_id]
+        parent_cache = self.__dict__.setdefault("_parent_message_cache", OrderedDict())
+        if message_id in parent_cache:
+            parent_cache.move_to_end(message_id)
+            return parent_cache[message_id]
         try:
             request = self._build_get_message_request(message_id)
-            response = await self._run_blocking(self._client.im.v1.message.get, request)
+            response = await self._run_blocking(client.im.v1.message.get, request)
             if not response or getattr(response, "success", lambda: False)() is False:
                 code = getattr(response, "code", "unknown")
                 msg = getattr(response, "msg", "message lookup failed")
@@ -3299,25 +3318,70 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             msg_type = getattr(parent, "msg_type", "") or ""
             raw_content = getattr(body, "content", "") or ""
             parent_mentions = getattr(parent, "mentions", None) if parent else None
-            text = self._extract_text_from_raw_content(
-                msg_type=msg_type, raw_content=raw_content, mentions=parent_mentions,
-            )
-            self._message_text_cache[message_id] = text
-            while len(self._message_text_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
-                self._message_text_cache.popitem(last=False)
-            return text
+            parent_chat_id = str(getattr(parent, "chat_id", "") or "").strip()
+            normalized = self._normalize(msg_type, raw_content, parent_mentions)
+            text = self._extract_text_from_normalized(normalized)
+            cached = (text, normalized, parent_chat_id)
+            parent_cache[message_id] = cached
+            while len(parent_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
+                parent_cache.popitem(last=False)
+            text_cache = self.__dict__.setdefault("_message_text_cache", OrderedDict())
+            text_cache[message_id] = text
+            while len(text_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
+                text_cache.popitem(last=False)
+            return cached
         except Exception:
             logger.warning("[Feishu] Failed to fetch parent message %s", message_id, exc_info=True)
             return None
 
-    def _extract_text_from_raw_content(
-        self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,
-    ) -> Optional[str]:
-        normalized = self._normalize(msg_type, raw_content, mentions)
+    async def _fetch_message_text(self, message_id: str) -> Optional[str]:
+        if not getattr(self, "_client", None) or not message_id:
+            return None
+        text_cache = self.__dict__.setdefault("_message_text_cache", OrderedDict())
+        if message_id in text_cache:
+            text_cache.move_to_end(message_id)
+            return text_cache[message_id]
+        parent_info = await self._fetch_parent_message(message_id)
+        return parent_info[0] if parent_info else None
+
+    async def _fetch_reply_media(
+        self, *, reply_to_message_id: str, chat_id: str, is_command: bool = False,
+    ) -> tuple[list[str], list[str], list[bool], str]:
+        parent_info = await self._fetch_parent_message(reply_to_message_id)
+        if not parent_info:
+            return [], [], [], ""
+        _, parent_normalized, parent_chat_id = parent_info
+        if parent_chat_id and chat_id and parent_chat_id != chat_id:
+            logger.warning(
+                "[Feishu] Refusing cross-chat reply media lookup: parent=%s parent_chat=%s current_chat=%s",
+                reply_to_message_id, parent_chat_id, chat_id,
+            )
+            return [], [], [], ""
+        if not parent_normalized or (not parent_normalized.image_keys and not parent_normalized.media_refs):
+            return [], [], [], ""
+        media_urls, media_types = await self._download_feishu_message_resources(
+            message_id=reply_to_message_id, normalized=parent_normalized,
+        )
+        media_text_inlined: list[bool] = []
+        inlined_parts: list[str] = []
+        for media_url, media_type in zip(media_urls, media_types):
+            extracted = "" if is_command else await self._maybe_extract_text_document(media_url, media_type)
+            media_text_inlined.append(bool(extracted))
+            if extracted:
+                inlined_parts.append(extracted)
+        return media_urls, media_types, media_text_inlined, "\n\n".join(inlined_parts)
+
+    @staticmethod
+    def _extract_text_from_normalized(normalized: FeishuNormalizedMessage) -> Optional[str]:
         if normalized.text_content:
             return normalized.text_content
         placeholder = normalized.metadata.get("placeholder_text") if isinstance(normalized.metadata, dict) else None
         return str(placeholder).strip() or None
+
+    def _extract_text_from_raw_content(
+        self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,
+    ) -> Optional[str]:
+        return self._extract_text_from_normalized(self._normalize(msg_type, raw_content, mentions))
 
     @staticmethod
     def _default_image_media_type(ext: str) -> str:

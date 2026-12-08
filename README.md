@@ -265,7 +265,7 @@ Catalog entries come in two tiers:
 <a href="teams-pipeline/"><img src="assets/teams-pipeline.jpg" alt="Teams Meeting Pipeline plugin"></a>
 <h3><a href="teams-pipeline/">Teams Meeting Pipeline</a></h3>
 <code>hermes plugins install teams-pipeline</code>
-<p>Turns Microsoft Teams meetings into summaries. Graph change notifications on the <code>msgraph_webhook</code> gateway platform become durable jobs that fetch the transcript (or transcribe the recording), summarize it and deliver it to Teams (Notion and Linear writers exist but are not wired yet). An operator CLI lists and re-runs jobs, checks Graph setup and maintains subscriptions. Tested with stand-ins only, not against a real tenant.</p>
+<p>Turns Microsoft Teams meetings into summaries. Graph change notifications on the <code>msgraph_webhook</code> gateway platform become durable jobs that fetch the transcript (or transcribe the recording), summarize it and deliver it to Teams (and to Notion and Linear when those sinks are enabled). An operator CLI lists and re-runs jobs, checks Graph setup and maintains subscriptions. Tested with stand-ins only, not against a real tenant.</p>
 <p><code>hermes teams-pipeline</code> · Microsoft Graph app credentials</p>
 </td>
 <td width="50%" valign="top">

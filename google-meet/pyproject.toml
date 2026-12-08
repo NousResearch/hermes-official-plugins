@@ -1,6 +1,6 @@
 [project]
 name = "hermes-google-meet"
-version = "0.4.0"
+version = "0.4.1"
 description = "Google Meet bot for Hermes Agent: join, transcribe, speak, follow up (official plugin)"
 readme = "README.md"
 license = { text = "MIT" }

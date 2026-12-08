@@ -20,6 +20,7 @@ an entity's name does not mention its room.
 
 import asyncio
 import fnmatch
+import hashlib
 import json
 import logging
 import re
@@ -458,6 +459,15 @@ _REGISTRY_TIMEOUT_S = 20.0
 _REGISTRY_MAX_MSG = 64 * 1024 * 1024  # entity_registry/list on a big install exceeds aiohttp's 4 MiB default
 
 
+def _registry_token_hash(hass_token: str) -> str:
+    """Digest of ``HASS_TOKEN`` used to scope ``_REGISTRY_CACHE`` without keeping the raw token."""
+    return hashlib.sha256(hass_token.encode("utf-8")).hexdigest()
+
+
+def _registry_cache_matches(hass_url: str, token_hash: str) -> bool:
+    return _REGISTRY_CACHE.get("url") == hass_url and _REGISTRY_CACHE.get("token_hash") == token_hash
+
+
 async def _registry_area_map():
     """Return ({entity_id: area_name}, {entity_id: device_name}), cached."""
     import time as _time
@@ -466,9 +476,10 @@ async def _registry_area_map():
     # even when it maps nothing (an install with no areas assigned) — otherwise
     # every list call would re-download the full registry.
     hass_url, hass_token = _get_config()
-    # Keyed by instance: profiles pointing at different Home Assistants must not
-    # see each other's area names.
-    if _REGISTRY_CACHE.get("url") == hass_url:
+    token_hash = _registry_token_hash(hass_token)
+    # Keyed by instance and credential: profiles pointing at different Home Assistants
+    # or using different/rotated tokens must not reuse each other's cache or failure backoff.
+    if _registry_cache_matches(hass_url, token_hash):
         age = _time.time() - _REGISTRY_CACHE.get("failed_at", 0.0)
         if age < _REGISTRY_FAILURE_TTL:
             return {}, {}
@@ -529,13 +540,13 @@ async def _registry_area_map():
     if pulled is None:
         # Remember the failure briefly so a stalled or refusing HA costs one
         # timeout per window, not one per call.
-        _REGISTRY_CACHE.update({"url": hass_url, "ts": 0.0, "failed_at": _time.time(),
-                                "entity_area": {}, "entity_device": {}})
+        _REGISTRY_CACHE.update({"url": hass_url, "token_hash": token_hash, "ts": 0.0,
+                                "failed_at": _time.time(), "entity_area": {}, "entity_device": {}})
         return {}, {}
 
     ent_area, ent_dev = pulled
-    _REGISTRY_CACHE.update({"url": hass_url, "ts": _time.time(), "failed_at": 0.0,
-                            "entity_area": ent_area, "entity_device": ent_dev})
+    _REGISTRY_CACHE.update({"url": hass_url, "token_hash": token_hash, "ts": _time.time(),
+                            "failed_at": 0.0, "entity_area": ent_area, "entity_device": ent_dev})
     return ent_area, ent_dev
 
 
@@ -544,10 +555,10 @@ def _warm_registry_maps():
     import time as _time
 
     try:
-        hass_url, _ = _get_config()
+        hass_url, hass_token = _get_config()
     except ValueError:
         return {}, {}
-    if (_REGISTRY_CACHE.get("url") == hass_url and _REGISTRY_CACHE["ts"]
+    if (_registry_cache_matches(hass_url, _registry_token_hash(hass_token)) and _REGISTRY_CACHE["ts"]
             and _time.time() - _REGISTRY_CACHE["ts"] < _REGISTRY_TTL):
         return _REGISTRY_CACHE["entity_area"], _REGISTRY_CACHE["entity_device"]
     return {}, {}

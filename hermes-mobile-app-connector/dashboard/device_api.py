@@ -2,11 +2,14 @@
 import importlib.util
 import logging
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from typing import Annotated, Literal
+
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 _spec = importlib.util.spec_from_file_location("hermes_mobile_device_access_store", Path(__file__).resolve().parents[1] / "device" / "bridge.py")
 _bridge = importlib.util.module_from_spec(_spec)
@@ -23,6 +26,26 @@ def follow_up(value):
         _replies.reconcile(value)
     except Exception:
         logging.getLogger("hermes-mobile-device-access").exception("Device follow-up reconciliation failed; will retry")
+
+
+FIRE_RETRIES = 6  # tries after the first, backing off up to 30 seconds
+
+
+def follow_up_fires(value, attempt=0):
+    """Schedule the replies to reported crossings, and try again shortly while one is left: another
+    process held the replies lock, or scheduling failed. Without this a crossing would wait for the
+    profile's next device call. It lives in this process; after a restart that next call schedules it."""
+    follow_up(value)
+    try:
+        waiting = bool(value.ready_fires())
+    except Exception:
+        logging.getLogger("hermes-mobile-device-access").exception("Device event check failed; will retry")
+        waiting = True
+    if not waiting or attempt >= FIRE_RETRIES:
+        return
+    timer = threading.Timer(min(2 ** attempt, 30), follow_up_fires, (value, attempt + 1))
+    timer.daemon = True
+    timer.start()
 
 
 router = APIRouter()
@@ -104,10 +127,10 @@ class Registration(BaseModel):
     # What the app can do beyond its grants. Older apps send none.
     features: list[str] | None = Field(default=None, max_length=64)
     # What the phone is, for the agent's answers and for bug reports. Older apps send neither.
-    platform: str | None = Field(default=None, max_length=16)
+    platform: str | None = Field(default=None, max_length=64)
     app_version: str | None = Field(default=None, min_length=1, max_length=32)
     # The places the phone still watches, so one the user removed there stops counting here.
-    geofence_ids: list[str] | None = Field(default=None, max_length=64)
+    geofence_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(default=None, max_length=64)
 
 
 class Completion(BaseModel):
@@ -116,10 +139,12 @@ class Completion(BaseModel):
 
 
 class DeviceEvent(BaseModel):
-    """Something the phone reports on its own. Today: crossing the edge of a watched place."""
-    type: str = Field(min_length=1, max_length=32)
+    """Something the phone reports on its own. Today: crossing the edge of a watched place.
+    Nothing but these fields is taken: a report carries no text."""
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["geofence"]
     geofence_id: str = Field(min_length=1, max_length=64)
-    transition: str = Field(min_length=1, max_length=16)
+    transition: Literal["enter", "exit"]
     occurred_at: str = Field(min_length=1, max_length=64)
     event_id: str = Field(min_length=8, max_length=64)
 
@@ -146,8 +171,10 @@ def pending(device_id: str, profile: str | None = None, x_hermes_mobile_device_t
     with errors():
         value = store(profile)
         claimed = value.claim(device_id, credential)
+        watched = value.watched_ids(device_id)
     follow_up(value)
-    return {"requests": claimed}
+    # geofence_ids only for an app that watches places: an older app is sent nothing it does not know.
+    return {"requests": claimed} if watched is None else {"requests": claimed, "geofence_ids": watched}
 
 
 @router.post("/devices/{device_id}/results/{request_id}")
@@ -166,9 +193,9 @@ def event(device_id: str, body: DeviceEvent, profile: str | None = None, x_herme
     credential = token(x_hermes_mobile_device_token)
     with errors():
         value = store(profile)
-        outcome = value.event(device_id, credential, body.model_dump())
+        outcome = value.event(device_id, credential, body.model_dump(), deliverable=_replies.cron_api_available())
     if outcome["status"] == "accepted":
-        follow_up(value)
+        follow_up_fires(value)
     return outcome
 
 

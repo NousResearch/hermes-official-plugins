@@ -558,7 +558,7 @@ components:
             that registers them is ever sent.
         platform:
           type: string
-          maxLength: 16
+          maxLength: 64
           description: "`ios` or `android`; any other value is stored as unknown. Absent from older apps."
         app_version:
           type: string
@@ -626,6 +626,9 @@ components:
         arguments:
           type: object
           additionalProperties: true
+          description: >
+            As the agent gave them. A claimed `geofences.set` also carries the values the host
+            filled in or would default: `radius_m`, `on`, `repeat` and `expires_at`.
         status: {type: string}
         created_at: {type: number}
         expires_at: {type: number}
@@ -644,6 +647,13 @@ components:
         requests:
           type: array
           items: {$ref: "#/components/schemas/DeviceClaimedRequest"}
+        geofence_ids:
+          type: array
+          items: {type: string}
+          description: >
+            Only for a device that registered the `geofences` feature: the ids of every place it
+            should be watching, including one in `requests` it has yet to confirm. The phone stops
+            watching any other place it holds for this profile (removed, ended, or withdrawn here).
     DeviceResult:
       type: object
       additionalProperties: false
@@ -670,13 +680,16 @@ components:
           type: string
           format: date-time
           description: >
-            When the phone crossed, with a timezone. Older than six hours, earlier than the place
-            was set, or more than five minutes ahead of the server's clock is ignored.
+            When the phone crossed, with a timezone. Older than six hours, more than five minutes
+            before the place was set, or more than five minutes ahead of the server's clock is
+            ignored. A malformed value answers 409.
         event_id:
           type: string
           minLength: 8
           maxLength: 64
-          description: The phone's own id for this crossing; the same for every retry of it.
+          description: >
+            The phone's own id for this crossing; the same for every retry of it. The host
+            remembers it for 24 hours.
     DeviceEventOutcome:
       type: object
       additionalProperties: false
@@ -688,7 +701,7 @@ components:
           description: With `accepted`. True when this crossing was already reported.
         reason:
           type: string
-          enum: [not_shared, unknown_geofence, other_transition, clock, stale, cooldown, rate_limited]
+          enum: [not_shared, unknown_geofence, not_confirmed, unavailable, other_transition, clock, stale, cooldown, rate_limited]
           description: With `ignored`. Why it did not count.
         remove:
           type: boolean

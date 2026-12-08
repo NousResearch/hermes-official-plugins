@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 
 _initialized = {}
@@ -56,15 +56,19 @@ PLATFORMS = {"ios", "android"}
 # Events a phone may report on its own, by type, with the grant each needs.
 EVENTS = {"geofence": "location.geofence"}
 GEOFENCE_TRANSITIONS = {"enter", "exit"}
-# iOS monitors at most 20 regions per app; the same bound holds for every phone, so a place set
-# from one conversation is never silently dropped by the phone to make room for another.
+# One phone watches at most this many places for one profile. iOS monitors 20 regions per app in
+# all, so a phone paired with several profiles or hosts can still run out: it answers failed then.
 GEOFENCE_LIMIT = 20
+# A place the phone confirmed this recently is not dropped by a list of watched places the phone
+# may have put together just before confirming it.
+GEOFENCE_SYNC_GRACE_SECONDS = 300
 GEOFENCE_MIN_RADIUS, GEOFENCE_MAX_RADIUS = 100, 10000  # metres; phones are unreliable below ~100 m
 GEOFENCE_DEFAULT_SECONDS, GEOFENCE_MAX_SECONDS = 30 * 86400, 90 * 86400
 # A place that repeats fires at most once in this long, and one phone starts at most this many
 # replies an hour, however often it reports crossing a boundary.
 GEOFENCE_COOLDOWN_SECONDS = 900
 GEOFENCE_FIRES_PER_HOUR = 6
+GEOFENCE_FIRES_PER_DAY = 24
 # A phone that was offline reports a crossing late; older than this it is no longer news.
 EVENT_MAX_AGE_SECONDS, EVENT_MAX_SKEW_SECONDS = 6 * 3600, 300
 REMINDER_STATUSES = {"incomplete", "completed", "all"}
@@ -233,7 +237,7 @@ class Store:
                     id TEXT PRIMARY KEY, device TEXT NOT NULL, state TEXT NOT NULL, label TEXT NOT NULL,
                     note TEXT NOT NULL, transition TEXT NOT NULL, repeat INTEGER NOT NULL,
                     latitude REAL NOT NULL, longitude REAL NOT NULL, radius REAL NOT NULL,
-                    created REAL NOT NULL, expires REAL NOT NULL, last_fired REAL);
+                    created REAL NOT NULL, expires REAL NOT NULL, last_fired REAL, confirmed REAL);
                 CREATE INDEX IF NOT EXISTS geofence_device ON geofences(device, state);
                 -- One reported crossing that starts a reply; key makes a phone's retry a no-op.
                 CREATE TABLE IF NOT EXISTS geofence_fires (
@@ -320,7 +324,11 @@ class Store:
             grants.discard("notifications.read")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            previous = db.execute("SELECT scope FROM devices WHERE id=?", (device,)).fetchone()
+            previous = db.execute("SELECT scope, token FROM devices WHERE id=?", (device,)).fetchone()
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            # A new pairing token is a new pairing (a reinstall, or another client taking the id):
+            # it does not inherit the places the old one was trusted to report on.
+            repaired = previous is not None and not hmac.compare_digest(previous["token"], digest)
             old_scope = json.loads(previous["scope"]) if previous else {}
             calendar_changed = old_scope.get("calendar_ids", []) != scope["calendar_ids"]
             health_changed = (old_scope.get("health_metrics", []) != scope["health_metrics"]
@@ -332,18 +340,21 @@ class Store:
                 VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id)
                 DO UPDATE SET name=excluded.name,grants=excluded.grants,token=excluded.token,seen=excluded.seen,scope=excluded.scope,
                 features=excluded.features,platform=excluded.platform,app_version=excluded.app_version""",
-                (device, name, encode(sorted(grants)), hashlib.sha256(token.encode()).hexdigest(), self.clock(), encode(scope),
+                (device, name, encode(sorted(grants)), digest, self.clock(), encode(scope),
                  encode(features), platform, app_version))
-            if "location.geofence" not in grants or "geofences" not in features:
-                # Withdrawn: nothing this phone reports starts a reply from here on, at once.
+            if "location.geofence" not in grants or "geofences" not in features or repaired:
+                # Withdrawn: nothing this phone reports starts a reply from here on, at once. A reply
+                # Hermes' scheduler already holds (within a minute or two of its crossing) still runs.
                 db.execute("DELETE FROM geofences WHERE device=?", (device,))
                 db.execute("DELETE FROM geofence_fires WHERE device=? AND job_id IS NULL", (device,))
             elif geofence_ids is not None:
                 # The phone says which places it still watches (the user can remove one there).
                 watched = set(geofence_ids)
-                for row in db.execute("SELECT id FROM geofences WHERE device=? AND state='active'", (device,)).fetchall():
+                settled = self.clock() - GEOFENCE_SYNC_GRACE_SECONDS
+                for row in db.execute("SELECT id FROM geofences WHERE device=? AND state='active' AND confirmed<=?",
+                                      (device, settled)).fetchall():
                     if row["id"] not in watched:
-                        db.execute("DELETE FROM geofences WHERE id=?", (row["id"],))
+                        self._forget_place(db, row["id"], device)
             # Permission withdrawal invalidates already queued work and cached results.
             rows = db.execute("SELECT id,operation,arguments FROM requests WHERE device=?", (device,)).fetchall()
             for row in rows:
@@ -567,7 +578,7 @@ class Store:
             if operation == "geofences.remove":
                 # Stops counting here at once, whenever the phone hears of it. A crossing it reports
                 # afterwards is answered "remove", which tells it too.
-                db.execute("DELETE FROM geofences WHERE id=? AND device=?", (arguments["id"], device))
+                self._forget_place(db, arguments["id"], device)
             return self._public(db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone())
 
     def claim(self, device, token):
@@ -584,8 +595,39 @@ class Store:
                     continue
                 lease = uuid.uuid4().hex
                 db.execute("UPDATE requests SET status='running',lease=?,lease_until=? WHERE id=?", (lease, now + 35, row["id"]))
-                claimed.append({**self._public(row), "lease": lease, "status": "running"})
+                item = {**self._public(row), "lease": lease, "status": "running"}
+                if row["operation"] == "geofences.set":
+                    # The defaults this side filled in, so the phone watches exactly what is stored here.
+                    place = db.execute("SELECT label, note, radius, transition, repeat, expires FROM geofences WHERE id=?",
+                                       (row["id"],)).fetchone()
+                    if place is not None:
+                        item["arguments"] = {**item["arguments"], "label": place["label"], "note": place["note"],
+                                             "radius_m": place["radius"], "on": place["transition"],
+                                             "repeat": bool(place["repeat"]),
+                                             "expires_at": datetime.fromtimestamp(place["expires"], UTC).isoformat()}
+                claimed.append(item)
             return claimed
+
+    def watched_ids(self, device):
+        """The ids of the places this phone should be watching (confirmed or still being set), or None
+        for an app that does not watch places. Handed to the phone whenever it asks for work, so one
+        removed or ended here stops being watched there without waiting for a crossing."""
+        with self.db() as db:
+            row = db.execute("SELECT features FROM devices WHERE id=?", (device,)).fetchone()
+            if row is None or "geofences" not in json.loads(row["features"]):
+                return None
+            return [r["id"] for r in db.execute("SELECT id FROM geofences WHERE device=? AND expires>? ORDER BY created, id",
+                                                (device, self.clock()))]
+
+    @staticmethod
+    def _forget_place(db, geofence_id, device):
+        """Stop a place counting, with any crossing of it whose reply is not scheduled yet. One the
+        phone has yet to confirm has its request withdrawn, so a late confirmation is refused and
+        the phone, told so, stops watching."""
+        db.execute("DELETE FROM geofences WHERE id=? AND device=?", (geofence_id, device))
+        db.execute("""UPDATE requests SET status='cancelled',result=NULL,lease=NULL WHERE id=? AND device=?
+            AND operation='geofences.set' AND status IN ('pending','running')""", (geofence_id, device))
+        db.execute("DELETE FROM geofence_fires WHERE geofence_id=? AND device=? AND job_id IS NULL", (geofence_id, device))
 
     def complete(self, device, token, request_id, lease, result):
         if result.get("status") not in {"succeeded", "unavailable", "failed"} or len(encode(result)) > 128000:
@@ -604,7 +646,8 @@ class Store:
             db.execute("UPDATE requests SET status=?,result=? WHERE id=?", (result["status"], encode(result), request_id))
             if row["operation"] == "geofences.set":
                 if result["status"] == "succeeded":
-                    db.execute("UPDATE geofences SET state='active' WHERE id=? AND device=?", (request_id, device))
+                    db.execute("UPDATE geofences SET state='active',confirmed=? WHERE id=? AND device=?",
+                               (self.clock(), request_id, device))
                 else:
                     db.execute("DELETE FROM geofences WHERE id=? AND device=?", (request_id, device))
             return self._public(db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone())
@@ -658,6 +701,12 @@ class Store:
         return {"label": arguments["label"].strip(), "note": arguments["note"].strip(), **numbers,
                 "on": on, "repeat": repeat, "expires": expires}
 
+    def place_device(self, geofence_id):
+        """The phone that watches (or is being asked to watch) this place, or None."""
+        with self.db() as db:
+            row = db.execute("SELECT device FROM geofences WHERE id=?", (geofence_id,)).fetchone()
+        return row["device"] if row else None
+
     def geofences(self):
         """The places watched for this profile, soonest set first, without what a phone never confirmed
         and what has ended. Read only: nothing is expired or pruned here."""
@@ -669,7 +718,7 @@ class Store:
                  "radius_m": r["radius"], "created_at": r["created"], "expires_at": r["expires"],
                  "last_fired_at": r["last_fired"]} for r in rows]
 
-    def event(self, device, token, event, home=None):
+    def event(self, device, token, event, home=None, deliverable=True):
         """Take a crossing the phone reports on its own. Only a place this profile's agent set and the
         phone confirmed counts, only in the direction asked for, and what happens next comes from
         what was stored then: nothing in the report is shown to the agent but when it happened.
@@ -703,23 +752,30 @@ class Store:
                 return {"status": "accepted", "duplicate": True, "remove": watched is None}
             if EVENTS[event["type"]] not in grants:
                 return ignored("not_shared", remove=True)
-            row = db.execute("SELECT * FROM geofences WHERE id=? AND device=? AND state='active'",
-                             (geofence_id, device)).fetchone()
+            row = db.execute("SELECT * FROM geofences WHERE id=? AND device=?", (geofence_id, device)).fetchone()
             if row is None:
                 return ignored("unknown_geofence", remove=True)
+            if row["state"] != "active":
+                # The phone is watching already and its confirmation is on the way: keep watching.
+                return ignored("not_confirmed")
+            if not deliverable:
+                # No reply could be scheduled right now: the place stays, so a later crossing counts.
+                return ignored("unavailable")
             if transition != row["transition"]:
                 return ignored("other_transition")
             at = occurred.timestamp()
             if at > now + EVENT_MAX_SKEW_SECONDS:
                 return ignored("clock")
             # A crossing from before the place was set, or one a phone sat on too long, is not news.
-            if at < now - EVENT_MAX_AGE_SECONDS or at < row["created"]:
+            if at < now - EVENT_MAX_AGE_SECONDS or at < row["created"] - EVENT_MAX_SKEW_SECONDS:
                 return ignored("stale")
             if row["last_fired"] is not None and now - row["last_fired"] < GEOFENCE_COOLDOWN_SECONDS:
                 return ignored("cooldown")
             recent = db.execute("SELECT count(*) FROM geofence_fires WHERE device=? AND created>?",
                                 (device, now - 3600)).fetchone()[0]
-            if recent >= GEOFENCE_FIRES_PER_HOUR:
+            today = db.execute("SELECT count(*) FROM geofence_fires WHERE device=? AND created>?",
+                               (device, now - 86400)).fetchone()[0]
+            if recent >= GEOFENCE_FIRES_PER_HOUR or today >= GEOFENCE_FIRES_PER_DAY:
                 return ignored("rate_limited")
             db.execute("""INSERT INTO geofence_fires(key,device,geofence_id,label,note,transition,occurred,home,created)
                 VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -735,6 +791,12 @@ class Store:
         with self.db() as db:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM geofence_fires WHERE job_id IS NULL ORDER BY created LIMIT 20")]
+
+    def fire_waiting(self, key):
+        """Whether this crossing still wants a reply: checked just before scheduling, since its place
+        may have been removed or its grant withdrawn since it was read."""
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM geofence_fires WHERE key=? AND job_id IS NULL", (key,)).fetchone() is not None
 
     def mark_fire(self, key, job_id):
         with self.db() as db:

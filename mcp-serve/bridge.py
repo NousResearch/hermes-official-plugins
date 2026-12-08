@@ -39,6 +39,7 @@ logger = logging.getLogger("hermes.mcp_serve")
 _MCP_SERVER_AVAILABLE = False
 try:
     from mcp.server import MCPServer
+    from mcp.types import CallToolResult, TextContent
 
     _MCP_SERVER_AVAILABLE = True
 except ImportError:
@@ -881,7 +882,11 @@ _TOOLS_ONLY_INSTRUCTIONS = (
 
 
 def _wrap_mcp_error_result(fn):
-    """Wrap a tool handler registered on MCPServer so JSON ``{"error": ...}`` payloads set ``isError=True`` (#566)."""
+    """Wrap a tool handler so a JSON ``{"error": ...}`` payload comes back with ``isError: true`` (#566).
+
+    The payload text stays exactly what the handler returned; only the error flag changes. (Raising
+    instead would let mcp 2.x treat it as a crash and withhold the message from the client.)
+    """
     import functools
 
     @functools.wraps(fn)
@@ -890,10 +895,10 @@ def _wrap_mcp_error_result(fn):
         if isinstance(result, str):
             try:
                 parsed = json.loads(result)
-            except (ValueError, TypeError):
+            except ValueError:
                 parsed = None
             if isinstance(parsed, dict) and parsed.get("error"):
-                raise RuntimeError(result)
+                return CallToolResult(content=[TextContent(type="text", text=result)], is_error=True)
         return result
 
     return _wrapped

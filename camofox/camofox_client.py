@@ -226,25 +226,23 @@ def _vnc_url_from_health(url: str, resp: Any) -> Optional[str]:
 
 
 def _vnc_url_from_status(url: str) -> Optional[str]:
-    """Query camofox-browser's ``GET /vnc/status`` plugin endpoint when available."""
+    """The noVNC viewer address from camofox-browser's VNC plugin, ``GET /vnc/status`` (404 when it is off).
+
+    The viewer is ``novncPort`` + ``path``; ``vncPort`` is the raw x11vnc port a browser cannot open.
+    """
     try:
-        with requests.get(f"{url}/vnc/status", timeout=2) as resp:
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            if not isinstance(data, dict) or data.get("enabled") is False:
-                return None
-            for key in ("novncUrl", "vncUrl", "url"):
-                val = str(data.get(key) or "").strip()
-                if val.startswith(("http://", "https://")):
-                    return val
-            for key in ("vncPort", "novncPort", "port"):
-                port = data.get(key)
-                if isinstance(port, int) and 1 <= port <= 65535:
-                    return f"http://{urlsplit(url).hostname or 'localhost'}:{port}/vnc.html"
-    except Exception:
-        pass
-    return None
+        with requests.get(f"{url}/vnc/status", timeout=2, headers=_auth_headers()) as resp:
+            data = resp.json() if resp.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return None
+    port = data.get("novncPort")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return None
+    path = data.get("path")
+    path = path if isinstance(path, str) and path.startswith("/") else "/vnc.html"
+    return f"http://{urlsplit(url).hostname or 'localhost'}:{port}{path}"
 
 
 def check_camofox_available() -> bool:
@@ -268,11 +266,6 @@ def check_camofox_available() -> bool:
 
 def get_vnc_url() -> Optional[str]:
     """The VNC URL the configured Camofox server exposes, or None."""
-    raw = read_raw_config() or {}
-    camofox_cfg = (raw.get("browser") or {}).get("camofox") if isinstance(raw, dict) else None
-    configured = str(camofox_cfg.get("vnc_url") or "").strip() if isinstance(camofox_cfg, dict) else ""
-    if configured:
-        return configured
     url = get_camofox_url()
     missing_at = _vnc_missing_at.get(url)
     if url not in _vnc_url_by_camofox_url and (

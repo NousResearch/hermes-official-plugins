@@ -29,7 +29,7 @@ except ImportError:
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
-PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token: "
+PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token (typing is hidden): "
 NEEDS_CORE = (f"`hermes auth add {PLUGIN_ID}` needs a Hermes release whose credential pool serves external-process "
               "providers (agent.credential_pool_plugin.external_process_pool_key). Update Hermes, or keep one login per "
               "profile with the claude_config_dir setting or CLAUDE_CODE_OAUTH_TOKEN.")

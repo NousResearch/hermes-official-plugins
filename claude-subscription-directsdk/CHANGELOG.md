@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `hermes auth add` prompt says that typing is hidden, so an empty-looking prompt is not mistaken for a hang.
+
 ## [0.5.1] - 2026-12-08
 
 ### Fixed

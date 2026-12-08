@@ -29,11 +29,8 @@ from zoneinfo import ZoneInfo
 
 from agent.secret_scope import get_secret
 
-try:
-    from gateway.platforms.base import gateway_trust_env as _gateway_trust_env
-except ImportError:  # running outside the gateway (tests, CLI)
-    def _gateway_trust_env() -> bool:  # type: ignore[misc]
-        return False
+# The adapter's sessions honor gateway.trust_env (proxy / SSL_CERT_FILE env); the tools' do too.
+from gateway.platforms.base import gateway_trust_env as _gateway_trust_env
 
 logger = logging.getLogger(__name__)
 
@@ -336,7 +333,7 @@ async def _api_json(method: str, path: str, timeout: float, payload: Any = None)
     kwargs: Dict[str, Any] = {"headers": _get_headers(hass_token), "timeout": aiohttp.ClientTimeout(total=timeout)}
     if method == "POST":
         kwargs["json"] = payload
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(trust_env=_gateway_trust_env()) as session:
         async with session.request(method, f"{hass_url}{path}", **kwargs) as resp:
             if resp.status >= 400:
                 # Capture the HA error body into the exception: HA's 400/404 messages

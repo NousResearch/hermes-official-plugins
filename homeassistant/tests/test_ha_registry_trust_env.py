@@ -1,4 +1,4 @@
-"""Verify that _registry_area_map passes trust_env=gateway_trust_env() to ClientSession."""
+"""The tools' REST and registry sessions follow gateway.trust_env, like the adapter's."""
 
 from __future__ import annotations
 
@@ -52,3 +52,40 @@ def test_registry_session_uses_gateway_trust_env(monkeypatch):
 
     assert sessions_created, "ClientSession was never created"
     assert sessions_created[0].get("trust_env") is True
+
+
+def test_rest_session_uses_gateway_trust_env(monkeypatch):
+    from homeassistant_plugin import tools
+
+    monkeypatch.setattr(tools, "_get_config", lambda: ("http://ha.local:8123", "tok123"))
+    monkeypatch.setattr(tools, "_gateway_trust_env", lambda: True)
+    sessions_created: list[dict] = []
+
+    class FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def json(self):
+            return {"state": "on"}
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            sessions_created.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        def request(self, method, url, **kwargs):
+            return FakeResp()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", FakeSession)
+    assert asyncio.run(tools._api_json("GET", "/api/states/light.x", 5)) == {"state": "on"}
+    assert sessions_created and sessions_created[0].get("trust_env") is True

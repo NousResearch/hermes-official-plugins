@@ -129,6 +129,25 @@ def _dispatch(node: Optional[str], op: str, remote, local) -> str:
     return _json({"success": bool(res.get("ok")), "node": node_name, **res})
 
 
+def _default_guest_name() -> str:
+    """Resolve configured guest_name (google_meet.guest_name or plugin settings), else 'Hermes Agent'."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict):
+        gm = cfg.get("google_meet")
+        if isinstance(gm, dict) and str(gm.get("guest_name") or "").strip():
+            return str(gm["guest_name"]).strip()
+        plugin_settings = (
+            (cfg.get("plugins") or {}).get("entries", {}).get("google-meet", {}).get("settings", {})
+        )
+        if isinstance(plugin_settings, dict) and str(plugin_settings.get("guest_name") or "").strip():
+            return str(plugin_settings["guest_name"]).strip()
+    return "Hermes Agent"
+
+
 def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     url = (args.get("url") or "").strip()
     if not url:
@@ -136,8 +155,9 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     mode = (args.get("mode") or "transcribe").strip().lower()
     if mode not in {"transcribe", "realtime"}:
         return _err(f"mode must be 'transcribe' or 'realtime' (got {mode!r})")
+    guest_name = str(args.get("guest_name") or "").strip() or _default_guest_name()
     common: dict[str, Any] = dict(
-        url=url, guest_name=str(args.get("guest_name") or "Hermes Agent"),
+        url=url, guest_name=guest_name,
         duration=str(args.get("duration")) if args.get("duration") else None,
         headed=bool(args.get("headed", False)), mode=mode)
 

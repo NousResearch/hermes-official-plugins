@@ -631,7 +631,9 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         if k not in ("title", "thread_id", "desktop_active") and not str(k).startswith("_")
         and isinstance(v, (str, int, float, bool))
     }
-    hermes.update(_origin_metadata(meta, use_context=True))
+    # A cron job's output belongs to the job, not to the turn it happens to be sent from: "run my
+    # nightly report now" delivers inside the asking turn's context, which is not the report's session.
+    hermes.update(_origin_metadata(meta, use_context=not (cron_result or meta.get("job_id"))))
     # The apps file a notification by its sealed kind (the relay sees only the public one).
     hermes.setdefault("kind", payload["kind"])
     if payload["kind"] == "delivery" and not hermes.get("session_id"):
@@ -1324,7 +1326,7 @@ def _turn_session_env(name):
 
     ``get_session_env`` falls back to ``os.environ`` where this context bound nothing, and
     Hermes writes ``HERMES_SESSION_ID`` there on every turn. In a process that binds sessions
-    (a gateway, the dashboard) that value names whichever session ran last, never the sender
+    (a gateway) that value names whichever session ran last, never the sender
     of a delivery made outside a turn (a cron report, a ``deliver_only`` webhook route), so
     such a send has no session here and gets its own stored delivery instead. A process that
     never bound a session (the CLI, a standalone cron run) keeps the environment's value, as

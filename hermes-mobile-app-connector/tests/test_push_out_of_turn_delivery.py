@@ -74,6 +74,46 @@ class OutOfTurnDeliveryTests(AdapterTestCase):
         self.assertEqual(payload["hermes"]["session_id"], "20261120_210000_sender")
         self.assertEqual(payload["hermes"]["source"], "telegram")
 
+    def test_a_cron_report_sent_from_inside_a_turn_is_the_jobs_not_the_turns(self):
+        """'Run my nightly report now': cron delivers in the asking turn's context."""
+        def send(content, metadata):
+            tokens = self.context.set_session_vars(platform="telegram", session_id="20261202_turn_that_ran_it")
+            try:
+                return self.adapter._build_payload(content, chat_id="device", metadata=metadata)
+            finally:
+                self.context.clear_session_vars(tokens)
+        wrapped = "Cronjob Response: Nightly report\n(job_id: job-1)\n-------------\n\nAll quiet."
+        for content, metadata, stored in [("Nightly report", {"job_id": "job-1"}, "Nightly report"),
+                                          (wrapped, {}, "All quiet.")]:
+            with self.subTest(content=content):
+                self.stored.clear()
+                payload = self.in_fresh_context(lambda: send(content, metadata))  # noqa: B023
+                self.assertEqual(self.stored, [stored])
+                self.assertEqual(payload["hermes"]["session_id"], "push_delivery_new")
+                self.assertNotEqual(payload["hermes"].get("source"), "telegram")
+
+    def test_an_out_of_turn_send_that_is_not_stored_names_no_surface_either(self):
+        payload = self.in_fresh_context(
+            lambda: self.adapter._build_payload("Gateway restarted", chat_id="device", metadata={"kind": "system"}))
+        self.assertEqual(self.stored, [])
+        self.assertNotIn("session_id", payload["hermes"])
+        self.assertNotIn("source", payload["hermes"])
+
+    def test_a_reader_that_raises_falls_back_to_the_old_one(self):
+        def broken(name):
+            raise RuntimeError("no context")
+        with patch.object(self.context, "bound_session_env", broken):
+            origin = self.in_fresh_context(lambda: self.adapter._origin_metadata({}, use_context=True))
+        self.assertEqual(origin["session_id"], "some-earlier-session")
+
+    def test_a_hermes_that_cannot_say_whether_it_binds_sessions_is_unchanged(self):
+        older = types.SimpleNamespace(get_session_env=self.context.get_session_env,
+                                      bound_session_env=self.context.bound_session_env)
+        with patch.dict("sys.modules", {"gateway.session_context": older}), \
+                patch("gateway.session_context", older, create=True):
+            origin = self.in_fresh_context(lambda: self.adapter._origin_metadata({}, use_context=True))
+        self.assertEqual(origin["session_id"], "some-earlier-session")
+
     def test_a_cleared_context_names_no_session_either(self):
         def send():
             tokens = self.context.set_session_vars(platform="telegram", session_id="20261120_210000_done")

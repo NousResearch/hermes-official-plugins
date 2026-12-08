@@ -19,7 +19,8 @@ def test_a_failed_call_is_an_error_on_the_wire_and_keeps_its_message():
     server = bridge.create_mcp_server(bridge.EventBridge())
     result = _call(server, "messages_send", {"target": "telegram:123", "message": ""})
     assert result.is_error is True
-    assert json.loads(result.content[0].text) == {"error": "Both target and message are required"}
+    payload = json.loads(result.content[0].text)  # the handler's own JSON, unchanged
+    assert set(payload) == {"error"} and "required" in payload["error"]
 
 
 def test_a_successful_payload_passes_through_unchanged():

@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime
 import io
 import re
+import unicodedata
 import uuid
 import zipfile
 from collections.abc import Callable
@@ -67,8 +68,11 @@ def _estimate(seconds: float | None) -> float:
 
 
 def _slug(text: str) -> str:
-    cleaned = re.sub(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]", "", (text or "").lower())
-    return re.sub(r"[^a-z0-9\u0621-\u064a\u0660-\u0669]+", "-", cleaned).strip("-")[:48] or "track"
+    """Filename-safe label in any script: letters, digits and their combining marks kept, every
+    other run of characters one dash."""
+    text = unicodedata.normalize("NFC", (text or "").lower())
+    kept = "".join(ch if ch.isalnum() or unicodedata.category(ch).startswith("M") else "-" for ch in text)
+    return re.sub(r"-+", "-", kept).strip("-")[:48] or "track"
 
 
 def _save(audio: bytes, prefix: str, label: str, ext: str, track_id: str) -> Path:

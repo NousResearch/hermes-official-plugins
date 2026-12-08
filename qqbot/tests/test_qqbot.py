@@ -1833,3 +1833,236 @@ class TestQQBotErrorCodeClassification:
         assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
         assert adapter._send_retry_is_final(result) is True
 
+
+# ---------------------------------------------------------------------------
+# Opt-in group at_sender mention
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotGroupAtSender:
+    """Tests for opt-in group at_sender mention injection (default False)."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_group_send_defaults_at_sender_off(self):
+        """at_sender is opt-in and defaults to False so existing groups are unchanged."""
+        adapter = self._make_adapter()
+        assert adapter._at_sender is False
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._msg_id_to_sender["MSG_1"] = "USER_200"
+
+        await adapter.send(chat_id=group_id, content="Default response", reply_to="MSG_1")
+
+        assert len(sent_payloads) == 1
+        _, body = sent_payloads[0]
+        content = body.get("markdown", {}).get("content", "")
+        assert "<qqbot-at-user" not in content
+        assert content == "Default response"
+
+    @pytest.mark.asyncio
+    async def test_group_send_prepends_at_sender_tag_when_enabled(self):
+        """send() in group chats prepends <qqbot-at-user id="..." /> when at_sender is enabled."""
+        adapter = self._make_adapter(at_sender="true")
+        assert adapter._at_sender is True
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        member_id = "USER_200"
+        msg_id = "MSG_300"
+
+        inbound = {
+            "group_openid": group_id,
+            "id": msg_id,
+            "content": "@bot hello",
+            "author": {"member_openid": member_id},
+        }
+        await adapter._handle_group_message(inbound, msg_id, "@bot hello", inbound["author"], "")
+
+        assert adapter._last_msg_id[group_id] == msg_id
+        assert adapter._msg_id_to_sender[msg_id] == member_id
+
+        await adapter.send(chat_id=group_id, content="Response text", reply_to=msg_id)
+
+        assert len(sent_payloads) == 1
+        path, body = sent_payloads[0]
+        assert f"/v2/groups/{group_id}/messages" in path
+        content = body.get("markdown", {}).get("content", "")
+        assert content.startswith(f'<qqbot-at-user id="{member_id}" />\n')
+        assert "Response text" in content
+        assert body.get("msg_id") == msg_id
+
+    @pytest.mark.asyncio
+    async def test_c2c_send_never_prepends_at_sender(self):
+        """Direct messages (C2C) never prepend at_sender even when enabled."""
+        adapter = self._make_adapter(at_sender=True)
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        user_openid = "USER_DM_100"
+        adapter._chat_type_map[user_openid] = "c2c"
+
+        await adapter.send(chat_id=user_openid, content="C2C reply", reply_to="MSG_DM")
+
+        assert len(sent_payloads) == 1
+        _, body = sent_payloads[0]
+        assert body.get("markdown", {}).get("content", "") == "C2C reply"
+
+    @pytest.mark.asyncio
+    async def test_group_send_avoids_duplicate_at_tag(self):
+        """If content already contains <qqbot-at-user ...>, do not duplicate."""
+        adapter = self._make_adapter(at_sender=True)
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        member_id = "USER_200"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._msg_id_to_sender["MSG_1"] = member_id
+
+        text = f'<qqbot-at-user id="{member_id}" /> already here'
+        await adapter.send(chat_id=group_id, content=text, reply_to="MSG_1")
+
+        assert len(sent_payloads) == 1
+        content = sent_payloads[0][1].get("markdown", {}).get("content", "")
+        assert content.count("<qqbot-at-user") == 1
+
+    @pytest.mark.asyncio
+    async def test_chunked_message_only_first_chunk_has_at(self):
+        """When message is chunked, only the first chunk includes @ tag and reply_to."""
+        adapter = self._make_adapter(at_sender=True)
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id=f"sent_{len(sent_payloads)}")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        member_id = "USER_200"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._msg_id_to_sender["MSG_ORIGIN"] = member_id
+
+        long_text = "段落说明文字。\n" * 600
+        await adapter.send(chat_id=group_id, content=long_text, reply_to="MSG_ORIGIN")
+
+        assert len(sent_payloads) > 1
+        first_body = sent_payloads[0][1]
+        assert first_body.get("markdown", {}).get("content", "").startswith(f'<qqbot-at-user id="{member_id}" />\n')
+        assert first_body.get("msg_id") == "MSG_ORIGIN"
+        for _, other_body in sent_payloads[1:]:
+            assert "<qqbot-at-user" not in other_body.get("markdown", {}).get("content", "")
+            assert "msg_id" not in other_body
+
+    @pytest.mark.asyncio
+    async def test_markdown_disabled_does_not_leak_qqbot_at_tag(self):
+        """When markdown_support is False, messages must not contain raw <qqbot-at-user ... /> tags."""
+        adapter = self._make_adapter(markdown_support=False, at_sender=True)
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._msg_id_to_sender["MSG_1"] = "USER_200"
+
+        await adapter.send(chat_id=group_id, content="hello there", reply_to="MSG_1")
+        assert sent_payloads[0][1].get("content") == "hello there"
+
+        await adapter.send(chat_id=group_id, content='<qqbot-at-user id="USER_200" />\nhello there', reply_to="MSG_1")
+        assert sent_payloads[1][1].get("content") == "hello there"
+
+    @pytest.mark.asyncio
+    async def test_proactive_and_evicted_anchor_never_mention_bystander(self):
+        """Proactive sends and cache-evicted anchors never guess a bystander; metadata['user_id'] works."""
+        adapter = self._make_adapter(at_sender=True)
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "MSG_STALE"
+
+        # Proactive send: no msg_id, no @ tag
+        await adapter.send(chat_id=group_id, content="Announcement")
+        assert "msg_id" not in sent_payloads[0][1]
+        assert sent_payloads[0][1].get("markdown", {}).get("content", "") == "Announcement"
+
+        # Evicted anchor: keeps msg_id, does not @ a bystander
+        await adapter.send(chat_id=group_id, content="After eviction", reply_to="MSG_EVICTED")
+        assert sent_payloads[1][1].get("msg_id") == "MSG_EVICTED"
+        assert sent_payloads[1][1].get("markdown", {}).get("content", "") == "After eviction"
+
+        # Explicit metadata['user_id']: mentions the genuine asker
+        await adapter.send(
+            chat_id=group_id, content="With metadata", reply_to="MSG_EVICTED", metadata={"user_id": "USER_ASKER"}
+        )
+        assert sent_payloads[2][1].get("markdown", {}).get("content", "").startswith('<qqbot-at-user id="USER_ASKER" />\n')
+

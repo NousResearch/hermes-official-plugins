@@ -46,7 +46,9 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task, platform_http_client, send_chunks
+from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks
+from hermes_constants import get_hermes_home
+from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
@@ -190,10 +192,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._last_seq: Optional[int] = None
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
-        self._dedup = MessageDeduplicator(max_size=DEDUP_MAX_SIZE, ttl_seconds=DEDUP_WINDOW_SECONDS)
-        self._seen_message_ids: dict[str, float] = {}
+        self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
         self._seen_message_order: list[str] = []
-        self._dedup_state_path = self._resolve_dedup_state_path()
+        self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
         self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
         self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
@@ -651,64 +652,43 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._last_msg_id[event.source.chat_id] = event.message_id
         await super().handle_message(event)
 
-    @staticmethod
-    def _resolve_dedup_state_path() -> Optional[Path]:
-        try:
-            from hermes_constants import get_hermes_home
-            return get_hermes_home() / "qqbot_seen_message_ids.json"
-        except Exception:
-            return None
-
     def _load_seen_message_ids(self) -> None:
-        path = getattr(self, "_dedup_state_path", None)
-        if not path:
-            return
         try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            payload = json.loads(self._dedup_state_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return
         except (OSError, json.JSONDecodeError):
-            logger.warning("[%s] Failed to load dedup state from %s", self._log_tag, path, exc_info=True)
+            logger.warning("[%s] Failed to load dedup state from %s", self._log_tag, self._dedup_state_path, exc_info=True)
             return
         seen_data = payload.get("message_ids", {}) if isinstance(payload, dict) else {}
         if not isinstance(seen_data, dict):
             return
         now = time.time()
-        entries: dict[str, float] = {}
-        for key, value in seen_data.items():
-            if isinstance(key, str) and key.strip() and isinstance(value, (int, float)):
-                if DEDUP_WINDOW_SECONDS <= 0 or now - float(value) < DEDUP_WINDOW_SECONDS:
-                    entries[key] = float(value)
+        entries = {k: float(v) for k, v in seen_data.items()
+                   if isinstance(k, str) and k.strip() and isinstance(v, (int, float))
+                   and now - float(v) < DEDUP_WINDOW_SECONDS}
         sorted_ids = sorted(entries, key=lambda k: entries[k], reverse=True)[:DEDUP_MAX_SIZE]
         self._seen_message_order = list(reversed(sorted_ids))
         self._seen_message_ids = {k: entries[k] for k in sorted_ids}
 
     def _persist_seen_message_ids(self) -> None:
-        path = getattr(self, "_dedup_state_path", None)
-        if not path:
-            return
+        recent = self._seen_message_order[-DEDUP_MAX_SIZE:]
+        payload = {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}
         try:
-            from utils import atomic_json_write
-            path.parent.mkdir(parents=True, exist_ok=True)
-            recent = self._seen_message_order[-DEDUP_MAX_SIZE:]
-            payload = {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}
-            atomic_json_write(path, payload, indent=None)
+            atomic_json_write(self._dedup_state_path, payload, indent=None)
         except OSError:
-            logger.warning("[%s] Failed to persist dedup state to %s", self._log_tag, path, exc_info=True)
+            logger.warning("[%s] Failed to persist dedup state to %s", self._log_tag, self._dedup_state_path, exc_info=True)
 
     async def _is_duplicate_message(self, msg_id: str) -> bool:
+        """True for an id seen within DEDUP_WINDOW_SECONDS, also across restarts (Resume replays, #119848)."""
         now = time.time()
-        seen_ids = getattr(self, "_seen_message_ids", None)
-        seen_order = getattr(self, "_seen_message_order", None)
-        if seen_ids is None or seen_order is None:
-            return self._dedup.is_duplicate(msg_id)
-        seen_at = seen_ids.get(msg_id)
-        if seen_at is not None and (DEDUP_WINDOW_SECONDS <= 0 or now - seen_at < DEDUP_WINDOW_SECONDS):
+        seen_at = self._seen_message_ids.get(msg_id)
+        if seen_at is not None and now - seen_at < DEDUP_WINDOW_SECONDS:
             return True
-        seen_ids[msg_id] = now
-        seen_order.append(msg_id)
-        while len(seen_order) > DEDUP_MAX_SIZE:
-            seen_ids.pop(seen_order.pop(0), None)
+        self._seen_message_ids[msg_id] = now
+        self._seen_message_order.append(msg_id)
+        while len(self._seen_message_order) > DEDUP_MAX_SIZE:
+            self._seen_message_ids.pop(self._seen_message_order.pop(0), None)
         await asyncio.to_thread(self._persist_seen_message_ids)
         return False
 

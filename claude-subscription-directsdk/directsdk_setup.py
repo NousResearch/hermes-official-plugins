@@ -1063,22 +1063,6 @@ def relay(upstream, timeout, **kwargs):
     return Admission(upstream.url, timeout, proxy=upstream.proxy, context=upstream.context, **kwargs)
 
 
-def check_pooled_config_dir_billing(resolved, env, timeout=8):
-    """Re-check a pooled ``config_dir`` login's offline ``auth status`` before running a turn (#650).
-
-    Raises ``ClaudeCodeLoggedOut`` (terminal to Hermes' credential pool) when the directory is signed in with
-    a metered API key or cloud backend instead of a Claude subscription. Returns ``True`` when ``auth status``
-    answered and confirmed a non-metered login, else ``False``.
-    """
-    auth = read_auth_status(resolved, apply_traffic_policy(dict(env)), timeout)
-    if auth is None:
-        return False
-    _, _, metered = subscription_verdict(auth)
-    if metered:
-        raise ClaudeCodeLoggedOut(METERED_HINT.format(metered))
-    return True
-
-
 def check_extra_usage(resolved, env, upstream, timeout=8):
     """Refuse before spawning when the account draws paid extra usage and the profile's ``extra_usage``
     setting is ``ask`` or ``stop`` (``extra_usage.ClaudeExtraUsageBlocked``). ``env`` is the turn's child env

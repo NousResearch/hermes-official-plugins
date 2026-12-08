@@ -123,7 +123,7 @@ def add_login(args):
     if any(entry.access_token == key for entry in pool.entries()):
         raise SystemExit(f"That Claude login is already in this profile's pool (`hermes auth list {PLUGIN_ID}`).")
     status = login_status(login)
-    if not status["known"]:
+    if login[0] == "config_dir" and not status["known"]:
         raise SystemExit(
             f"Not added: could not verify Claude login billing ({status['detail']}). "
             "Check that `claude auth status` succeeds and try again."

@@ -32,20 +32,18 @@ try:
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
-        apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy, check_extra_usage,
-        check_pooled_config_dir_billing, current_pool_login, drop_api_credentials, egress_env, is_console_api_key,
-        max_concurrent, observe_rate_limit, pool_login, reap_orphaned_refresh_lock, relay, resolve_upstream,
-        scrub_hermes_internal_env, Upstream)
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
+        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
-        apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy, check_extra_usage,
-        check_pooled_config_dir_billing, current_pool_login, drop_api_credentials, egress_env, is_console_api_key,
-        max_concurrent, observe_rate_limit, pool_login, reap_orphaned_refresh_lock, relay, resolve_upstream,
-        scrub_hermes_internal_env, Upstream)
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
+        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -1000,7 +998,6 @@ class Client:
         # rebuilds this client with the next row after a usage limit, so one client keeps one login.
         self._login = pool_login(api_key)
         self._rejected_console_key = is_console_api_key(api_key)
-        self._verified_config_dir = None
         # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
         self.api_key = 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
@@ -1157,22 +1154,11 @@ class Client:
                 if self._rejected_console_key:
                     raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
                 apply_config_dir(env)
-                active_login = self._login
-                if active_login:
-                    apply_pool_login(env, active_login)
+                if self._login:
+                    apply_pool_login(env, self._login)
                 elif self.env is None:
-                    # The serving profile's own pooled row or single login.
-                    active_login = current_pool_login()
-                    if active_login:
-                        apply_pool_login(env, active_login)
-                    else:
-                        apply_profile_credential(env)
-                if self.env is None and active_login and active_login[0] == 'config_dir':
-                    with self._lock:
-                        verified = self._verified_config_dir == active_login[1]
-                    if not verified and check_pooled_config_dir_billing(resolved, env):
-                        with self._lock:
-                            self._verified_config_dir = active_login[1]
+                    # The serving profile's own token, or none when its claude_config_dir picks the login.
+                    apply_login(env)
                 # A refresh lock an earlier native left mid-refresh would fail this request (claude-code#95236).
                 reap_orphaned_refresh_lock(env)
                 # Anthropic or the profile's opted-in gateway; an explicit Client(env=...) fixture may name its own.

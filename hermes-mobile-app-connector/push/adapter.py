@@ -515,8 +515,8 @@ def _origin_metadata(fields, *, use_context=False):
     session_id = str(fields.get("session_id") or fields.get("session_key") or "")
     if use_context and not source and not session_id:
         # An addressed message (send(), no hook): the session that sent it.
-        source = _session_env("HERMES_SESSION_PLATFORM").strip().lower()
-        session_id = _session_env("HERMES_SESSION_ID")
+        source = _turn_session_env("HERMES_SESSION_PLATFORM").strip().lower()
+        session_id = _turn_session_env("HERMES_SESSION_ID")
         # A child can inherit the parent's messaging platform in its tool
         # context. Hermes' task-local/subprocess marker identifies the actual
         # caller without mutating the parent's environment.
@@ -1317,6 +1317,27 @@ def _session_env(name):
         return str(get_session_env(name, "") or "")
     except Exception:
         return ""
+
+
+def _turn_session_env(name):
+    """A session value of the turn that is sending, for a send that names no session itself.
+
+    ``get_session_env`` falls back to ``os.environ`` where this context bound nothing, and
+    Hermes writes ``HERMES_SESSION_ID`` there on every turn. In a process that binds sessions
+    (a gateway, the dashboard) that value names whichever session ran last, never the sender
+    of a delivery made outside a turn (a cron report, a ``deliver_only`` webhook route), so
+    such a send has no session here and gets its own stored delivery instead. A process that
+    never bound a session (the CLI, a standalone cron run) keeps the environment's value, as
+    does a Hermes without ``bound_session_env``."""
+    try:
+        from gateway import session_context
+        bound = getattr(session_context, "bound_session_env", None)
+        engaged = getattr(session_context, "session_context_engaged", None)
+        if callable(bound) and callable(engaged) and engaged():
+            return str(bound(name) or "")
+    except Exception:
+        logger.debug("Could not read the sending turn's session", exc_info=True)
+    return _session_env(name)
 
 
 # Whether this Hermes reports every wait on a person through

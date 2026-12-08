@@ -49,10 +49,8 @@ async def test_write_sinks_records_skipped_when_enabled_sink_has_no_writer(tmp_p
     payload = TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok")
 
     await pipeline._write_sinks(job, payload)
-    rec = store.get_sink_record("notion:mtg-1")
-    assert rec is not None
-    assert rec["status"] == "skipped"
-    assert rec["reason"] == "no_writer"
+    # A skipped sink must not leave a record: a later run with a writer would treat it as delivered.
+    assert store.get_sink_record("notion:mtg-1") is None
 
 
 def test_cli_cmd_run_uses_runtime_config(tmp_path, monkeypatch, capsys):
@@ -74,7 +72,7 @@ def test_cli_cmd_run_uses_runtime_config(tmp_path, monkeypatch, capsys):
         )
 
     with (
-        patch("gateway.config.load_gateway_config", return_value=gw_cfg),
+        patch("teams_pipeline_plugin.cli.load_gateway_config", return_value=gw_cfg),
         patch("teams_pipeline_plugin.runtime.build_graph_client", return_value=MagicMock()),
         patch.object(TeamsMeetingPipeline, "run_job", fake_run_job),
     ):

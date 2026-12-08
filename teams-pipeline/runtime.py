@@ -79,10 +79,10 @@ def build_pipeline_runtime(gateway_config: Any, *, store: TeamsPipelineStore | N
     pipeline_config = build_pipeline_runtime_config(gateway_config)
     notion_cfg = pipeline_config.get("notion")
     if isinstance(notion_cfg, dict) and notion_cfg.get("enabled"):
-        notion_writer = NotionWriter(api_key=str(notion_cfg.get("api_key") or "").strip() or None)
+        notion_writer = NotionWriter()
     linear_cfg = pipeline_config.get("linear")
     if isinstance(linear_cfg, dict) and linear_cfg.get("enabled"):
-        linear_writer = LinearWriter(api_key=str(linear_cfg.get("api_key") or "").strip() or None)
+        linear_writer = LinearWriter()
     if teams_config and teams_config.enabled and (pipeline_config.get("teams_delivery") or {}).get("enabled"):
         try:
             from plugins.platforms.teams.summary_writer import TeamsSummaryWriter

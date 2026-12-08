@@ -3780,13 +3780,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
         uuid_value: Optional[str] = None,
     ) -> Any:
-        # Deterministic by default: the idempotency UUID derives from the payload, so a retried
-        # identical send (``_feishu_send_with_retry``'s backoff attempts, the stream consumer's
-        # flood-control retry) maps to the same message server-side and Feishu drops the
-        # duplicate instead of delivering it twice. Callers that deliberately resend the same
-        # content as a fresh message pass an explicit ``uuid_value``.
-        if uuid_value is None:
-            uuid_value = uuid.uuid5(uuid.NAMESPACE_DNS, payload).hex
+        # Feishu drops a second request carrying the same ``uuid`` for an hour. One logical send
+        # keeps one uuid across its retries (``_feishu_send_with_retry`` passes it), so a retry
+        # after a slow-but-delivered attempt is deduplicated; a new send always gets a new one.
+        # Never derive it from the payload: a second identical reply ("Done.") would be dropped.
+        uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
         if thread_id and not effective_reply_to:
@@ -3971,10 +3969,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> Any:
         last_error: Optional[Exception] = None
         active_reply_to = reply_to
+        # One idempotency key per (send, target): backoff retries reuse it, the create fallback
+        # after a withdrawn reply target is a different request and gets its own.
+        send_uuids: dict[Optional[str], str] = {}
 
         async def _raw(reply_target: Optional[str]) -> Any:
             return await self._send_raw_message(
                 chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_target, metadata=metadata,
+                uuid_value=send_uuids.setdefault(reply_target, str(uuid.uuid4())),
             )
 
         for attempt in range(_FEISHU_SEND_ATTEMPTS):

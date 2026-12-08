@@ -13,8 +13,8 @@ are HMAC-SHA256 digests keyed by the install key, which the app can compute
 too. Never names, session ids, tool names or text.
 
 Only turns a person is watching count, as the app's own count does: cron,
-Kanban workers, subagents, webhooks and messaging platforms (which notify
-natively) stay out.
+Kanban workers, oneshot runs, subagents, webhooks and messaging platforms
+(which notify natively) stay out.
 
 Each process mints its own ``source`` and posts whole snapshots, so a lost
 request is repaired by the next one. A change the user acts on (an agent
@@ -85,7 +85,7 @@ THINKING, TOOL, WRITING, WAITING = "thinking", "tool", "writing", "waiting"
 
 # Messaging platforms notify natively, so their turns are not Hermes Agent's to show;
 # the adapter passes its NATIVELY_NOTIFYING set in.
-UNATTENDED_PLATFORMS = frozenset({"cron", "kanban", "msgraph_webhook", "subagent", "webhook"})
+UNATTENDED_PLATFORMS = frozenset({"cron", "kanban", "msgraph_webhook", "oneshot", "subagent", "webhook"})
 UNATTENDED_PREFIXES = ("cron_", "kanban_", "subagent_")
 # Detached forks that share a turn's session id after it ended: never ended, never watched.
 DETACHED_ORIGINS = frozenset({"background_review", "side_question"})
@@ -114,6 +114,25 @@ def fork_origin(ctx=None):
         return ""
 
 
+def session_source(ctx=None):
+    """The calling session's creation label (``ctx.session_source()`` / ``hermes_cli.plugin_session.session_source``), or ""."""
+    if ctx is not None:
+        accessor = getattr(ctx, "session_source", None)
+    else:
+        try:
+            from hermes_cli.plugin_session import session_source as accessor
+        except ImportError:
+            accessor = None
+    if not callable(accessor):
+        return ""
+    try:
+        value = accessor()
+    except Exception:
+        logger.debug("Could not read session_source() for the turn", exc_info=True)
+        return ""
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
 def opaque_key(install_key, kind, value):
     """``HMAC-SHA256(install_key, kind + ":" + value)``, the first 16 hex digits."""
     digest = hmac.new(str(install_key).encode("utf-8"), f"{kind}:{value}".encode(), hashlib.sha256)
@@ -128,7 +147,9 @@ def counts(session_id, platform, *, natively_notifying=(), kanban_worker=False, 
         return False
     if session_id.startswith(UNATTENDED_PREFIXES) or bool(fork_origin(ctx)):
         return False
-    return platform not in UNATTENDED_PLATFORMS and platform not in natively_notifying
+    if platform in UNATTENDED_PLATFORMS or platform in natively_notifying:
+        return False
+    return session_source(ctx) not in UNATTENDED_PLATFORMS
 
 
 class Tracker:

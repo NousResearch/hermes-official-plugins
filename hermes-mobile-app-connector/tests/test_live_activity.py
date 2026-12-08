@@ -82,6 +82,7 @@ class CountsTests(unittest.TestCase):
         self.assertTrue(activity.counts("20261010_120000_abcdef", "desktop", natively_notifying=natively))
         for session_id, platform in [
             ("cron_job1_20261010_120000", "cron"), ("kanban_task", ""), ("subagent_x", "ios"), ("s", "subagent"),
+            ("20261010_120000_abcdef", "oneshot"),
             ("20261010_120000_abcdef", "telegram"), ("20261010_120000_abcdef", "Slack"),
             ("20261010_120000_abcdef", "webhook"),
             ("20261010_120000_abcdef", "msgraph_webhook"), ("", "ios"),
@@ -89,6 +90,23 @@ class CountsTests(unittest.TestCase):
             with self.subTest(session_id=session_id, platform=platform):
                 self.assertFalse(activity.counts(session_id, platform, natively_notifying=natively))
         self.assertFalse(activity.counts("s", "ios", kanban_worker=True))
+
+    def test_oneshot_and_kanban_session_sources_do_not_count(self):
+        for source in ("oneshot", "Oneshot", "kanban"):
+            ctx = types.SimpleNamespace(fork_origin=lambda: "", session_source=lambda s=source: s)
+            for platform in ("local", "cli", "desktop"):
+                with self.subTest(source=source, platform=platform):
+                    self.assertFalse(activity.counts("s1", platform, ctx=ctx))
+        for source, platform in [("gui", "local"), ("cli", "cli"), ("tui", "tui"), ("", "local")]:
+            ctx = types.SimpleNamespace(fork_origin=lambda: "", session_source=lambda s=source: s)
+            with self.subTest(source=source, platform=platform):
+                self.assertTrue(activity.counts("s1", platform, ctx=ctx))
+        failing_ctx = types.SimpleNamespace(
+            fork_origin=lambda: "",
+            session_source=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        with self.assertLogs(activity.logger, logging.DEBUG):
+            self.assertTrue(activity.counts("s1", "local", ctx=failing_ctx))
 
 
 class TrackerTests(unittest.TestCase):
@@ -472,6 +490,12 @@ class HookTests(unittest.TestCase):
         self.adapter._activity_begin({"session_id": "s1", "platform": "telegram"})
         self.adapter._activity_begin({"session_id": "cron_job_20261010_120000", "platform": "cron"})
         self.adapter._activity_begin({"session_id": "s2", "platform": "subagent"})
+        self.adapter._activity_begin({"session_id": "s4", "platform": "oneshot"})
+        self.adapter._ctx = types.SimpleNamespace(fork_origin=lambda: "", session_source=lambda: "oneshot")
+        try:
+            self.adapter._activity_begin({"session_id": "s5", "platform": "local"})
+        finally:
+            self.adapter._ctx = None
         os.environ["HERMES_KANBAN_TASK"] = "task-1"
         try:
             self.adapter._activity_begin({"session_id": "s3", "platform": "ios"})

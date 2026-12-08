@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -11,7 +12,30 @@ from datetime import datetime, timezone, UTC
 from functools import partialmethod
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
+
+try:
+    import msvcrt as _msvcrt  # type: ignore
+
+    def _acquire_fd_lock(fd: int) -> None:
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+
+    def _release_fd_lock(fd: int) -> None:
+        try:
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+except ImportError:  # pragma: no cover - POSIX
+    import fcntl as _fcntl  # type: ignore
+
+    def _acquire_fd_lock(fd: int) -> None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+
+    def _release_fd_lock(fd: int) -> None:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
 
 from hermes_constants import get_hermes_home
 
@@ -37,12 +61,29 @@ class TeamsPipelineStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self._state: dict[str, dict[str, Any]] = {bucket: {} for bucket in _BUCKETS}
-        self._load()
+        with self._transaction():
+            pass
+
+    @contextlib.contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Serialize access across threads and processes (gateway + CLI) and reload fresh on-disk state (#721)."""
+        with self._lock:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self._lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                _acquire_fd_lock(fd)
+                self._load()
+                yield
+            finally:
+                _release_fd_lock(fd)
+                os.close(fd)
 
     def _load(self) -> None:
         with self._lock:
             if not self.path.exists():
+                self._state = {bucket: {} for bucket in _BUCKETS}
                 return
             data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
             if not isinstance(data, dict):
@@ -54,21 +95,22 @@ class TeamsPipelineStore:
         with NamedTemporaryFile("w", encoding="utf-8", dir=str(self.path.parent), delete=False) as tmp:
             json.dump(self._state, tmp, indent=2, sort_keys=True)
             tmp.flush()
+            os.fsync(tmp.fileno())
             tmp_path = Path(tmp.name)
         tmp_path.replace(self.path)
 
     def _list(self, bucket: str) -> dict[str, dict[str, Any]]:
-        with self._lock:
+        with self._transaction():
             return deepcopy(self._state[bucket])
 
     def _get(self, bucket: str, key: str) -> Optional[dict[str, Any]]:
-        with self._lock:
+        with self._transaction():
             record = self._state[bucket].get(key)
             return deepcopy(record) if isinstance(record, dict) else None
 
     def _upsert(self, bucket: str, id_field: str, key: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Merge ``payload`` over the existing record, stamping ``id_field`` and created/updated timestamps."""
-        with self._lock:
+        with self._transaction():
             existing = self._state[bucket].get(key, {})
             merged = {**existing, **deepcopy(payload)}
             merged[id_field] = key
@@ -88,7 +130,7 @@ class TeamsPipelineStore:
     upsert_sink_record = partialmethod(_upsert, "sink_records", "sink_key")
 
     def delete_subscription(self, subscription_id: str) -> bool:
-        with self._lock:
+        with self._transaction():
             if self._state["subscriptions"].pop(subscription_id, None) is None:
                 return False
             self._persist()
@@ -103,7 +145,7 @@ class TeamsPipelineStore:
 
     def record_notification_receipt(self, receipt_key: str, payload: Optional[dict[str, Any]] = None, *, received_at: Optional[str] = None) -> bool:
         """Record a receipt once; returns False when the key was already seen (duplicate delivery)."""
-        with self._lock:
+        with self._transaction():
             if receipt_key in self._state["notification_receipts"]:
                 return False
             self._state["notification_receipts"][receipt_key] = {"received_at": received_at or _utc_now_iso(),
@@ -112,5 +154,5 @@ class TeamsPipelineStore:
             return True
 
     def stats(self) -> dict[str, int]:
-        with self._lock:
+        with self._transaction():
             return {bucket: len(self._state[bucket]) for bucket in _BUCKETS}

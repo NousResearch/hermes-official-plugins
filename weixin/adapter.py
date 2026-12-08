@@ -899,9 +899,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     _PERSISTENT_DEDUP_MAX = 1000
 
     def _load_seen_message_ids(self) -> None:
-        path = getattr(self, "_dedup_state_path", None)
-        if not path:
-            return
+        path = self._dedup_state_path
         try:
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
@@ -923,9 +921,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._seen_message_ids = {k: valid[k] for k in sorted_ids}
 
     def _persist_seen_message_ids(self) -> None:
-        path = getattr(self, "_dedup_state_path", None)
-        if not path:
-            return
+        path = self._dedup_state_path
         try:
             mkdir_under_hermes_home(path.parent)
             recent = self._seen_message_order[-self._PERSISTENT_DEDUP_MAX:]
@@ -934,10 +930,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.warning("[%s] Failed to persist dedup state to %s", self.name, path, exc_info=True)
 
     async def _is_duplicate_message_id(self, message_id: str) -> bool:
-        seen_ids = getattr(self, "_seen_message_ids", None)
-        seen_order = getattr(self, "_seen_message_order", None)
-        if seen_ids is None or seen_order is None:
-            return self._dedup.is_duplicate(message_id)
+        seen_ids, seen_order = self._seen_message_ids, self._seen_message_order
         now = time.time()
         seen_at = seen_ids.get(message_id)
         if seen_at is not None and now - seen_at < self._PERSISTENT_DEDUP_TTL:

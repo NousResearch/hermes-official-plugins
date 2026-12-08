@@ -1541,6 +1541,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     # --- Lifecycle — init / settings / connect / disconnect ---
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
+        self._reply_as_card: bool = _to_boolean((config.extra or {}).get("reply_as_card", False))
         self._settings = self._load_settings(config.extra or {})
         self._apply_settings(self._settings)
         self._client: Optional[Any] = None
@@ -1903,13 +1904,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         formatted = self.format_message(content)
 
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-        # Decide markdown-vs-text once for the whole message: a chunk of a long
-        # markdown reply may be plain prose that fails the per-chunk regex and would
-        # otherwise render as literal ``**bold`` / fences while other chunks render.
-        # Lock the decision at the whole-message level so every chunk consistently
-        # uses the same format (interactive card for markdown content).
-        prefer_card = bool(_MARKDOWN_HINT_RE.search(formatted))
-        last_response = None
 
         async def _send_plain(chunk: str) -> Any:
             return await self._feishu_send_with_retry(
@@ -1919,6 +1913,47 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 reply_to=reply_to,
                 metadata=metadata,
             )
+
+        if not self._reply_as_card:
+            # --- Original post/text path (default) ---
+            # Decide markdown-vs-text once for the whole message so every chunk
+            # consistently uses ``post``.  See #26841.
+            prefer_post = bool(_MARKDOWN_HINT_RE.search(formatted))
+
+            async def _send_one(chunk: str) -> SendResult:
+                build_result = self._build_outbound_payload(chunk, prefer_post=prefer_post)
+                # Non-card path always returns a single tuple, never a list.
+                assert isinstance(build_result, tuple)
+                msg_type, payload = build_result
+                try:
+                    response = await self._feishu_send_with_retry(
+                        chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
+                    )
+                except Exception as exc:
+                    if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
+                        raise
+                    logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
+                    response = await _send_plain(chunk)
+                if (
+                    msg_type == "post"
+                    and not self._response_succeeded(response)
+                    and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
+                ):
+                    logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
+                    response = await _send_plain(chunk)
+                return self._finalize_send_result(response, "send failed")
+
+            try:  # stops at the first refused chunk and marks a partial delivery: a later success never masks it
+                return await send_chunks(chunks, _send_one)
+            except Exception as exc:
+                logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+                return SendResult(success=False, error=shown or str(exc))
+
+        # --- Card JSON 2.0 path (reply_as_card enabled) ---
+        # Lock the decision at the whole-message level so every chunk consistently
+        # uses the same format (interactive card for markdown content).
+        prefer_card = bool(_MARKDOWN_HINT_RE.search(formatted))
+        last_response = None
 
         async def _send_post_fallback(chunk: str) -> Any:
             """Fallback to legacy post format when interactive card fails."""
@@ -2021,24 +2056,49 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """Edit a previously sent Feishu text/post/interactive message.
 
-        During streaming edits (``finalize=False``), the card is built with
-        ``streaming_mode: true`` so the client shows a typing indicator.
-        The final edit (``finalize=True``) sets ``streaming_mode: false``
-        to close the indicator.
+        When ``reply_as_card`` is enabled, streaming edits (``finalize=False``)
+        build the card with ``streaming_mode: true`` so the client shows a
+        typing indicator.  The final edit (``finalize=True``) sets
+        ``streaming_mode: false`` to close the indicator.
+
+        When ``reply_as_card`` is disabled (default), the original post/text
+        edit path is used.
         """
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
         content = self.format_message(content)
-        # streaming_mode: show typing indicator during progressive edits,
-        # close it on the final edit.
-        streaming = not finalize
 
         async def _update(msg_type: str, payload: str) -> SendResult:
             body = self._build_update_message_body(msg_type=msg_type, content=payload)
             request = self._build_update_message_request(message_id=message_id, request_body=body)
             response = await self._run_blocking(self._client.im.v1.message.update, request)
             return self._finalize_send_result(response, "update failed")
+
+        if not self._reply_as_card:
+            # --- Original post/text edit path (default) ---
+            try:
+                build_result = self._build_outbound_payload(content)
+                # Non-card path always returns a single tuple, never a list.
+                assert isinstance(build_result, tuple)
+                msg_type, payload = build_result
+                result = await _update(msg_type, payload)
+                if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+                    logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
+                    result = await _update(
+                        "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
+                    )
+                if result.success:
+                    result.message_id = message_id
+                return result
+            except Exception as exc:
+                logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+                return SendResult(success=False, error=shown or str(exc))
+
+        # --- Card JSON 2.0 edit path (reply_as_card enabled) ---
+        # streaming_mode: show typing indicator during progressive edits,
+        # close it on the final edit.
+        streaming = not finalize
 
         try:
             build_result = self._build_outbound_payload(content, streaming=streaming)
@@ -3814,32 +3874,37 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     # --- Outbound payload construction and send pipeline ---
     def _build_outbound_payload(
-        self, content: str, *, prefer_card: bool = False, streaming: bool = False,
+        self, content: str, *, prefer_card: bool = False, prefer_post: bool = False,
+        streaming: bool = False,
     ) -> "tuple[str, str] | List[tuple[str, str]]":
         """Build the outbound (msg_type, payload) pair for *content*.
 
-        Returns a single ``(msg_type, payload)`` tuple when the content fits
-        one message, or a **list** of tuples when the content must be split
-        across multiple interactive-card messages (oversized payload or too
-        many tables).
+        When ``self._reply_as_card`` is True, returns interactive Card JSON 2.0
+        payloads — a single ``(msg_type, payload)`` tuple when the content fits
+        one card, or a **list** of tuples when it must be split across multiple
+        cards (oversized payload or too many tables).
 
-        Interactive Card (Card JSON 2.0) is preferred over Post messages
-        because it renders the full markdown spec — headings, tables,
-        blockquotes — whereas Post ``{tag:'md'}`` elements only support a
-        subset.
+        When ``self._reply_as_card`` is False (default), the original
+        post/text path is used: markdown content becomes ``post`` and
+        plain text stays ``text``.
 
-        ``prefer_card`` lets ``send()`` lock the decision at the
-        whole-message level so every chunk of a long split reply
+        ``prefer_card`` / ``prefer_post`` let ``send()`` lock the decision at
+        the whole-message level so every chunk of a long split reply
         consistently uses the same format.
 
         ``streaming`` passes through to ``_build_markdown_card_payload`` so
         the card config includes ``streaming_mode`` for progressive edits.
         """
-        if prefer_card or _MARKDOWN_HINT_RE.search(content):
-            result = _build_markdown_card_payload(content, streaming=streaming)
-            if isinstance(result, list):
-                return [("interactive", p) for p in result]
-            return "interactive", result
+        if self._reply_as_card:
+            if prefer_card or _MARKDOWN_HINT_RE.search(content):
+                result = _build_markdown_card_payload(content, streaming=streaming)
+                if isinstance(result, list):
+                    return [("interactive", p) for p in result]
+                return "interactive", result
+            return "text", json.dumps({"text": content}, ensure_ascii=False)
+        # Original post/text path (reply_as_card disabled — default)
+        if prefer_post or _MARKDOWN_HINT_RE.search(content):
+            return "post", _build_markdown_post_payload(content)
         return "text", json.dumps({"text": content}, ensure_ascii=False)
 
     @staticmethod

@@ -457,12 +457,63 @@ def _daily_logs_from_units(units: list[dict]) -> list[dict]:
     return logs
 
 
-def get_daily_log(db, date: str, *, cache=None) -> dict | None:
+# Budgets for a single-day detail request so a cold cache never scans 1,000 days of transcripts (#734).
+_SINGLE_DAY_SESSION_BUDGET = 500
+_SINGLE_DAY_MESSAGE_BUDGET = 20_000
+
+
+def _day_epoch_bounds(date: str) -> tuple[float, float]:
+    """Return UTC [start, end) epoch timestamps for a ``YYYY-MM-DD`` date."""
+    start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    return start, start + 86400.0
+
+
+def _sessions_for_day(
+    db,
+    date: str,
+    *,
+    max_sessions: int = _SINGLE_DAY_SESSION_BUDGET,
+    max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
+) -> list[dict]:
+    """Return sessions overlapping ``date``, bounded by session and message budgets."""
+    day_start, day_end = _day_epoch_bounds(date)
+    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
+    selected: list[dict] = []
+    msg_total = 0
+    for session in sessions:
+        info = _session_info(session)
+        started = float(info.get("started_at") or 0)
+        last_active = float(info.get("last_active") or started)
+        if last_active < day_start or started >= day_end:
+            continue
+        msg_count = int(info.get("message_count") or 0)
+        if selected and (len(selected) >= max_sessions or msg_total + msg_count > max_messages):
+            break
+        selected.append(session)
+        msg_total += msg_count
+        if len(selected) >= max_sessions or msg_total >= max_messages:
+            break
+    return selected
+
+
+def get_daily_log(
+    db,
+    date: str,
+    *,
+    cache=None,
+    max_sessions: int = _SINGLE_DAY_SESSION_BUDGET,
+    max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
+) -> dict | None:
     """Return one daily memory log by ``YYYY-MM-DD`` date, or ``None``."""
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or ""):
         return None
-    for day in build_daily_logs(db, limit_days=1000, cache=cache):
+    day_sessions = _sessions_for_day(
+        db, date, max_sessions=max_sessions, max_messages=max_messages
+    )
+    if not day_sessions:
+        return None
+    for day in _daily_logs_from_units(_session_units(db, day_sessions, cache)):
         if day["date"] == date:
             return day
     return None

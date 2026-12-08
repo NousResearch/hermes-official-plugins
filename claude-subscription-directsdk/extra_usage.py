@@ -15,6 +15,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 
@@ -30,17 +31,29 @@ DEFAULT_MODE = "notify"
 _RECHECK_S = 15 * 60
 
 _lock = threading.Lock()
-_state = {}  # account key -> {"using_overage": bool, "resets_at": float | None, "until": float}
+_state = {}  # account key -> {"using_overage": bool, "resets_at": float | None, "until": float, "window": str | None}
 _notified = set()  # (account key, resets_at) already warned about
+# Account-wide plan windows, by the name core's credential pool reads (``anthropic-ratelimit-unified-
+# representative-claim``); get_usage names them by kind.
+_ACCOUNT_WINDOWS = {"five_hour": "five_hour", "seven_day": "seven_day", "session": "five_hour", "weekly_all": "seven_day"}
 
 
 class ClaudeExtraUsageBlocked(RuntimeError):
     """The account is drawing paid extra usage and the profile's `extra_usage` setting refuses it."""
     status_code = 429
 
-    def __init__(self, message, resets_at=None):
+    def __init__(self, message, resets_at=None, window=None):
         super().__init__(message)
         self.resets_at = resets_at
+        # Where Hermes reads a limit's reset (body) and its scope (the rejected window's headers, as the relay's own
+        # 429 carries them): a pooled login is then benched as a whole until the reset, not cooled for one model.
+        self.body = {"resets_at": resets_at} if resets_at else None
+        if window:
+            headers = {"anthropic-ratelimit-unified-status": "rejected",
+                       "anthropic-ratelimit-unified-representative-claim": window}
+            if resets_at:
+                headers["anthropic-ratelimit-unified-reset"] = str(int(resets_at))
+            self.response = SimpleNamespace(status_code=self.status_code, headers=headers, text="", json=lambda: {})
 
 
 def account_key(env):
@@ -72,11 +85,12 @@ def _iso(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _record(key, using, resets_at, now=None):
+def _record(key, using, resets_at, now=None, window=None):
     now = time.time() if now is None else now
     until = resets_at if using and resets_at and resets_at > now else now + _RECHECK_S
     with _lock:
-        _state[key] = {"using_overage": using, "resets_at": resets_at, "until": until}
+        _state[key] = {"using_overage": using, "resets_at": resets_at, "until": until,
+                       "window": _ACCOUNT_WINDOWS.get(window) if using else None}
 
 
 def observe(key, summary, setting=None):
@@ -90,7 +104,7 @@ def observe(key, summary, setting=None):
         reserve = reserve_percent(setting)
         used = usage_percent(summary.get("utilization"), fraction=True)
         using = reserve < 100 and used is not None and used >= reserve
-    _record(key, using, resets_at)
+    _record(key, using, resets_at, window=summary.get("window"))
     if not using or setting is None or mode(setting) != "notify":
         return
     with _lock:
@@ -132,16 +146,16 @@ def observe_usage(key, limits, threshold=100.0):
     for entry in limits.get("limits") if isinstance(limits.get("limits"), list) else ():
         if isinstance(entry, dict) and entry.get("kind") in ("session", "weekly_all"):
             if (usage_percent(entry.get("percent")) or 0) >= threshold:
-                full.append(entry.get("resets_at"))
+                full.append((_parse(entry.get("resets_at")), entry["kind"]))
     if not limits.get("limits"):
         for name in ("five_hour", "seven_day"):
             window = limits.get(name) if isinstance(limits.get(name), dict) else {}
             if (usage_percent(window.get("utilization"), fraction=True) or 0) >= threshold:
-                full.append(window.get("resets_at"))
-    resets = [_parse(value) for value in full]
-    resets_at = max((r for r in resets if r), default=None)
+                full.append((_parse(window.get("resets_at")), name))
+    # The full window that reopens last is the one that holds the account.
+    resets_at, window = max(full, key=lambda pair: pair[0] or 0, default=(None, None))
     using = bool(extra.get("is_enabled")) and bool(full)
-    _record(key, using, resets_at)
+    _record(key, using, resets_at, window=window)
     return using, resets_at
 
 
@@ -187,9 +201,10 @@ def admit(key, setting, probe):
                 f"extra_usage setting is '{current}', so the request was not sent. Fix the cause and send the message "
                 f"again, or run `hermes config set plugins.entries.{PLUGIN_ID}.settings.{MODE_SETTING} notify` to "
                 f"send without this check.")
-        using, resets_at = observe_usage(key, limits, threshold=reserve_percent(setting))
-    else:
-        using, resets_at = known["using_overage"], known["resets_at"]
+        observe_usage(key, limits, threshold=reserve_percent(setting))
+        with _lock:
+            known = _state[key]
+    using, resets_at = known["using_overage"], known["resets_at"]
     if not using:
         return
     when = f" The plan limit resets at {_iso(resets_at)}." if resets_at else ""
@@ -205,7 +220,7 @@ def admit(key, setting, probe):
     what = (f"a plan window has reached the {reserve:g}% extra_usage_reserve_percent, so the next request may be "
             "billed as extra usage" if reserve < 100 else "this account is now drawing paid extra usage")
     raise ClaudeExtraUsageBlocked(f"Claude plan limit reached: {what}, and the extra_usage setting is '{current}', so "
-                                  f"the request was not sent.{when}{how}", resets_at)
+                                  f"the request was not sent.{when}{how}", resets_at, known["window"])
 
 
 def reset():

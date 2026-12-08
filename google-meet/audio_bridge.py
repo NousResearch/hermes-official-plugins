@@ -84,7 +84,7 @@ class AudioBridge:
                 f"master={sink_name}.monitor", check=True)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             # Roll back the null-sink we just created so we don't leak it.
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 _pactl("unload-module", str(sink_mod_id), check=False)
             detail = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else f"failed: {exc.stderr or exc}"
             raise RuntimeError(f"pactl load-module virtual-source {detail}") from exc

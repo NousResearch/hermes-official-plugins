@@ -1,7 +1,7 @@
 name: elevenlabs-music
 label: ElevenLabs Music
 kind: standalone
-version: 1.0.0
+version: 1.0.1
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/elevenlabs-music
 description: >

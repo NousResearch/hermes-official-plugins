@@ -1,7 +1,7 @@
 name: qqbot
 label: QQ Bot
 kind: platform
-version: 2.0.0
+version: 2.0.1
 description: >
   QQ Bot gateway adapter for Hermes Agent on the official QQ Bot API v2. WebSocket
   gateway for inbound DMs, group and guild chats, REST for outbound text and native media, voice transcription,

@@ -130,3 +130,65 @@ def _usage_probe(monkeypatch, answer):
         return SimpleNamespace(stdout=answer, returncode=0)
     monkeypatch.setattr(directsdk_setup.subprocess, "Popen", popen_from_run(fake_run, turns=directsdk_setup.subprocess.Popen))
     return envs
+
+
+def _two_logins(tmp_path):
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+    pool = load_pool(PLUGIN_NAME)
+    for priority, name in enumerate(("first", "second")):
+        pool.add_entry(PooledCredential(
+            provider=PLUGIN_NAME, id=name, label=name, auth_type=AUTH_TYPE_OAUTH, priority=priority,
+            source="manual:claude_config_dir", access_token=f"claude-config-dir:{tmp_path / name}",
+            base_url=f"process://{PLUGIN_NAME}"))
+    return pool
+
+
+def test_a_refused_spilling_window_benches_the_pooled_login_until_it_resets(native, tmp_path):
+    """#688: the refusal is account-wide, so core's pool must bench the whole login until the window resets, not
+    cool down only the requested model; the reset also reaches core's limit notice."""
+    from agent.agent_runtime_helpers import extract_api_error_context, recover_with_credential_pool
+    from agent.credential_pool import STATUS_EXHAUSTED, load_pool
+    from agent.error_classifier import classify_api_error
+    from agent.turn_recovery import _pool_error_context
+    from extra_usage import ClaudeExtraUsageBlocked
+
+    _settings(extra_usage="stop")
+    native(SPILLING)
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+    assert extract_api_error_context(raised.value).get("reset_at") == RESETS
+
+    pool = _two_logins(tmp_path)
+    first = pool.entries()[0]
+    swapped = []
+    agent = SimpleNamespace(provider=PLUGIN_NAME, base_url=f"process://{PLUGIN_NAME}", model="sonnet",
+                            api_key=first.runtime_api_key, _credential_pool_entry_id=first.id, _credential_pool=pool,
+                            _credential_pool_revert_id=None, _swap_credential=swapped.append)
+    verdict = classify_api_error(raised.value, provider=PLUGIN_NAME, model="sonnet")
+    recovered, _ = recover_with_credential_pool(
+        agent, status_code=raised.value.status_code, has_retried_429=False, classified_reason=verdict.reason,
+        error_context=_pool_error_context(agent, verdict, extract_api_error_context(raised.value)),
+        billing_unverified=verdict.billing_unverified)
+    assert recovered and [entry.label for entry in swapped] == ["second"]
+    benched = next(entry for entry in load_pool(PLUGIN_NAME).entries() if entry.id == first.id)
+    assert benched.last_status == STATUS_EXHAUSTED and benched.last_error_reset_at == pytest.approx(RESETS, abs=2)
+    assert not benched.model_cooldowns
+
+
+@pytest.mark.parametrize("answer, window", [
+    (_answer({"extra_usage": {"is_enabled": True}, "limits": [
+        {"kind": "session", "percent": 100, "resets_at": "2030-01-01T00:00:00Z"},
+        {"kind": "weekly_all", "percent": 100, "resets_at": "2030-01-03T00:00:00Z"}]}), "seven_day"),
+    ("", None),  # a probe that cannot tell names no reset and no window
+], ids=["weekly", "unknown"])
+def test_a_get_usage_refusal_names_the_window_that_holds_the_account(native, monkeypatch, answer, window):
+    from agent.agent_runtime_helpers import extract_api_error_context
+    from extra_usage import ClaudeExtraUsageBlocked
+
+    _settings(extra_usage="stop")
+    _usage_probe(monkeypatch, answer)
+    with pytest.raises(ClaudeExtraUsageBlocked) as raised:
+        native()
+    context = extract_api_error_context(raised.value)
+    assert context.get("subscription_window") == window
+    assert context.get("reset_at") == (pytest.approx(1893628800, abs=1) if window else None)

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- A request refused under `extra_usage: stop` or `ask` now tells Hermes when the plan window reopens and which account-wide window (`five_hour` or `seven_day`) is spent, the same way the relay's own limit answer does. With several pooled logins, the refused login is benched as a whole until that reset and the next login takes over; it used to be cooled down for the one requested model only, and Hermes' limit notice named no reset time (#688).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

@@ -28,4 +28,5 @@ async def test_poll_loop_marks_fatal_on_session_expired(tmp_path, monkeypatch):
     assert adapter._running is False
     assert adapter.has_fatal_error is True
     assert adapter.fatal_error_code == "weixin_session_expired"
+    assert adapter.fatal_error_retryable is True
     assert fatal_calls == ["weixin_session_expired"]

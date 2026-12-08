@@ -870,7 +870,7 @@ def _activity_turn(args, kwargs):
 
 
 def _on_tool_start(*args, **kwargs):
-    """``pre_tool_call``: the turn uses a tool. Observes only; returns nothing."""
+    """``on_tool_start`` (or ``pre_tool_call`` on older Hermes): the turn uses a tool. Observes only; returns nothing."""
     _report_activity("tool_started", *_activity_turn(args, kwargs))
 
 
@@ -1652,6 +1652,35 @@ def _deliver_in_background(payload, relay=None):
         _delivery_queue.put_nowait((relay_url, install_key, payload))
 
 
+def _host_supports_hook(hook_name):
+    """Whether the host Hermes core advertises *hook_name* in its hook registry.
+
+    Checks ``VALID_HOOKS`` (the live set in ``hermes_cli.plugins``) and
+    ``AVAILABLE_HOOKS`` (alias/forward-compat). Returns ``False`` when
+    ``hermes_cli.plugins`` is unavailable or does not list *hook_name*.
+    """
+    try:
+        from hermes_cli import plugins
+    except Exception:
+        return False
+    for attr in ("VALID_HOOKS", "AVAILABLE_HOOKS"):
+        hooks = getattr(plugins, attr, None)
+        if hooks is not None and not isinstance(hooks, (str, bytes)):
+            try:
+                if hook_name in hooks:
+                    return True
+            except TypeError:
+                continue
+    return False
+
+
+def _tool_start_hook():
+    """Observer hook for tool starts: prefer fail-open ``on_tool_start`` when
+    Hermes core exposes it, falling back to ``pre_tool_call`` only on older
+    cores so Live Activity never sits on the fail-closed policy gate."""
+    return "on_tool_start" if _host_supports_hook("on_tool_start") else "pre_tool_call"
+
+
 def _registration_extras():
     """Registry fields only newer Hermes knows: an unknown keyword would refuse the platform."""
     try:
@@ -1722,7 +1751,9 @@ def register(ctx):
         ctx.register_hook("on_session_end", _on_session_end)
         # What the Live Activity shows of a running turn (activity.py): a
         # tool in use, a reply streaming, an approval answered.
-        ctx.register_hook("pre_tool_call", _on_tool_start)
+        # Prefer fail-open ``on_tool_start`` whenever Hermes core exposes it so
+        # Live Activity never rides on the fail-closed ``pre_tool_call`` gate.
+        ctx.register_hook(_tool_start_hook(), _on_tool_start)
         ctx.register_hook("post_tool_call", _on_tool_end)
         ctx.register_hook("on_stream_start", _on_stream_start)
         ctx.register_hook("post_approval_response", _on_approval_response)

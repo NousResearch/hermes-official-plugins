@@ -475,11 +475,20 @@ class PushHardeningTests(AdapterTestCase):
 
     def test_registered_hooks_match_the_manifest_on_old_and_new_hook_registries(self):
         manifest = load_yaml(PUSH / "plugin.yaml")
+        declared = set(manifest["provides_hooks"])
+        self.assertIn("on_tool_start", declared)
+        self.assertIn("pre_tool_call", declared)
         self.adapter._SESSION_PROMPT_HOOKS = True  # a Hermes that fires every hook the manifest lists
-        for extra in [set(), {"gateway_client_event"}]:
-            with self.subTest(extra=extra):
-                hooks = registered_hooks(self.adapter, self.constants, set(manifest["provides_hooks"]) | extra)
-                self.assertEqual(sorted(hooks), sorted(manifest["provides_hooks"]))
+        cases = [
+            ("new", declared, declared - {"pre_tool_call"}),
+            ("new-extra", declared | {"gateway_client_event"}, declared - {"pre_tool_call"}),
+            ("old", declared - {"on_tool_start"}, declared - {"on_tool_start"}),
+            ("old-extra", (declared - {"on_tool_start"}) | {"gateway_client_event"}, declared - {"on_tool_start"}),
+        ]
+        for label, valid, expected in cases:
+            with self.subTest(case=label):
+                hooks = registered_hooks(self.adapter, self.constants, valid)
+                self.assertEqual(sorted(hooks), sorted(expected))
                 self.assertEqual(len(hooks), len(set(hooks)))
 
     def test_scoped_secrets_are_preferred_over_the_environment(self):

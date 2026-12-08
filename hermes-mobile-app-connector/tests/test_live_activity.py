@@ -2,8 +2,11 @@
 import io
 import logging
 import os
+import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
 import unittest.mock
 import urllib.error
@@ -28,7 +31,7 @@ HMAC_VECTORS = [
 # VALID_HOOKS, v0.21.5), for the hooks this plugin uses.
 HERMES_HOOKS = {
     "pre_api_request", "post_llm_call", "on_session_end", "pre_approval_request",
-    "post_approval_response", "pre_tool_call", "post_tool_call", "on_stream_start",
+    "post_approval_response", "on_tool_start", "pre_tool_call", "post_tool_call", "on_stream_start",
     # tools/human_input_hooks.py, Hermes 0.22.1+ (VALID_HOOKS in hermes_cli/plugins.py).
     "on_human_input_request", "on_human_input_resolved",
     # gateway/session_prompt_hooks.py: registered only on a Hermes that has it (an older one would
@@ -480,12 +483,59 @@ class HookTests(unittest.TestCase):
         # pre_tool_call results are read as block/modify directives.
         self.assertIsNone(self.adapter._on_tool_start(tool_name="x", session_id="s1"))
 
+    def test_on_tool_start_never_blocks_when_activity_transport_stalls(self):
+        in_post = threading.Event()
+        release = threading.Event()
+
+        def stalling_post(_relay, _snapshot):
+            in_post.set()
+            release.wait(timeout=5)
+
+        stalled_tracker = activity.Tracker(post=stalling_post)
+        self.adapter._activity = lambda: stalled_tracker
+        self.adapter._prompt_watches.clear()
+        try:
+            self.adapter._on_api_request(session_id="s1", platform="ios", turn_id="turn-1")
+            self.assertTrue(in_post.wait(timeout=2), "activity worker never entered transport")
+            started = time.monotonic()
+            for _ in range(10):
+                self.assertIsNone(
+                    self.adapter._on_tool_start(tool_name="terminal", args={}, session_id="s1", turn_id="turn-1")
+                )
+            self.assertIsNone(self.adapter._on_tool_end(tool_name="terminal", session_id="s1", turn_id="turn-1"))
+            self.assertIsNone(self.adapter._on_stream_start(session_id="s1", turn_id="turn-1"))
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(stalled_tracker._sessions["s1"]["tool_calls"], 10)
+            self.assertEqual(stalled_tracker._sessions["s1"]["status"], "writing")
+        finally:
+            release.set()
+
 
 class ManifestTests(unittest.TestCase):
     def registered_hooks(self):
         with tempfile.TemporaryDirectory() as home:
             adapter, constants = load_push_adapter(Path(home))
             return set(registered_hooks(adapter, constants))
+
+    def _register_with_core_hooks(self, attr=None, core_hooks=None):
+        with tempfile.TemporaryDirectory() as home:
+            adapter, constants = load_push_adapter(Path(home))
+            bindings = {}
+            context = types.SimpleNamespace(
+                register_platform=lambda **kwargs: None,
+                on_unload=lambda callback: None,
+                register_hook=lambda name, callback: bindings.__setitem__(name, callback),
+            )
+            modules = {"hermes_constants": constants}
+            if attr is None:
+                modules.update({"hermes_cli": None, "hermes_cli.plugins": None})
+            else:
+                registry = types.ModuleType("hermes_cli.plugins")
+                setattr(registry, attr, set(core_hooks))
+                modules.update({"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.plugins": registry})
+            with unittest.mock.patch.dict(sys.modules, modules):
+                adapter.register(context)
+            return adapter, bindings
 
     def test_every_hook_exists_in_hermes(self):
         self.assertLessEqual(self.registered_hooks(), HERMES_HOOKS)
@@ -499,6 +549,23 @@ class ManifestTests(unittest.TestCase):
                 hooks = set(registered_hooks(adapter, constants))
                 self.assertEqual(prompt_hooks <= hooks, fired)
                 self.assertIn("on_human_input_request", hooks)
+
+    def test_tool_start_prefers_on_tool_start_when_core_exposes_it(self):
+        for attr in ("VALID_HOOKS", "AVAILABLE_HOOKS"):
+            with self.subTest(attr=attr):
+                adapter, bindings = self._register_with_core_hooks(attr, HERMES_HOOKS)
+                self.assertIn("on_tool_start", bindings)
+                self.assertIs(bindings["on_tool_start"], adapter._on_tool_start)
+                self.assertNotIn("pre_tool_call", bindings)
+
+    def test_tool_start_falls_back_to_pre_tool_call_on_older_core(self):
+        older_hooks = HERMES_HOOKS - {"on_tool_start"}
+        for attr, core_hooks in (("VALID_HOOKS", older_hooks), ("AVAILABLE_HOOKS", older_hooks), (None, None)):
+            with self.subTest(attr=attr):
+                adapter, bindings = self._register_with_core_hooks(attr, core_hooks)
+                self.assertIn("pre_tool_call", bindings)
+                self.assertIs(bindings["pre_tool_call"], adapter._on_tool_start)
+                self.assertNotIn("on_tool_start", bindings)
 
 
 if __name__ == "__main__":

@@ -1117,12 +1117,15 @@ def on_pre_llm_request(*, task_id: str = "", session_id: str = "", platform: str
             _end_observation(previous, level="WARNING",
                              status_message="Retried: no response was recorded for this attempt.")
         gen_metadata = {
+            "api_call_count": api_call_count,
             "provider": provider, "platform": platform, "api_mode": api_mode, "base_url": safe_base_url,
             "message_count": message_count, "approx_input_tokens": approx_input_tokens,
             **({"system_prompt_chars": system_chars} if system_chars else {}),
         }
+        # A constant name: Langfuse evaluators, dashboards and saved views target observations by name,
+        # so the per-turn loop index is metadata, not part of the name.
         state.generations[req_key] = _start_child_observation(
-            state, name=f"LLM call {api_call_count}", as_type="generation",
+            state, name="LLM call", as_type="generation",
             input_value=langfuse_input, metadata=gen_metadata, model=model,
             model_parameters={"api_mode": api_mode, "provider": provider},
         )

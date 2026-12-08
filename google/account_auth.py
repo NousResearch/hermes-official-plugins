@@ -1224,6 +1224,49 @@ def _persist_google_pool_entry(
     return entry, email
 
 
+def _is_grant_expired(record: GoogleAccountRecord, *, now: Optional[float] = None) -> bool:
+    """Return True when *record*'s 7-day Google sign-in grant timestamp has elapsed."""
+    exp = record.refresh_token_expires_at
+    if not isinstance(exp, int) or exp <= 0:
+        return False
+    current = time.time() if now is None else float(now)
+    return current >= float(exp)
+
+
+def _format_grant_remaining(record: GoogleAccountRecord, *, now: Optional[float] = None) -> str:
+    """Format remaining 7-day grant lifetime for ``hermes auth status`` (no OAuth jargon)."""
+    exp = record.refresh_token_expires_at
+    if not isinstance(exp, int) or exp <= 0:
+        return ""
+    current = time.time() if now is None else float(now)
+    remaining = int(exp - current)
+    if remaining <= 0:
+        return "expired"
+    days = remaining // 86_400
+    if days >= 1:
+        return f"re-sign in ~{days}d"
+    hours = max(1, remaining // 3_600)
+    return f"re-sign in ~{hours}h"
+
+
+def _expired_pool_session_label(provider: str) -> Optional[str]:
+    """Return the account label/email if the pool holds an expired/revoked Google session."""
+    from agent.credential_pool import load_pool
+
+    try:
+        entries = load_pool(provider).entries()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        logger.debug("Skipping expired pool session check for %s", provider, exc_info=True)
+        return None
+    for entry in entries:
+        reason = str(getattr(entry, "last_error_reason", "") or "").strip().lower()
+        status = str(getattr(entry, "last_status", "") or "").strip().lower()
+        if reason in _TERMINAL_REFRESH_ERRORS or status == "dead":
+            extra = getattr(entry, "extra", None) or {}
+            return str(extra.get("email") or getattr(entry, "label", "") or "").strip() or "your account"
+    return None
+
+
 def _has_legacy_pilot_credentials(provider: str, account_store: GoogleAccountStore) -> bool:
     """Detect legacy pilot rows (``credential_pool['solstice']`` or non-DPoP rows in *provider*)."""
     from agent.credential_pool import load_pool
@@ -1239,6 +1282,10 @@ def _has_legacy_pilot_credentials(provider: str, account_store: GoogleAccountSto
         logger.debug("Skipping legacy pool check for %s", provider, exc_info=True)
         return False
     for entry in entries:
+        reason = str(getattr(entry, "last_error_reason", "") or "").strip().lower()
+        status = str(getattr(entry, "last_status", "") or "").strip().lower()
+        if reason in _TERMINAL_REFRESH_ERRORS or status == "dead":
+            continue
         entry_sub = str((entry.extra or {}).get("google_sub") or "").strip()
         if not entry_sub:
             return True
@@ -1317,8 +1364,16 @@ def google_auth_handler(
             effective_store, inherited = account_store.resolve_effective_store()
             accounts = effective_store.list_accounts()
             active_sub = effective_store.active_sub()
+            now_ts = time.time()
             if not accounts:
-                if _has_legacy_pilot_credentials(provider, account_store):
+                expired_label = _expired_pool_session_label(provider)
+                if expired_label is not None:
+                    print(
+                        f"{provider}: session expired for {expired_label} "
+                        "(Google sign-in grants expire after 7 days). "
+                        "Run `hermes auth add google-ai-ultra` to sign in again."
+                    )
+                elif _has_legacy_pilot_credentials(provider, account_store):
                     print(
                         f"{provider}: legacy pilot session detected (missing device DPoP key). "
                         "Run `hermes auth add google-ai-ultra` to sign in again with your Google AI Ultra plan."
@@ -1327,10 +1382,19 @@ def google_auth_handler(
                     print(f"{provider}: logged out")
                 return True
             origin = ", inherited from default profile" if inherited else ""
-            print(f"{provider}: signed in (Google AI Ultra plan{origin})")
+            if all(_is_grant_expired(acct, now=now_ts) for acct in accounts):
+                print(
+                    f"{provider}: session expired (Google sign-in grants expire after 7 days{origin}). "
+                    "Run `hermes auth add google-ai-ultra` to sign in again."
+                )
+            else:
+                print(f"{provider}: signed in (Google AI Ultra plan{origin})")
             for acct in accounts:
-                marker = " [active]" if acct.sub == active_sub else ""
-                print(f"  - {acct.email or acct.sub} (sub: {acct.sub}, storage: {acct.storage_backend}){marker}")
+                expired = _is_grant_expired(acct, now=now_ts)
+                remaining = _format_grant_remaining(acct, now=now_ts)
+                timing = f", {remaining}" if remaining else ""
+                marker = " [expired]" if expired else (" [active]" if acct.sub == active_sub else "")
+                print(f"  - {acct.email or acct.sub} (sub: {acct.sub}, storage: {acct.storage_backend}{timing}){marker}")
             return True
 
         if action == "disconnect" or (
@@ -1414,7 +1478,7 @@ def google_refresh_credential(
     return refresh
 
 
-def google_account_status(*, store: Optional[GoogleAccountStore] = None) -> dict[str, Any]:
+def google_account_status(*, store: Optional[GoogleAccountStore] = None, now: Optional[float] = None) -> dict[str, Any]:
     """Network-free status dict for Desktop/dashboard ``/api/providers/oauth`` (includes connected email)."""
     from datetime import UTC, datetime
 
@@ -1424,9 +1488,23 @@ def google_account_status(*, store: Optional[GoogleAccountStore] = None) -> dict
     active = effective_store.get_account() or (accounts[0] if accounts else None)
     if active is None:
         return {"logged_in": False, "source": None}
+    current = time.time() if now is None else float(now)
+    if _is_grant_expired(active, now=current):
+        return {
+            "logged_in": False,
+            "source": None,
+            "expired": True,
+            "email": active.email or None,
+            "account_email": active.email or None,
+        }
     expires_iso = (
         datetime.fromtimestamp(int(active.expires_at), tz=UTC).isoformat().replace("+00:00", "Z")
         if active.expires_at
+        else None
+    )
+    refresh_expires_iso = (
+        datetime.fromtimestamp(int(active.refresh_token_expires_at), tz=UTC).isoformat().replace("+00:00", "Z")
+        if active.refresh_token_expires_at
         else None
     )
     return {
@@ -1437,6 +1515,7 @@ def google_account_status(*, store: Optional[GoogleAccountStore] = None) -> dict
         "account_email": active.email or None,
         "sub": active.sub,
         "expires_at": expires_iso,
+        "refresh_token_expires_at": refresh_expires_iso,
         "has_refresh_token": bool(active.refresh_token or active.refresh_token_ref),
         "storage_backend": active.storage_backend,
         "inherited_from_default": inherited,

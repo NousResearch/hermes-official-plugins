@@ -282,3 +282,67 @@ def test_account_store_roundtrip_and_sub_isolation(tmp_path):
 
     assert acct_store.delete_account("100000000000000000001") is True
     assert acct_store.get_account() is None
+
+
+def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+
+    auth = load_plugin_module("account_auth")
+    store = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
+
+    # 1. Active account with elapsed 7-day refresh_token_expires_at reports logged_in=False for Desktop
+    acct_store.save_account(
+        store.GoogleAccountRecord(
+            sub="100000000000000000002",
+            email="expired@example.com",
+            access_token="ya29.old",
+            refresh_token="1//old",
+            expires_at=1_700_000_000,
+            refresh_token_expires_at=1_700_000_500,
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=True,
+    )
+    status_expired = auth.google_account_status(store=acct_store, now=1_700_001_000)
+    assert status_expired["logged_in"] is False
+    assert status_expired["expired"] is True
+    assert status_expired["email"] == "expired@example.com"
+
+    # Active before expiry reports logged_in=True and refresh_token_expires_at
+    status_active = auth.google_account_status(store=acct_store, now=1_699_500_000)
+    assert status_active["logged_in"] is True
+    assert status_active["refresh_token_expires_at"] is not None
+
+    # 2. CLI status after invalid_grant cleared google_accounts.json but left a dead pool row
+    # must say "session expired", NOT "legacy pilot session detected"
+    acct_store.delete_account("100000000000000000002")
+    pool = load_pool("google-ai-ultra")
+    pool.add_entry(
+        PooledCredential(
+            provider="google-ai-ultra",
+            id="dead01",
+            label="expired@example.com",
+            auth_type=AUTH_TYPE_OAUTH,
+            priority=0,
+            source="manual:loopback_pkce",
+            access_token="ya29.old",
+            refresh_token="1//old",
+            last_status="dead",
+            last_error_reason="invalid_grant",
+            extra={"google_sub": "100000000000000000002", "email": "expired@example.com"},
+        )
+    )
+    handler = auth.google_auth_handler(store=acct_store)
+    assert handler("status", SimpleNamespace(provider="google-ai-ultra")) is True
+    out = capsys.readouterr().out
+    assert "session expired for expired@example.com" in out
+    assert "7 days" in out
+    assert "hermes auth add google-ai-ultra" in out
+    assert "legacy pilot" not in out.lower()
+    assert "oauth" not in out.lower()

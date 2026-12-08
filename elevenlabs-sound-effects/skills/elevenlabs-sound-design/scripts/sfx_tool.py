@@ -301,13 +301,47 @@ def _loudness_note(target: float | None, measured: dict) -> str | None:
     return f"aimed at {target:g} LUFS, measured {got:g} LUFS: {why}"
 
 
+def _check_declared_pcm_budget(src: Path, duration: float | None, channels: int, rate: int) -> None:
+    """Reject inputs whose probed duration would exceed `_MAX_PCM_BYTES` when decoded to s16le."""
+    if duration is not None and duration > 0:
+        estimated_bytes = duration * rate * channels * 2
+        if estimated_bytes > _MAX_PCM_BYTES:
+            raise Failure(
+                "bad_input",
+                f"{src.name} is too long to process as one loop (over {_MAX_PCM_BYTES // 2**20} MiB of audio)",
+            )
+
+
 def _pcm_frames(ffmpeg: str, src: Path, channels: int, rate: int, *, seek: list[str] | None = None) -> array.array:
     """Decode SRC (or the stretch SEEK picks, e.g. ``["-t", "10"]``) to interleaved int16 samples."""
-    proc = _run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *(seek or []), "-i", str(src), "-vn",
-                 "-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"])
-    if len(proc.stdout) > _MAX_PCM_BYTES:  # refused, never cut short: a cut file would be judged at the wrong seam
-        raise Failure("bad_input", f"{src.name} is too long to process as one loop (over {_MAX_PCM_BYTES // 2**20} MiB of audio)")
-    raw = proc.stdout
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *(seek or []), "-i", str(src), "-vn",
+           "-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PCM_BYTES:  # refused mid-stream, never buffer unbounded PCM in memory
+                proc.kill()
+                proc.wait()
+                raise Failure("bad_input", f"{src.name} is too long to process as one loop (over {_MAX_PCM_BYTES // 2**20} MiB of audio)")
+            chunks.append(chunk)
+        _, stderr_bytes = proc.communicate()
+    except Failure:
+        raise
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    if proc.returncode != 0:
+        err = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+        raise Failure("tool_failed", f"{cmd[0]} failed (exit {proc.returncode}): {err or 'no output'}")
+    raw = b"".join(chunks)
     samples = array.array("h")
     samples.frombytes(raw[: len(raw) - len(raw) % (2 * channels)])
     if sys.byteorder == "big":
@@ -328,6 +362,7 @@ def cmd_loopfix(args) -> dict:
     channels, rate = int(before["channels"] or 2), int(before["sample_rate"] or 48000)
     if out.suffix.lower() == ".opus":
         rate = 48000
+    _check_declared_pcm_budget(src, before.get("duration"), channels, rate)
     samples = _pcm_frames(ffmpeg, src, channels, rate)
     frames = len(samples) // channels
     n = int(rate * args.crossfade_ms / 1000)

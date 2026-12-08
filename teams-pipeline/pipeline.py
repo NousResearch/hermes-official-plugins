@@ -391,7 +391,9 @@ class TeamsMeetingPipeline:
                     for url in urls:
                         if url in deliveries_by_url:
                             continue
-                        res = await write(payload, {**config, "incoming_webhook_url": url}, existing)
+                        # No existing record per URL: the Teams sender returns a passed record unchanged
+                        # instead of posting, so the half-finished one would mark this URL delivered.
+                        res = await write(payload, {**config, "incoming_webhook_url": url}, None)
                         deliveries_by_url[url] = res
                         self.store.upsert_sink_record(
                             sink_key,

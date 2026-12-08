@@ -87,7 +87,7 @@ class OutOfTurnDeliveryTests(AdapterTestCase):
                                           (wrapped, {}, "All quiet.")]:
             with self.subTest(content=content):
                 self.stored.clear()
-                payload = self.in_fresh_context(lambda: send(content, metadata))  # noqa: B023
+                payload = self.in_fresh_context(lambda: send(content, metadata))
                 self.assertEqual(self.stored, [stored])
                 self.assertEqual(payload["hermes"]["session_id"], "push_delivery_new")
                 self.assertNotEqual(payload["hermes"].get("source"), "telegram")

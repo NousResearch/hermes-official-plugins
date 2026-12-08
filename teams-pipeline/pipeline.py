@@ -395,8 +395,20 @@ class TeamsMeetingPipeline:
             if name == "teams" and isinstance(config, dict) and config.get("incoming_webhook_urls"):
                 urls = self._resolve_webhook_urls(payload, config)
                 if urls:
-                    results = [await write(payload, {**config, "incoming_webhook_url": url}, existing) for url in urls]
-                    self.store.upsert_sink_record(sink_key, results[-1] if len(results) == 1 else {"deliveries": results})
+                    deliveries_by_url: dict[str, Any] = (
+                        dict(existing.get("deliveries_by_url"))
+                        if isinstance(existing, dict) and isinstance(existing.get("deliveries_by_url"), dict)
+                        else {}
+                    )
+                    for url in urls:
+                        if url in deliveries_by_url:
+                            continue
+                        res = await write(payload, {**config, "incoming_webhook_url": url}, existing)
+                        deliveries_by_url[url] = res
+                        self.store.upsert_sink_record(
+                            sink_key,
+                            {"deliveries": list(deliveries_by_url.values()), "deliveries_by_url": deliveries_by_url},
+                        )
                     continue
             self.store.upsert_sink_record(sink_key, await write(payload, config, existing))
 
@@ -405,16 +417,13 @@ class TeamsMeetingPipeline:
         raw = config.get("incoming_webhook_urls")
         if isinstance(raw, dict):
             org_id = str(payload.meeting_ref.organizer_user_id or "").strip()
-            org_email = str((payload.meeting_ref.metadata or {}).get("organizer_email") or "").strip()
-            for key in (org_id, org_email, "default"):
+            for key in (org_id, "default"):
                 if key and str(raw.get(key) or "").strip():
                     return [str(raw[key]).strip()]
             fallback = str(config.get("incoming_webhook_url") or "").strip()
             return [fallback] if fallback else []
         if isinstance(raw, (list, tuple)):
             return [str(u).strip() for u in raw if str(u).strip()]
-        if isinstance(raw, str) and raw.strip():
-            return [u.strip() for u in raw.split(",") if u.strip()]
         return []
 
 

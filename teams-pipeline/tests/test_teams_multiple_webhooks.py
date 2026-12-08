@@ -66,3 +66,42 @@ async def test_write_sinks_routes_per_organizer_and_list_webhooks(tmp_path):
     }
     await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
     assert seen_urls == ["https://hook.example/a", "https://hook.example/b"]
+
+
+@pytest.mark.asyncio
+async def test_write_sinks_records_each_url_and_skips_completed_on_retry(tmp_path):
+    store = TeamsPipelineStore(tmp_path / "store.json")
+    seen_urls = []
+    fail_second = True
+
+    async def flaky_sender(payload, cfg, existing):
+        url = cfg["incoming_webhook_url"]
+        seen_urls.append(url)
+        if fail_second and url.endswith("/b"):
+            raise RuntimeError("transient error")
+        return {"url": url}
+
+    pipeline = TeamsMeetingPipeline(
+        graph_client=MagicMock(),
+        store=store,
+        config={
+            "teams_delivery": {
+                "enabled": True,
+                "mode": "incoming_webhook",
+                "incoming_webhook_urls": ["https://hook.example/a", "https://hook.example/b"],
+            }
+        },
+        teams_sender=flaky_sender,
+    )
+    ref = TeamsMeetingRef(organizer_user_id="org-1", meeting_id="mtg-retry")
+    job = TeamsMeetingPipelineJob(
+        job_id="job-retry", event_id="ev-retry", source_event_type="transcript", dedupe_key="dk-retry", status="queued", meeting_ref=ref
+    )
+    with pytest.raises(RuntimeError, match="transient error"):
+        await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    assert seen_urls == ["https://hook.example/a", "https://hook.example/b"]
+
+    seen_urls.clear()
+    fail_second = False
+    await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    assert seen_urls == ["https://hook.example/b"]

@@ -687,6 +687,28 @@ def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=Fals
     return page, state
 
 
+@pytest.mark.parametrize("refusal", ["You can't join this call", "You can\u2019t join this video call"])
+def test_refused_join_leaves_at_once_instead_of_waiting_out_the_lobby(tmp_path, monkeypatch, refusal):
+    """Google can turn a guest away right after "Ask to join" (#703): the bot must report it, not sit
+    out the 5-minute lobby timeout as if the host never answered."""
+
+    class _Refused(_MeetPage):
+        def _shown(self):
+            return refusal if self.asked else ""
+
+        def get_by_text(self, text):
+            return _Toggle(self, lambda: bool(self._shown()) and bool(text.search(self._shown())), text)
+
+        def evaluate(self, js):  # a JS text probe runs its own regex over the page text
+            m = re.search(r"/(.+)/i\.test\(text\)", js)
+            return bool(m and re.search(m.group(1), self._shown(), re.IGNORECASE))
+
+    monkeypatch.setitem(globals(), "_MeetPage", _Refused)
+    page, state = _run_meeting(tmp_path, admit_at=float("inf"), end_at=400)
+    assert state.leave_reason == "denied" and state.in_call is False
+    assert page.clock < 30
+
+
 def test_waiting_room_is_not_in_the_call(tmp_path):
     """The waiting room shares the "Leave call" button with the call: no inCall, no caption clicks."""
     _, state = _run_meeting(tmp_path, admit_at=float("inf"), end_at=60)

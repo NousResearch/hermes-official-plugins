@@ -198,11 +198,12 @@ _ADMISSION_PROBE_JS = r"""
     })();
     """
 
-# English only — what Meet shows when the host denies or removes a guest.
+# English only — what Meet shows when the host denies or removes a guest, or when Google turns the join
+# away outright right after "Ask to join" (no knock reaches the host). Meet uses either apostrophe.
 _DENIED_PROBE_JS = r"""
     (() => {
       const text = document.body ? document.body.innerText || '' : '';
-      return /You can't join this video call|You were removed from the meeting|No one responded to your request to join/i.test(text);
+      return /You can[’']t join this (?:video )?call|You were removed from the meeting|No one responded to your request to join/i.test(text);
     })();
     """
 
@@ -505,7 +506,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                           leave_reason="lobby_timeout")
                 return
             elif _probe(page, _DENIED_PROBE_JS):
-                state.set(error="host denied admission", leave_reason="denied")
+                state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
+                          leave_reason="denied")
                 return
         if state.in_call and not state.captions_on and (now - last_captions_check) > 5.0:
             last_captions_check = now

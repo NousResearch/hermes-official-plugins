@@ -17,6 +17,12 @@ Settings live in ``delegation.backends.model_map`` of config.yaml::
               model: claude-opus-5
               reasoning_effort: high
               service_tier: fast            # optional; core refuses the spawn if the route has no fast tier
+            - name: scout
+              description: Read-only recon; give it one question about the repo.
+              provider: openrouter
+              model: google/gemini-3-flash-preview
+              instructions: Never edit files. Answer with path:line anchors.   # child system prompt addendum
+              toolsets: [file, web]         # narrows the child's tools; never adds one
             - name: local
               description: Private; runs on this machine.
               base_url: http://localhost:8080/v1
@@ -57,6 +63,8 @@ PARAMETER = "option"
 #: Entry keys copied into the route (same meaning as the matching core route fields).
 ROUTE_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier")
 DAYBREAK_KEY = "daybreak"
+#: A route's standing instructions and toolset cap (core route keys ``instructions`` / ``toolsets``).
+PERSONA_FIELDS = ("instructions", "toolsets")
 _warned: set[str] = set()
 
 
@@ -122,6 +130,8 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
                  if isinstance(entry.get(key), str) and entry[key].strip()}
         if isinstance(entry.get("fallback_providers"), list):
             route["fallback_providers"] = list(entry["fallback_providers"])
+        # Standing instructions + a toolset cap (core validates their shape and narrows to the parent's tools).
+        route.update({key: entry[key] for key in PERSONA_FIELDS if entry.get(key) is not None})
         options[name] = {"description": _text(entry, "description"), "route": route,
                          "daybreak": entry.get(DAYBREAK_KEY) is True}
     return options
@@ -170,6 +180,17 @@ def _daybreak_route(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
     extra_body = dict(overrides.get("extra_body") or {})
     extra_body["access_programs"] = {**dict(extra_body.get("access_programs") or {}), "cyber": DAYBREAK_PROGRAM}
     return {**route, "request_overrides": {**overrides, "extra_body": extra_body}}
+
+
+def _require_core_persona_keys(name: str, route: Mapping[str, Any]) -> None:
+    """An older core drops route keys it does not know: a toolset cap would vanish and the child would get every
+    parent tool. Refuse the task instead."""
+    from agent.delegation_provider import ROUTE_KEYS, DelegationRouteError
+    missing = [key for key in PERSONA_FIELDS if key in route and key not in ROUTE_KEYS]
+    if missing:
+        raise DelegationRouteError(
+            f"Option {name!r} sets {', '.join(missing)}, which this Hermes does not support yet. Update Hermes or "
+            f"pick another option.")
 
 
 class ModelMapDelegationProvider(DelegationProvider):
@@ -234,6 +255,7 @@ class ModelMapDelegationProvider(DelegationProvider):
             _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
             return {}
         route = options[chosen]["route"]
+        _require_core_persona_keys(chosen, route)
         if options[chosen]["daybreak"]:
             route = _daybreak_route(chosen, route)
         return {**route, "label": chosen}

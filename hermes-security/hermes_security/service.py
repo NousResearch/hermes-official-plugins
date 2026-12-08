@@ -264,6 +264,14 @@ class SecurityService:
         listed = [item for item in excluded if item['reason'] != 'out_of_scope']
         return {'total': len(excluded), 'byReason': reasons, 'items': listed[:limit], 'itemsTruncated': len(listed) > limit}
 
+    @classmethod
+    def _summarized(cls, scan):
+        """A scan row for reads: the stored exclusion list can exceed the dashboard response cap."""
+        excluded = scan['options'].get('excluded')
+        if not isinstance(excluded, list):
+            return scan
+        return {**scan, 'options': {**scan['options'], 'excluded': cls._excluded_summary(excluded)}}
+
     def start_scan(self, *, user_authorized=False, authorization_source=None, background_dependencies=False,
                    background=False, **opts):
         self._safe(opts)
@@ -451,7 +459,7 @@ class SecurityService:
         if section is not None and not isinstance(section, str):
             raise ValidationError('section must be text')
         if section is None:
-            return {**scan, 'scanId': scan_id, 'plan': self._plan(scan), 'progress': self.progress(scan_id),
+            return {**self._summarized(scan), 'scanId': scan_id, 'plan': self._plan(scan), 'progress': self.progress(scan_id),
                     'stall': self.stall(scan), 'timing': timing.scan_timing(scan, self._now())}
         if section == 'summary':
             # Small header an agent can always read, even when the full plan exceeds the tool result cap.
@@ -1092,7 +1100,7 @@ class SecurityService:
         for item in items:
             item['stall'] = self.stall(item)
             item['timing'] = timing.scan_timing(item, now)
-        return {'items': items, 'total': total}
+        return {'items': [self._summarized(item) for item in items], 'total': total}
 
     def workbench_findings(self, *, q=None, triage=None, severity=None, evidence_state=None,
                            validation_level=None, repo_key=None, folder=None, owasp=None,
@@ -1159,7 +1167,10 @@ class SecurityService:
     def get_finding(self, finding_id):
         if not isinstance(finding_id, str):
             raise ValidationError('findingId must be text')
-        return self.store.get_finding(finding_id)
+        result = self.store.get_finding(finding_id)
+        if result.get('scan'):
+            result['scan'] = self._summarized(result['scan'])
+        return result
 
     def triage(self, finding_id, state, note=None):
         if not isinstance(finding_id, str) or not isinstance(state, str) or (note is not None and not isinstance(note, str)):

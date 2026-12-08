@@ -1446,7 +1446,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             admins=frozenset(_id_set(extra.get("admins", []))),
             default_group_policy=str(extra.get("default_group_policy", "")).strip().lower(),
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
-            reply_in_thread=_to_boolean(extra.get("reply_in_thread", _get_scoped_secret("FEISHU_REPLY_IN_THREAD", "false"))),
+            reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
         )
 

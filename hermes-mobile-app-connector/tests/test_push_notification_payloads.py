@@ -263,6 +263,27 @@ class TurnReplyTests(AdapterTestCase):
             finish_turn(self.adapter, "s1", "The tests pass.\n\nQUIET", "desktop")
         self.assertEqual([p["body"] for p in self.sent], ["[SILENT]", "The tests pass."])
 
+    def test_a_group_room_members_pass_notifies_nobody(self):
+        """The room hides a member's ``(pass)``: it publishes no message, so nothing notifies.
+        Judged by Hermes' own rule, and by the same pattern on a release without it."""
+        for modules in ({}, {"gateway.hosted_room_discussion": None}):
+            self.sent.clear()
+            with self.subTest(core_rule=not modules), patch.dict(sys.modules, modules):
+                for body in ["(pass)", " (Pass) ", "pass", "(pass)."]:
+                    finish_turn(self.adapter, "room-member", body, "bot_room")
+                finish_turn(self.adapter, "room-member", "I'd pass on that plan: it breaks checkout.", "bot_room")
+                finish_turn(self.adapter, "s1", "(pass)", "desktop")
+                self.assertEqual([(p.get("subtitle", ""), p["body"]) for p in self.sent], [
+                    ("Bot Room", "I'd pass on that plan: it breaks checkout."), ("", "(pass)")])
+
+    def test_a_group_room_pass_is_judged_by_hermes_room_rule_when_it_has_it(self):
+        discussion = types.ModuleType("gateway.hosted_room_discussion")
+        discussion.is_pass_text = lambda text: text.strip() == "（pass）"
+        with patch.dict(sys.modules, {"gateway.hosted_room_discussion": discussion}):
+            finish_turn(self.adapter, "room-member", "（pass）", "bot_room")
+            finish_turn(self.adapter, "room-member", "Shipped.", "bot_room")
+        self.assertEqual([p["body"] for p in self.sent], ["Shipped."])
+
     def test_natively_notifying_platforms_notify_only_when_listed(self):
         for platform in ["telegram", "discord", "homeassistant"]:
             finish_turn(self.adapter, "s-" + platform, "Done.", platform)

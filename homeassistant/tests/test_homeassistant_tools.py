@@ -1249,6 +1249,34 @@ class TestRegistryHardening:
         assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})
         assert _FakeSession.connect_calls == 2
 
+    def test_cache_invalidated_when_token_changes_on_same_url(self, monkeypatch):
+        clock = [1000.0]
+        _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES), clock)
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Kitchen"}
+        assert "tok-123" not in ha_tool._REGISTRY_CACHE.values()
+        # Same HA URL with a different token must not reuse the prior credential's cached registry.
+        monkeypatch.setattr(ha_tool, "_get_config", lambda: ("http://ha.local:8123", "tok-rotated"))
+        assert ha_tool._warm_registry_maps() == ({}, {})
+        new_areas = [{"area_id": "study", "name": "Study"}]
+        new_entities = [{"entity_id": "light.ceiling", "area_id": "study", "device_id": None}]
+        _FakeSession.ws = _FakeWS(_registry_frames(new_areas, [], new_entities))
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Study"}
+        assert _FakeSession.connect_calls == 2
+        assert _FakeSession.ws.sent[0] == {"type": "auth", "access_token": "tok-rotated"}
+        assert ha_tool._warm_registry_maps()[0] == {"light.ceiling": "Study"}
+
+    def test_failure_backoff_invalidated_when_token_changes_on_same_url(self, monkeypatch):
+        clock = [1000.0]
+        _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES, auth="auth_invalid"), clock)
+        assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})
+        assert _FakeSession.connect_calls == 1
+        # Updating the token on the same URL within the failure-backoff window must retry immediately.
+        monkeypatch.setattr(ha_tool, "_get_config", lambda: ("http://ha.local:8123", "tok-fixed"))
+        _FakeSession.ws = _FakeWS(_registry_frames(self.AREAS, [], self.ENTITIES))
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Kitchen"}
+        assert _FakeSession.connect_calls == 2
+        assert _FakeSession.ws.sent[0] == {"type": "auth", "access_token": "tok-fixed"}
+
     def test_failure_is_not_retried_on_every_call(self, monkeypatch):
         _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES, auth="auth_invalid"))
         assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})

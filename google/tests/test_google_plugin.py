@@ -346,3 +346,45 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "hermes auth add google-ai-ultra" in out
     assert "legacy pilot" not in out.lower()
     assert "oauth" not in out.lower()
+
+
+@pytest.mark.parametrize("fmt,mime", [("wav", "audio/wav"), ("m4a", "audio/m4a")])
+def test_native_adapter_translates_input_audio_blocks(fmt, mime):
+    adapter = load_plugin_module("native_adapter")
+    encoded = base64.b64encode(b"RIFF-audio-fixture").decode()
+    contents, _ = adapter._build_gemini_contents([
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Which instruments?"},
+                {"type": "input_audio", "input_audio": {"data": encoded, "format": fmt}},
+            ],
+        }
+    ])
+    assert contents == [
+        {
+            "role": "user",
+            "parts": [
+                {"text": "Which instruments?"},
+                {"inlineData": {"mimeType": mime, "data": encoded}},
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [None, {"data": "***", "format": "wav"}, {"data": "YQ==", "format": "unknown"}],
+)
+def test_native_adapter_rejects_invalid_input_audio(audio):
+    adapter = load_plugin_module("native_adapter")
+    with pytest.raises(ValueError):
+        adapter._build_gemini_contents([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this"},
+                    {"type": "input_audio", "input_audio": audio},
+                ],
+            }
+        ])

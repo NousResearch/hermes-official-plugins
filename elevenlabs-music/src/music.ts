@@ -363,6 +363,15 @@ export function matches(rec: TrackRecord, query: string): boolean {
 }
 
 export type SendResult = 'no-composer' | 'not-visible' | 'sent'
+export type DraftResult = 'drafted' | 'insert-failed' | 'no-draft-composer' | 'not-visible'
+export type NextActionOutcome = DraftResult | SendResult
+export interface NextActionNotice {
+  kind: 'error' | 'warning'
+  message: string
+}
+
+const composerAddress = (cardSession: null | string | undefined): null | string =>
+  cardSession === undefined ? null : (cardSession ?? 'new')
 
 /**
  * Submit a card's follow-up through `host.composer.submit` (passed in, so this stays SDK-free). A host
@@ -371,11 +380,56 @@ export type SendResult = 'no-composer' | 'not-visible' | 'sent'
  */
 export function submitToChat(submit: unknown, cardSession: null | string | undefined, text: string): SendResult {
   if (typeof submit !== 'function') return 'no-composer'
-  const address = cardSession === undefined ? null : (cardSession ?? 'new')
-  return (submit as (session: null | string, text: string) => boolean)(address, text) ? 'sent' : 'not-visible'
+  return (submit as (session: null | string, text: string) => boolean)(composerAddress(cardSession), text) ? 'sent' : 'not-visible'
 }
 
 export const SEND_FAILED: Record<Exclude<SendResult, 'sent'>, string> = {
   'no-composer': 'This Hermes Desktop cannot send a message for a plugin: update Desktop, or type the request yourself.',
   'not-visible': 'This card’s chat is not open on screen: open it, then try again.'
+}
+
+export const DRAFT_FAILED: Record<Exclude<DraftResult, 'drafted'>, string> = {
+  'no-draft-composer':
+    'This Hermes Desktop cannot open an editable draft in the composer: update Desktop, or type the section change yourself.',
+  'not-visible':
+    'Could not open an editable draft because this card’s chat is not open on screen: open it, then try again.',
+  'insert-failed':
+    'Could not insert the editable draft into the composer: your track was kept unchanged. Open the chat and try again.'
+}
+
+/**
+ * Insert a draft follow-up into the card's composer so the user can edit it before submitting.
+ * Never falls back to auto-submitting an unfinished draft.
+ */
+export async function draftToChat(
+  insertText: unknown,
+  cardSession: null | string | undefined,
+  text: string
+): Promise<DraftResult> {
+  if (typeof insertText !== 'function') return 'no-draft-composer'
+  try {
+    return (await (insertText as (session: null | string, text: string) => Promise<boolean>)(composerAddress(cardSession), text))
+      ? 'drafted'
+      : 'not-visible'
+  } catch {
+    return 'insert-failed'
+  }
+}
+
+/**
+ * Dispatch one Next-menu action against the host composer. Draft actions (`draft: true`, such as Redo)
+ * only populate an editable composer draft and report an actionable error if insertion fails, leaving
+ * the original track intact and never triggering a generation request.
+ */
+export async function runNextAction(
+  composer: { insertText?: unknown; submit?: unknown } | undefined,
+  cardSession: null | string | undefined,
+  action: Pick<NextAction, 'draft' | 'message'>
+): Promise<{ outcome: NextActionOutcome; notice: null | NextActionNotice }> {
+  if (action.draft) {
+    const outcome = await draftToChat(composer?.insertText, cardSession, action.message)
+    return { outcome, notice: outcome === 'drafted' ? null : { kind: 'error', message: DRAFT_FAILED[outcome] } }
+  }
+  const outcome = submitToChat(composer?.submit, cardSession, action.message)
+  return { outcome, notice: outcome === 'sent' ? null : { kind: 'warning', message: SEND_FAILED[outcome] } }
 }

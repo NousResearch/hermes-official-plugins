@@ -4354,8 +4354,7 @@ def _is_connected(config) -> bool:
     extra = getattr(config, "extra", {}) or {}
     if extra.get("app_id"):
         return True
-    from gateway.platforms._shared import extra_or_secret
     return bool(
-        extra_or_secret(extra, "app_id", "FEISHU_APP_ID")
-        and extra_or_secret(extra, "app_secret", "FEISHU_APP_SECRET")
+        _shared_extra_or_secret(extra, "app_id", "FEISHU_APP_ID")
+        and _shared_extra_or_secret(extra, "app_secret", "FEISHU_APP_SECRET")
     )

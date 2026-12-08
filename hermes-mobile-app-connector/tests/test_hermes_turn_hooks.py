@@ -405,12 +405,17 @@ class HermesSessionPromptTests(unittest.TestCase):
             kwargs={"timeout": 5})
         asked.start()
         self.addCleanup(asked.join, 5)
-        # Hermes delivers both hooks off the prompt's path, in order, on its own worker thread.
+        # Hermes delivers both hooks off the prompt's path, in order, on its own worker thread. The
+        # viewer's frames arrive on the fanout's own writer thread, so the secret's frame can land
+        # after its push: wait for both.
+        def secret_frame():
+            return next((frame for frame in list(viewer.frames) if frame.get("method") == "secret"), None)
+
         deadline = time.monotonic() + 10
-        while len(self.sent) < 3:
-            self.assertLess(time.monotonic(), deadline, f"pushes so far: {self.sent}")
+        while len(self.sent) < 3 or secret_frame() is None:
+            self.assertLess(time.monotonic(), deadline, f"pushes so far: {self.sent}; frames: {viewer.frames}")
             time.sleep(0.01)
-        secret = next(frame for frame in list(viewer.frames) if frame.get("method") == "secret")
+        secret = secret_frame()
         self.assertTrue(session_server_requests.resolve({"jsonrpc": "2.0", "id": secret["id"], "result": {"value": ""}}))
         asked.join(5)
         self.adapter._delivery_queue.join()

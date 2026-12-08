@@ -26,6 +26,7 @@ provides_hooks:
   - pre_api_request
   - post_llm_call
   - on_session_end
+  - on_tool_start
   - pre_tool_call
   - post_tool_call
   - on_stream_start

@@ -57,6 +57,8 @@ _METERED_AUTH = {"api_key": "an Anthropic API key", "api_key_helper": "an API ke
 METERED_HINT = ("Claude Code would sign in with {0}, which bills API usage instead of your Claude subscription. Run `claude auth login` "
                 "with your Claude account (and remove any Bedrock, Vertex or Foundry switch from Hermes' environment), then select "
                 "this provider again.")
+CONSOLE_KEY_HINT = ("That is an Anthropic Console API key, not a Claude subscription login. Add a `claude "
+                    "setup-token` token (sk-ant-oat…) or a Claude config directory you are signed in to.")
 LOGGED_OUT_HINT = ("Claude Code is installed but has no usable login in the environment Hermes runs it in. Run `claude auth login` "
                    "as the user Hermes runs as, set CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) in Hermes' environment, "
                    "or point the claude_config_dir plugin setting (or CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR) "
@@ -309,6 +311,12 @@ _CONFIG_DIR_ENV = ("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", "CLAUDE_CONFIG_DI
 # the pool is on to every client it builds for this provider as `api_key`; any other value is core's placeholder.
 CONFIG_DIR_KEY_PREFIX = "claude-config-dir:"
 TOKEN_KEY_PREFIX = "sk-ant-"
+CONSOLE_API_KEY_PREFIX = "sk-ant-api"
+
+
+def is_console_api_key(api_key):
+    """Whether ``api_key`` is an Anthropic Console API key (``sk-ant-api…``), which bills API usage."""
+    return isinstance(api_key, str) and api_key.strip().startswith(CONSOLE_API_KEY_PREFIX)
 
 
 def pool_login(api_key):
@@ -317,7 +325,10 @@ def pool_login(api_key):
         return None
     if api_key.startswith(CONFIG_DIR_KEY_PREFIX) and api_key[len(CONFIG_DIR_KEY_PREFIX):].strip():
         return "config_dir", api_key[len(CONFIG_DIR_KEY_PREFIX):].strip()
-    return ("token", api_key.strip()) if api_key.strip().startswith(TOKEN_KEY_PREFIX) else None
+    token = api_key.strip()
+    if token.startswith(TOKEN_KEY_PREFIX) and not token.startswith(CONSOLE_API_KEY_PREFIX):
+        return "token", token
+    return None
 
 
 def current_pool_login():
@@ -329,7 +340,10 @@ def current_pool_login():
         from agent.credential_pool_plugin import external_process_pool_key
     except ImportError:
         return None
-    login = pool_login(external_process_pool_key(PLUGIN_ID))
+    raw_key = external_process_pool_key(PLUGIN_ID)
+    if is_console_api_key(raw_key):
+        raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
+    login = pool_login(raw_key)
     if login is None:
         from agent.credential_pool import load_pool
         pool = load_pool(PLUGIN_ID)

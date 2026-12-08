@@ -5,6 +5,7 @@
 ### Fixed
 
 - Under `isolate_profile_logins`, a served profile without its own `CLAUDE_CODE_OAUTH_TOKEN` whose `claude_config_dir` (or profile-scoped `CLAUDE_CONFIG_DIR` / `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`) is relative or resolves — through `~`, `..`, symlinks, or case-insensitive paths — to the shared native login is now refused with `ClaudeCodeLoggedOut` instead of falling back to the launch process's login (#729, building on #770 by @SHANNWD).
+- The `hermes auth add` prompt says that typing is hidden, so an empty-looking prompt is not mistaken for a hang.
 
 ## [0.5.2] - 2026-12-08
 

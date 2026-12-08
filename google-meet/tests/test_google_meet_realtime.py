@@ -110,7 +110,8 @@ def test_connect_sends_session_update_with_voice_and_instructions(monkeypatch):
     assert update["type"] == "session.update"
     s = update["session"]
     assert s["instructions"] == "Be brief."
-    assert set(s["modalities"]) == {"audio", "text"}
+    assert s["type"] == "realtime"
+    assert "modalities" not in s and s["output_modalities"] == ["audio"]
     audio_out = s["audio"]["output"]
     assert audio_out["voice"] == "verse"
     assert audio_out["format"]["type"] == "audio/pcm"

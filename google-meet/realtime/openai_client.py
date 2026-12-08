@@ -61,15 +61,10 @@ class RealtimeSession:
             self._ws = connect(url, additional_headers=headers)
         except TypeError:
             self._ws = connect(url, extra_headers=headers)
+        # GA rejects a session.update without session.type, and takes output_modalities, not modalities.
         self._send_json({"type": "session.update", "session": {
-            "instructions": self.instructions,
-            "audio": {
-                "output": {
-                    "voice": self.voice,
-                    "format": {"type": "audio/pcm", "rate": self.sample_rate},
-                }
-            },
-            "modalities": ["audio", "text"],
+            "type": "realtime", "instructions": self.instructions, "output_modalities": ["audio"],
+            "audio": {"output": {"voice": self.voice, "format": {"type": "audio/pcm", "rate": self.sample_rate}}},
         }})
 
     def close(self) -> None:

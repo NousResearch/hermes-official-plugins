@@ -488,7 +488,11 @@ def _sessions_for_day(
         last_active = float(info.get("last_active") or started)
         if last_active < day_start or started >= day_end:
             continue
-        msg_count = int(info.get("message_count") or 0)
+        msg_count = int(
+            (session.get("message_count") if isinstance(session, dict) else None)
+            or info.get("message_count")
+            or 0
+        )
         if selected and (len(selected) >= max_sessions or msg_total + msg_count > max_messages):
             break
         selected.append(session)

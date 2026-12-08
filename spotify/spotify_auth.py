@@ -242,11 +242,39 @@ def _loopback_tls_context() -> ssl.SSLContext:
         return _load_loopback_context(cert_path, key_path)
 
 
-def _wait_for_callback(redirect_uri: str, *, timeout_seconds: float = 180.0) -> dict[str, Any]:
+def _wait_for_callback(
+    redirect_uri: str,
+    *,
+    timeout_seconds: float = 180.0,
+    expected_state: Optional[str] = None,
+) -> dict[str, Any]:
+    from urllib.parse import parse_qs
+
     from hermes_cli.auth_device_flow import (
         _bind_loopback_callback_server, _make_loopback_callback_handler, _serve_loopback_callback)
     host, port, path = _validate_redirect_uri(redirect_uri)
     handler_cls, result = _make_loopback_callback_handler(path, display_name="Spotify")
+    if expected_state is not None:
+        base_handler_cls = handler_cls
+
+        class _StateValidatingHandler(base_handler_cls):
+            """Ignore unrelated/invalid callbacks while keeping the OAuth login pending (#730)."""
+
+            def do_GET(self):  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path == path:
+                    params = parse_qs(parsed.query)
+                    cb_state = (params.get("state") or [None])[0]
+                    has_payload = bool(params.get("code") or params.get("error"))
+                    if cb_state != expected_state or not has_payload:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b"Ignored unrelated or invalid Spotify OAuth callback.")
+                        return
+                super().do_GET()
+
+        handler_cls = _StateValidatingHandler
     server = _bind_loopback_callback_server(
         host, port, handler_cls, err=_err, bind_failed_code="spotify_callback_bind_failed")
     if urlparse(redirect_uri).scheme == "https":
@@ -497,7 +525,11 @@ def login(args) -> None:
         print("Browser opened for Spotify authorization." if opened
               else "Could not open the browser automatically; use the URL above.")
 
-    callback = _wait_for_callback(redirect_uri, timeout_seconds=float(getattr(args, "timeout", None) or 180.0))
+    callback = _wait_for_callback(
+        redirect_uri,
+        timeout_seconds=float(getattr(args, "timeout", None) or 180.0),
+        expected_state=state_nonce,
+    )
     if callback.get("error"):
         raise SystemExit(f"Spotify authorization failed: {callback.get('error_description') or callback['error']}")
     if callback.get("state") != state_nonce:

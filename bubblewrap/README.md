@@ -138,6 +138,24 @@ top-level names (`["projects", "bin"]`). The working directory and its parents s
 directory under the home directory shows its whole top-level entry; that is Hermes' own `PATH`, so
 a gateway run as a service may need `bin` in `home_allow`.
 
+#### Mount precedence for the HOME policy
+
+When `HOME` policy, explicit `binds`, the working directory (`terminal.cwd`), and hidden paths overlap, `bwrap` receives them in a fixed order so the operator's guarantees stay predictable:
+
+1. **Empty `HOME` tmpfs (`--tmpfs $HOME`)**: starts with an empty home directory so nothing under `$HOME` is exposed by default.
+2. **Allowlisted top-level entries**: non-dot entries (under `home_default_deny: dot`) and allowlisted dot entries not covered by `hidden_paths` are bound in. Dot entries are always read-only (`--ro-bind-try`); non-dot entries are writable only when `$HOME` falls inside a writable root.
+3. **Default-deny subdirectories (`~/.config`, `~/.local`, `~/.local/share`)**: each directory is sealed with its own `--tmpfs`, and only allowlisted children (not covered by `hidden_paths`) are mounted read-only inside it.
+4. **Explicit `binds` and working-directory mounts**: applied **after** the `HOME` policy and default-deny tmpfs mounts, so an explicit bind (or `terminal.cwd`) at or above a default-deny directory covers that tmpfs and grants the requested access.
+5. **Hidden paths (`hide` and built-in credential stores)**: applied **after** explicit binds. Any hidden directory inside a visible mount is masked with `--tmpfs` and any hidden file with an empty `--ro-bind`, so credentials and `hide` paths stay hidden even when a broader bind or working directory encloses them.
+6. **Read-only remounts (`--remount-ro`)**: `$HOME` and every default-deny tmpfs **not** covered by an explicit bind are remounted read-only so commands cannot create new top-level entries. Default-deny directories covered by an operator bind are skipped so `bwrap` preserves the operator's bind and does not fail on a non-mountpoint path.
+
+If a requested combination cannot preserve the policy, environment construction fails fast with a `ValueError` naming the setting to fix instead of silently relaxing isolation — for example:
+
+- `home_default_deny: all` when `HOME` is not a usable directory (`HOME ... is not a usable directory, so nothing under it could be hidden`).
+- A read-only operator bind that cannot be bound safely (`<bind> is read-only, but the bubblewrap backend cannot bind it safely`).
+- `terminal.cwd` set to `/` (`terminal.cwd must not be / with the bubblewrap backend`).
+- A `terminal.home_mode` profile home that cannot be bound safely (`terminal.home_mode=... cannot be bound safely`).
+
 The allowlist and the hidden set are fixed when the backend starts, so a command cannot widen them by
 changing `PATH`. The listing of the home directory is read at every command, so a directory you create
 on the host shows up in the next command.

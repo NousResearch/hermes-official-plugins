@@ -1,0 +1,5 @@
+name: google
+kind: model-provider
+version: 1.0.0
+description: Google Gemini (Google AI Ultra plan and Gemini API key)
+author: Nous Research

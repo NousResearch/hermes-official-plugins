@@ -32,6 +32,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -464,8 +465,85 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
 
 # --- Post payload builders and parsers ---
 
+_BOLD_PAIR_RE = re.compile(r"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*")
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]*`)")
+_BOLD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")  # any indent: fences inside list items are code too
+
+
+def _md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in "PS"
+
+
+def _md_word(ch: str) -> bool:
+    return bool(ch) and not ch.isspace() and not _md_punct(ch)
+
+
+def _fix_bold_span(text: str) -> str:
+    """Move edge punctuation outside ``**`` when CommonMark flanking would leave the stars literal.
+
+    ``**结论：**正文`` / ``正文**“引语”**`` render as raw asterisks in Feishu because a delimiter
+    touching punctuation on its inner side must touch whitespace or punctuation on its outer side.
+    Only delimiters that would actually fail are rewritten, e.g. ``**结论**：正文``.
+    """
+    def _repl(m: re.Match) -> str:
+        inner = m.group(1)
+        before = text[m.start() - 1] if m.start() > 0 else ""
+        after = text[m.end()] if m.end() < len(text) else ""
+        def _run(s: str, ok, from_end: bool) -> int:
+            n = 0
+            while n < len(s) and ok(s[-1 - n] if from_end else s[n]):
+                n += 1
+            return n
+
+        fix_lead = _md_punct(inner[0]) and _md_word(before)
+        fix_trail = _md_punct(inner[-1]) and _md_word(after)
+        if not (fix_lead or fix_trail):
+            return m.group(0)
+        opener = lambda c: unicodedata.category(c) in ("Ps", "Pi")
+        closer = lambda c: unicodedata.category(c) in ("Pe", "Pf")
+        n_lead = _run(inner, _md_punct if fix_lead else opener, False)
+        n_trail = _run(inner, _md_punct if fix_trail else closer, True)
+        # Keep paired quotes/brackets together: only pull the other side's opener/closer out too
+        # when this side actually moved a matching bracket.
+        if not fix_lead and not any(closer(c) for c in inner[len(inner) - n_trail:]):
+            n_lead = 0
+        if not fix_trail and not any(opener(c) for c in inner[:n_lead]):
+            n_trail = 0
+        core = inner[n_lead:len(inner) - n_trail]
+        if not core.strip() or core != core.strip():
+            return m.group(0)
+        return f"{inner[:n_lead]}**{core}**{inner[len(inner) - n_trail:]}"
+
+    return _BOLD_PAIR_RE.sub(_repl, text)
+
+
+def _normalize_feishu_bold(content: str) -> str:
+    if "**" not in content:
+        return content
+    out: list[str] = []
+    fence = ""  # the open fence's marker run: ``` / ```` / ~~~ ...; closes on the same char, at least as long
+    for line in content.split("\n"):
+        marker = _BOLD_FENCE_RE.match(line)
+        if fence:
+            out.append(line)
+            if (marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)
+                    and not line[marker.end():].strip()):
+                fence = ""
+            continue
+        if marker and not (marker.group(1)[0] == "`" and "`" in line[marker.end():]):
+            fence = marker.group(1)
+            out.append(line)
+            continue
+        if "**" not in line:
+            out.append(line)
+            continue
+        parts = _INLINE_CODE_SPLIT_RE.split(line)
+        out.append("".join(p if i % 2 else _fix_bold_span(p) for i, p in enumerate(parts)))
+    return "\n".join(out)
+
+
 def _build_markdown_post_payload(content: str) -> str:
-    rows = _build_markdown_post_rows(content)
+    rows = _build_markdown_post_rows(_normalize_feishu_bold(content))
     return json.dumps({"zh_cn": {"content": rows}}, ensure_ascii=False)
 
 

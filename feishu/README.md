@@ -282,6 +282,15 @@ FEISHU_REQUIRE_MENTION=false
 
 For per-chat control, set `require_mention` on a `group_rules` entry — see [Per-Group Access Control](#per-group-access-control) below.
 
+To keep the main group flow clean, set `reply_in_thread: true` and every reply opens (or stays in) a topic under the message it answers; replies to messages already inside a topic stay there either way:
+
+```yaml
+platforms:
+  feishu:
+    extra:
+      reply_in_thread: true   # default false
+```
+
 #### Bot Identity
 
 Hermes auto-detects the bot's `open_id` and display name on startup. You only need to set these manually when auto-detection cannot reach the Feishu API, or when your app uses tenant-scoped user IDs:

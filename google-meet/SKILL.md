@@ -46,7 +46,7 @@ Easiest path — run the built-in installer:
 hermes plugins install google-meet
 hermes meet install                 # PM dependencies + Chromium (transcribe only)
 hermes meet install --realtime      # + pulseaudio-utils / brew blackhole+ffmpeg
-hermes meet auth                    # optional; used by `hermes meet join` only (meet_join joins as a guest)
+hermes meet auth                    # optional; used by `hermes meet join`, and by meet_join only with use_saved_auth=true
 hermes meet setup                   # preflight checks
 ```
 

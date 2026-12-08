@@ -1,6 +1,6 @@
 # Hermes Mobile
 
-Official Hermes Agent plugin for paired mobile apps: push notifications (with encrypted previews and Live Activity snapshots) and device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers).
+Official Hermes Agent plugin for paired mobile apps: push notifications (with encrypted previews and Live Activity snapshots) and device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers, calls and message drafts the user confirms, and text from a shared screen).
 
 `hermes-mobile-app-connector` is installed from the official catalog (`hermes plugins install hermes-mobile-app-connector`) or by the mobile app, and loads quietly when no phone is paired and no push relay is configured. To turn it off:
 
@@ -29,7 +29,7 @@ Registers the send-only `push` gateway platform (`deliver: push` for cron jobs a
 
 ### Paired device capabilities
 
-Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
+Provides 19 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
 
 | Capability | iOS | Android |
 |---|---|---|
@@ -39,6 +39,9 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | Contacts | Contacts (limited access counts as access) | Contacts provider |
 | Location | Foreground only | Foreground only |
 | Alarms and timers | AlarmKit | Exact app-owned alarms with notifications |
+| Calls | System call prompt for the number | Dialler opened with the number |
+| Message drafts | Messages compose sheet | Default SMS app's compose screen |
+| Screen text | Shared screen (ScreenCaptureKit, ReplayKit before iOS 27), text recognised with Vision | Shared screen (MediaProjection), text recognised with ML Kit |
 | Background wake | Silent APNs push | FCM data message |
 
 | Tool | Grant | Result |
@@ -58,9 +61,30 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_alarm_create` | Alarms | One alarm, once or weekly |
 | `mobile_timer_start` | Alarms | One countdown timer |
 | `mobile_alarm_cancel` | Alarms | Cancellation of one alarm or timer |
+| `mobile_call_start` | Calls | A call to one number, started by the user on the phone (advertised when a paired device supports `phone.call`) |
+| `mobile_message_draft` | Message drafts | A text message opened for the user to review and send (advertised when a paired device supports `messages.draft`) |
+| `mobile_screen_read` | Screen text | The text visible on the screen the user is sharing (advertised when a paired device supports `screen.read`) |
 | `mobile_request_result` | Current profile | Status and result of an earlier request |
 
 A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
+
+### Calls, message drafts and screen text
+
+These three reach beyond the app's own data, so each has its own grant (`phone.call`, `messages.draft`, `screen.read`), each needs an app that registers the feature of the same name, and none acts or reads without the person holding the phone:
+
+- **`phone.call`** (`number`, optional `name`): the app shows the number and name and the user starts the call. Nothing is dialled without them. The agent cannot hear or speak on the call.
+- **`messages.draft`** (`to`, `body`): the app opens a message addressed and filled in. The user edits and sends it, or closes it.
+- **`screen.read`** (no arguments): the app answers with the text on the screen only while the user is sharing their screen with it, a session they start and stop on the phone and that the system marks as recording. Text is recognised on the phone; no image is sent.
+
+The bridge refuses what a plain call or text does not need before anything reaches the phone: a number is digits with an optional leading `+` and spaces, hyphens, dots or brackets, 3 to 15 digits, so `*` and `#` codes (call forwarding, USSD), pauses and letters never arrive; a draft has 1 to 10 recipients (numbers, or email addresses for iMessage) and at most 2,000 characters without control characters; reading the screen takes no arguments.
+
+| Operation | `succeeded` data | `unavailable` errors |
+|---|---|---|
+| `phone.call` | `outcome`: `started` (the app saw the call begin) or `handed_off` (the dialler is open; the app cannot tell whether the user called) | `declined` (the user said no), `locked` (the phone was not unlocked in time) |
+| `messages.draft` | `outcome`: `sent` or `handed_off` (the draft is open in another app) | `declined` (the user closed the draft) |
+| `screen.read` | `lines` (text top to bottom, at most 12,000 characters in all), `truncated`, `captured_at` | `no_screen_session` (the user is not sharing their screen) |
+
+A call or a draft waits on the user, who may take longer than the 35-second claim lease. The request stays open until it expires (five minutes); the app claims it again for a fresh lease and answers under that one, and treats a request id it has already shown as the same prompt. A request that expires unanswered is never acted on later. Both are writes: the same `idempotency_key` never prompts the user twice.
 
 ## Setup from the app
 
@@ -111,6 +135,7 @@ Approvals, questions, password/secret prompts, failed turns, cron and webhook de
 
 - **Encrypted notification previews**: Previews are encrypted end-to-end with AES-256-GCM using a key stored on the Hermes host and on paired devices. Without the key or `cryptography`, the plugin falls back to a generic content-free alert and never sends plaintext over the relay.
 - **Opaque Live Activity snapshots**: Profile and session identifiers are HMAC-SHA256 digests keyed by the install key; no names, raw session ids, tool names, or message text leave the server.
+- **Screen text**: `mobile_screen_read` returns whatever text is visible while the user shares their screen, which can include other apps' private content. Like every device result it enters the conversation and goes to your model provider, and is pruned from the server after 24 hours. No screenshot or image is requested or stored.
 - **Device access isolation**: Grants and selections on the phone are authoritative; revoking a grant or narrowing a scope immediately cancels queued work and clears cached results on the server. Device pairing tokens are stored hashed on the server. Arguments and results are pruned after 24 hours; spent idempotency-key hashes are retained for 30 days to prevent duplicate writes.
 - **Preserved legacy data paths**: To keep existing pairings working without re-pairing, data stays at its original locations:
   - Preview key (shared across profiles): `<root>/plugin-data/hermes-mobile-push/preview_key`

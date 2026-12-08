@@ -18,7 +18,7 @@ _schema_lock = threading.RLock()
 # Legacy data dir name kept so existing device pairings and queued requests survive.
 LEGACY_DATA_DIR_NAME = "hermes-mobile-device-access"
 NAME = LEGACY_DATA_DIR_NAME
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 
 OPERATIONS = {
     "calendar.events": "calendar.read", "calendar.create": "calendar.write",
@@ -28,6 +28,7 @@ OPERATIONS = {
     "location.current": "location.read", "contacts.search": "contacts.read",
     "alarms.list": "alarms.manage", "alarms.create": "alarms.manage",
     "timers.start": "alarms.manage", "alarms.cancel": "alarms.manage",
+    "phone.call": "phone.call", "messages.draft": "messages.draft", "screen.read": "screen.read",
 }
 CONTACT_FIELDS = {"phone", "email", "birthday", "address"}
 WEEKDAYS = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
@@ -41,11 +42,18 @@ HEALTH_METRICS = HEALTH_WRITE_METRICS | {
     "wrist_temperature", "lean_body_mass", "body_mass_index", "height", "sleep", "workouts"}
 HEALTH_INTERVALS = {"hour", "day", "week", "month"}
 WRITES = {"calendar.create", "reminders.create", "reminders.complete", "reminders.update", "health.log",
-          "alarms.create", "timers.start", "alarms.cancel"}
+          "alarms.create", "timers.start", "alarms.cancel", "phone.call", "messages.draft"}
 # What an app version can do beyond its grants. A phone registers the features it
 # supports; one that sends none (older Hermes Agent) has none of them, so a request that
 # needs one is refused rather than run by an app that would ignore its arguments.
-FEATURES = {"reminders.update", "reminders.query"}
+FEATURES = {"reminders.update", "reminders.query", "phone.call", "messages.draft", "screen.read"}
+# Operations that exist only in apps that register the feature of the same name. The user finishes a
+# call or a message on the phone (the app shows it and they confirm or send), and the screen is read
+# only while they share it, so none of these acts or reads without the person holding the phone.
+PHONE_ACTIONS = {"phone.call", "messages.draft", "screen.read"}
+PHONE_NUMBER_DIGITS = (3, 15)  # E.164 allows 15; three covers short service numbers
+MESSAGE_RECIPIENTS = 10
+MESSAGE_BODY_LENGTH = 2000
 REMINDER_STATUSES = {"incomplete", "completed", "all"}
 REMINDER_PRIORITIES = {"none", "low", "medium", "high"}
 REMINDER_LIST_ARGUMENTS = {"status", "due_start", "due_end", "include_undated", "completed_start", "completed_end",
@@ -80,6 +88,8 @@ def required_features(operation, arguments):
     """The app features a request needs beyond its grant."""
     if operation == "reminders.update":
         return {"reminders.update"}
+    if operation in PHONE_ACTIONS:
+        return {operation}
     if operation == "reminders.list" and set(arguments) & REMINDER_LIST_ARGUMENTS:
         return {"reminders.query"}
     if operation == "reminders.create" and set(arguments) & REMINDER_CREATE_QUERY_ARGUMENTS:
@@ -96,6 +106,31 @@ def _instant(value, name):
     if parsed is None or parsed.tzinfo is None:
         raise BridgeError(f"{name} is an ISO 8601 date and time with timezone")
     return parsed
+
+
+def _phone_number(value, name):
+    """A number a person could dial: digits with an optional leading + and the usual separators.
+    Star and hash codes (call forwarding, USSD), pauses and letters are refused, so a request can
+    never carry more than a plain call or text to that number."""
+    if not isinstance(value, str) or len(value) > 40 or not _printable(value):
+        raise BridgeError(f"{name} is a phone number such as +44 20 7946 0958")
+    text = value.strip()
+    digits = sum(character.isdigit() for character in text)
+    plain = all(character.isdigit() and character.isascii() or character in " -.()" for character in text.removeprefix("+"))
+    if not plain or not PHONE_NUMBER_DIGITS[0] <= digits <= PHONE_NUMBER_DIGITS[1]:
+        raise BridgeError(f"{name} is a phone number such as +44 20 7946 0958: digits, with an optional leading + "
+                          "and spaces, hyphens, dots or brackets; no * or # codes")
+
+
+def _email_address(value):
+    return (isinstance(value, str) and 3 <= len(value) <= 254 and value.count("@") == 1
+            and not value.startswith("@") and not value.endswith("@")
+            and all(character.isprintable() and not character.isspace() for character in value))
+
+
+def _printable(value, newlines=False):
+    """Text without control characters (line breaks and tabs allowed in a message body)."""
+    return all(character.isprintable() or (newlines and character in "\n\t") for character in value)
 
 
 def _day(value, name):
@@ -310,7 +345,34 @@ class Store:
                     raise BridgeError("weekdays lists days such as monday or saturday")
 
     @staticmethod
+    def _check_phone_action(operation, arguments):
+        if operation == "phone.call":
+            _phone_number(arguments.get("number"), "number")
+            name = arguments.get("name")
+            if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 100
+                                     or not _printable(name)):
+                raise BridgeError("name is the person or place being called, at most 100 characters")
+        elif operation == "messages.draft":
+            recipients = arguments.get("to")
+            if not isinstance(recipients, list) or not 1 <= len(recipients) <= MESSAGE_RECIPIENTS:
+                raise BridgeError(f"to lists 1 to {MESSAGE_RECIPIENTS} phone numbers or email addresses")
+            for recipient in recipients:
+                if not _email_address(recipient):
+                    _phone_number(recipient, "Each recipient in to")
+            body = arguments.get("body")
+            if (not isinstance(body, str) or not body.strip() or len(body) > MESSAGE_BODY_LENGTH
+                    or not _printable(body, newlines=True)):
+                raise BridgeError(f"body is the message text, at most {MESSAGE_BODY_LENGTH} characters")
+        elif arguments:
+            raise BridgeError("Reading the screen takes no arguments")
+
+    @staticmethod
     def _outdated(needed):
+        for feature, what in (("phone.call", "place calls"), ("messages.draft", "draft messages"),
+                              ("screen.read", "read the screen")):
+            if feature in needed:
+                raise AccessUnavailable(f"The Hermes Agent app on the phone is too old to {what}. Ask the user to "
+                                        "update Hermes Agent, then try again.", update_required=True)
         what = "edit reminders" if "reminders.update" in needed else (
             "choose a Reminders list or priority, or filter and page reminders")
         raise AccessUnavailable(f"The Hermes Agent app on the iPhone is too old to {what}. Ask the user to update Hermes Agent "
@@ -451,6 +513,8 @@ class Store:
                 self._check_alarm(operation, arguments)
             if operation.startswith("reminders."):
                 self._check_reminder(operation, arguments)
+            if operation in PHONE_ACTIONS:
+                self._check_phone_action(operation, arguments)
             if db.execute("SELECT count(*) FROM requests WHERE status IN ('pending','running')").fetchone()[0] >= 32:
                 raise BridgeError("Too many pending device requests")
             request_id = uuid.uuid4().hex

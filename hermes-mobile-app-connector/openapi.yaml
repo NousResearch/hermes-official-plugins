@@ -476,7 +476,9 @@ components:
           type: array
           maxItems: 16
           items: {type: string}
-          description: Permission names such as `calendar.read`.
+          description: >
+            Permission names such as `calendar.read`. `phone.call`, `messages.draft` and
+            `screen.read` each stand alone: a phone that grants one grants neither of the others.
         token: {type: string, minLength: 32, maxLength: 128}
         scope: {$ref: "#/components/schemas/DeviceScope"}
         features:
@@ -484,8 +486,10 @@ components:
           maxItems: 64
           items: {type: string}
           description: >
-            What this app version can do beyond its grants, such as `reminders.update` and
-            `reminders.query`. Absent from older apps, which have none of them; unknown names are ignored.
+            What this app version can do beyond its grants: `reminders.update`, `reminders.query`,
+            `phone.call`, `messages.draft` and `screen.read`. Absent from older apps, which have none
+            of them; unknown names are ignored. A request that needs a feature the app lacks is
+            refused, not queued.
     DeviceRegistered:
       type: object
       additionalProperties: false
@@ -507,7 +511,7 @@ components:
             - {type: "null"}
         operation:
           type: string
-          description: Such as `calendar.events` or `reminders.create`.
+          description: Such as `calendar.events`, `reminders.create`, `phone.call`, `messages.draft` or `screen.read`.
         arguments:
           type: object
           additionalProperties: true
@@ -565,8 +569,17 @@ components:
       properties:
         status: {type: string, enum: [succeeded, unavailable, failed]}
         data:
-          description: The operation's answer.
-        error: {type: string}
+          description: >
+            The operation's answer. `phone.call`: `{outcome: started | handed_off}`.
+            `messages.draft`: `{outcome: sent | handed_off}`. `screen.read`:
+            `{lines: [string], truncated: boolean, captured_at: date-time}`, at most 12,000
+            characters of text and no image.
+        error:
+          type: string
+          description: >
+            Why the operation did not succeed. With `unavailable`: `declined` (the user said no to a
+            call or closed a draft), `locked` (the phone was not unlocked in time for a call) or
+            `no_screen_session` (the user is not sharing their screen).
         observed_at: {type: string, format: date-time}
     DeviceCompletion:
       type: object

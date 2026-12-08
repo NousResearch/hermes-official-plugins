@@ -105,3 +105,46 @@ async def test_write_sinks_records_each_url_and_skips_completed_on_retry(tmp_pat
     fail_second = False
     await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
     assert seen_urls == ["https://hook.example/b"]
+
+
+@pytest.mark.asyncio
+async def test_retry_posts_the_url_that_failed_with_a_sender_that_honors_existing_records(tmp_path):
+    # The real Teams sender returns an existing sink record unchanged instead of posting
+    # (core TeamsSummaryWriter.write_summary): the per-URL loop must not hand it the
+    # half-finished record, or the URL that failed is marked delivered without a post.
+    store = TeamsPipelineStore(tmp_path / "store.json")
+    posted = []
+    fail_b = True
+
+    async def sender(payload, cfg, existing):
+        if existing:
+            return dict(existing)
+        url = cfg["incoming_webhook_url"]
+        if fail_b and url.endswith("/b"):
+            raise RuntimeError("transient error")
+        posted.append(url)
+        return {"url": url}
+
+    pipeline = TeamsMeetingPipeline(
+        graph_client=MagicMock(),
+        store=store,
+        config={
+            "teams_delivery": {
+                "enabled": True,
+                "mode": "incoming_webhook",
+                "incoming_webhook_urls": ["https://hook.example/a", "https://hook.example/b"],
+            }
+        },
+        teams_sender=sender,
+    )
+    ref = TeamsMeetingRef(organizer_user_id="org-1", meeting_id="mtg-honor")
+    job = TeamsMeetingPipelineJob(
+        job_id="job-honor", event_id="ev-honor", source_event_type="transcript", dedupe_key="dk-honor", status="queued", meeting_ref=ref
+    )
+    with pytest.raises(RuntimeError, match="transient error"):
+        await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    fail_b = False
+    await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    assert posted == ["https://hook.example/a", "https://hook.example/b"]
+    record = store.get_sink_record("teams:mtg-honor")
+    assert set(record["deliveries_by_url"]) == {"https://hook.example/a", "https://hook.example/b"}

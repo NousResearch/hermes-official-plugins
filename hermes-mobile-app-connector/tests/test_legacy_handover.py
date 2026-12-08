@@ -224,6 +224,7 @@ def test_targeted_unload_cleans_up_prior_activity_even_after_legacy_starts_sendi
     activity_mod = sys.modules[hermes.adapter.activity.__name__]
     posts = []
     tracker = activity_mod.Tracker(post=lambda relay, snap: posts.append(snap))
+    tracker._kick = lambda: None  # This test drives flush() itself: no worker posting alongside it.
     hermes.adapter._activity_tracker = tracker
     fields = dict(session_id="20261204_090001_abcdef", task_id="task", turn_id="turn-1",
                   model="test/model", platform="desktop")
@@ -245,6 +246,7 @@ def test_unloading_without_a_legacy_plugin_cleans_up_and_says_idle(hermes):
     activity_mod = sys.modules[hermes.adapter.activity.__name__]
     posts = []
     tracker = activity_mod.Tracker(post=lambda relay, snap: posts.append(snap))
+    tracker._kick = lambda: None  # This test drives flush() itself: no worker posting alongside it.
     hermes.adapter._activity_tracker = tracker
     hermes.plugins.invoke_hook("pre_api_request", session_id="20261204_090001_abcdef", task_id="task",
                                turn_id="turn-1", model="test/model", platform="desktop")

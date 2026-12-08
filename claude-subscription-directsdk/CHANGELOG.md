@@ -5,6 +5,7 @@
 ### Fixed
 
 - A request refused under `extra_usage: stop` or `ask` now tells Hermes when the plan window reopens and which account-wide window (`five_hour` or `seven_day`) is spent, the same way the relay's own limit answer does. With several pooled logins, the refused login is benched as a whole until that reset and the next login takes over; it used to be cooled down for the one requested model only, and Hermes' limit notice named no reset time (#688).
+- `hermes auth status` puts a rate-limited config-directory login back in rotation when Claude Code's usage check shows every account-wide plan window (5-hour, weekly) under 100%, so a window that reopened early (a reset credit, an early reset) no longer stays benched until the old reset time or a manual `hermes auth reset`. A `claude setup-token` login is not checked (Claude Code reports no usage for a token), and a check that gives no answer leaves the bench as it was (#690).
 
 ## [0.5.0] - 2026-11-28
 

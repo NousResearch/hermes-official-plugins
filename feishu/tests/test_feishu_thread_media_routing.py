@@ -149,7 +149,7 @@ async def test_thread_id_rejection_is_retried_through_the_reply_api(msg_type, pa
     adapter._thread_anchors = collections.OrderedDict()
     seen: list = []
 
-    async def fake_send_raw(*, chat_id, msg_type, payload, reply_to, metadata):
+    async def fake_send_raw(*, chat_id, msg_type, payload, reply_to, metadata, uuid_value=None):
         seen.append(reply_to)
         if reply_to is None:
             return _rejected()
@@ -176,7 +176,7 @@ async def test_no_anchor_never_escapes_to_the_parent_chat():
     adapter._thread_anchors = collections.OrderedDict()
     calls: list = []
 
-    async def fake_send_raw(*, chat_id, msg_type, payload, reply_to, metadata):
+    async def fake_send_raw(*, chat_id, msg_type, payload, reply_to, metadata, uuid_value=None):
         calls.append((reply_to, metadata))
         return _rejected()
 

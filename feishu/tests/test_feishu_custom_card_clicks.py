@@ -4,9 +4,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from feishu_plugin import adapter as feishu_module
 from feishu_plugin.adapter import FeishuAdapter
-from gateway.config import PlatformConfig
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import MessageType
 
 
@@ -14,7 +13,7 @@ from gateway.platforms.base import MessageType
 async def test_custom_card_click_forwards_form_value_as_text_without_token_id():
     adapter = FeishuAdapter.__new__(FeishuAdapter)
     adapter.config = PlatformConfig(enabled=True)
-    adapter.platform = feishu_module.Platform.FEISHU
+    adapter.platform = Platform("feishu")
     adapter._card_action_tokens = {}
     adapter._group_policy = "allowlist"
     adapter._default_group_policy = None

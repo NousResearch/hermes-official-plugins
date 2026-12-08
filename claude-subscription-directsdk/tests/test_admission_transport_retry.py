@@ -120,10 +120,16 @@ def _wait_for(predicate, timeout=5):
 def test_a_reset_before_the_first_body_byte_buys_one_retry(peer):
     gate = _gate(peer)
     try:
-        conn, response = _post(gate)
-        assert response.status == 200
-        _drain(response)
-        conn.close()
+        try:
+            conn, response = _post(gate)
+        except http.client.RemoteDisconnected:
+            # Windows can discard the upstream's 200 headers with the RST before the relay reads them: the relay
+            # then has nothing to forward and closes, and native sees the same pre-delivery transport failure.
+            pass
+        else:
+            assert response.status == 200
+            _drain(response)
+            conn.close()
         _wait_for(lambda: gate.failure is not None)
         source = getattr(gate, 'failure_source', None)
         forwarded = getattr(gate, 'forwarded', None)

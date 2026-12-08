@@ -162,6 +162,43 @@ def test_all_reads_triage_and_exports(populated):
         assert secret not in response.text
 
 
+def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatch):
+    module, client = api
+    root = tmp_path / 'repo'; (root / 'vendor_out_of_scope').mkdir(parents=True)
+    (root / 'app.py').write_text('def get_invoice(invoice_id):\n    return invoices.get(invoice_id)\n')
+    outside = [f'vendor_out_of_scope/module_with_a_rather_long_descriptive_name_{i:04d}.py' for i in range(1000)]
+    for path in outside:
+        (root / path).write_text('x = 1\n')
+    spec = importlib.util.spec_from_file_location('security_acceptance_helpers', ROOT / 'tests/integration/test_end_to_end_static.py')
+    helpers = importlib.util.module_from_spec(spec); spec.loader.exec_module(helpers)
+    service = module.get_service()
+    plan = service.start_scan(path=str(root), scope=['app.py'])
+    sid = plan['scanId']
+    candidate = helpers.candidate_for(root)
+    candidate['evidenceState'] = 'source_supported'
+    service.submit_worker_result(helpers.worker(plan, [candidate]))
+    service.finalize(sid)
+    fid = service.list_findings()['items'][0]['finding_id']
+    stored = service.store.get_scan(sid)['options']['excluded']
+    reasons = {}
+    for item in stored:
+        reasons[item['reason']] = reasons.get(item['reason'], 0) + 1
+    assert reasons.get('out_of_scope') == len(outside)
+    cap = 50000
+    assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
+    reads = {'/scans': lambda body: {r['scan_id']: r for r in body['items']}[sid],
+             '/scans/' + sid: lambda body: body, '/findings/' + fid: lambda body: body['scan']}
+    for path, scan_of in reads.items():
+        response = client.get(PREFIX + path)
+        assert response.status_code == 200, (path, response.text[:200])
+        assert scan_of(response.json())['options']['excluded'] == {
+            'total': len(stored), 'byReason': reasons,
+            'items': [i for i in stored if i['reason'] != 'out_of_scope'], 'itemsTruncated': False}
+        assert not any(p in response.text for p in outside)
+    assert service.store.get_scan(sid)['options']['excluded'] == stored
+
+
 def test_scan_actions_policy_and_events(api, tmp_path, monkeypatch):
     import types
     module, client = api

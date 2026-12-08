@@ -860,7 +860,7 @@ def _activity_begin(fields):
     session_id = str(fields.get("session_id") or "")
     platform = str(fields.get("platform") or "").lower()  # "subagent" for a delegated child
     tracker = _activity()
-    if not tracker.counts(session_id, platform, natively_notifying=NATIVELY_NOTIFYING,
+    if not tracker.counts(session_id, platform, natively_notifying=NATIVELY_NOTIFYING | _muted_platforms(),
                           kanban_worker=bool(os.getenv("HERMES_KANBAN_TASK")), ctx=_ctx):
         return
     tracker.begin(session_id, profile=_activity_profile(), relay=_relay_settings(),
@@ -1098,19 +1098,42 @@ def _delegated_turn(fields):
 
 
 def _gateway_platform_notifies(platform):
-    """Whether a finished turn on *platform* notifies, by ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``.
+    """Whether a finished turn on *platform* notifies, by ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``
+    and ``HERMES_MOBILE_PUSH_MUTE_PLATFORMS``.
 
-    Set, it names exactly the gateway platforms (messaging platforms, webhooks,
-    the API server) whose turns notify; unset, those that do not notify natively
+    The allowlist, when set, names exactly the gateway platforms (messaging platforms,
+    webhooks, the API server) whose turns notify; unset, those that do not notify natively
     do. The app's, the desktop's and the CLI's own turns and subagents are not
-    gateway platforms here and always notify (cron and Kanban are decided before).
+    gateway platforms here and notify regardless of it (cron and Kanban are decided before).
+    A platform on the mute list never notifies, whichever kind it is (``_muted_platforms``).
     """
+    if platform in _muted_platforms():
+        return False
     if platform in _OWN_SURFACES or platform == "subagent":
         return True
-    allowed = _gate("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
+    allowed = _listed_platforms("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
     if allowed:
-        return platform in {p.strip().lower() for p in allowed.split(",") if p.strip()}
+        return platform in allowed
     return platform not in NATIVELY_NOTIFYING
+
+
+def _listed_platforms(name):
+    """The platforms a comma-separated gate variable names, lowercased; empty when unset."""
+    try:
+        raw = _gate(name)
+    except Exception:
+        logger.debug("Could not read %s", name, exc_info=True)
+        return frozenset()
+    return frozenset(p.strip().lower() for p in str(raw or "").split(",") if p.strip())
+
+
+def _muted_platforms():
+    """``HERMES_MOBILE_PUSH_MUTE_PLATFORMS``: surfaces whose finished turns send no reply push and
+    show no Live Activity, because the client there already tells the user (an ACP client that
+    notifies, say). It wins over ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS`` and applies to any surface
+    named, the app's and the desktop's included. Approvals and questions still notify: a wait
+    nobody hears about stalls the turn. Read per call, per profile where profiles share a gateway."""
+    return _listed_platforms("HERMES_MOBILE_PUSH_MUTE_PLATFORMS")
 
 
 def _autonomous_silence(body):

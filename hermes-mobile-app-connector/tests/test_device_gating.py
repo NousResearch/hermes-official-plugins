@@ -35,6 +35,19 @@ ALL_DEVICE_TOOLS = {
     "mobile_alarm_create",
     "mobile_timer_start",
     "mobile_alarm_cancel",
+    "mobile_device_status",
+    "mobile_notifications_recent",
+    "mobile_geofence_set",
+    "mobile_geofences_list",
+    "mobile_geofence_remove",
+}
+# Tools of operations only a newer app knows: offered once a phone registers the feature and shares the grant.
+FEATURE_TOOLS = {
+    "mobile_device_status": ("device.status", "device.read"),
+    "mobile_notifications_recent": ("notifications.recent", "notifications.read"),
+    "mobile_geofence_set": ("geofences", "location.geofence"),
+    "mobile_geofences_list": ("geofences", "location.geofence"),
+    "mobile_geofence_remove": ("geofences", "location.geofence"),
 }
 
 
@@ -81,12 +94,16 @@ def test_all_device_tools_gate_on_paired_device_without_creating_bridge_db(tmp_p
     plugin.register(Context())
     assert set(tools) == ALL_DEVICE_TOOLS
 
-    # All 15 non-update tools share one check_fn (one cached probe per pass); update uses can_update_reminders.
+    # All 15 base tools share one check_fn (one cached probe per pass); update uses can_update_reminders,
+    # and the tools of one newer feature share one check between them.
     for name, entry in tools.items():
         if name == "mobile_reminder_update":
             assert entry["check_fn"] is plugin.can_update_reminders
+        elif name in FEATURE_TOOLS:
+            assert entry["check_fn"] is not plugin.has_paired_device
         else:
             assert entry["check_fn"] is plugin.has_paired_device
+    assert len({tools[name]["check_fn"] for name in FEATURE_TOOLS}) == len(set(FEATURE_TOOLS.values()))
 
     # Unpaired home: every tool's check_fn returns False and neither plugin-data nor bridge.db is created.
     assert [name for name, entry in tools.items() if entry["check_fn"]()] == []
@@ -96,12 +113,22 @@ def test_all_device_tools_gate_on_paired_device_without_creating_bridge_db(tmp_p
     store = bridge.open_store(home)
     store.register("phone", "Phone", ["location.read"], TOKEN)
     offered = {name for name, entry in tools.items() if entry["check_fn"]()}
-    assert offered == ALL_DEVICE_TOOLS - {"mobile_reminder_update"}
+    assert offered == ALL_DEVICE_TOOLS - {"mobile_reminder_update"} - set(FEATURE_TOOLS)
 
-    # After enabling reminders.write + reminders.update feature: all 16 tools pass.
+    # After enabling reminders.write + reminders.update feature: the 16 tools older apps know pass.
     store.register("phone", "Phone", ["reminders.write"], TOKEN, features=["reminders.update"])
     offered = {name for name, entry in tools.items() if entry["check_fn"]()}
-    assert offered == ALL_DEVICE_TOOLS
+    assert offered == ALL_DEVICE_TOOLS - set(FEATURE_TOOLS)
+
+    # A newer feature's tools need both the feature and its grant: either alone offers nothing.
+    for tool, (feature, grant) in FEATURE_TOOLS.items():
+        scope = {"notification_apps": [{"id": "com.example.mail", "title": "Mail"}]}
+        store.register("phone", "Phone", [grant], TOKEN, scope)
+        assert tools[tool]["check_fn"]() is False, tool
+        store.register("phone", "Phone", ["location.read"], TOKEN, scope, features=[feature])
+        assert tools[tool]["check_fn"]() is False, tool
+        store.register("phone", "Phone", [grant], TOKEN, scope, features=[feature])
+        assert tools[tool]["check_fn"]() is True, tool
 
 
 def test_readonly_device_check_handles_empty_db_and_does_not_block_on_writer(tmp_path):
@@ -253,5 +280,5 @@ def test_hermes_discovery_offers_zero_device_tools_until_a_device_is_paired(tmp_
     result = json.loads(out.read_text())
     assert result["before"] == []
     assert result["before_db_exists"] is False
-    assert set(result["after_pair"]) == ALL_DEVICE_TOOLS - {"mobile_reminder_update"}
-    assert set(result["after_update_feature"]) == ALL_DEVICE_TOOLS
+    assert set(result["after_pair"]) == ALL_DEVICE_TOOLS - {"mobile_reminder_update"} - set(FEATURE_TOOLS)
+    assert set(result["after_update_feature"]) == ALL_DEVICE_TOOLS - set(FEATURE_TOOLS)

@@ -103,6 +103,11 @@ class Registration(BaseModel):
     scope: dict
     # What the app can do beyond its grants. Older apps send none.
     features: list[str] | None = Field(default=None, max_length=64)
+    # What the phone is, for the agent's answers and for bug reports. Older apps send neither.
+    platform: str | None = Field(default=None, max_length=16)
+    app_version: str | None = Field(default=None, min_length=1, max_length=32)
+    # The places the phone still watches, so one the user removed there stops counting here.
+    geofence_ids: list[str] | None = Field(default=None, max_length=64)
 
 
 class Completion(BaseModel):
@@ -110,15 +115,28 @@ class Completion(BaseModel):
     result: dict
 
 
+class DeviceEvent(BaseModel):
+    """Something the phone reports on its own. Today: crossing the edge of a watched place."""
+    type: str = Field(min_length=1, max_length=32)
+    geofence_id: str = Field(min_length=1, max_length=64)
+    transition: str = Field(min_length=1, max_length=16)
+    occurred_at: str = Field(min_length=1, max_length=64)
+    event_id: str = Field(min_length=8, max_length=64)
+
+
 @router.get("/setup")
 def setup():
-    return {"protocol_version": 2, "plugin_version": _bridge.VERSION, "state": "ready", "profiles": profile_names()}
+    # capabilities: what this plugin version understands, so an app offers no grant it would refuse.
+    return {"protocol_version": 2, "plugin_version": _bridge.VERSION, "state": "ready", "profiles": profile_names(),
+            "capabilities": {"grants": sorted(set(_bridge.OPERATIONS.values())), "features": sorted(_bridge.FEATURES),
+                             "events": sorted(_bridge.EVENTS)}}
 
 
 @router.put("/devices/{device_id}")
 def register(device_id: str, body: Registration, profile: str | None = None):
     with errors():
-        store(profile).register(device_id, body.name, body.grants, body.token, body.scope, body.features)
+        store(profile).register(device_id, body.name, body.grants, body.token, body.scope, body.features,
+                                platform=body.platform, app_version=body.app_version, geofence_ids=body.geofence_ids)
     return {"status": "registered"}
 
 
@@ -140,6 +158,18 @@ def complete(device_id: str, request_id: str, body: Completion, profile: str | N
         completed = value.complete(device_id, credential, request_id, body.lease, body.result)
     follow_up(value)
     return completed
+
+
+@router.post("/devices/{device_id}/events")
+def event(device_id: str, body: DeviceEvent, profile: str | None = None, x_hermes_mobile_device_token: str = Header(default="")):
+    """A crossing the phone reports. The answer says whether it counted and whether to stop watching."""
+    credential = token(x_hermes_mobile_device_token)
+    with errors():
+        value = store(profile)
+        outcome = value.event(device_id, credential, body.model_dump())
+    if outcome["status"] == "accepted":
+        follow_up(value)
+    return outcome
 
 
 @router.get("/requests/{request_id}")

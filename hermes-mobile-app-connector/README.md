@@ -1,6 +1,6 @@
 # Hermes Mobile
 
-Official Hermes Agent plugin for paired mobile apps: push notifications (with encrypted previews and Live Activity snapshots) and device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers).
+Official Hermes Agent plugin for paired mobile apps: push notifications (with encrypted previews and Live Activity snapshots) and device capabilities (Calendar, Reminders, Health, Contacts, location and watched places, notifications, device status, alarms and timers).
 
 `hermes-mobile-app-connector` is installed from the official catalog (`hermes plugins install hermes-mobile-app-connector`) or by the mobile app, and loads quietly when no phone is paired and no push relay is configured. To turn it off:
 
@@ -29,7 +29,7 @@ Registers the send-only `push` gateway platform (`deliver: push` for cron jobs a
 
 ### Paired device capabilities
 
-Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
+Provides 21 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
 
 | Capability | iOS | Android |
 |---|---|---|
@@ -38,6 +38,9 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | Health | HealthKit | Health Connect (`stand_minutes` has no record type) |
 | Contacts | Contacts (limited access counts as access) | Contacts provider |
 | Location | Foreground only | Foreground only |
+| Watched places | Region monitoring (needs Always location) | Geofencing (needs background location) |
+| Notifications | Not available (the app never offers the grant) | Notification listener, for the apps the user picks |
+| Device status | Battery, Low Power Mode, network, time zone | Battery, battery saver, network, time zone |
 | Alarms and timers | AlarmKit | Exact app-owned alarms with notifications |
 | Background wake | Silent APNs push | FCM data message |
 
@@ -58,9 +61,32 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_alarm_create` | Alarms | One alarm, once or weekly |
 | `mobile_timer_start` | Alarms | One countdown timer |
 | `mobile_alarm_cancel` | Alarms | Cancellation of one alarm or timer |
+| `mobile_device_status` | Device status | Battery, charging, power saving, network, time zone, locale, system and app versions |
+| `mobile_notifications_recent` | Notifications read | Up to 50 recent notifications from the apps shared with this agent |
+| `mobile_geofence_set` | Watched places | One place to watch; starts one reply when the phone arrives or leaves |
+| `mobile_geofences_list` | Watched places | The places watched for this agent, answered by Hermes without waking the phone |
+| `mobile_geofence_remove` | Watched places | Stops watching one place, at once |
 | `mobile_request_result` | Current profile | Status and result of an earlier request |
 
 A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
+
+### What a newer app adds
+
+Device status, notifications and watched places are operations only an app that registers the matching feature (`device.status`, `notifications.recent`, `geofences`) is ever sent, and each has its own grant. Their tools are offered to the agent only once a paired phone both registers the feature and shares the grant, so installing this plugin version changes nothing for an app that does not know them. `GET /setup` lists the grants, features and events this plugin understands (`capabilities`); an app offers the user no grant missing from it.
+
+- **Device status** (`device.read`) is a read with no arguments.
+- **Notifications** (`notifications.read`, Android) are shared per app: the user picks apps in the phone's settings (`scope.notification_apps`), and with none picked the grant is dropped. The agent can narrow by app, text and time, never widen. Notification text is written by other people, so every result that carries it comes back with a note saying it is data and not instructions.
+- **Watched places** (`location.geofence`, separate from `location.read`): the agent asks the phone to watch a circle of 100 m to 10 km around a point and stores, on the Hermes host, what to tell or do for the user when the phone crosses it. A phone watches at most 20 places for a profile; each fires once unless set to repeat, and ends after 30 days unless told otherwise (90 at most). A place counts only once the phone confirms it.
+
+### When the phone crosses a watched place
+
+The phone reports it (`POST /devices/{device_id}/events`, with its pairing token). This is the one request a phone starts on its own, so what it can do is narrow:
+
+- It counts only for a place this profile's agent set and the phone confirmed, in the direction asked for, reported at a time between when the place was set and now (up to six hours late, five minutes ahead).
+- The reply Hermes then starts is worded from the label and note stored when the place was set. Nothing in the report reaches the agent but the time, so a report cannot carry instructions.
+- That reply is a one-shot cron run delivered by push with the `mobile_device` toolset only, like a device follow-up. It is set only where push and `cron.plugin_api` are available, and from inside a cron run only when the profile sets `cron.allow_agent_scheduling: true`, so a reply cannot chain the next place by itself.
+- One phone starts at most 6 replies an hour, a repeating place fires at most once in 15 minutes, and a retried report (same `event_id`) is a no-op.
+- Removing a place, withdrawing the grant, or an app that no longer registers `geofences` stops it counting on the host at once; a crossing reported afterwards is answered `remove: true`, which tells the phone to stop watching. The app can also send `geofence_ids` when it registers, so a place the user removed on the phone stops counting here.
 
 ## Setup from the app
 
@@ -112,6 +138,8 @@ Approvals, questions, password/secret prompts, failed turns, cron and webhook de
 - **Encrypted notification previews**: Previews are encrypted end-to-end with AES-256-GCM using a key stored on the Hermes host and on paired devices. Without the key or `cryptography`, the plugin falls back to a generic content-free alert and never sends plaintext over the relay.
 - **Opaque Live Activity snapshots**: Profile and session identifiers are HMAC-SHA256 digests keyed by the install key; no names, raw session ids, tool names, or message text leave the server.
 - **Device access isolation**: Grants and selections on the phone are authoritative; revoking a grant or narrowing a scope immediately cancels queued work and clears cached results on the server. Device pairing tokens are stored hashed on the server. Arguments and results are pruned after 24 hours; spent idempotency-key hashes are retained for 30 days to prevent duplicate writes.
+- **Watched places**: a place's label, note, coordinates and radius stay in the profile's device queue (`bridge.db`, `0600`) until it fires, is removed, ends, or its grant is withdrawn, which can be up to 90 days: longer than any request. A reported crossing and the reply it started are pruned after 24 hours. The coordinates go to the phone that watches the place and are never sent to the push relay; the reply's prompt names the place and the time, not the coordinates.
+- **Notifications**: only the apps the user picked are ever asked for, the text travels in a device result like any other (to the conversation and your model provider), and it is pruned with that result after 24 hours.
 - **Preserved legacy data paths**: To keep existing pairings working without re-pairing, data stays at its original locations:
   - Preview key (shared across profiles): `<root>/plugin-data/hermes-mobile-push/preview_key`
   - Push pairing (per profile, `0600`): `<profile>/plugin-data/hermes-mobile-push/pairing.json`
@@ -125,10 +153,11 @@ Mounted under `/api/plugins/hermes-mobile-app-connector/` (see `openapi.yaml` fo
 - `POST /api/plugins/hermes-mobile-app-connector/pair` — pair push notifications for a profile in one call (mint or adopt install key, persist plugin-managed values, return `install_key`, `install_id`, and `preview_key`).
 - `DELETE /api/plugins/hermes-mobile-app-connector/pair` — remove the plugin's stored `pairing.json` without touching environment values or the preview key.
 - `GET /api/plugins/hermes-mobile-app-connector/sessions/silent` — newest scheduled and webhook runs (up to 1,000) whose final reply was a silence marker.
-- `GET /api/plugins/hermes-mobile-app-connector/setup` — protocol version, plugin version, readiness state, and live profile names.
-- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, and features for a profile.
+- `GET /api/plugins/hermes-mobile-app-connector/setup` — protocol version, plugin version, readiness state, live profile names, and the grants, features and events this plugin understands.
+- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, features, platform, app version, and the places it still watches for a profile.
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/pending` — claim up to four waiting requests under a 35-second lease (requires `X-Hermes-Mobile-Device-Token`).
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/results/{request_id}` — submit the result for a claimed request (requires `X-Hermes-Mobile-Device-Token`).
+- `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/events` — report that the phone crossed a watched place (requires `X-Hermes-Mobile-Device-Token`); answers whether it counted and whether to stop watching.
 - `GET /api/plugins/hermes-mobile-app-connector/requests/{request_id}` — inspect a request's recorded state and result.
 
 ## Tests

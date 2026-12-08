@@ -133,3 +133,13 @@ def test_native_alias_metadata_is_bounded_and_never_claims_subscription_invoice(
         reported["native_cost"]["total_cost_usd"] = invalid
         cost = estimate_usage_cost("sonnet", normalize_usage(reported), provider=profile.name)
         assert cost.status == "unknown" and cost.amount_usd is None
+
+
+def test_the_picker_label_leaves_room_for_the_model_id(profile):
+    """#699: Hermes' pickers (ACP's included) render "<provider label> · <model>"; a narrow dropdown cuts the end, so a
+    long label hides the model ids. The id, which config, pools and saved choices key on, stays as it was."""
+    from hermes_cli.models import provider_label
+    label = provider_label(PLUGIN_NAME)
+    assert label == profile.display_name and len(label) <= 26
+    assert profile.name == PLUGIN_NAME == "claude-subscription-directsdk-experimental"
+    assert "experimental" in profile.description.lower()

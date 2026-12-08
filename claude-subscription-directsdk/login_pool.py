@@ -16,12 +16,14 @@ import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                  apply_pool_login, apply_traffic_policy, drop_api_credentials, fetch_usage, pool_login,
                                   read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from .extra_usage import usage_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, METERED_HINT, PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve,
-                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, pool_login,
+                                 apply_pool_login, apply_traffic_policy, drop_api_credentials, fetch_usage, pool_login,
                                  read_auth_status, scrub_hermes_internal_env, subscription_verdict)
+    from extra_usage import usage_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -165,10 +167,37 @@ def report_status(args):
         login = pool_login(entry.access_token)
         status = login_status(login)
         _record(pool, entry, status)
-        print(f"  #{index}  {entry.label}  {_describe(login)}  {_state(status, login, entry.label)}{_bench(entry)}")
+        bench = ", plan limit open again (back in rotation)" if _lift_reopened_bench(pool, entry, login, status) \
+            else _bench(entry)
+        print(f"  #{index}  {entry.label}  {_describe(login)}  {_state(status, login, entry.label)}{bench}")
     current = pool.peek()
     if current is not None:
         print(f"  Requests use {current.label!r} until it reaches its plan limit.")
+    return True
+
+
+def _account_windows_open(limits):
+    """Whether a ``get_usage`` body reports at least one account-wide plan window and every one is under 100%."""
+    used = [usage_percent(entry.get("percent")) for entry in limits.get("limits") or ()
+            if isinstance(entry, dict) and entry.get("kind") in ("session", "weekly_all")]
+    if not limits.get("limits"):
+        used = [usage_percent(limits[name].get("utilization"), fraction=True) for name in ("five_hour", "seven_day")
+                if isinstance(limits.get(name), dict)]
+    return bool(used) and all(percent is not None and percent < 100 for percent in used)
+
+
+def _lift_reopened_bench(pool, entry, login, status):
+    """A config-dir login benched on a plan limit that Claude Code's ``get_usage`` now reports open (an early reset,
+    a redeemed reset credit) rejoins rotation; True when lifted. Only a directory login can be read: ``get_usage``
+    answers ``rate_limits_available: false`` for a token. An unanswered probe leaves the bench alone."""
+    from agent.credential_pool import STATUS_EXHAUSTED
+    if login[0] != "config_dir" or not status["logged_in"] or entry.last_status != STATUS_EXHAUSTED \
+            or entry.last_error_code != 429:
+        return False
+    limits, _reason = fetch_usage(login=login)
+    if not isinstance(limits, dict) or not _account_windows_open(limits):
+        return False
+    pool.reset_status(entry.id)
     return True
 
 

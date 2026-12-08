@@ -1485,18 +1485,24 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """True when connected now or after waiting for the listener to reconnect."""
         return self.is_connected or await self._wait_for_reconnection()
 
+    @staticmethod
+    def _metadata_reply_to(reply_to: Optional[str], metadata: Optional[dict[str, Any]]) -> Optional[str]:
+        """Use explicit reply_to or fall back to metadata['reply_to_message_id']."""
+        if not reply_to and isinstance(metadata, dict):
+            return metadata.get("reply_to_message_id")
+        return reply_to
+
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send text/markdown: format, split via truncate_message(), retry transient failures."""
-        del metadata
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         if not content or not content.strip():
             return SendResult(success=True)
 
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
-        next_reply_to = reply_to
+        next_reply_to = self._metadata_reply_to(reply_to, metadata)
 
         async def _send_one(chunk: str) -> SendResult:
             nonlocal next_reply_to
@@ -1671,34 +1677,53 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send an image natively via QQ Bot API upload; URL sources fall back to text."""
-        del metadata
-        result = await self._send_media(chat_id, image_url, MEDIA_TYPE_IMAGE, "image", caption, reply_to)
+        reply_to = self._metadata_reply_to(reply_to, metadata)
+        result = await self._send_media(
+            chat_id, image_url, MEDIA_TYPE_IMAGE, "image", caption, reply_to, metadata=metadata)
         if result.success or not self._is_url(image_url):
             return result
         logger.warning("[%s] Image send failed, falling back to text: %s", self._log_tag, result.error)
         fallback = f"{caption}\n{image_url}" if caption else image_url
-        sent = await self.send(chat_id=chat_id, content=fallback, reply_to=reply_to)
+        send_kwargs: dict[str, Any] = {"chat_id": chat_id, "content": fallback, "reply_to": reply_to}
+        if metadata is not None:
+            send_kwargs["metadata"] = metadata
+        sent = await self.send(**send_kwargs)
         sent.link_fallback = True  # the URL as text is not the image (hermes-agent#160210)
         return sent
 
-    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, **kwargs) -> SendResult:
-        return await self._send_media(chat_id, image_path, MEDIA_TYPE_IMAGE, "image", caption, reply_to)
+    async def send_image_file(
+        self, chat_id, image_path, caption=None, reply_to=None, metadata=None, **kwargs
+    ) -> SendResult:
+        reply_to = self._metadata_reply_to(reply_to, metadata)
+        return await self._send_media(
+            chat_id, image_path, MEDIA_TYPE_IMAGE, "image", caption, reply_to, metadata=metadata)
 
-    async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, **kwargs) -> SendResult:
-        return await self._send_media(chat_id, audio_path, MEDIA_TYPE_VOICE, "voice", caption, reply_to)
+    async def send_voice(
+        self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **kwargs
+    ) -> SendResult:
+        reply_to = self._metadata_reply_to(reply_to, metadata)
+        return await self._send_media(
+            chat_id, audio_path, MEDIA_TYPE_VOICE, "voice", caption, reply_to, metadata=metadata)
 
-    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, **kwargs) -> SendResult:
-        return await self._send_media(chat_id, video_path, MEDIA_TYPE_VIDEO, "video", caption, reply_to)
+    async def send_video(
+        self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs
+    ) -> SendResult:
+        reply_to = self._metadata_reply_to(reply_to, metadata)
+        return await self._send_media(
+            chat_id, video_path, MEDIA_TYPE_VIDEO, "video", caption, reply_to, metadata=metadata)
 
     async def send_document(
-        self, chat_id, file_path, caption=None, file_name=None, reply_to=None, **kwargs
+        self, chat_id, file_path, caption=None, file_name=None, reply_to=None, metadata=None, **kwargs
     ) -> SendResult:
+        reply_to = self._metadata_reply_to(reply_to, metadata)
         return await self._send_media(
-            chat_id, file_path, MEDIA_TYPE_FILE, "file", caption, reply_to, file_name=file_name)
+            chat_id, file_path, MEDIA_TYPE_FILE, "file", caption, reply_to,
+            file_name=file_name, metadata=metadata)
 
     async def _send_media(
         self, chat_id: str, media_source: str, file_type: int, kind: str, caption: Optional[str] = None,
-        reply_to: Optional[str] = None, file_name: Optional[str] = None) -> SendResult:
+        reply_to: Optional[str] = None, file_name: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Upload media and send as a native message. HTTP(S) URLs → single ``POST
         .../files`` with ``url=`` (QQ fetches it). Local files → chunked upload
         (prepare / PUT parts / complete), up to the platform's ~100 MB per-file limit."""
@@ -1707,6 +1732,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         chat_type = self._guess_chat_type(chat_id)
         if chat_type == "guild":
             return SendResult(success=False, error="Guild media send not supported via this path")
+
+        reply_to = self._metadata_reply_to(reply_to, metadata)
 
         try:
             if self._is_url(media_source):

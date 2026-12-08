@@ -1286,3 +1286,147 @@ class TestReadEventsClosedWsGuard:
         with pytest.raises(RuntimeError):
             asyncio.run(adapter._read_events())
 
+
+# ---------------------------------------------------------------------------
+# Metadata reply_to_message_id fallback for media and text sends
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotReplyToMetadataFallback:
+    """Verify explicit metadata['reply_to_message_id'] fallback without fabricating proactive anchors."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_send_media_respects_metadata_reply_to_and_omits_for_proactive(self):
+        """_send_media uses metadata reply_to_message_id when provided, and omits msg_id for proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="media_sent")
+
+        adapter._post_message = fake_post_message
+        adapter._upload_media = mock.AsyncMock(return_value={"file_info": "fake_file_info"})
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "MSG_STALE_123"
+
+        # 1. Proactive send without reply_to or metadata -> msg_id must NOT be sent
+        result = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Proactive Caption",
+            reply_to=None,
+            metadata=None,
+        )
+        assert result.success
+        assert len(sent_payloads) == 1
+        _, body = sent_payloads[0]
+        assert "msg_id" not in body
+        assert body.get("content") == "Proactive Caption"
+
+        # 2. Reply send with metadata carrying reply_to_message_id -> msg_id MUST be sent
+        result2 = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Reply Caption",
+            reply_to=None,
+            metadata={"reply_to_message_id": "MSG_ANCHOR_456"},
+        )
+        assert result2.success
+        assert len(sent_payloads) == 2
+        _, body2 = sent_payloads[1]
+        assert body2.get("msg_id") == "MSG_ANCHOR_456"
+        assert body2.get("content") == "Reply Caption"
+
+    @pytest.mark.asyncio
+    async def test_media_wrappers_forward_metadata_reply_to(self):
+        """send_image_file / send_voice / send_video / send_document forward metadata reply_to_message_id."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=True, message_id="m1"))
+        meta = {"reply_to_message_id": "MSG_WRAPPER_1"}
+
+        await adapter.send_image_file("GROUP_100", "a.png", caption="img", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["metadata"] == meta
+
+        await adapter.send_voice("GROUP_100", "a.ogg", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_video("GROUP_100", "a.mp4", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_document("GROUP_100", "a.pdf", file_name="a.pdf", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["file_name"] == "a.pdf"
+
+    @pytest.mark.asyncio
+    async def test_send_image_link_fallback_forwards_metadata_and_flags_link_fallback(self):
+        """Refused image upload falls back to text with reply_to/metadata and sets link_fallback."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=False, error="upload refused"))
+        adapter.send = mock.AsyncMock(return_value=SendResult(success=True, message_id="text_fallback"))
+
+        meta = {"reply_to_message_id": "MSG_IMG_1", "user_id": "USER_IMG_1"}
+        sent = await adapter.send_image("GROUP_100", "https://example.com/cat.png", "cat", metadata=meta)
+
+        assert sent.success is True
+        assert sent.link_fallback is True
+        adapter.send.assert_awaited_with(
+            chat_id="GROUP_100",
+            content="cat\nhttps://example.com/cat.png",
+            reply_to="MSG_IMG_1",
+            metadata=meta,
+        )
+
+    @pytest.mark.asyncio
+    async def test_send_uses_metadata_reply_to_and_leaves_proactive_anchorless(self):
+        """send() uses explicit metadata['reply_to_message_id'] and omits msg_id on proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "EXPIRED_STALE_MSG"
+
+        # 1. Proactive send omits msg_id even when _last_msg_id is populated
+        res1 = await adapter.send(chat_id=group_id, content="Proactive announcement")
+        assert res1.success
+        assert "msg_id" not in sent_payloads[0][1]
+
+        # 2. Metadata reply anchor is attached as msg_id
+        res2 = await adapter.send(
+            chat_id=group_id, content="Anchored reply", metadata={"reply_to_message_id": "MSG_META_9"}
+        )
+        assert res2.success
+        assert sent_payloads[1][1].get("msg_id") == "MSG_META_9"
+

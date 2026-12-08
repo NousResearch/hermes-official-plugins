@@ -2,6 +2,7 @@
 import json
 import logging
 import time
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -11,11 +12,18 @@ except ImportError:  # Windows has no fcntl; lock one byte with msvcrt instead.
     import msvcrt
 
 logger = logging.getLogger(__name__)
-# The name every reply this plugin schedules starts with. A run under it reads; it never writes
-# to the phone (device/__init__.py), since nobody is there to see what it was asked to change.
+# The name every reply this plugin schedules starts with, followed by 32 hex digits.
 REPLY_JOB_PREFIX = "hermes-mobile-device-access-"
-# A crossing scheduled later than this is told as something that happened, not as happening.
+# A crossing that reaches the user later than this is told as something that happened, not as happening.
 FIRE_LATE_SECONDS = 600
+
+
+def _seconds_since(instant):
+    """Seconds since an ISO 8601 instant, or 0 when it cannot be read."""
+    try:
+        return time.time() - datetime.fromisoformat(str(instant)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
 _reported = set()  # request ids whose deferral was logged once
 _seam_missing_logged = False
 
@@ -81,14 +89,16 @@ def schedule_fire(item):
     """Schedule the reply to one crossing a phone reported (``Store.event``). Its words come from
     the label and note the agent stored when the place was set; the phone's report adds only the
     time. The note is a reminder to pass on, written by an agent that may have read other people's
-    text, so the run is told to relay it, gets the device tools only, and cannot write with them."""
+    text, so the run is told to relay it, gets the device tools only (``no_mcp`` keeps Hermes from
+    adding the profile's MCP servers to a job's toolsets), and cannot write with them."""
     api = _cron_api()
     if api is None:
         return None
     # 32 hex digits, as a device reply's name: the push adapter then files it as a device update.
     name = REPLY_JOB_PREFIX + item["key"][:32]
     crossed = "arrived at" if item["transition"] == "enter" else "left"
-    late = time.time() - float(item.get("created") or 0) > FIRE_LATE_SECONDS if item.get("created") else False
+    # Late either way: the phone was offline and reported it afterwards, or scheduling was held up.
+    late = _seconds_since(item["occurred"]) > FIRE_LATE_SECONDS
     when = ("This is reaching the user late: say when it happened, not that it is happening now. " if late
             else "It has only just happened. ")
     prompt = (
@@ -111,7 +121,7 @@ def schedule_fire(item):
             schedule="in 1m",
             repeat=1,
             deliver="push",
-            enabled_toolsets=["mobile_device"],
+            enabled_toolsets=["mobile_device", "no_mcp"],
             home=Path(item["home"]),
         )
     except FileNotFoundError as error:

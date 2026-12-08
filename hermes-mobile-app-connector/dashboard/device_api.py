@@ -194,8 +194,8 @@ def event(device_id: str, body: DeviceEvent, profile: str | None = None, x_herme
     with errors():
         value = store(profile)
         outcome = value.event(device_id, credential, body.model_dump(), deliverable=_replies.cron_api_available())
-    if outcome["status"] == "accepted":
-        follow_up_fires(value)
+    if outcome["status"] == "accepted" and not outcome["duplicate"]:
+        follow_up_fires(value)  # a retried report has its reply, or its retries, under way already
     return outcome
 
 

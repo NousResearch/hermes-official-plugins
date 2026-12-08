@@ -88,8 +88,8 @@ the phone never has to guess one.
   removed the place while the phone was working), remove the region again.
 - The system may report a crossing before the confirmation has landed, when the
   user is already there. The host answers that event `ignored`,
-  `not_confirmed`, `remove: false`: keep the region. That first crossing is not
-  delivered.
+  `not_confirmed`, `remove: false`: keep the region, and send the same event
+  once more (same `event_id`) after the confirmation has been answered `200`.
 - Keep, per region, the host and profile it belongs to (events need
   `?profile=`), and enough to register it again after a reboot where the system
   does not keep regions itself (Android): the host has no route that returns
@@ -116,8 +116,13 @@ monitoring any region for that profile whose id is not in the list. This is how
 the phone hears that the agent removed a place, that one ended, or that the
 user's grant was withdrawn from another client.
 
-A new pairing token for an existing device id starts with no places: after a
-reinstall the phone should clear its regions for that host.
+If the list names a place the phone does not hold (the user removed it on the
+phone within five minutes of confirming it, so the host kept it), register
+again with the current `geofence_ids`.
+
+A new pairing token for an existing device id starts with no places and no
+queued requests: after a reinstall the phone should clear its regions for that
+host.
 
 ## 5. The one request the phone starts: `POST /devices/{device_id}/events`
 
@@ -145,7 +150,7 @@ The answer:
 | `accepted` | `true` | The place fired and is finished: stop monitoring it. |
 | `accepted` | `false` | A repeating place: keep monitoring. |
 | `ignored` | `true` | The host no longer has this place (removed, ended, grant withdrawn): stop monitoring it. |
-| `ignored` | `false` | Not counted this time (`not_confirmed`, `other_transition`, `cooldown`, `rate_limited`, `stale`, `clock`, `unavailable`): keep monitoring, do not retry this crossing. For a place that fires once, the next crossing counts. |
+| `ignored` | `false` | Not counted this time (`not_confirmed`, `other_transition`, `cooldown`, `rate_limited`, `stale`, `clock`, `unavailable`): keep monitoring, do not retry this crossing (`not_confirmed` excepted, see `geofences.set`). For a place that fires once, the next crossing counts. |
 
 The phone never sends the label, note or any other text in an event, and the
 host would not use it if it did.

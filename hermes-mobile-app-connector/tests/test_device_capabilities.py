@@ -103,6 +103,23 @@ def test_a_store_from_an_older_plugin_gains_the_new_columns_and_keeps_its_phone(
     assert len(bridge.Store(path).devices()) == 2
 
 
+def test_a_places_table_from_before_confirmation_times_gains_the_column(tmp_path):
+    path = tmp_path / "bridge.db"
+    store = bridge.Store(path, home=tmp_path)
+    store.register("phone", "Phone", GRANTS, TOKEN, APPS, features=FEATURES)
+    place = watch(store)
+    with store.db() as db:
+        db.execute("ALTER TABLE geofences DROP COLUMN confirmed")
+    bridge._initialized.clear()
+    reopened = bridge.Store(path, home=tmp_path)
+    with reopened.db() as db:
+        row = db.execute("SELECT confirmed, created FROM geofences WHERE id=?", (place,)).fetchone()
+    assert row["confirmed"] == row["created"]
+    watch(reopened, "second", label="Gym")
+    reopened.register("phone", "Phone", GRANTS, TOKEN, APPS, features=FEATURES, geofence_ids=[place])
+    assert len(reopened.geofences()) == 2
+
+
 def test_the_new_operations_need_an_app_that_registers_them(tmp_path):
     store = paired(tmp_path, features=["reminders.update"])
     gated = [("device.status", {}, None), ("notifications.recent", {}, None), ("geofences.set", SHOP, "set"),
@@ -336,9 +353,14 @@ def test_a_new_pairing_token_does_not_inherit_the_old_ones_places(tmp_path):
     # The same token registering again (every app start) keeps them.
     store.register("phone", "Phone", GRANTS, TOKEN, APPS, features=FEATURES)
     assert len(store.geofences()) == 1 and len(store.ready_fires()) == 1
+    setting = store.request("geofences.set", {**SHOP, "label": "Gym"}, idempotency_key="gym")
+    asked = store.request("device.status", {})
     store.register("phone", "Phone", GRANTS, OTHER_TOKEN, APPS, features=FEATURES)
     assert store.geofences() == [] and store.ready_fires() == []
     assert store.event("phone", OTHER_TOKEN, crossing(clock, place, "crossing-0002"))["reason"] == "unknown_geofence"
+    # Nor the work queued for the old pairing: a place still being set is not confirmed by the new one.
+    assert store.result(setting["id"])["status"] == "cancelled" and store.result(asked["id"])["status"] == "cancelled"
+    assert store.claim("phone", OTHER_TOKEN) == [] and store.watched_ids("phone") == []
 
 
 def test_the_phone_is_given_the_filled_in_defaults_and_the_places_it_should_watch(tmp_path):
@@ -746,7 +768,8 @@ def test_the_reply_is_worded_from_what_was_stored_and_gets_only_the_device_tools
     name, job = calls[0]
     # 32 hex digits after the prefix: the push adapter files it as a device update.
     assert name == "hermes-mobile-device-access-" + "0123456789abcdef" * 2
-    assert job["deliver"] == "push" and job["repeat"] == 1 and job["enabled_toolsets"] == ["mobile_device"]
+    # no_mcp: Hermes would otherwise add every MCP server the profile has enabled to the run.
+    assert job["deliver"] == "push" and job["repeat"] == 1 and job["enabled_toolsets"] == ["mobile_device", "no_mcp"]
     assert job["home"] == tmp_path
     assert "reports that it left a place" in job["prompt"] and "It has only just happened." in job["prompt"]
     # Stored text is quoted as data, so a quote in a place name cannot close it.
@@ -756,12 +779,16 @@ def test_the_reply_is_worded_from_what_was_stored_and_gets_only_the_device_tools
     assert "the user asked" not in job["prompt"] and "Carry out" not in job["prompt"]
     continuation.schedule_fire({**item, "transition": "enter"})
     assert "reports that it arrived at a place" in calls[1][1]["prompt"]
-    # Scheduled long after it was reported (the scheduler was down): told as past, not as happening.
+    # Long after the crossing itself (the phone was offline, or the scheduler was down): told as past.
     import time
-    continuation.schedule_fire({**item, "created": time.time() - continuation.FIRE_LATE_SECONDS - 5})
+    from datetime import UTC, datetime
+    ago = lambda seconds: datetime.fromtimestamp(time.time() - seconds, UTC).isoformat()
+    continuation.schedule_fire({**item, "occurred": ago(continuation.FIRE_LATE_SECONDS + 5)})
     assert "reaching the user late" in calls[2][1]["prompt"] and "only just happened" not in calls[2][1]["prompt"]
-    continuation.schedule_fire({**item, "created": time.time() - 5})
+    continuation.schedule_fire({**item, "occurred": ago(5)})
     assert "only just happened" in calls[3][1]["prompt"]
+    continuation.schedule_fire({**item, "occurred": "not a time"})
+    assert "only just happened" in calls[4][1]["prompt"]
     # An older Hermes without the cron seam schedules nothing rather than failing.
     monkeypatch.setitem(sys.modules, "cron.plugin_api", types.ModuleType("cron.plugin_api"))
     assert continuation.schedule_fire(item) is None
@@ -790,7 +817,10 @@ def test_hermes_cron_takes_the_reply_as_one_job_per_crossing(tmp_path):
     jobs = data["jobs"] if isinstance(data, dict) else data
     assert len(jobs) == 1
     assert jobs[0]["name"] == "hermes-mobile-device-access-" + "ab" * 16
-    assert jobs[0]["deliver"] == "push" and jobs[0]["enabled_toolsets"] == ["mobile_device"]
+    assert jobs[0]["deliver"] == "push" and jobs[0]["enabled_toolsets"] == ["mobile_device", "no_mcp"]
+    # Hermes gives such a job the device tools and none of the profile's MCP servers.
+    from cron.scheduler import _resolve_cron_enabled_toolsets
+    assert _resolve_cron_enabled_toolsets(jobs[0], {"mcp_servers": {"mail": {"command": "mail-mcp"}}}) == ["mobile_device"]
     assert "Corner shop" in jobs[0]["prompt"] and "Remind me to buy milk" in jobs[0]["prompt"]
     with pytest.raises(RuntimeError, match="Original profile no longer exists"):
         continuation.schedule_fire({**item, "home": str(tmp_path / "gone")})
@@ -928,31 +958,40 @@ def test_a_delegated_subagent_does_not_set_a_place(monkeypatch, tmp_path):
         assert call("mobile_geofence_set", **SHOP, idempotency_key="two")["status"] == status
 
 
-@pytest.mark.parametrize("job_name, writes", [
-    ("hermes-mobile-device-access-" + "ab" * 16, False),  # the reply to a crossing, or a device follow-up
-    ("Morning briefing", True), (None, True)])
-def test_a_reply_this_plugin_scheduled_reads_but_changes_nothing_on_the_phone(monkeypatch, tmp_path, job_name, writes):
-    """Its prompt carries saved text and nobody watches it run."""
-    store = paired(tmp_path, grants=[*GRANTS, "reminders.write", "alarms.manage", "location.read"])
-    run = types.SimpleNamespace(job_id="job-1", job_name=job_name)
-    ctx = Context(current_cron_execution=lambda: run, cron_agent_scheduling_allowed=lambda: True)
+@pytest.mark.parametrize("run, writes", [
+    ("crossing reply", False), ("device follow-up", True), ("the user's own job with the prefix", True),
+    ("another job", True), ("no scheduled run", True)])
+def test_the_reply_to_a_crossing_reads_but_changes_nothing_on_the_phone(monkeypatch, tmp_path, run, writes):
+    """Its prompt carries a note an agent saved and nobody watches it run. A follow-up to a device
+    request still writes: it finishes what the user asked."""
+    clock = Clock()
+    store = paired(tmp_path, clock, grants=[*GRANTS, "reminders.write", "alarms.manage", "location.read"])
+    place = watch(store, repeat=True)
+    clock.now += 60
+    store.event("phone", TOKEN, crossing(clock, place))
+    names = {"crossing reply": "hermes-mobile-device-access-" + store.ready_fires()[0]["key"][:32],
+             "device follow-up": "hermes-mobile-device-access-" + "ab" * 16,
+             "the user's own job with the prefix": "hermes-mobile-device-access-my-evening-job",
+             "another job": "Morning briefing"}
+    execution = types.SimpleNamespace(job_id="job-1", job_name=names[run]) if run in names else None
+    ctx = Context(current_cron_execution=lambda: execution, cron_agent_scheduling_allowed=lambda: True)
     _, call = tools(monkeypatch, tmp_path, store, ctx)
     attempts = [call("mobile_reminder_create", title="Buy milk", idempotency_key="r"),
                 call("mobile_timer_start", duration_seconds=60, idempotency_key="t"),
                 call("mobile_geofence_set", **SHOP, idempotency_key="g")]
     assert [attempt["status"] for attempt in attempts] == ["pending" if writes else "failed"] * 3
     if not writes:
-        assert all("scheduled device reply" in attempt["error"] for attempt in attempts)
-        with store.db() as db:
-            assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 0
+        assert all("reply to a place crossing" in attempt["error"] for attempt in attempts)
     assert call("mobile_location")["status"] == "pending"
     assert call("mobile_device_status")["status"] == "pending"
 
 
-def test_a_hermes_that_cannot_name_the_run_leaves_writes_alone():
+def test_a_hermes_that_cannot_name_the_run_leaves_writes_alone(tmp_path):
+    store = paired(tmp_path)
     ctx = Context(current_cron_execution=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert plugin.in_device_reply_run(ctx) is False
-    assert plugin.in_device_reply_run(Context(current_cron_execution=lambda: None)) is False
+    assert plugin.in_crossing_reply_run(store, ctx) is False
+    assert plugin.in_crossing_reply_run(store, Context(current_cron_execution=lambda: None)) is False
+    assert store.fire_job("ab" * 16) is False and store.fire_job(None) is False and store.fire_job("ab") is False
 
 
 def test_notification_text_comes_back_marked_as_someone_elses_words(monkeypatch, tmp_path):
@@ -1046,13 +1085,16 @@ def test_the_app_registers_reports_a_crossing_and_is_told_to_stop_watching(http)
     assert response.json() == {"status": "accepted", "duplicate": False, "remove": True}
     _validator("DeviceEventOutcome").validate(response.json())
     assert http.scheduled == [1]
+    http.timers.clear()
     again = http.client.post(url, json=report, headers=http.headers).json()
     assert again == {"status": "accepted", "duplicate": True, "remove": True}
+    # A retried report starts no second round of scheduling attempts.
+    assert http.scheduled == [1] and http.timers == []
     ignored = http.client.post(url, json=crossing(http.clock, place, "crossing-0002"), headers=http.headers).json()
     assert ignored == {"status": "ignored", "reason": "unknown_geofence", "remove": True}
     _validator("DeviceEventOutcome").validate(ignored)
     # An ignored report schedules nothing.
-    assert http.scheduled == [1, 1]
+    assert http.scheduled == [1]
 
 
 def test_a_reply_left_unscheduled_is_tried_again_shortly_and_not_forever(http):

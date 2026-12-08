@@ -254,6 +254,13 @@ class Store:
                     except sqlite3.OperationalError as error:  # another process added it first
                         if "duplicate column" not in str(error).lower():
                             raise
+            if "confirmed" not in {row["name"] for row in db.execute("PRAGMA table_info(geofences)")}:
+                try:  # a table from before a place recorded when it was confirmed
+                    db.execute("ALTER TABLE geofences ADD COLUMN confirmed REAL")
+                    db.execute("UPDATE geofences SET confirmed=created WHERE state='active'")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error).lower():
+                        raise
         self.path.chmod(0o600)
 
     @contextmanager
@@ -347,6 +354,11 @@ class Store:
                 # Hermes' scheduler already holds (within a minute or two of its crossing) still runs.
                 db.execute("DELETE FROM geofences WHERE device=?", (device,))
                 db.execute("DELETE FROM geofence_fires WHERE device=? AND job_id IS NULL", (device,))
+            if repaired:
+                # Nor the work queued for the old pairing, or what it answered: a place still being
+                # set would otherwise be confirmed by the new one and never watched here.
+                db.execute("""UPDATE requests SET status='cancelled',result=NULL,lease=NULL WHERE device=?
+                    AND status IN ('pending','running')""", (device,))
             elif geofence_ids is not None:
                 # The phone says which places it still watches (the user can remove one there).
                 watched = set(geofence_ids)
@@ -791,6 +803,13 @@ class Store:
         with self.db() as db:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM geofence_fires WHERE job_id IS NULL ORDER BY created LIMIT 20")]
+
+    def fire_job(self, job_name_suffix):
+        """Whether a job named with these 32 hex digits is the reply to a crossing reported here."""
+        if not isinstance(job_name_suffix, str) or len(job_name_suffix) != 32:
+            return False
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM geofence_fires WHERE substr(key,1,32)=?", (job_name_suffix,)).fetchone() is not None
 
     def fire_waiting(self, key):
         """Whether this crossing still wants a reply: checked just before scheduling, since its place

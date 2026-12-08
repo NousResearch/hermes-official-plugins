@@ -905,7 +905,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         self._set_fatal_error(
                             "weixin_session_expired",
                             "Weixin session expired; re-authenticate with QR login",
-                            retryable=False,
+                            retryable=True,
                         )
                         await self._notify_fatal_error()
                         break

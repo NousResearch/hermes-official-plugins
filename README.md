@@ -83,7 +83,13 @@ Catalog entries come in two tiers:
 <code>hermes plugins install weixin</code>
 <p>A gateway platform for personal WeChat over Tencent's iLink Bot API: QR login in <code>hermes gateway setup</code>, DMs with pairing or allowlists, native images, video, voice and documents through the encrypted CDN, and cron delivery with <code>deliver=weixin</code>. Installed by default on every Hermes home; it stays idle until you log in.</p>
 </td>
-<td width="50%" valign="top"></td>
+<td width="50%" valign="top">
+<a href="google/"><img src="assets/google.jpg" alt="Google Gemini plugin"></a>
+<h3><a href="google/">Google Gemini</a></h3>
+<code>hermes plugins install google</code>
+<p>A model provider for Gemini models from Google: sign in with your <b>Google AI Ultra plan</b> (<code>Sign in with Google (AI Ultra)</code> in CLI or Hermes Desktop) or use a <b>Gemini API key</b> (<code>GOOGLE_API_KEY</code> / <code>GEMINI_API_KEY</code> or Vertex Express). Installed by default on every Hermes home with zero extra Python packages.</p>
+<p>Pick it in <code>hermes model</code> → <b>Google AI Ultra plan</b> or <b>Gemini API key</b></p>
+</td>
 </tr>
 <tr>
 <td width="50%" valign="top">

@@ -120,6 +120,43 @@ def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tm
     assert "Requests use 'second'" in out
 
 
+@pytest.mark.parametrize("usage, lifted", [
+    ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 40}]}, True),
+    ({"five_hour": {"utilization": 0.3}, "seven_day": {"utilization": 0.5}}, True),  # legacy 0..1 fractions
+    ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 100}]}, False),
+    ({"limits": []}, False),  # names no account-wide window: nothing says the limit reopened
+    (None, False),  # get_usage gave no answer
+], ids=["open", "legacy-open", "weekly-full", "no-windows", "unanswered"])
+def test_hermes_auth_status_lifts_a_bench_whose_plan_limit_reopened_early(profile, tmp_path, monkeypatch, capsys,
+                                                                          usage, lifted):
+    """#690: a reset credit or an early reset reopens the account before the bench's reset time; `auth status` asks
+    Claude Code's get_usage for each benched directory login and puts it back when every account-wide window has
+    room. A token login is never probed: get_usage answers rate_limits_available: false for any env token."""
+    import time
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import STATUS_EXHAUSTED, load_pool
+    _status_cli(tmp_path, monkeypatch, login_pool, {"loggedIn": True, "subscriptionType": "max"})
+    (tmp_path / "work").mkdir()
+    profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "work"), label="work", priority=None))
+    profile.auth_handler("add", SimpleNamespace(api_key="sk-ant-oat01-pooled", label="token", priority=None))
+    for row in load_pool(PLUGIN_NAME).entries():
+        load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=429, credential_id=row.id,
+                                                         error_context={"reset_at": time.time() + 3600})
+    probed = []
+    monkeypatch.setattr(login_pool, "fetch_usage",
+                        lambda login=None, **_: (probed.append(login), (usage, None if usage else "no answer"))[1],
+                        raising=False)
+    capsys.readouterr()
+    assert profile.auth_handler("status", SimpleNamespace())
+    rows = {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}
+    assert probed == [("config_dir", str(tmp_path / "work"))]
+    assert (rows["work"] != STATUS_EXHAUSTED) is lifted and rows["token"] == STATUS_EXHAUSTED
+    work = next(line for line in capsys.readouterr().out.splitlines() if " work " in line)
+    assert ("back in rotation" in work) is lifted and ("rate-limited until" in work) is not lifted
+
+
 def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
     # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body.
     import directsdk_setup

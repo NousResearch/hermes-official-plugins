@@ -762,6 +762,22 @@ def _rate_limit_summary(event) -> "dict | None":
     return summary
 
 
+def _rejected_rate_limit(event):
+    """Epoch reset and rejected plan-window headers from a rejected ``rate_limit_event``, else ``(None, None)``."""
+    info = event.get('rate_limit_info') if isinstance(event, dict) else None
+    if not isinstance(info, dict) or str(info.get('status') or '').strip().lower() != 'rejected':
+        return None, None
+    raw = info.get('resetsAt')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return None, None
+    reset = round(raw / 1000 if raw > 1e11 else raw)
+    headers = {'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-reset': str(reset)}
+    claim = str(info.get('rateLimitType') or '').strip()
+    if claim:
+        headers['anthropic-ratelimit-unified-representative-claim'] = claim
+    return reset, headers
+
+
 def _stderr_tail(native_stderr):
     """The first native stderr lines, for the raised error - a gateway-only failure with
     stderr sent to DEVNULL is undiagnosable (#44): the reporter had to patch the plugin to
@@ -1313,7 +1329,7 @@ class Client:
                 send(None)
                 watch.stop()
                 assistants, results, stopped, emitted = [], [], False, ''
-                rate_limit = None
+                rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
                 fast = False
@@ -1340,6 +1356,9 @@ class Client:
                         if summary:
                             rate_limit = summary
                             observe_rate_limit(env, summary)
+                        reset, window_headers = _rejected_rate_limit(event)
+                        if reset is not None:
+                            rejected_reset, rejected_window = reset, window_headers
                     elif kind == 'stream_event':
                         native = event['event']
                         if native['type'] == 'message_stop':
@@ -1400,7 +1419,11 @@ class Client:
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
                         raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}')
-                    raise ClaudeAPIError('Native API error: ' + native_error, NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                    native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
+                    if native_error_code == 'rate_limit' and rejected_reset is not None:
+                        raise ClaudeAPIError('Native API error: ' + native_error, native_status,
+                                             resets_at=rejected_reset, plan_window=rejected_window)
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]

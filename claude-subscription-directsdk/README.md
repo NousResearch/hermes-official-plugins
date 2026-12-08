@@ -4,7 +4,7 @@
 
 ![Claude Subscription DirectSDK — a Hermes model-provider plugin: Hermes → claude CLI → stream-json, on your Claude Pro/Max subscription](assets/hero-technohellenic.png)
 
-Standalone Hermes Agent model-provider plugin: `claude-subscription-directsdk-experimental`, displayed as **Claude Subscription DirectSDK (Experimental)**. It drives the unmodified official Claude Code executable as a request-scoped model client for your Claude Pro/Max subscription. Hermes keeps its normal agent loop, tools, approvals and compaction. Despite the name, the implementation speaks native stream-json directly and does not require the Python Agent SDK package.
+Standalone Hermes Agent model-provider plugin: `claude-subscription-directsdk-experimental`, displayed as **Claude Code (subscription)** in `hermes model` and editor model pickers (ACP). It drives the unmodified official Claude Code executable as a request-scoped model client for your Claude Pro/Max subscription. Hermes keeps its normal agent loop, tools, approvals and compaction. Despite the name, the implementation speaks native stream-json directly and does not require the Python Agent SDK package.
 
 ## Requirements
 
@@ -31,7 +31,7 @@ hermes plugins install claude-subscription-directsdk      # from the Hermes plug
 hermes plugins install NousResearch/hermes-official-plugins#claude-subscription-directsdk
 
 claude auth login
-hermes model          # pick "Claude Subscription DirectSDK (Experimental)"
+hermes model          # pick "Claude Code (subscription)"
 ```
 
 Per-profile installs go under `~/.hermes/profiles/<profile>/plugins/` instead. The plugin declares `kind: model-provider`, so Hermes' provider discovery imports it directly; no `plugins.enabled` entry is needed.
@@ -99,7 +99,7 @@ hermes auth status claude-subscription-directsdk-experimental   # re-checks each
 ```
 
 - Once the pool has a login, every request, auxiliary call (titles, compression) and `/usage` uses the login the pool is on instead of `claude_config_dir`, `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`, `CLAUDE_CONFIG_DIR` or the profile's `CLAUDE_CODE_OAUTH_TOKEN`. A token row drops every config directory and a directory row drops every token, as above. With an empty pool nothing changes.
-- When a login reports its plan limit (`429`, with the window's reset time when Claude sends one), Hermes benches it until that reset and the next request uses the next login. A request in flight is never moved to another login. When every login is benched, the limit error you see today stays.
+- When a login reports its plan limit (`429`, with the window's reset time when Claude sends one), Hermes benches it until that reset and the next request uses the next login. A request in flight is never moved to another login. When every login is benched, the limit error you see today stays. If a window reopens early (a reset credit, an early reset), `hermes auth status claude-subscription-directsdk-experimental` asks Claude Code's usage check for each benched config-directory login and puts it back in rotation when every account-wide window (5-hour, weekly) is under 100%; a `claude setup-token` login cannot be checked that way, so lift it with `hermes auth reset`.
 - Hermes stays on the first login until it is benched (`fill_first`, the default). Keep it that way: Claude's prompt cache is per account, so every switch starts a cold cache on the other account. `round_robin` and `least_used` would switch on every request.
 - A login that is signed out (Claude Code found no usable login in that directory) leaves rotation at once, without an upstream request, and shows as `signed out (left rotation; sign in again)` in `hermes auth list`. Sign it in again (`CLAUDE_CONFIG_DIR=<dir> claude auth login`), then `hermes auth status claude-subscription-directsdk-experimental` or `hermes auth reset claude-subscription-directsdk-experimental <label>`.
 - `hermes auth remove`, `reset` and `priority` work as for every pool. Pools are per profile; `isolate_profile_logins` still governs only profiles with an empty pool. The plugin stores the directory path or the token in the profile's `auth.json`; it never reads, copies or refreshes a directory's own token.
@@ -229,7 +229,7 @@ providers:
     stale_timeout_seconds: 900
 ```
 
-## Setup: `hermes model` → Claude Subscription DirectSDK (Experimental)
+## Setup: `hermes model` → Claude Code (subscription)
 
 Selecting the provider asks the Claude CLI itself, never Anthropic, before anything is saved:
 

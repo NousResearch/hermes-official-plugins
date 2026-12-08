@@ -286,7 +286,9 @@ class TestResolveSTTConfig:
                 posted.append(kwargs)
                 return httpx.Response(200, json={"text": "hi"}, request=httpx.Request("POST", url))
 
-        with mock.patch.dict(os.environ, {}, clear=True):
+        # Keep the fixture's HERMES_HOME: the adapter resolves its dedup state path at construction, and on
+        # Windows an environment with neither HERMES_HOME nor USERPROFILE has no home to fall back to.
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
             for stt, expected in (({"apiKey": "k", "provider": "zai"}, 60.0),
                                   ({"apiKey": "k", "provider": "zai", "timeout": "95"}, 95.0)):
                 adapter = self._make_adapter(app_id="a", client_secret="b", stt=stt)
@@ -621,6 +623,36 @@ class TestChunkedUploaderFlow:
         assert all("/v2/groups/" in p for p in seen_paths)
         assert any(p.endswith("/upload_prepare") for p in seen_paths)
         assert any(p.endswith("/files") for p in seen_paths)
+
+    @pytest.mark.asyncio
+    async def test_prepare_size_limit_maps_to_typed_error(self, tmp_path):
+        """biz_code 850031 (file exceeds the platform size limit) surfaces as
+        UploadFileTooLargeError carrying the official 200 MB hard limit, so the
+        adapter's catch reports an actionable message instead of a generic one."""
+        from qqbot_plugin.chunked_upload import ChunkedUploader, UploadFileTooLargeError
+
+        f = tmp_path / "big.mp4"
+        f.write_bytes(b"x" * 1024)
+
+        async def fake_api_request(method, path, *, body=None, timeout=None):
+            if path.endswith("/upload_prepare"):
+                raise RuntimeError("QQ Bot API error [400] biz_code=850031 file exceeds size limit")
+            return {}
+
+        async def fake_put(url, data=None, headers=None):
+            raise AssertionError("no PUT should happen after prepare rejects")
+
+        u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
+        with pytest.raises(UploadFileTooLargeError) as ei:
+            await u.upload(
+                chat_type="group",
+                target_id="grp-openid-1",
+                file_path=str(f),
+                file_type=2,
+                file_name="big.mp4",
+            )
+        assert ei.value.limit_bytes == 200 * 1024 * 1024
+        assert "850031" in str(ei.value)
 
 
 # ---------------------------------------------------------------------------

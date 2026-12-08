@@ -18,8 +18,12 @@ QR_URL_TEMPLATE = "https://q.qq.com/qqbot/openclaw/connect.html?task_id={task_id
 DEFAULT_API_TIMEOUT = 30.0
 FILE_UPLOAD_TIMEOUT = 120.0
 CONNECT_TIMEOUT_SECONDS = 20.0
+# aiohttp transport-level ping interval (seconds). No pong within 2x this closes the
+# socket, catching a dead peer before the application-level op-11 ACK window does.
+TRANSPORT_HEARTBEAT_SECONDS = 20.0
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 MAX_RECONNECT_ATTEMPTS = 100
+SLEEP_RESUME_THRESHOLD_SECONDS = 300
 RATE_LIMIT_DELAY = 60  # seconds
 QUICK_DISCONNECT_THRESHOLD = 5.0  # seconds
 MAX_QUICK_DISCONNECT_COUNT = 3
@@ -27,7 +31,7 @@ ONBOARD_POLL_INTERVAL = 2.0  # seconds between poll_bind_result calls
 ONBOARD_API_TIMEOUT = 10.0
 
 MAX_MESSAGE_LENGTH = 4000
-DEDUP_WINDOW_SECONDS = 300
+DEDUP_WINDOW_SECONDS = 86400  # 24h so WebSocket Resume replays & restarts don't double-reply
 DEDUP_MAX_SIZE = 1000
 
 # QQ Bot message types / file media types

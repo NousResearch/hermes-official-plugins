@@ -83,7 +83,13 @@ Catalog entries come in two tiers:
 <code>hermes plugins install weixin</code>
 <p>A gateway platform for personal WeChat over Tencent's iLink Bot API: QR login in <code>hermes gateway setup</code>, DMs with pairing or allowlists, native images, video, voice and documents through the encrypted CDN, and cron delivery with <code>deliver=weixin</code>. Installed by default on every Hermes home; it stays idle until you log in.</p>
 </td>
-<td width="50%" valign="top"></td>
+<td width="50%" valign="top">
+<a href="google/"><img src="assets/google.jpg" alt="Google Gemini plugin"></a>
+<h3><a href="google/">Google Gemini</a></h3>
+<code>hermes plugins install google</code>
+<p>A model provider for Gemini models from Google: sign in with your <b>Google AI Ultra plan</b> (<code>Sign in with Google (AI Ultra)</code> in CLI or Hermes Desktop) or use a <b>Gemini API key</b> (<code>GOOGLE_API_KEY</code> / <code>GEMINI_API_KEY</code> or Vertex Express). Installed by default on every Hermes home with zero extra Python packages.</p>
+<p>Pick it in <code>hermes model</code> → <b>Google AI Ultra plan</b> or <b>Gemini API key</b></p>
+</td>
 </tr>
 <tr>
 <td width="50%" valign="top">
@@ -91,7 +97,7 @@ Catalog entries come in two tiers:
 <h3><a href="claude-subscription-directsdk/">Claude Subscription DirectSDK</a> <sup>experimental</sup></h3>
 <code>hermes plugins install claude-subscription-directsdk</code>
 <p>A model provider that runs Hermes turns on your Claude Pro or Max subscription through the official Claude Code CLI, with no separate API key or per-token bill. Hermes keeps its own agent loop, tools, approvals and compaction; the plugin drives the logged-in <code>claude</code> binary as a request-scoped model client, and refuses cleanly with an install hint when Claude Code is missing.</p>
-<p>Pick it in <code>hermes model</code> → <b>Claude Subscription DirectSDK (Experimental)</b></p>
+<p>Pick it in <code>hermes model</code> → <b>Claude Code (subscription)</b></p>
 </td>
 <td width="50%" valign="top">
 <a href="memory-wiki/"><img src="assets/memory-wiki.jpg" alt="Memory Wiki plugin"></a>
@@ -271,6 +277,13 @@ Catalog entries come in two tiers:
 </td>
 </tr>
 <tr>
+<td width="50%" valign="top">
+<a href="hermes-mobile-app-connector/"><img src="assets/hermes-mobile-app-connector.jpg" alt="Hermes Mobile plugin"></a>
+<h3><a href="hermes-mobile-app-connector/">Hermes Mobile</a></h3>
+<code>hermes plugins install hermes-mobile-app-connector</code>
+<p>Push notifications and paired device capabilities for the Hermes Agent mobile apps. Delivers encrypted turn replies, approval and input prompts, cron/webhook deliveries (<code>deliver: push</code>) and Live Activity snapshots through a push relay, and exposes permitted Calendar, Reminders, Health, Contacts, location, alarms and timers from a paired phone. Loads quietly with no phone or relay configured.</p>
+<p>Platform <code>push</code> · 12 hooks · 16 <code>mobile_*</code> tools</p>
+</td>
 <td width="50%" valign="top">
 <h3>More on the way</h3>
 <p>Official plugins move in here as they leave Hermes core or join from their own repos. Browse everything else, from Nous, vendors and the community, in the <a href="https://hermes-agent.nousresearch.com/docs/plugins">plugin catalog</a>. Experimental plugins we built but don't support live in <a href="https://github.com/NousResearch/hermes-labs-plugins">hermes-labs-plugins</a>.</p>

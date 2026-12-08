@@ -14,11 +14,12 @@ from typing import Optional
 
 
 _BLACKHOLE_DEVICE = "BlackHole 2ch"
+_SUBPROCESS_TIMEOUT_S = 15.0
 
 
-def _pactl(*args: str, check: bool) -> subprocess.CompletedProcess:
+def _pactl(*args: str, check: bool, timeout: float = _SUBPROCESS_TIMEOUT_S) -> subprocess.CompletedProcess:
     return subprocess.run(["pactl", *args], check=check, capture_output=True, text=True, encoding='utf-8',
-                          errors='replace', stdin=subprocess.DEVNULL)
+                          errors='replace', stdin=subprocess.DEVNULL, timeout=timeout)
 
 
 class AudioBridge:
@@ -72,6 +73,8 @@ class AudioBridge:
                 "sink_properties=device.description=HermesMeetSink", check=True)
         except FileNotFoundError as exc:
             raise RuntimeError("pactl not found — install PulseAudio/pipewire-pulse") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("pactl load-module null-sink timed out") from exc
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"pactl load-module null-sink failed: {exc.stderr or exc}") from exc
         sink_mod_id = self._parse_module_id(sink_out.stdout)
@@ -79,18 +82,23 @@ class AudioBridge:
             src_out = _pactl(
                 "load-module", "module-virtual-source", f"source_name={src_name}",
                 f"master={sink_name}.monitor", check=True)
-        except subprocess.CalledProcessError as exc:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             # Roll back the null-sink we just created so we don't leak it.
-            _pactl("unload-module", str(sink_mod_id), check=False)
-            raise RuntimeError(f"pactl load-module virtual-source failed: {exc.stderr or exc}") from exc
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                _pactl("unload-module", str(sink_mod_id), check=False)
+            detail = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else f"failed: {exc.stderr or exc}"
+            raise RuntimeError(f"pactl load-module virtual-source {detail}") from exc
         return self._finish("linux", src_name, sink_name, [sink_mod_id, self._parse_module_id(src_out.stdout)])
 
     def _setup_darwin(self) -> dict:
         try:
             out = subprocess.check_output(["system_profiler", "SPAudioDataType"], text=True, encoding='utf-8',
-                                          errors='replace', stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                          errors='replace', stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                          timeout=_SUBPROCESS_TIMEOUT_S)
         except FileNotFoundError as exc:
             raise RuntimeError("system_profiler not found (macOS-only command)") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("system_profiler timed out") from exc
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"system_profiler failed: {exc.output}") from exc
         if "BlackHole" not in out:

@@ -28,7 +28,10 @@ from .meetings import (
 from .models import (
     MeetingArtifact, TeamsMeetingPipelineJob, TeamsMeetingRef, TeamsMeetingSummaryPayload)
 from .store import TeamsPipelineStore
-from tools.transcription_tools import transcribe_audio
+try:  # speech.transcription.transcriber since Hermes 0.23.6; tools.transcription_tools before
+    from speech.transcription.transcriber import transcribe_audio
+except ImportError:
+    from tools.transcription_tools import transcribe_audio
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +74,14 @@ class TeamsPipelineConfig:
         data = dict(payload or {})
         tmp_dir = data.get("tmp_dir") or data.get("tmpDir")
         flags = {"transcript_preferred": True, "transcript_required": False, "transcription_fallback": True, "ffmpeg_extract_audio": True}
+        raw_min_chars = data.get("transcript_min_chars")
+        try:
+            min_chars = int(raw_min_chars) if raw_min_chars is not None and not isinstance(raw_min_chars, bool) else 80
+        except (TypeError, ValueError):
+            min_chars = 80
         return cls(
             **{name: bool(data.get(name, default)) for name, default in flags.items()},
-            stt_model=data.get("stt_model") or data.get("sttModel"), transcript_min_chars=int(data.get("transcript_min_chars", 80)),
+            stt_model=data.get("stt_model") or data.get("sttModel"), transcript_min_chars=max(0, min_chars),
             tmp_dir=Path(tmp_dir) if tmp_dir else None, notion=data.get("notion"), linear=data.get("linear"),
             teams_delivery=data.get("teams_delivery") or data.get("teamsDelivery"))
 

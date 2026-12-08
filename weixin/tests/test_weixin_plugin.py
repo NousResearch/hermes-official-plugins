@@ -606,6 +606,34 @@ class TestWeixinContentDedup:
         event = adapter.handle_message.await_args[0][0]
         assert event.text == "hello world"
 
+    @pytest.mark.parametrize("text", ["/approve", "/deny", "/approve all", "  /DeNy@bot reason"])
+    def test_approval_commands_use_delivery_ids_without_timestamps(self, text):
+        adapter = _make_adapter()
+        adapter._poll_session = object()
+        adapter.handle_message = AsyncMock()
+        adapter._dm_policy = "allowlist"
+        adapter._allow_from = ["wxid_user1"]
+        adapter._typing_cache.set("wxid_user1", "test-ticket")
+        adapter._text_batch_delay_seconds = 0
+
+        message = {
+            "from_user_id": "wxid_user1",
+            "item_list": [{"type": weixin.ITEM_TEXT, "text_item": {"text": text}}],
+        }
+
+        async def deliver():
+            await adapter._process_message({**message, "message_id": "first"})
+            await adapter._process_message({**message, "message_id": "first"})
+            await adapter._process_message({**message, "message_id": "second"})
+            await adapter._process_message({**message, "message_id": "blocked", "from_user_id": "wxid_other"})
+            if adapter._pending_text_batch_tasks:
+                await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+
+        asyncio.run(deliver())
+
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert [(event.message_id, event.text) for event in events] == [("first", text), ("second", text)]
+
 
 class TestWeixinTextDebounce:
     """Text-debounce batching for rapid multi-message bursts (issue #35301).

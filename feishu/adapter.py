@@ -206,13 +206,13 @@ _FEISHU_REACTION_FAILURE = "CrossMark"
 # drain on completion; the cap is a safeguard against unbounded growth from
 # delete-failures, not a capacity plan.
 _FEISHU_PROCESSING_REACTION_CACHE_SIZE = 1024
-_FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512
+_FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512       # LRU cap for reply-context message text lookups
 
 # Substituted for a quoted reply whose whole body is "@Bot": Feishu puts the quote in
 # ``parent_id`` and the mention as a bare ``@_user_1``, so the text is empty by construction.
 _QUOTED_BARE_MENTION_TEXT = (
     "(quoted reply: the user only @-mentioned the bot — answer the message they quoted)"
-)       # LRU cap for reply-context message text lookups
+)
 
 # QR onboarding constants
 _ONBOARD_ACCOUNTS_URLS = {

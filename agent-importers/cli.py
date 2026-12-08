@@ -398,9 +398,6 @@ def import_agent_command(args) -> None:
     print_info(f"Target:      {hermes_home}")
     print_info(f"Overwrite:   {'yes' if overwrite else 'no (skip conflicts)'}")
     print_info("Secrets:     never imported" + ("" if from_setup else " — run 'hermes setup' for credentials"))
-    # Ensure config.yaml exists before the import tries to merge into it
-    if not get_config_path().exists():
-        save_config(load_config())
 
     targets: list[Optional[_BotTarget]] = [None]
     if agent == GROK_BOT and not from_setup and not args.bot:
@@ -493,6 +490,8 @@ def import_agent_command(args) -> None:
             source_digest = compute_source_digest(agent, source_dir.resolve())
         except OSError as exc:
             logger.warning("Could not update import sync manifest: %s", exc)
+    if not get_config_path().exists():
+        save_config(load_config())
     applied = run_imports(True, "")
     if applied is None:
         retry_on_sync()

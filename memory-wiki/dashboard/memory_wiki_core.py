@@ -464,7 +464,9 @@ _SINGLE_DAY_MESSAGE_BUDGET = 20_000
 
 def _day_epoch_bounds(date: str) -> tuple[float, float]:
     """Return UTC [start, end) epoch timestamps for a ``YYYY-MM-DD`` date."""
-    start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+    from datetime import timezone as _utc_tz
+
+    start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=_utc_tz.utc).timestamp()
     return start, start + 86400.0
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,6 +12,7 @@ def _load_core():
     path = Path(__file__).resolve().parents[1] / "dashboard" / "memory_wiki_core.py"
     spec = importlib.util.spec_from_file_location("memory_wiki_core", path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["memory_wiki_core"] = mod
     spec.loader.exec_module(mod)
     return mod
 

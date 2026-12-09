@@ -889,6 +889,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
             return
+        # In full-group mode (获取群内全部消息) the bot's own outbound messages
+        # echo back as inbound GROUP_MESSAGE_CREATE events; without this guard the
+        # bot would reply to itself.
+        if author.get("bot"):
+            return
+        logger.info(
+            "[%s] Group message: group=%s content_len=%d attachments=%s",
+            self._log_tag, group_openid, len(content or ""),
+            f"{len(d.get('attachments')) if isinstance(d.get('attachments'), list) else 0} items"
+            if d.get("attachments") else "None",
+        )
         await self._ingest(
             d, msg_id, self._strip_at_mention(content), d.get("attachments"), timestamp,
             chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group")
@@ -929,6 +940,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     _INBOUND_HANDLERS = {
         "C2C_MESSAGE_CREATE": "_handle_c2c_message",
         "GROUP_AT_MESSAGE_CREATE": "_handle_group_message",
+        # Full-group mode (获取群内全部消息) pushes GROUP_MESSAGE_CREATE; route it
+        # to the same handler as the @-event. The msg_id-level dedup keeps @ + full
+        # events for one message from double-firing (NousResearch/hermes-agent#63761).
+        "GROUP_MESSAGE_CREATE": "_handle_group_message",
         "GUILD_MESSAGE_CREATE": "_handle_guild_message",
         "GUILD_AT_MESSAGE_CREATE": "_handle_guild_message",
         "DIRECT_MESSAGE_CREATE": "_handle_dm_message"}

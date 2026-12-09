@@ -534,12 +534,26 @@ def apply_profile_credential(env):
     selected = setting.strip() if isinstance(setting, str) else ""
     if selected and not (get_secret and _scoped(get_secret, OAUTH_TOKEN_ENV)):
         env.pop(OAUTH_TOKEN_ENV, None)
+    if (
+        routed
+        and selected
+        and isolate_profile_logins()
+        and not (_serves_launch_profile() or _scope_is_process_profile())
+        and _resolves_to_shared_native_login(selected, env)
+    ):
+        raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV))
     if routed and not selected:
         if get_secret is None:
             raise UnscopedSecretError(OAUTH_TOKEN_ENV)
         # apply_config_dir read the launch environment; only this profile's own .env may choose.
         own = next(filter(None, (_scoped(get_secret, name) for name in _CONFIG_DIR_ENV)), None)
         if own:
+            if (
+                isolate_profile_logins()
+                and not (_serves_launch_profile() or _scope_is_process_profile())
+                and _resolves_to_shared_native_login(own, env)
+            ):
+                raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV))
             _select_config_dir(env, own)
         elif env.get(OAUTH_TOKEN_ENV):
             env.pop("CLAUDE_CONFIG_DIR", None)
@@ -590,6 +604,19 @@ def _child_env(env, *, flag_fetch=False, login=None):
 
 # Claude Code's refresh lock is `stale: 60000, update: 5000`: a live holder bumps its mtime every 5 s.
 _REFRESH_LOCK_STALE_S = 60
+
+
+def _resolved_native_config_dir(env) -> Path:
+    """Resolved path of the shared native ``~/.claude`` login directory."""
+    home = (env.get("USERPROFILE") or env.get("HOME")) if os.name == "nt" else env.get("HOME")
+    return ((Path(home) if home else Path.home()) / ".claude").expanduser().resolve(strict=False)
+
+
+def _resolves_to_shared_native_login(config_dir: str, env) -> bool:
+    """Return True when *config_dir* resolves (including symlinks) to the shared native ``~/.claude`` login (#729)."""
+    if not config_dir:
+        return False
+    return Path(config_dir).expanduser().resolve(strict=False) == _resolved_native_config_dir(env)
 
 
 def _config_dir(env):

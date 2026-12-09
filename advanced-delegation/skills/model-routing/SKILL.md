@@ -116,7 +116,10 @@ ladder `routes.json` in the same folder.
    task has a test result you ran.
 7. **Record every result**, passes included, with `add` and the real test evidence. Done when the
    ledger has one row per attempt.
-8. **Handle failures by cause**: `model` -> rerun on `escalate_on_model_failure_to`;
+8. **Handle failures by cause**: `model` -> raise reasoning effort one supported step before
+   switching model class. Encode that same-class effort step as the next ladder route before
+   rerunning on `escalate_on_model_failure_to`; verify and record each attempt. If the current
+   class has no higher supported effort, escalate class instead.
    `spec`/`context` -> fix the brief, same route; `env`/`flaky` -> fix or retry, same route.
    Done when every failed task has passed or is reported as blocked.
 9. **Final review** of the combined change on the strongest route before reporting done.
@@ -126,6 +129,8 @@ ladder `routes.json` in the same folder.
 
 - Cost per successful task decides, never price per token: retries and corrections dominate.
 - Escalating on `spec`/`context` failures burns money and hides plan gaps.
+- Raise effort one step before switching model class on a verified reasoning-related failure;
+  switching class first confounds effort with capability and wastes escalation evidence.
 - Parallel tasks must never edit the same file; the parent commits, children never do.
 - Route order is config order. A strong route listed first becomes the cheap route here.
 - A route renamed or removed in config drops out of the ladder; its old ledger rows no longer

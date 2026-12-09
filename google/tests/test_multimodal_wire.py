@@ -1,0 +1,368 @@
+"""Multimodal wire translation tests for Gemini ``generateContent`` and Interactions API."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+
+from conftest import load_plugin_module
+
+_TINY_VIDEO_B64 = base64.b64encode(b"\x00\x00\x00\x14ftypmp42").decode("ascii")
+_TINY_WAV_B64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16).decode("ascii")
+_TINY_PDF_B64 = base64.b64encode(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n").decode("ascii")
+_TINY_1X1_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+)
+_TINY_1X1_PNG_URL = f"data:image/png;base64,{_TINY_1X1_PNG_B64}"
+
+
+@pytest.fixture(scope="module")
+def native_adapter():
+    return load_plugin_module("native_adapter")
+
+
+@pytest.fixture(scope="module")
+def interactions():
+    return load_plugin_module("interactions")
+
+
+def test_normalize_youtube_url_handles_variants_and_rejects_non_videos(native_adapter):
+    expected = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    for raw in (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ&t=42s",
+        "https://youtu.be/dQw4w9WgXcQ?si=abc123",
+        "https://youtu.be/dQw4w9WgXcQ/",
+        "https://m.youtube.com/shorts/dQw4w9WgXcQ",
+        "https://m.youtube.com/shorts/dQw4w9WgXcQ/",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/live/dQw4w9WgXcQ",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+    ):
+        assert native_adapter.normalize_youtube_url(raw) == expected, raw
+
+    for invalid in (
+        "https://www.youtube.com/playlist?list=PL123456",
+        "https://www.youtube.com/@NousResearch",
+        "https://youtu.be/shorts/dQw4w9WgXcQ",
+        "https://www.youtube.com/live/channel?v=dQw4w9WgXcQ",
+        "https://example.com/video.mp4",
+        "",
+    ):
+        assert native_adapter.normalize_youtube_url(invalid) is None, invalid
+
+
+def test_inline_data_part_rejects_non_base64_and_non_media_mime(native_adapter):
+    b64_html = base64.b64encode(b"<html>bad</html>").decode("ascii")
+    assert native_adapter._inline_data_part(
+        {"type": "video_url", "video_url": {"url": f"data:text/html;base64,{b64_html}"}}
+    ) is None
+    assert native_adapter._inline_data_part(
+        {"type": "video_url", "video_url": {"url": "data:video/mp4,not-base64"}}
+    ) is None
+    assert native_adapter._inline_data_part(
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,!!!invalid!!!"}}
+    ) is None
+
+
+def test_build_gemini_request_translates_inline_video_and_youtube_file_data(native_adapter):
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect both videos"},
+                {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{_TINY_VIDEO_B64}"}},
+                {"type": "input_video", "input_video": {"url": f"data:video/webm;base64,{_TINY_VIDEO_B64}"}},
+                {"type": "video_url", "video_url": {"url": "https://youtu.be/dQw4w9WgXcQ?t=10"}},
+            ],
+        }
+    ]
+    req = native_adapter.build_gemini_request(messages=messages, model="gemini-3.8-flash")
+    parts = req["contents"][0]["parts"]
+    assert parts[0] == {"text": "Inspect both videos"}
+    assert parts[1]["inlineData"] == {"mimeType": "video/mp4", "data": _TINY_VIDEO_B64}
+    assert parts[2]["inlineData"] == {"mimeType": "video/webm", "data": _TINY_VIDEO_B64}
+    assert parts[3]["fileData"] == {
+        "fileUri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "mimeType": "video/mp4",
+    }
+
+
+def test_tool_result_video_inline_and_youtube_file_data_placement(native_adapter):
+    inline_messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_vid_1", "type": "function", "function": {"name": "video_analyze", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_vid_1",
+            "name": "video_analyze",
+            "content": [
+                {"type": "text", "text": "Video loaded natively"},
+                {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{_TINY_VIDEO_B64}"}},
+            ],
+        },
+    ]
+    req_g4 = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-4-argon")
+    assert req_g4["contents"][1]["parts"][0]["functionResponse"]["parts"] == [
+        {"inlineData": {"mimeType": "video/mp4", "data": _TINY_VIDEO_B64}}
+    ]
+
+    req_g2 = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-2.5-flash")
+    assert "parts" not in req_g2["contents"][1]["parts"][0]["functionResponse"]
+
+    yt_messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_yt_1", "type": "function", "function": {"name": "video_analyze", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_yt_1",
+            "name": "video_analyze",
+            "content": [
+                {"type": "text", "text": "YouTube video attached"},
+                {"type": "video_url", "video_url": {"url": "https://youtu.be/dQw4w9WgXcQ"}},
+            ],
+        },
+    ]
+    req_yt = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-3.8-flash")
+    turn_parts = req_yt["contents"][1]["parts"]
+    assert "functionResponse" in turn_parts[0]
+    assert "parts" not in turn_parts[0]["functionResponse"]
+    assert turn_parts[1] == {
+        "fileData": {"fileUri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mimeType": "video/mp4"}
+    }
+
+    req_yt_g2 = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-2.5-flash")
+    assert len(req_yt_g2["contents"][1]["parts"]) == 1
+
+    req_latest_inline = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-flash-latest")
+    assert req_latest_inline["contents"][1]["parts"][0]["functionResponse"]["parts"] == [
+        {"inlineData": {"mimeType": "video/mp4", "data": _TINY_VIDEO_B64}}
+    ]
+    req_latest_yt = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-flash-latest")
+    assert req_latest_yt["contents"][1]["parts"][1] == {
+        "fileData": {"fileUri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mimeType": "video/mp4"}
+    }
+
+
+def test_parallel_tool_calls_with_youtube_file_data_merge_into_one_user_turn(native_adapter):
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_yt", "type": "function", "function": {"name": "video_analyze", "arguments": "{}"}},
+                {"id": "call_txt", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_yt",
+            "name": "video_analyze",
+            "content": [
+                {"type": "text", "text": "YouTube attached"},
+                {"type": "video_url", "video_url": {"url": "https://youtu.be/dQw4w9WgXcQ/"}},
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_txt",
+            "name": "read_file",
+            "content": "plain text result",
+        },
+    ]
+    req = native_adapter.build_gemini_request(messages=messages, model="gemini-3.8-flash")
+    assert len(req["contents"]) == 2
+    assert req["contents"][1]["role"] == "user"
+    parts = req["contents"][1]["parts"]
+    assert sum(1 for p in parts if "functionResponse" in p) == 2
+    assert sum(1 for p in parts if "fileData" in p) == 1
+
+
+def test_native_adapter_audio_pdf_anthropic_doc_and_empty_turn_alternation(native_adapter):
+    assert native_adapter._inline_data_part(
+        {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "wav"}}
+    ) == {"inlineData": {"mimeType": "audio/wav", "data": _TINY_WAV_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "audio", "mime_type": "audio/x-wav", "data": _TINY_WAV_B64}
+    ) == {"inlineData": {"mimeType": "audio/wav", "data": _TINY_WAV_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "audio_url", "audio_url": {"url": f"data:audio/x-wav;base64,{_TINY_WAV_B64}"}}
+    ) == {"inlineData": {"mimeType": "audio/wav", "data": _TINY_WAV_B64}}
+
+    assert native_adapter._inline_data_part(
+        {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64}
+    ) == {"inlineData": {"mimeType": "application/pdf", "data": _TINY_PDF_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "document", "mime_type": "application/pdf; charset=binary", "data": _TINY_PDF_B64}
+    ) == {"inlineData": {"mimeType": "application/pdf", "data": _TINY_PDF_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _TINY_PDF_B64}}
+    ) == {"inlineData": {"mimeType": "application/pdf", "data": _TINY_PDF_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{_TINY_PDF_B64}"}}
+    ) == {"inlineData": {"mimeType": "application/pdf", "data": _TINY_PDF_B64}}
+    assert native_adapter._inline_data_part(
+        {"type": "document", "mime_type": "application/x-msdownload", "data": _TINY_PDF_B64}
+    ) is None
+
+    # YouTube URL on image_url must NOT become a video/mp4 fileData part
+    assert native_adapter._inline_data_part(
+        {"type": "image_url", "image_url": {"url": "https://youtu.be/jNQXAC9IVRw"}}
+    ) is None
+    # Responses-shape input_image with string image_url translates cleanly
+    assert native_adapter._inline_data_part(
+        {"type": "input_image", "image_url": _TINY_1X1_PNG_URL}
+    ) == {"inlineData": {"mimeType": "image/png", "data": _TINY_1X1_PNG_B64}}
+
+    tool_msg = {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "name": "read_file",
+        "content": [
+            {"type": "text", "text": "Attached PDF"},
+            {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64},
+        ],
+    }
+    assert "parts" in native_adapter._translate_tool_result_parts_to_gemini(
+        tool_msg, {"c1": "read_file"}, is_gemini3=True
+    )[0]["functionResponse"]
+    assert "parts" not in native_adapter._translate_tool_result_parts_to_gemini(
+        tool_msg, {"c1": "read_file"}, is_gemini3=False
+    )[0]["functionResponse"]
+
+    contents, _ = native_adapter._build_gemini_contents([
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": [{"type": "document", "mime_type": "application/x-msdownload", "data": "!!!"}]},
+    ])
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert contents[-1]["parts"] == [{"text": "[media omitted: invalid payload]"}]
+
+
+def test_interactions_translates_video_inline_and_youtube_in_user_and_tool_results(interactions):
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Watch this"},
+                {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{_TINY_VIDEO_B64}"}},
+                {"type": "video_url", "video_url": {"url": "https://youtu.be/dQw4w9WgXcQ?t=5"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_v1", "type": "function", "function": {"name": "video_analyze", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_v1",
+            "name": "video_analyze",
+            "content": [
+                {"type": "text", "text": "Video loaded natively"},
+                {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{_TINY_VIDEO_B64}"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_yt1", "type": "function", "function": {"name": "video_analyze", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_yt1",
+            "name": "video_analyze",
+            "content": [
+                {"type": "text", "text": "YouTube video attached"},
+                {"type": "video_url", "video_url": {"url": "https://www.youtube.com/shorts/dQw4w9WgXcQ"}},
+            ],
+        },
+    ]
+    steps, _ = interactions.build_input_steps(messages)
+    user_blocks = steps[0]["content"]
+    assert user_blocks[1] == {"type": "video", "mime_type": "video/mp4", "data": _TINY_VIDEO_B64}
+    assert user_blocks[2] == {"type": "video", "uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}
+
+    fn_results = [s for s in steps if s["type"] == "function_result"]
+    assert len(fn_results) == 2
+    assert {"type": "video", "mime_type": "video/mp4", "data": _TINY_VIDEO_B64} in fn_results[0]["result"]
+    assert {"type": "video", "uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"} in fn_results[1]["result"]
+
+
+def test_interactions_video_audio_document_and_empty_turn_alternation(interactions):
+    assert interactions._video_content(
+        {"type": "input_video", "input_video": {"url": f"data:video/webm;base64,{_TINY_VIDEO_B64}"}}
+    ) == {"type": "video", "mime_type": "video/webm", "data": _TINY_VIDEO_B64}
+    assert interactions._video_content(
+        {"type": "video_url", "video_url": {"url": "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ/"}}
+    ) == {"type": "video", "uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}
+    for bad in (
+        {"type": "video_url", "video_url": {"url": f"data:text/html;base64,{_TINY_VIDEO_B64}"}},
+        {"type": "video_url", "video_url": {"url": f"data:video/ogg;base64,{_TINY_VIDEO_B64}"}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4,raw-not-base64"}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,!!!not-b64!!!"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+        {"type": "video_url", "video_url": {"url": "https://youtu.be/shorts/dQw4w9WgXcQ"}},
+    ):
+        assert interactions._video_content(bad) is None, bad
+
+    assert interactions._image_content(
+        {"type": "input_image", "image_url": _TINY_1X1_PNG_URL}
+    ) == {"type": "image", "mime_type": "image/png", "data": _TINY_1X1_PNG_B64}
+
+    assert interactions._audio_content(
+        {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "mp3"}}
+    ) == {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}
+    assert interactions._audio_content(
+        {"type": "audio", "mime_type": "audio/x-wav", "data": _TINY_WAV_B64}
+    ) == {"type": "audio", "mime_type": "audio/wav", "data": _TINY_WAV_B64}
+
+    docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert interactions._document_content(
+        {"type": "document", "mime_type": docx_mime, "data": _TINY_PDF_B64}
+    ) == {"type": "document", "mime_type": docx_mime, "data": _TINY_PDF_B64}
+    assert interactions._document_content(
+        {"type": "document", "mime_type": "application/pdf; charset=binary", "data": _TINY_PDF_B64}
+    ) == {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64}
+    assert interactions._document_content(
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": _TINY_PDF_B64}}
+    ) == {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64}
+    assert interactions._document_content(
+        {"type": "document", "mime_type": "application/octet-stream", "data": _TINY_PDF_B64}
+    ) is None
+
+    step = interactions._function_result(
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64},
+                {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "wav"}},
+            ],
+        },
+        {"c1": "read_file"},
+    )
+    assert [b["type"] for b in step["result"]] == ["text", "document", "audio"]
+
+    steps, _ = interactions.build_input_steps([
+        {"role": "user", "content": [{"type": "document", "mime_type": "application/octet-stream", "data": "bad"}]},
+    ])
+    assert steps == [{"type": "user_input", "content": [{"type": "text", "text": "[media omitted: invalid payload]"}]}]

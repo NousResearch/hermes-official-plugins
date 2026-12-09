@@ -6,12 +6,54 @@ set -euo pipefail
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 OK="${GREEN}✔${NC}"; FAIL="${RED}✘${NC}"; WARN="${YELLOW}⚠${NC}"
 
-TWOZERO_URL="https://www.404zero.com/pisang/twozero.tox"
+# Pinned twozero component release (#727). Maintainers update TWOZERO_VERSION,
+# TWOZERO_URL, and TWOZERO_SHA256 together when qualifying a new upstream release
+# (see touchdesigner/README.md -> "Updating the twozero pin").
+TWOZERO_VERSION="${TWOZERO_VERSION:-latest-pinned}"
+TWOZERO_URL="${TWOZERO_URL:-https://www.404zero.com/pisang/twozero.tox}"
+TWOZERO_SHA256="${TWOZERO_SHA256:-}"
 TOX_PATH="$HOME/Downloads/twozero.tox"
 HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_CFG="${HERMES_HOME_DIR}/config.yaml"
 MCP_PORT=40404
 MCP_ENDPOINT="http://localhost:${MCP_PORT}/mcp"
+
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+verify_tox_artifact() {
+    local file="$1"
+    if [[ ! -s "$file" ]]; then
+        echo -e " ${FAIL} Downloaded artifact is empty"
+        return 1
+    fi
+    # Reject HTML error pages mistakenly saved as .tox
+    if head -c 256 "$file" | grep -qiE '<!doctype html|<html'; then
+        echo -e " ${FAIL} Downloaded artifact looks like an HTML error page, not a .tox component"
+        return 1
+    fi
+    if [[ -n "$TWOZERO_SHA256" ]]; then
+        local actual
+        if ! actual="$(compute_sha256 "$file")"; then
+            echo -e " ${FAIL} Neither sha256sum nor shasum is available to verify TWOZERO_SHA256"
+            return 1
+        fi
+        if [[ "${actual,,}" != "${TWOZERO_SHA256,,}" ]]; then
+            echo -e " ${FAIL} Checksum mismatch for twozero.tox (expected ${TWOZERO_SHA256}, got ${actual})"
+            return 1
+        fi
+        echo -e " ${OK} Verified SHA-256 checksum (${actual})"
+    fi
+    return 0
+}
 
 manual_steps=()
 
@@ -31,15 +73,26 @@ fi
 
 # ── 2. Ensure twozero.tox exists ──
 if [[ -f "$TOX_PATH" ]]; then
-    echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
-else
-    echo -e " ${WARN} twozero.tox not found — downloading..."
-    if curl -fSL -o "$TOX_PATH" "$TWOZERO_URL" 2>/dev/null; then
-        echo -e " ${OK} Downloaded twozero.tox to ${TOX_PATH}"
+    if verify_tox_artifact "$TOX_PATH"; then
+        echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
     else
-        echo -e " ${FAIL} Failed to download twozero.tox from ${TWOZERO_URL}"
+        echo -e " ${WARN} Existing ${TOX_PATH} failed verification"
+        manual_steps+=("Replace ${TOX_PATH} with a verified twozero.tox from ${TWOZERO_URL}")
+    fi
+else
+    echo -e " ${WARN} twozero.tox not found — downloading (${TWOZERO_VERSION})..."
+    mkdir -p "$(dirname "$TOX_PATH")"
+    tmp_tox="$(mktemp "${TOX_PATH}.XXXXXX.tmp")"
+    trap 'rm -f "${tmp_tox:-}"' EXIT
+    if curl -fSL --proto '=https' --tlsv1.2 --max-time 60 -o "$tmp_tox" "$TWOZERO_URL" 2>/dev/null \
+        && verify_tox_artifact "$tmp_tox"; then
+        mv -f "$tmp_tox" "$TOX_PATH"
+        echo -e " ${OK} Downloaded and verified twozero.tox to ${TOX_PATH}"
+    else
+        rm -f "$tmp_tox"
+        echo -e " ${FAIL} Failed to download or verify twozero.tox from ${TWOZERO_URL}"
         echo "       Please download manually and place at ${TOX_PATH}"
-        manual_steps+=("Download twozero.tox from ${TWOZERO_URL} to ${TOX_PATH}")
+        manual_steps+=("Download and verify twozero.tox from ${TWOZERO_URL} to ${TOX_PATH}")
     fi
 fi
 

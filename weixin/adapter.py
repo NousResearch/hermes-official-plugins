@@ -64,6 +64,8 @@ SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency lim
 MESSAGE_DEDUP_TTL_SECONDS = 300
 MEDIA_DOWNLOAD_RETRY_COUNT = 2
 MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
+MEDIA_UPLOAD_RETRY_COUNT = 2
+MEDIA_UPLOAD_RETRY_DELAY_SECONDS = 5.0
 MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4  # getuploadurl media_type
 ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5  # item_list entry types
 MSG_TYPE_BOT, MSG_STATE_FINISH = 2, 2
@@ -351,7 +353,12 @@ async def _get_upload_url(
     return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPLOAD_URL, payload=payload, token=token, timeout_ms=API_TIMEOUT_MS)
 
 
+class _RetryableUploadError(RuntimeError):
+    """Transient CDN upload failure (HTTP 5xx) eligible for bounded retry."""
+
+
 async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
+    """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors."""
     async def _do() -> str:
         async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
             encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
@@ -359,8 +366,33 @@ async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: byte
                 await response.read()
                 return encrypted_param
             raw = (await response.text())[:200]
-            raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}" if response.status == 200 else f"CDN upload HTTP {response.status}: {raw}")
-    return await asyncio.wait_for(_do(), timeout=120)
+            err_code = response.headers.get("x-error-code")
+            suffix = f" (x-error-code={err_code})" if err_code else ""
+            if response.status == 200:
+                raise RuntimeError(f"CDN upload missing x-encrypted-param header{suffix}: {raw}")
+            msg = f"CDN upload HTTP {response.status}{suffix}: {raw}"
+            if response.status >= 500:
+                raise _RetryableUploadError(msg)
+            raise RuntimeError(msg)
+
+    retries = 0
+    while True:
+        try:
+            return await asyncio.wait_for(_do(), timeout=120)
+        except (_RetryableUploadError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError, OSError) as exc:
+            if retries >= MEDIA_UPLOAD_RETRY_COUNT:
+                if isinstance(exc, _RetryableUploadError):
+                    raise RuntimeError(str(exc)) from exc
+                raise
+            retries += 1
+            logger.warning(
+                "Weixin media upload attempt %d/%d failed; retrying in %.1fs: %s",
+                retries,
+                MEDIA_UPLOAD_RETRY_COUNT + 1,
+                MEDIA_UPLOAD_RETRY_DELAY_SECONDS,
+                exc,
+            )
+            await asyncio.sleep(MEDIA_UPLOAD_RETRY_DELAY_SECONDS)
 
 
 async def _download_bytes(session: aiohttp.ClientSession, *, url: str, timeout_seconds: float = 60.0) -> bytes:

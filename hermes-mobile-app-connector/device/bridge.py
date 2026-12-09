@@ -804,12 +804,15 @@ class Store:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM geofence_fires WHERE job_id IS NULL ORDER BY created LIMIT 20")]
 
-    def fire_job(self, job_name_suffix):
-        """Whether a job named with these 32 hex digits is the reply to a crossing reported here."""
+    def follow_up_job(self, job_name_suffix):
+        """Whether a job named with these 32 hex digits is the follow-up to a device request made
+        here: the one reply under the plugin's name that may still write (it finishes what the user
+        asked). Its record goes with the request after 24 hours, so a follow-up that runs later than
+        that, like any other reply, only reads."""
         if not isinstance(job_name_suffix, str) or len(job_name_suffix) != 32:
             return False
         with self.db() as db:
-            return db.execute("SELECT 1 FROM geofence_fires WHERE substr(key,1,32)=?", (job_name_suffix,)).fetchone() is not None
+            return db.execute("SELECT 1 FROM replies WHERE request_id=?", (job_name_suffix,)).fetchone() is not None
 
     def fire_waiting(self, key):
         """Whether this crossing still wants a reply: checked just before scheduling, since its place

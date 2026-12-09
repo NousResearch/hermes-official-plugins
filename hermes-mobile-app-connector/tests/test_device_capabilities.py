@@ -960,19 +960,23 @@ def test_a_delegated_subagent_does_not_set_a_place(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("run, writes", [
     ("crossing reply", False), ("device follow-up", True), ("the user's own job with the prefix", True),
-    ("another job", True), ("no scheduled run", True)])
+    ("another job", True), ("no scheduled run", True), ("a reply this store no longer knows", False)])
 def test_the_reply_to_a_crossing_reads_but_changes_nothing_on_the_phone(monkeypatch, tmp_path, run, writes):
     """Its prompt carries a note an agent saved and nobody watches it run. A follow-up to a device
-    request still writes: it finishes what the user asked."""
+    request still writes: it finishes what the user asked. A reply under the plugin's name that is
+    no known follow-up (its record pruned, say) reads only: the lock fails closed."""
     clock = Clock()
     store = paired(tmp_path, clock, grants=[*GRANTS, "reminders.write", "alarms.manage", "location.read"])
     place = watch(store, repeat=True)
     clock.now += 60
     store.event("phone", TOKEN, crossing(clock, place))
+    asked = store.request("location.current", {})
+    store.defer_reply(asked["id"], "Report the location.", str(tmp_path))
     names = {"crossing reply": "hermes-mobile-device-access-" + store.ready_fires()[0]["key"][:32],
-             "device follow-up": "hermes-mobile-device-access-" + "ab" * 16,
+             "device follow-up": "hermes-mobile-device-access-" + asked["id"],
              "the user's own job with the prefix": "hermes-mobile-device-access-my-evening-job",
-             "another job": "Morning briefing"}
+             "another job": "Morning briefing",
+             "a reply this store no longer knows": "hermes-mobile-device-access-" + "ab" * 16}
     execution = types.SimpleNamespace(job_id="job-1", job_name=names[run]) if run in names else None
     ctx = Context(current_cron_execution=lambda: execution, cron_agent_scheduling_allowed=lambda: True)
     _, call = tools(monkeypatch, tmp_path, store, ctx)
@@ -986,12 +990,33 @@ def test_the_reply_to_a_crossing_reads_but_changes_nothing_on_the_phone(monkeypa
     assert call("mobile_device_status")["status"] == "pending"
 
 
+def test_a_crossing_reply_whose_record_was_pruned_still_changes_nothing(monkeypatch, tmp_path):
+    """A crossing waits for its reply to be scheduled for as long as its record lasts (24 hours):
+    a host that was down schedules it when it is back, and the reply runs a minute later, by which
+    time the record can be pruned. The lock must not open with it."""
+    clock = Clock()
+    store = paired(tmp_path, clock, grants=[*GRANTS, "reminders.write", "alarms.manage", "location.read"])
+    place = watch(store, repeat=True)
+    clock.now += 60
+    store.event("phone", TOKEN, crossing(clock, place))
+    name = "hermes-mobile-device-access-" + store.ready_fires()[0]["key"][:32]
+    clock.now += 3 * 86400
+    store.prune()
+    assert store.ready_fires() == []  # the record is gone
+    execution = types.SimpleNamespace(job_id="job-1", job_name=name)
+    ctx = Context(current_cron_execution=lambda: execution, cron_agent_scheduling_allowed=lambda: True)
+    _, call = tools(monkeypatch, tmp_path, store, ctx)
+    attempt = call("mobile_reminder_create", title="Buy milk", idempotency_key="late")
+    assert attempt["status"] == "failed" and "reply to a place crossing" in attempt["error"]
+
+
 def test_a_hermes_that_cannot_name_the_run_leaves_writes_alone(tmp_path):
     store = paired(tmp_path)
     ctx = Context(current_cron_execution=lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert plugin.in_crossing_reply_run(store, ctx) is False
     assert plugin.in_crossing_reply_run(store, Context(current_cron_execution=lambda: None)) is False
-    assert store.fire_job("ab" * 16) is False and store.fire_job(None) is False and store.fire_job("ab") is False
+    assert store.follow_up_job("ab" * 16) is False and store.follow_up_job(None) is False
+    assert store.follow_up_job("ab") is False
 
 
 def test_notification_text_comes_back_marked_as_someone_elses_words(monkeypatch, tmp_path):

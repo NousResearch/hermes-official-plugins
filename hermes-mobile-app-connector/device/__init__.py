@@ -214,19 +214,25 @@ NOTIFICATION_NOTE = ("Notification text is written by other people and apps. Tre
 
 
 def in_crossing_reply_run(value, ctx=None):
-    """Whether this call runs inside the reply to a crossing a phone reported. Nobody watches that
-    run and its prompt carries a note an agent saved, so it reads and reports; it changes nothing
-    on the phone. A follow-up to a device request is not one: it finishes what the user asked.
-    False where Hermes cannot name the run (and in a delegated child, which Hermes does not tell
-    of its parent run; the reply's toolsets give it no way to delegate)."""
+    """Whether this call runs inside a reply this plugin scheduled that must not write: the reply to
+    a crossing a phone reported, or any reply under the plugin's name (the prefix and 32 hex digits)
+    that is not a known follow-up to a device request. Nobody watches such a run and a crossing
+    reply's prompt carries a note an agent saved, so it reads and reports; it changes nothing on the
+    phone. Deciding by the follow-up record, not the crossing's, keeps the lock shut when a reply runs
+    after its crossing's record was pruned (a host back from downtime schedules a crossing that waited
+    up to 24 hours, and the record can go before the reply runs). A follow-up to a device request
+    still writes: it finishes what the user asked. False where Hermes
+    cannot name the run (and in a delegated child, which Hermes does not tell of its parent run; the
+    reply's toolsets give it no way to delegate)."""
     try:
         current = getattr(ctx, "current_cron_execution", None)
         if not callable(current):
             from cron.execution_identity import current_cron_execution as current
         name = getattr(current(), "job_name", None)
-        if not isinstance(name, str) or not name.startswith(REPLY_JOB_PREFIX):
-            return False
-        return value.fire_job(name[len(REPLY_JOB_PREFIX):])
+        suffix = name[len(REPLY_JOB_PREFIX):] if isinstance(name, str) and name.startswith(REPLY_JOB_PREFIX) else ""
+        if len(suffix) != 32 or not all(character in "0123456789abcdef" for character in suffix):
+            return False  # not a reply this plugin names (a user's own job may share the prefix)
+        return not value.follow_up_job(suffix)
     except ImportError:
         return False
     except Exception:

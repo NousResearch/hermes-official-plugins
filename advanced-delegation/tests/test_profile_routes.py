@@ -49,6 +49,21 @@ def test_profile_parameter_is_an_enum_of_the_listed_profiles_with_their_descript
     assert json.dumps(provider.task_parameters(config)) == json.dumps(params)
 
 
+@pytest.mark.parametrize(("default", "omit"), [
+    ("researcher", "Omit to run as the default profile, researcher."),
+    (" researcher ", "Omit to run as the default profile, researcher."),
+    (None, "Omit to run on the parent's own model, not a profile."),
+    ("", "Omit to run on the parent's own model, not a profile."),
+    ("admin", "Omit to run on the parent's own model, not a profile."),  # not listed: route_task ignores it
+])
+def test_profile_parameter_says_what_omitting_it_does(provider, default, omit):
+    # route_task falls back to `default` only when it names a listed profile; otherwise the parent's route.
+    settings = {"profiles": PROFILES} if default is None else {"profiles": PROFILES, "default": default}
+    first = provider.task_parameters(_config(**settings))["profile"]["description"].split("\n")[0]
+    assert first.endswith(" " + omit)
+    assert "default subagent route" not in first
+
+
 @pytest.mark.parametrize("config", [
     {}, {"backends": None}, {"backends": {"profile_routes": None}}, {"backends": {"other": {"profiles": PROFILES}}},
     _config(), _config(profiles=[]), _config(profiles=None), _config(profiles="coder"),

@@ -296,6 +296,77 @@ def test_the_tools_tell_the_agent_what_happened(tmp_path, monkeypatch):
     assert unshared["status"] == "unavailable" and unshared["setup_required"] is True
 
 
+def live_screen_tool(tmp_path, monkeypatch, **context):
+    """mobile_screen_read registered under a Context carrying the given run facts."""
+    store = paired(tmp_path)
+    tools = {}
+
+    class Context:
+        def register_tool(self, **tool):
+            tools[tool["name"]] = tool
+
+    ctx = Context()
+    for name, value in context.items():
+        setattr(ctx, name, value)
+    plugin.register(ctx)
+    monkeypatch.setattr(plugin, "store", lambda: store)
+    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    return store, tools
+
+
+def not_in_cron():
+    return None
+
+
+def failing_probe():
+    raise RuntimeError("cannot tell")
+
+
+@pytest.mark.parametrize("context, env", [
+    ({"current_cron_execution": lambda: object()}, {}),                    # a scheduled job (or a device follow-up)
+    ({"current_cron_execution": failing_probe}, {}),                       # Hermes cannot say: fail closed
+    ({"current_cron_execution": not_in_cron}, {"HERMES_KANBAN_TASK": "t_1"}),  # a Kanban worker
+    ({"current_cron_execution": not_in_cron, "session_source": lambda: "oneshot"}, {}),  # hermes chat -q
+    ({"current_cron_execution": not_in_cron, "session_source": lambda: "webhook"}, {}),  # a webhook run
+])
+def test_the_screen_is_read_in_a_live_chat_only(tmp_path, monkeypatch, context, env):
+    store, tools = live_screen_tool(tmp_path, monkeypatch, **context)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    reply = call_tool(tools["mobile_screen_read"], {"wait_seconds": 0, "notify_when_ready": False})
+    assert reply["status"] == "failed" and reply["retryable"] is False and "live chat" in reply["error"]
+    assert store.claim("phone", TOKEN) == []  # nothing reached the phone
+
+
+def test_a_webhook_run_is_recognised_by_its_turn_platform(tmp_path, monkeypatch):
+    store, tools = live_screen_tool(tmp_path, monkeypatch, current_cron_execution=not_in_cron)
+    monkeypatch.setattr(plugin, "_turn_platform", lambda: "webhook")
+    reply = call_tool(tools["mobile_screen_read"], {"wait_seconds": 0, "notify_when_ready": False})
+    assert reply["status"] == "failed" and "live chat" in reply["error"]
+    assert store.claim("phone", TOKEN) == []
+
+
+def test_a_live_chat_reads_the_screen_and_a_scheduled_job_still_drafts(tmp_path, monkeypatch):
+    store, tools = live_screen_tool(tmp_path, monkeypatch, current_cron_execution=not_in_cron,
+                                    session_source=lambda: "desktop")
+    reply = call_tool(tools["mobile_screen_read"], {"wait_seconds": 0, "notify_when_ready": False})
+    assert reply["status"] == "pending"
+    assert [item["operation"] for item in store.claim("phone", TOKEN)] == ["screen.read"]
+    # The rule is for the screen only: a draft from a scheduled job still asks the user on the phone.
+    (tmp_path / "cron").mkdir()
+    store, tools = live_screen_tool(tmp_path / "cron", monkeypatch, current_cron_execution=lambda: object())
+    draft = call_tool(tools["mobile_message_draft"], {**DRAFT, "idempotency_key": "draft", "wait_seconds": 0,
+                                                      "notify_when_ready": False})
+    assert draft["status"] == "pending"
+    assert [item["operation"] for item in store.claim("phone", TOKEN)] == ["messages.draft"]
+
+
+def test_the_screen_tool_says_it_is_for_live_chats(tmp_path, monkeypatch):
+    _, tools = live_screen_tool(tmp_path, monkeypatch)
+    assert "live chat" in tools["mobile_screen_read"]["schema"]["description"]
+
+
 def test_registration_route_accepts_the_new_grants_and_features(tmp_path, monkeypatch):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")  # fastapi.testclient and ASGI transport need it

@@ -118,14 +118,53 @@ def _close_quietly(db, what: str) -> None:
         logger.debug("Failed to close MCP %s SessionDB", what, exc_info=True)
 
 
+class _StoreSessionReader:
+    """Session reads on a ``persistence_assembly`` handle, in the dict shapes of the deprecated ``SessionDB``:
+    ``get_messages`` and ``list_gateway_sessions`` are the only calls the bridge makes; ``close`` releases the handle."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def get_messages(self, session_id: str) -> list:
+        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id)]
+
+    def list_gateway_sessions(self, *, platform: Optional[str] = None, active_only: bool = True) -> list:
+        return [{**entry.session.as_session_row(), "last_active": entry.last_active}
+                for entry in self._store.sessions.list_gateway_sessions(platform=platform, active_only=active_only)]
+
+    def close(self) -> None:
+        self._store.close()
+
+
 def _get_session_db():
-    """SessionDB instance for reading message transcripts, or None."""
+    """Session reader for message transcripts and the gateway index, or None.
+
+    Hermes with the storage interface (``persistence_assembly``) is read through it. Older Hermes has no such
+    module and keeps the ``hermes_state_registry`` path, which newer Hermes only carries as a deprecated stand-in."""
     try:
+        from persistence_assembly import open_persistence, profile_scope
+    except ImportError:
+        open_persistence = None
+    try:
+        if open_persistence is not None:
+            return _StoreSessionReader(open_persistence(profile_scope(), eager=True))
         from hermes_state_registry import acquire
         return acquire()
     except Exception as e:
         logger.debug("SessionDB unavailable: %s", e)
         return None
+
+
+def _release_session_db(db) -> None:
+    """Release a reader from :func:`_get_session_db`."""
+    try:
+        if isinstance(db, _StoreSessionReader):
+            db.close()
+        else:
+            from hermes_state_registry import release_or_close
+            release_or_close(db)
+    except Exception:
+        logger.debug("Failed to close MCP SessionDB", exc_info=True)
 
 
 def _load_session_messages(session_id: str):
@@ -138,11 +177,7 @@ def _load_session_messages(session_id: str):
     except Exception as e:
         return None, f"Failed to read messages: {e}"
     finally:
-        try:
-            from hermes_state_registry import release_or_close
-            release_or_close(db)
-        except Exception:
-            logger.debug("Failed to close MCP SessionDB", exc_info=True)
+        _release_session_db(db)
 
 
 def _load_sessions_index() -> dict:

@@ -77,7 +77,8 @@ _STATUS_FIELDS = (
     ("realtimeDevice", "realtime_device", None), ("audioBytesOut", "audio_bytes_out", 0),
     ("lastAudioOutAt", "last_audio_out_at", None), ("lastBargeInAt", "last_barge_in_at", None),
     ("leaveReason", "leave_reason", None), ("micState", "mic_state", None),
-    ("captionLanguage", "caption_language", None), ("captionLanguageError", "caption_language_error", None))
+    ("captionLanguage", "caption_language", None), ("captionLanguageError", "caption_language_error", None),
+    ("captionError", "caption_error", None))
 
 
 class _BotState:
@@ -420,13 +421,35 @@ def _in_lobby(page) -> bool:
     return _visible(page.get_by_text(_LOBBY_TEXT_RE)) is not None
 
 
-def _enable_captions(page) -> bool | None:
-    """Turn live captions on with a trusted click on the toggle while it reads "Turn on captions".
-    True: they are on (the toggle offers "Turn off captions"); False: clicked now, check again later;
-    None: no toggle visible yet. Never clicks the toggle when it would turn captions off."""
+def _captions_are_on(page) -> bool:
     if _visible(page.get_by_role("button", name=_CAPTIONS_OFF_RE)) is not None:
         return True
+    if _visible(page.locator('button[aria-label*="caption" i][aria-pressed="true"]')) is not None:
+        return True
+    return _visible(page.locator('[role="region"][aria-label*="aption" i]')) is not None
+
+
+def _find_captions_on_toggle(page):
     toggle = _visible(page.get_by_role("button", name=_CAPTIONS_ON_RE))
+    if toggle is not None:
+        return toggle
+    return _visible(page.locator('button[aria-label*="caption" i][aria-pressed="false"]'))
+
+
+def _enable_captions(page) -> bool | None:
+    """Turn live captions on with a trusted click on the toggle while it reads "Turn on captions".
+    True: they are on (the toggle offers "Turn off captions", aria-pressed="true", or caption region is visible);
+    False: clicked now, check again later; None: no toggle visible yet.
+    Wakes Meet's auto-hidden bottom toolbar with a mouse move before giving up."""
+    if _captions_are_on(page):
+        return True
+    toggle = _find_captions_on_toggle(page)
+    if toggle is None:
+        # Meet auto-hides the bottom control bar in headless Chrome when the pointer is idle.
+        _quiet(lambda: page.mouse.move(640, 360))
+        if _captions_are_on(page):
+            return True
+        toggle = _find_captions_on_toggle(page)
     if toggle is not None and _quiet(lambda: (toggle.click(timeout=3_000), True)):
         return False
     return None
@@ -528,6 +551,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     realtime = bool(rt.get("enabled"))
     language = getattr(cfg, "caption_language", "")
     language_attempts = 0
+    captions_attempts = 0
+    captions_clicked = False
     while not stop_flag["stop"]:
         now = time.time()
         if deadline and now > deadline:
@@ -564,8 +589,24 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if state.in_call and (not state.captions_on or language) and (now - last_captions_check) > 5.0:
             last_captions_check = now
             captions = _enable_captions(page)
-            if captions is not None:
-                state.set(captions_on=captions, captions_enabled_attempted=True)
+            if not state.captions_on:
+                captions_attempts += 1
+            if captions is True:
+                state.set(captions_on=True, captions_enabled_attempted=True, caption_error=None)
+            elif captions is False:
+                captions_clicked = True
+                err = (
+                    "Clicked captions toggle but Meet never confirmed captions are on"
+                    if captions_attempts >= 3 else None
+                )
+                state.set(captions_on=False, captions_enabled_attempted=True, caption_error=err)
+            elif not state.captions_on:
+                err = (
+                    "Clicked captions toggle but Meet never confirmed captions are on"
+                    if captions_clicked else
+                    "Captions toggle not visible in Meet UI (toolbar hidden, non-English locale, or disabled by host)"
+                ) if captions_attempts >= 3 else None
+                state.set(captions_enabled_attempted=True, caption_error=err)
             if captions is True and language:
                 language_attempts += 1
                 selected = _quiet(_set_caption_language, page, language)

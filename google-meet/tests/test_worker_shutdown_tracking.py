@@ -17,7 +17,7 @@ def _extract_stop(tmp_active: Path, *, alive_fn, kill_fn):
         "Any": object,
         "Path": Path,
         "signal": type("S", (), {"SIGTERM": 15, "SIGKILL": 9})(),
-        "time": type("T", (), {"sleep": lambda _s: None})(),
+        "time": type("T", (), {"sleep": staticmethod(lambda _s: None)})(),
         "_NO_ACTIVE": {"ok": False, "reason": "no active meeting"},
         "_read_active": lambda: json.loads(tmp_active.read_text(encoding="utf-8")) if tmp_active.exists() else None,
         "_active_file": lambda: tmp_active,

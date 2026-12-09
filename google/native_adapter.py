@@ -16,6 +16,7 @@ import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -143,6 +144,27 @@ def is_free_tier_quota_error(error_message: str) -> bool:
     return bool(error_message) and "free_tier" in error_message.lower()
 
 
+_GEMINI_STUDIO_HOST = "generativelanguage.googleapis.com"
+_VERTEX_EXPRESS_HOST = "aiplatform.googleapis.com"
+
+
+def _base_url_hostname(base_url: Any) -> str:
+    """Lowercased URL hostname without the trailing dot, or ``""`` if absent.
+
+    Substring checks on the whole URL accepted lookalikes such as
+    ``generativelanguage.googleapis.com.evil.example``. ``urlparse`` ignores credentials and
+    ports; the scheme-less form is common for configured host roots.
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw if "://" in raw else f"//{raw}")
+        return (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:  # malformed bracketed host or authority
+        return ""
+
+
 def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) -> str:
     """Guidance text for the 403 PERMISSION_DENIED key/host mismatches Google's AQ. rollout created.
 
@@ -154,10 +176,9 @@ def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) 
     neither."""
     if (err_status or "").strip().upper() != "PERMISSION_DENIED":
         return ""
-    normalized = str(base_url or "").strip().lower()
-    if is_vertex_express_base_url(normalized):
+    if _base_url_hostname(base_url) == _VERTEX_EXPRESS_HOST:
         return _STUDIO_KEY_ON_EXPRESS_GUIDANCE
-    if "generativelanguage.googleapis.com" in normalized and str(api_key or "").strip().upper().startswith("AQ."):
+    if _base_url_hostname(base_url) == _GEMINI_STUDIO_HOST and str(api_key or "").strip().upper().startswith("AQ."):
         return _EXPRESS_KEY_ON_STUDIO_GUIDANCE
     return ""
 

@@ -191,6 +191,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
+        # Persist chat_id → type so a group reply after a restart doesn't fall
+        # back to c2c and POST to /v2/users/{group_openid} → 400 (see issue #792).
+        self._chat_type_state_path = get_hermes_home() / "qqbot_chat_types.json"
+        self._load_chat_type_map()
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
         self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
         self._seen_message_order: list[str] = []
@@ -964,7 +968,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not text.strip() and not image_urls:
             return
 
-        self._chat_type_map[chat_id] = qq_chat_type
+        if self._chat_type_map.get(chat_id) != qq_chat_type:
+            self._chat_type_map[chat_id] = qq_chat_type
+            self._save_chat_type_map()  # only write when it changed
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
             message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
@@ -1804,6 +1810,25 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _guess_chat_type(self, chat_id: str) -> str:
         """Determine chat type from stored inbound metadata, fallback to 'c2c'."""
         return self._chat_type_map.get(chat_id, "c2c")
+
+    # ── Chat-type persistence (load on init, save on change) ──
+    def _load_chat_type_map(self) -> None:
+        try:
+            data = json.loads(self._chat_type_state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict):
+            self._chat_type_map.update(
+                {str(k): str(v) for k, v in data.items()
+                 if v in ("c2c", "group", "guild", "dm")})
+
+    def _save_chat_type_map(self) -> None:
+        try:
+            if len(self._chat_type_map) > 500:
+                self._chat_type_map = dict(list(self._chat_type_map.items())[-500:])
+            atomic_json_write(self._chat_type_state_path, self._chat_type_map, indent=None)
+        except OSError:
+            pass
 
     @staticmethod
     def _strip_at_mention(content: str) -> str:

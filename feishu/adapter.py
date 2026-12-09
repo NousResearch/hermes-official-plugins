@@ -388,6 +388,7 @@ class FeishuAdapterSettings:
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
+    reply_as_card: bool = False
 
 
 @dataclass
@@ -1814,7 +1815,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     # --- Lifecycle — init / settings / connect / disconnect ---
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
-        self._reply_as_card: bool = _to_boolean((config.extra or {}).get("reply_as_card", False))
         self._settings = self._load_settings(config.extra or {})
         self._apply_settings(self._settings)
         self._client: Optional[Any] = None
@@ -1966,6 +1966,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             thread_require_mention=(
                 _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
+            reply_as_card=_to_boolean(extra.get("reply_as_card", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:

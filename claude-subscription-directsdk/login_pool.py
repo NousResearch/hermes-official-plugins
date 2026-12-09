@@ -208,6 +208,18 @@ def _lift_reopened_bench(pool, entry, login, status):
     return True
 
 
+def recheck_signed_out(entry):
+    """Core's ``recheck_signed_out`` hook: whether a signed-out pooled login is signed in again, by the same offline
+    ``claude auth status`` check ``hermes auth status`` makes. Only a config-directory row can be signed in again
+    outside Hermes (``CLAUDE_CONFIG_DIR=<dir> claude auth login``); a dead setup-token stays dead (a new token is a
+    new row), and a check that cannot answer, or a login that would bill API usage, keeps the row out."""
+    login = pool_login(getattr(entry, "access_token", "") or "")
+    if not login or login[0] != "config_dir":
+        return False
+    status = login_status(login)
+    return bool(status["known"] and status["logged_in"] and not status["metered"])
+
+
 ACTIONS = {"add": add_login, "status": report_status}
 
 

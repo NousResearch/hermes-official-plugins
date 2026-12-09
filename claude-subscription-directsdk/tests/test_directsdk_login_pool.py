@@ -356,3 +356,45 @@ def test_pooled_config_dir_turn_does_not_spawn_extra_auth_status(profile, tmp_pa
     calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert ["auth", "status"] not in calls
     assert len(calls) == 1
+
+
+def test_a_login_signed_in_again_outside_hermes_rejoins_rotation_without_a_reset(profile, tmp_path, monkeypatch):
+    # The Morning Brief failure: the only pooled login hit its time limit (DEAD), was signed in again with
+    # `claude auth login`, and the next scheduled run still refused "Every login ... is signed out" until a manual
+    # `hermes auth reset`. Core now asks the plugin before refusing, and the fixed login serves the request.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    try:
+        from agent.credential_pool_plugin import external_process_login, revive_signed_back_in  # noqa: F401
+    except ImportError:
+        pytest.skip("core without the recheck_signed_out seam")
+    from agent.credential_pool import STATUS_DEAD, load_pool
+    from hermes_cli.auth_constants import AuthError
+    monkeypatch.setattr(sys.modules["agent.credential_pool_plugin"], "_LAST_RECHECK", {})
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    main = tmp_path / "main"
+    main.mkdir()
+    profile.auth_handler("add", SimpleNamespace(api_key=str(main), label="main", priority=None))
+    assert load_pool(PLUGIN_NAME).entries()[0].last_status == STATUS_DEAD  # signed out: out of rotation
+    with pytest.raises(AuthError, match="Every login in this profile"):
+        external_process_login(PLUGIN_NAME, mode="select")
+
+    (main / "signed-in").write_text("")  # `CLAUDE_CONFIG_DIR=main claude auth login`
+    sys.modules["agent.credential_pool_plugin"]._LAST_RECHECK.clear()
+    picked = external_process_login(PLUGIN_NAME, mode="select")
+    assert picked is not None and picked.api_key == "claude-config-dir:" + str(main)
+    assert load_pool(PLUGIN_NAME).entries()[0].last_status != STATUS_DEAD
+
+
+def test_the_recheck_never_revives_a_token_or_an_unanswered_check(profile, tmp_path, monkeypatch):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="sk-ant-oat01-dead")) is False
+    monkeypatch.setattr(login_pool, "login_status", lambda login: {"known": False, "logged_in": False, "plan": "",
+                                                                   "metered": None, "detail": "no answer"})
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="claude-config-dir:" + str(tmp_path))) is False
+    monkeypatch.setattr(login_pool, "login_status", lambda login: {"known": True, "logged_in": True, "plan": "",
+                                                                   "metered": "Console API key", "detail": ""})
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="claude-config-dir:" + str(tmp_path))) is False

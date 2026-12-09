@@ -273,6 +273,9 @@ profile.unsupported_response_formats = ('json_object',)
 # `hermes auth add/status` for several Claude logins in this profile's credential pool (#441). A plain attribute
 # like the two above; on a core without the external-process pool seam, `add` refuses with what to update.
 profile.auth_handler = _login_pool.auth_handler
+# A signed-out config-directory login that was signed in again outside Hermes rejoins rotation on the next request,
+# instead of failing every run (a daily cron job) until a manual `hermes auth reset`. Ignored by older cores.
+profile.recheck_signed_out = _login_pool.recheck_signed_out
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

@@ -1062,25 +1062,32 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
                 return
+            dm_approved = True
         elif not self._is_dm_intake_allowed(sender_id):
             return
+        else:
+            dm_approved = self._is_dm_sender_approved(sender_id)
         context_token = str(message.get("context_token") or "").strip()
-        if context_token:
-            await self._token_store.set(self._account_id, sender_id, context_token)
-        if self._poll_session and self._token and not self._typing_cache.get(sender_id):
-            asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
+        if dm_approved:
+            if context_token:
+                await self._token_store.set(self._account_id, sender_id, context_token)
+            if self._poll_session and self._token and not self._typing_cache.get(sender_id):
+                asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
         media_paths: list[str] = []
         media_types: list[str] = []
         failed_downloads: list[str] = []
         voice_flags: list[bool] = []
-        for item in item_list:
-            ref_item = (item.get("ref_msg") or {}).get("message_item")
-            for candidate in (item, ref_item) if isinstance(ref_item, dict) else (item,):
-                before = len(media_paths)
-                failed_downloads.extend(await self._collect_media(candidate, media_paths, media_types))
-                voice_flags.extend([candidate.get("type") == ITEM_VOICE] * (len(media_paths) - before))
+        if dm_approved:
+            for item in item_list:
+                ref_item = (item.get("ref_msg") or {}).get("message_item")
+                for candidate in (item, ref_item) if isinstance(ref_item, dict) else (item,):
+                    before = len(media_paths)
+                    failed_downloads.extend(await self._collect_media(candidate, media_paths, media_types))
+                    voice_flags.extend([candidate.get("type") == ITEM_VOICE] * (len(media_paths) - before))
         if not text and not media_paths and not failed_downloads:
-            return
+            if dm_approved:
+                return
+            text = "[Pending pairing]"
         if failed_downloads:
             failed_note = "\n".join(f"[Attachment download failed: {label}]" for label in failed_downloads)
             text = f"{text}\n\n{failed_note}" if text else failed_note
@@ -1096,6 +1103,20 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
+
+    def _is_dm_sender_approved(self, sender_id: str) -> bool:
+        """Return False for unapproved DM senders under pairing policy so media/context work is deferred (#718)."""
+        if self._dm_policy != "pairing":
+            return True
+        if sender_id in self._allow_from:
+            return True
+        try:
+            from gateway.pairing import PairingStore
+
+            platform_name = getattr(getattr(self, "platform", None), "value", "weixin")
+            return bool(PairingStore().is_approved(platform_name, sender_id))
+        except Exception:
+            return False
 
     async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
         """Download one media item and return labels for failed downloads."""

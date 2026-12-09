@@ -65,6 +65,19 @@ Earlier Hermes versions shipped `touchdesigner-mcp` as an optional skill whose
 a `touchdesigner` one written by `hermes mcp install`) so the server is not
 loaded twice.
 
+## Updating the twozero pin
+
+`skills/touchdesigner-mcp/scripts/setup.sh` downloads `twozero.tox` into a temporary file, enforces HTTPS/TLS 1.2, rejects empty or HTML error responses, and verifies `TWOZERO_SHA256` before moving the artifact into `~/Downloads/twozero.tox`.
+
+To update the pinned `twozero.tox` release:
+
+1. Download the qualified upstream `twozero.tox` release from `https://www.404zero.com/pisang/twozero.tox` (or the versioned release URL) and compute its checksum:
+   ```sh
+   sha256sum twozero.tox   # or: shasum -a 256 twozero.tox
+   ```
+2. Update `TWOZERO_VERSION`, `TWOZERO_URL`, and `TWOZERO_SHA256` at the top of `skills/touchdesigner-mcp/scripts/setup.sh`.
+3. Re-run `setup.sh` against TouchDesigner to verify the artifact installs and responds on `http://localhost:40404/mcp`.
+
 ## Credits
 
 Skill authored by [@kshitijk4poor](https://github.com/kshitijk4poor); twozero

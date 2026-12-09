@@ -122,6 +122,47 @@ def test_a_draft_needs_recipients_and_text(tmp_path, arguments):
         store.request("messages.draft", arguments, idempotency_key="bad")
 
 
+@pytest.mark.parametrize("body", [
+    "See you there 🤷\u200d♂️",                      # emoji joined with ZWJ
+    "Dinner with 👨\u200d👩\u200d👧 at 7",             # family emoji
+    "Go 🏴\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",  # Scotland flag (tag sequence)
+    "Meet at 10\u00a0am",                             # no-break space, common in copied text
+    "Line one\r\nline two",                           # Windows line break
+    "سلام، می\u200cخواهم بیایم",                       # Persian with a zero-width non-joiner
+    "Price: ₹50 · £4 — “quoted” ‘text’",
+])
+def test_a_draft_takes_the_text_people_and_models_write(tmp_path, body):
+    store = paired(tmp_path)
+    request = store.request("messages.draft", {"to": ["+44 7700 900123"], "body": body}, idempotency_key="ok")
+    assert request["arguments"]["body"] == body  # passed on unchanged
+
+
+@pytest.mark.parametrize("body", ["Hello\x00", "Hello\x1b[2J", "Pay \u202eKCAB", "a\u2066b\u2069", "\ud800"])
+def test_a_draft_refuses_control_and_direction_override_characters(tmp_path, body):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="control or text-direction"):
+        store.request("messages.draft", {"to": ["+44 7700 900123"], "body": body}, idempotency_key="bad")
+
+
+def test_a_draft_that_is_too_long_says_so(tmp_path):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="at most 2000 characters"):
+        store.request("messages.draft", {"to": ["+44 7700 900123"], "body": "x" * 2001}, idempotency_key="long")
+
+
+@pytest.mark.parametrize("name", ["مهسا\u200cرضایی", "\u200fعلی", "José Núñez", "O’Brien", "Zoë 👩\u200d⚕️"])
+def test_the_name_shown_with_a_call_takes_real_names(tmp_path, name):
+    store = paired(tmp_path)
+    assert store.request("phone.call", {"number": "111", "name": name}, idempotency_key="ok")["arguments"]["name"] == name
+
+
+@pytest.mark.parametrize("name", ["Mum\u202e", "Ada\u2028Lovelace", "Ada\rLovelace"])
+def test_the_name_shown_with_a_call_refuses_line_breaks_and_direction_overrides(tmp_path, name):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="name"):
+        store.request("phone.call", {"number": "111", "name": name}, idempotency_key="bad")
+
+
 def test_a_draft_takes_numbers_and_addresses_and_keeps_line_breaks(tmp_path):
     store = paired(tmp_path)
     arguments = {"to": ["+44 7700 900123", "ada@example.com", "60123"], "body": "Hi Ada,\n\tsee you at 6.\nS"}

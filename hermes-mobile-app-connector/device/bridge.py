@@ -7,6 +7,7 @@ import json
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -112,7 +113,7 @@ def _phone_number(value, name):
     """A number a person could dial: digits with an optional leading + and the usual separators.
     Star and hash codes (call forwarding, USSD), pauses and letters are refused, so a request can
     never carry more than a plain call or text to that number."""
-    if not isinstance(value, str) or len(value) > 40 or not _printable(value):
+    if not isinstance(value, str) or len(value) > 40 or not _plain_text(value):
         raise BridgeError(f"{name} is a phone number such as +44 20 7946 0958")
     text = value.strip()
     digits = sum(character.isdigit() for character in text)
@@ -128,9 +129,24 @@ def _email_address(value):
             and all(character.isprintable() and not character.isspace() for character in value))
 
 
-def _printable(value, newlines=False):
-    """Text without control characters (line breaks and tabs allowed in a message body)."""
-    return all(character.isprintable() or (newlines and character in "\n\t") for character in value)
+# Characters that change the order text is shown in (embeddings, overrides, isolates). A message or a
+# name the user confirms on the phone must read on screen as it is stored, so these are refused. The
+# direction marks right-to-left writing uses (U+200E, U+200F, U+061C) are ordinary text and pass.
+_DIRECTION_OVERRIDES = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_LINE_BREAKS = frozenset("\n\r\t\u2028\u2029")
+
+
+def _plain_text(value, multiline=False):
+    """Text a person could have typed: no control characters, lone surrogates or direction overrides,
+    and no line breaks unless *multiline* (a message body). Joiners and variation selectors (emoji such
+    as 🤷‍♂️), emoji tag sequences (the Scottish flag) and no-break spaces are ordinary text: Python's
+    ``str.isprintable`` refuses all of them, so it is not used here."""
+    for character in value:
+        if multiline and character in _LINE_BREAKS:
+            continue
+        if character in _DIRECTION_OVERRIDES or unicodedata.category(character) in {"Cc", "Cs", "Zl", "Zp"}:
+            return False
+    return True
 
 
 def _day(value, name):
@@ -349,9 +365,10 @@ class Store:
         if operation == "phone.call":
             _phone_number(arguments.get("number"), "number")
             name = arguments.get("name")
-            if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 100
-                                     or not _printable(name)):
+            if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 100):
                 raise BridgeError("name is the person or place being called, at most 100 characters")
+            if name is not None and not _plain_text(name):
+                raise BridgeError("name is one line, without control or text-direction characters")
         elif operation == "messages.draft":
             recipients = arguments.get("to")
             if not isinstance(recipients, list) or not 1 <= len(recipients) <= MESSAGE_RECIPIENTS:
@@ -360,9 +377,12 @@ class Store:
                 if not _email_address(recipient):
                     _phone_number(recipient, "Each recipient in to")
             body = arguments.get("body")
-            if (not isinstance(body, str) or not body.strip() or len(body) > MESSAGE_BODY_LENGTH
-                    or not _printable(body, newlines=True)):
-                raise BridgeError(f"body is the message text, at most {MESSAGE_BODY_LENGTH} characters")
+            if not isinstance(body, str) or not body.strip():
+                raise BridgeError("body is the message text")
+            if len(body) > MESSAGE_BODY_LENGTH:
+                raise BridgeError(f"body is at most {MESSAGE_BODY_LENGTH} characters")
+            if not _plain_text(body, multiline=True):
+                raise BridgeError("body has a control or text-direction character; send the text without it")
         elif arguments:
             raise BridgeError("Reading the screen takes no arguments")
 

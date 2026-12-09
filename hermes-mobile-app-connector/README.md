@@ -76,7 +76,7 @@ These three reach beyond the app's own data, so each has its own grant (`phone.c
 - **`messages.draft`** (`to`, `body`): the app opens a message addressed and filled in. The user edits and sends it, or closes it.
 - **`screen.read`** (no arguments): the app answers with the text on the screen only while the user is sharing their screen with it, a session they start and stop on the phone and that the system marks as recording. Text is recognised on the phone; no image is sent.
 
-The bridge refuses what a plain call or text does not need before anything reaches the phone: a number is digits with an optional leading `+` and spaces, hyphens, dots or brackets, 3 to 15 digits, so `*` and `#` codes (call forwarding, USSD), pauses and letters never arrive; a draft has 1 to 10 recipients (numbers, or email addresses for iMessage) and at most 2,000 characters without control characters; reading the screen takes no arguments.
+The bridge refuses what a plain call or text does not need before anything reaches the phone: a number is digits with an optional leading `+` and spaces, hyphens, dots or brackets, 3 to 15 digits, so `*` and `#` codes (call forwarding, USSD), pauses and letters never arrive; a draft has 1 to 10 recipients (numbers, or email addresses for iMessage) and at most 2,000 characters without control or text-direction override characters (emoji, joiners, no-break spaces and right-to-left text are fine); a caller's name is one line under the same rule; reading the screen takes no arguments.
 
 | Operation | `succeeded` data | `unavailable` errors |
 |---|---|---|

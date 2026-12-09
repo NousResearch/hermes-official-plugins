@@ -165,43 +165,186 @@ class TestVoiceAttachmentTempCleanup:
 # ---------------------------------------------------------------------------
 
 class TestQQWebSocketProxy:
-    @pytest.mark.asyncio
-    async def test_open_ws_honors_proxy_env(self, monkeypatch):
-        from qqbot_plugin.adapter import QQAdapter
-
+    @pytest.fixture(autouse=True)
+    def clean_proxy_env(self, monkeypatch):
         for key in (
-            "WSS_PROXY",
-            "wss_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
+            "WSS_PROXY", "wss_proxy", "WS_PROXY", "ws_proxy",
+            "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NETRC",
         ):
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+
+    @staticmethod
+    def _set_gateway_trust_env(value: bool) -> None:
+        from pathlib import Path
+
+        cfg_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        cfg_path.write_text(f"gateway:\n  trust_env: {'true' if value else 'false'}\n", encoding="utf-8")
+
+    @staticmethod
+    async def _capture_open_ws(url):
+        import aiohttp
+        from qqbot_plugin.adapter import QQAdapter
 
         adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        seen = []
 
-        seen_session_kwargs = {}
-        seen_ws_kwargs = {}
+        class StopBeforeDial(Exception):
+            pass
 
-        class FakeSession:
-            def __init__(self, **kwargs):
-                seen_session_kwargs.update(kwargs)
-                self.closed = False
+        async def capture(req, **kwargs):
+            seen.append((req.session.trust_env, str(req.proxy) if req.proxy else None))
+            raise StopBeforeDial
 
-            async def close(self):
-                self.closed = True
+        try:
+            with mock.patch.object(aiohttp.TCPConnector, "connect", side_effect=capture):
+                with pytest.raises(StopBeforeDial):
+                    await adapter._open_ws(url)
+        finally:
+            await adapter._close_ws()
+        return seen[0]
 
-            async def ws_connect(self, *args, **kwargs):
-                seen_ws_kwargs.update(kwargs)
-                return mock.AsyncMock(closed=False)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_honors_proxy_env(self, monkeypatch, proxy_env):
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "example.com")
 
-        with mock.patch("qqbot_plugin.adapter.aiohttp.ClientSession", side_effect=FakeSession):
-            await adapter._open_ws("wss://api.sgroup.qq.com/websocket")
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
 
-        assert seen_session_kwargs.get("trust_env") is True
-        assert seen_ws_kwargs.get("proxy") == "http://127.0.0.1:7897"
+        assert trust_env is True
+        assert proxy == "http://proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("higher", "lower"), [
+        ("WSS_PROXY", "HTTPS_PROXY"),
+        ("wss_proxy", "HTTPS_PROXY"),
+        ("HTTPS_PROXY", "ALL_PROXY"),
+        ("https_proxy", "all_proxy"),
+    ])
+    async def test_open_ws_proxy_precedence(self, monkeypatch, higher, lower):
+        monkeypatch.setenv(higher, "http://preferred-proxy.example:8080")
+        monkeypatch.setenv(lower, "http://fallback-proxy.example:8080")
+
+        _, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert proxy == "http://preferred-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("proxy_env", "no_proxy_env", "entry", "url"), [
+        ("HTTPS_PROXY", "NO_PROXY", "api.sgroup.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("HTTPS_PROXY", "NO_PROXY", ".qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "no_proxy", "*.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:8443", "wss://api.sgroup.qq.com:8443/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:443", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "192.0.2.0/24", "wss://192.0.2.42/websocket"),
+    ])
+    async def test_open_ws_does_not_proxy_excluded_host(self, monkeypatch, proxy_env, no_proxy_env, entry, url):
+        """Regression for #142866: don't reapply a proxy after NO_PROXY matches."""
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv(no_proxy_env, entry)
+
+        trust_env, proxy = await self._capture_open_ws(url)
+
+        assert proxy is None
+        assert trust_env is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_ignores_generic_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy"])
+    async def test_open_ws_honors_explicit_wss_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://ws-proxy.example:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy == "http://ws-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    async def test_open_ws_honors_no_proxy_for_explicit_wss_proxy_when_trust_env_false(self, monkeypatch):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "api.sgroup.qq.com:443")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    def test_describe_connect_proxy_error_redacts_wss_proxy_when_trust_env_false(self, monkeypatch):
+        from qqbot_plugin.adapter import _ws_proxy
+        from qqbot_plugin.utils import describe_connect_proxy_error
+
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://user:test-only@ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "bots.qq.com,api.sgroup.qq.com")
+
+        shown = describe_connect_proxy_error(
+            RuntimeError("proxy failed http://user:test-only@ws-proxy.example:8080"),
+            _ws_proxy(),
+        )
+
+        assert shown is not None
+        assert "test-only" not in shown
+        assert "ws-proxy.example:8080" in shown
+
+    @pytest.mark.asyncio
+    async def test_open_ws_rechecks_no_proxy_after_redirect(self, monkeypatch, tmp_path):
+        """Use real aiohttp redirect/auth logic; stop before dialing the second hop."""
+        import aiohttp
+        from aiohttp import web
+        from qqbot_plugin.adapter import QQAdapter
+
+        netrc_file = tmp_path / "netrc"
+        netrc_file.write_text("machine 127.0.0.1 login fixture password test-only\n", encoding="utf-8")
+        monkeypatch.setenv("NETRC", str(netrc_file))
+        monkeypatch.setenv("WSS_PROXY", "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.0/24")
+        seen = []
+
+        async def redirect(_request):
+            raise web.HTTPFound("http://not-excluded.example/next")
+
+        runner = web.ServerRunner(web.Server(redirect))
+        await runner.setup()
+        adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        connect = aiohttp.TCPConnector.connect
+
+        class StopBeforeRedirectDial(Exception):
+            pass
+
+        async def capture(connector, req, **kwargs):
+            seen.append((req.url.host, str(req.proxy) if req.proxy else None, req.headers.get("Authorization")))
+            if len(seen) == 2:
+                raise StopBeforeRedirectDial
+            return await connect(connector, req, **kwargs)
+
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            port = runner.addresses[0][1]
+            with mock.patch.object(aiohttp.TCPConnector, "connect", capture):
+                with pytest.raises(StopBeforeRedirectDial):
+                    await adapter._open_ws(f"ws://127.0.0.1:{port}/")
+        finally:
+            await adapter._close_ws()
+            await runner.cleanup()
+        assert seen == [
+            ("127.0.0.1", None, aiohttp.encode_basic_auth("fixture", "test-only")),
+            ("not-excluded.example", "http://proxy.example:8080", None),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # _strip_at_mention

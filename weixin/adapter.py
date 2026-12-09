@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - dependency gate
 CRYPTO_AVAILABLE = Cipher is not None
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task, greedy_pack_blocks
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task, greedy_pack_blocks, plaintext_approval_words
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from ._i18n import t
 from gateway.platforms.base import (
@@ -1047,11 +1047,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         text = _extract_text(item_list)
         words = text.split(maxsplit=1)
         is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
-        # Identical approval commands can answer different prompts. When creation time is
-        # unavailable, the delivery-ID check above is the only dedup for these commands.
-        created_at = message.get("create_time_ms") if is_approval_command else None
+        is_approval_reply = is_approval_command or text.strip().lower() in plaintext_approval_words()
+        # Identical approval replies can answer different prompts. When creation time is
+        # unavailable, the delivery-ID check above is the only dedup for these replies.
+        created_at = message.get("create_time_ms") if is_approval_reply else None
         has_creation_time = type(created_at) is int and created_at > 0
-        if text and (not is_approval_command or has_creation_time):
+        if text and (not is_approval_reply or has_creation_time):
             fingerprint = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
             if has_creation_time:
                 fingerprint = f"{fingerprint}:{created_at}"
@@ -1092,7 +1093,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
             media_types=media_types, timestamp=datetime.now(), **voice_kwargs)
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
-        if event.message_type == MessageType.TEXT:
+        if event.message_type == MessageType.TEXT and not is_approval_reply:
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)

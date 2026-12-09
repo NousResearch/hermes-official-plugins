@@ -207,6 +207,22 @@ def test_the_users_answer_on_the_phone_reaches_the_agent(tmp_path):
     assert store.result(screen["id"])["result"]["data"]["lines"] == ["Gate B14", "Boarding 18:55"]
 
 
+def test_a_screen_answer_over_the_limit_is_refused(tmp_path):
+    store = paired(tmp_path)
+    screen = store.request("screen.read", {})
+    lease = store.claim("phone", TOKEN)[0]["lease"]
+    limit = bridge.SCREEN_TEXT_LENGTH
+    for data in ({"lines": ["x" * limit, "y"]}, {"lines": "Gate B14"}, {"lines": ["Gate", 14]}, {}, None):
+        with pytest.raises(bridge.BridgeError, match="Invalid device result"):
+            store.complete("phone", TOKEN, screen["id"], lease,
+                           {"status": "succeeded", "data": data, "observed_at": OBSERVED})
+    assert store.result(screen["id"])["status"] == "running"
+    done = store.complete("phone", TOKEN, screen["id"], lease,
+                          {"status": "succeeded", "data": {"lines": ["x" * (limit - 1), "y"], "truncated": True,
+                                                           "captured_at": OBSERVED}, "observed_at": OBSERVED})
+    assert done["status"] == "succeeded"
+
+
 def test_a_confirmation_that_outlasts_the_lease_is_claimed_again_not_lost(tmp_path):
     # The user may take longer than the 35-second lease to answer on the phone. The request stays
     # open until it expires, and the app claims it again for a fresh lease to answer under.

@@ -41,7 +41,7 @@ Provides 19 tools in the `mobile_device` toolset backed by a per-profile durable
 | Alarms and timers | AlarmKit | Exact app-owned alarms with notifications |
 | Calls | System call prompt for the number | Dialler opened with the number |
 | Message drafts | Messages compose sheet | Default SMS app's compose screen |
-| Screen text | Shared screen (ScreenCaptureKit, ReplayKit before iOS 27), text recognised with Vision | Shared screen (MediaProjection), text recognised with ML Kit |
+| Screen text | Shared screen (ReplayKit broadcast, or ScreenCaptureKit on iOS 27), text recognised with Vision | Shared screen (MediaProjection), text recognised with ML Kit |
 | Background wake | Silent APNs push | FCM data message |
 
 | Tool | Grant | Result |

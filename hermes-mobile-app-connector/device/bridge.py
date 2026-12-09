@@ -55,6 +55,7 @@ PHONE_ACTIONS = {"phone.call", "messages.draft", "screen.read"}
 PHONE_NUMBER_DIGITS = (3, 15)  # E.164 allows 15; three covers short service numbers
 MESSAGE_RECIPIENTS = 10
 MESSAGE_BODY_LENGTH = 2000
+SCREEN_TEXT_LENGTH = 12000  # characters of screen text one answer may carry
 REMINDER_STATUSES = {"incomplete", "completed", "all"}
 REMINDER_PRIORITIES = {"none", "low", "medium", "high"}
 REMINDER_LIST_ARGUMENTS = {"status", "due_start", "due_end", "include_undated", "completed_start", "completed_end",
@@ -387,6 +388,15 @@ class Store:
             raise BridgeError("Reading the screen takes no arguments")
 
     @staticmethod
+    def _check_screen_text(data):
+        """A screen answer is lines of text, at most SCREEN_TEXT_LENGTH characters in all, so the
+        limit the app contract promises holds even when an app sends more."""
+        lines = data.get("lines") if isinstance(data, dict) else None
+        if (not isinstance(lines, list) or not all(isinstance(line, str) for line in lines)
+                or sum(map(len, lines)) > SCREEN_TEXT_LENGTH):
+            raise BridgeError(f"Invalid device result: screen text is lines, at most {SCREEN_TEXT_LENGTH} characters")
+
+    @staticmethod
     def _outdated(needed):
         for feature, what in (("phone.call", "place calls"), ("messages.draft", "draft messages"),
                               ("screen.read", "read the screen")):
@@ -570,6 +580,8 @@ class Store:
             row = db.execute("SELECT * FROM requests WHERE id=? AND device=?", (request_id, device)).fetchone()
             if row is None or OPERATIONS[row["operation"]] not in grants:
                 raise BridgeError("Request is unavailable")
+            if row["operation"] == "screen.read" and result["status"] == "succeeded":
+                self._check_screen_text(result.get("data"))
             if row["lease"] == lease and row["status"] in TERMINAL and row["result"] == encode(result):
                 return self._public(row)
             if row["status"] != "running" or row["lease"] != lease:

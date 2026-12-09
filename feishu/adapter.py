@@ -1024,37 +1024,12 @@ def _strip_edge_self_mentions(text: str, mentions: Sequence[FeishuMentionRef]) -
             return remaining
 
 
-# --- Multiplex isolation for the lark_oapi WebSocket client ---
-#
-# ``lark_oapi.ws.client`` keeps the asyncio loop in a *module-level global* (``loop``), and
-# Hermes monkey-patches ``websockets.connect`` on the shared module to inject ping settings.
-# In multiplex mode N profiles each run a WS client on their own thread, so they overwrite
-# each other's globals (last-write-wins): tasks land on a sibling's loop ("Future attached
-# to a different loop") or a client binds the wrong loop and goes deaf. Fix: install
-# process-wide, thread-dispatching shims exactly once —
-#   * ``ws_client_module.loop`` becomes a proxy forwarding to the loop registered by the
-#     *current thread* (all SDK reads happen on the loop-owning thread); unregistered
-#     threads fall back to the SDK's original loop.
-#   * ``websockets.connect`` becomes one dispatcher that merges the calling thread's
-#     registered ping overrides, so profiles stop racing over the global patch.
-
-# --------------------------------------------------------------------------- Multiplex isolation for the
-# lark_oapi WebSocket client (#73779)
-# --------------------------------------------------------------------------- ``lark_oapi.ws.client`` keeps
-# the asyncio loop used by ``Client.start()`` and every coroutine it spawns in a *module-level global*
-# (``loop``), and Hermes also monkey-patches ``websockets.connect`` on the shared ``websockets`` module to
-# inject per-adapter ping settings. In multiplex mode every profile runs its own WS client on a dedicated
-# thread, so the N threads overwrite each other's module globals (last-write-wins): a client ends up
-# scheduling tasks on a sibling profile's loop ("Future attached to a different loop" crashes) or binds to
-# the wrong loop at construction time and goes deaf from the start. The fix installs process-wide,
-# thread-dispatching shims exactly once: * ``ws_client_module.loop`` becomes a proxy that forwards every
-# attribute access to the loop registered by the *current thread*. All SDK reads of the global happen on the
-# thread that owns the loop (``start()`` blocks in ``run_until_complete`` and every ``create_task`` callback
-# runs on the loop's own thread), so each profile transparently sees its own loop. Threads that never
-# registered one (single-profile installs, CLI) fall back to the SDK's original module loop. *
-# ``websockets.connect`` becomes a single dispatcher that merges the per-thread ping overrides registered by
-# the calling profile, so profiles no longer race over the global patch or restore each other's hooks while
-# a sibling is still connected.
+# --- Multiplex isolation for the lark_oapi WebSocket client (#73779) ---
+# Each profile runs its SDK client on a dedicated thread, but the SDK uses a module-global
+# loop. Install the SDK shims once: the loop proxy uses the current thread's registered
+# loop (or the SDK's original loop), and the SDK-only connect dispatcher merges that
+# thread's ping overrides. Never replace connect on the shared websockets module: the
+# SDK awaits connect(), while other consumers may use it as an async context manager.
 _WS_ISOLATION_LOCK = threading.Lock()
 _WS_ISOLATION_INSTALLED = False
 _ws_isolation_state = threading.local()  # per WS thread: .loop and .connect_kwargs
@@ -1137,6 +1112,17 @@ class _ThreadLocalLoopProxy:
         return f"<ThreadLocalLoopProxy target={self._target()!r}>"
 
 
+class _LarkWebSockets:
+    """The SDK module's ``websockets`` binding, with its own connect dispatcher."""
+
+    def __init__(self, real_websockets: Any, connect: Any) -> None:
+        self._real = real_websockets
+        self.connect = connect
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 class _RequestsWithEndpointTimeout:
     """The SDK module's ``requests``, with a default timeout on ``post``.
 
@@ -1157,13 +1143,14 @@ class _RequestsWithEndpointTimeout:
 
 
 def _install_lark_ws_isolation(ws_client_module: Any) -> None:
-    """Install the thread-dispatching shims once per process (idempotent)."""
+    """Install the SDK-local, thread-dispatching shims once per process."""
     global _WS_ISOLATION_INSTALLED
     with _WS_ISOLATION_LOCK:
         if _WS_ISOLATION_INSTALLED:
             return
         ws_client_module.loop = _ThreadLocalLoopProxy(ws_client_module.loop)
-        real_connect = ws_client_module.websockets.connect
+        real_websockets = ws_client_module.websockets
+        real_connect = real_websockets.connect
 
         def _dispatch_connect(*args: Any, **kwargs: Any) -> Any:
             overrides = getattr(_ws_isolation_state, "connect_kwargs", None) or {}
@@ -1175,10 +1162,10 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
                 return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 
-        # Keep inspect.signature(websockets.connect) honest — the SDK probes it for ``proxy`` support.
+        # Preserve the signature the SDK inspects for proxy and header support.
         _dispatch_connect.__wrapped__ = real_connect
         _dispatch_connect.__name__ = getattr(real_connect, "__name__", "connect")
-        ws_client_module.websockets.connect = _dispatch_connect
+        ws_client_module.websockets = _LarkWebSockets(real_websockets, _dispatch_connect)
 
         # Rebinds the SDK module's name only; the process-wide ``requests`` stays untouched.
         real_requests = getattr(ws_client_module, "requests", None)

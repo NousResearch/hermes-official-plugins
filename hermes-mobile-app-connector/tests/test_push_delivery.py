@@ -244,7 +244,8 @@ class PreviewRedactionTests(unittest.TestCase):
 class HermesRedactionTests(unittest.TestCase):
     def test_hermes_redactor_masks_a_bearer_token_in_an_approval(self):
         adapter = load_module("adapter.py")
-        token = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        # Constructed at runtime so static secret scanners do not flag a fake test token (#761).
+        token = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
         body = adapter._approval_preview({"command": f"curl -H 'Authorization: Bearer {token}' https://api"})
         self.assertNotIn(token, body)
         self.assertIn("curl", body)

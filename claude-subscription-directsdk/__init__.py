@@ -316,6 +316,10 @@ profile.serves_cli_logins = ("claude_code",)
 # instead of an assumed OpenAI 30-minute renewal on a local host that never ends (hermes-agent#163323). A plain
 # attribute like those above: a core that predates it ignores it.
 profile.prompt_cache_spec = 'anthropic_spec'
+# A signed-out config-directory login that was signed in again outside Hermes rejoins rotation on the next request
+# that finds every pooled login out, instead of failing until `hermes auth status` or `hermes auth reset`. Core calls
+# this only before refusing such a pool; older cores never call it.
+profile.recheck_signed_out = _login_pool.recheck_signed_out
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

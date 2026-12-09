@@ -74,9 +74,14 @@ class TeamsPipelineConfig:
         data = dict(payload or {})
         tmp_dir = data.get("tmp_dir") or data.get("tmpDir")
         flags = {"transcript_preferred": True, "transcript_required": False, "transcription_fallback": True, "ffmpeg_extract_audio": True}
+        raw_min_chars = data.get("transcript_min_chars")
+        try:
+            min_chars = int(raw_min_chars) if raw_min_chars is not None and not isinstance(raw_min_chars, bool) else 80
+        except (TypeError, ValueError):
+            min_chars = 80
         return cls(
             **{name: bool(data.get(name, default)) for name, default in flags.items()},
-            stt_model=data.get("stt_model") or data.get("sttModel"), transcript_min_chars=int(data.get("transcript_min_chars", 80)),
+            stt_model=data.get("stt_model") or data.get("sttModel"), transcript_min_chars=max(0, min_chars),
             tmp_dir=Path(tmp_dir) if tmp_dir else None, notion=data.get("notion"), linear=data.get("linear"),
             teams_delivery=data.get("teams_delivery") or data.get("teamsDelivery"))
 
@@ -376,14 +381,52 @@ class TeamsMeetingPipeline:
             ("linear", "writing_linear", self.config.linear, self.linear_writer),
             ("teams", "sending_teams", self.config.teams_delivery, self.teams_sender))
         for name, status, config, sink in sinks:
-            if not (config and config.get("enabled") and sink):
+            if not (config and config.get("enabled")):
+                continue
+            sink_key = f"{name}:{payload.meeting_ref.meeting_id}"
+            if not sink:
+                # No sink record: the Teams sender treats any existing record as already delivered.
+                logger.warning("[TeamsPipeline] Sink %r is enabled but has no writer configured; skipping", name)
                 continue
             job = self._persist_job(job, status=status)
-            sink_key = f"{name}:{payload.meeting_ref.meeting_id}"
             existing = self.store.get_sink_record(sink_key)
             # Sinks may be writer objects (write_summary) or bare async callables.
             write: Any = getattr(sink, "write_summary", sink)
+            if name == "teams" and isinstance(config, dict) and config.get("incoming_webhook_urls"):
+                urls = self._resolve_webhook_urls(payload, config)
+                if urls:
+                    deliveries_by_url: dict[str, Any] = (
+                        dict(existing.get("deliveries_by_url"))
+                        if isinstance(existing, dict) and isinstance(existing.get("deliveries_by_url"), dict)
+                        else {}
+                    )
+                    for url in urls:
+                        if url in deliveries_by_url:
+                            continue
+                        # No existing record per URL: the Teams sender returns a passed record unchanged
+                        # instead of posting, so the half-finished one would mark this URL delivered.
+                        res = await write(payload, {**config, "incoming_webhook_url": url}, None)
+                        deliveries_by_url[url] = res
+                        self.store.upsert_sink_record(
+                            sink_key,
+                            {"deliveries": list(deliveries_by_url.values()), "deliveries_by_url": deliveries_by_url},
+                        )
+                    continue
             self.store.upsert_sink_record(sink_key, await write(payload, config, existing))
+
+    @staticmethod
+    def _resolve_webhook_urls(payload: TeamsMeetingSummaryPayload, config: dict[str, Any]) -> list[str]:
+        raw = config.get("incoming_webhook_urls")
+        if isinstance(raw, dict):
+            org_id = str(payload.meeting_ref.organizer_user_id or "").strip()
+            for key in (org_id, "default"):
+                if key and str(raw.get(key) or "").strip():
+                    return [str(raw[key]).strip()]
+            fallback = str(config.get("incoming_webhook_url") or "").strip()
+            return [fallback] if fallback else []
+        if isinstance(raw, (list, tuple)):
+            return [str(u).strip() for u in raw if str(u).strip()]
+        return []
 
 
 def _collect_call_metrics(artifacts: list[MeetingArtifact]) -> dict[str, Any]:

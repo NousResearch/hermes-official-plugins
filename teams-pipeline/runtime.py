@@ -9,14 +9,14 @@ from typing import Any
 from gateway.config import Platform, load_gateway_config
 from .graph_auth import MicrosoftGraphTokenProvider
 from .graph_client import MicrosoftGraphClient
-from .pipeline import TeamsMeetingPipeline
+from .pipeline import LinearWriter, NotionWriter, TeamsMeetingPipeline
 from .store import TeamsPipelineStore, resolve_teams_pipeline_store_path
 from .subscriptions import build_graph_client
 
 logger = logging.getLogger(__name__)
 
 # Teams platform settings mirrored into the pipeline's teams_delivery config (pipeline keys win).
-_DELIVERY_KEYS = ("incoming_webhook_url", "access_token", "team_id", "channel_id", "chat_id")
+_DELIVERY_KEYS = ("incoming_webhook_url", "incoming_webhook_urls", "access_token", "team_id", "channel_id", "chat_id")
 
 
 def _teams_delivery_is_configured(teams_extra: dict[str, Any], teams_delivery: dict[str, Any]) -> bool:
@@ -24,7 +24,7 @@ def _teams_delivery_is_configured(teams_extra: dict[str, Any], teams_delivery: d
         return teams_delivery.get(key) or teams_extra.get(key)
     delivery_mode = str(teams_delivery.get("mode") or pick("delivery_mode") or "").strip().lower()
     if delivery_mode == "incoming_webhook":
-        return bool(pick("incoming_webhook_url"))
+        return bool(pick("incoming_webhook_url") or pick("incoming_webhook_urls"))
     if delivery_mode == "graph":
         return bool(pick("chat_id") or (pick("team_id") and pick("channel_id")))
     return False
@@ -42,7 +42,7 @@ def build_pipeline_runtime_config(gateway_config: Any) -> dict[str, Any]:
             teams_delivery["mode"] = delivery_mode
         for key in _DELIVERY_KEYS:
             value = teams_extra.get(key)
-            if value not in {None, ""}:
+            if value is not None and value != "":
                 teams_delivery[key] = value
         if teams_delivery:
             teams_delivery["enabled"] = _teams_delivery_is_configured(teams_extra, teams_delivery)
@@ -71,10 +71,18 @@ def _graph_client_for(access_token: str) -> MicrosoftGraphClient:
     return MicrosoftGraphClient(provider)
 
 
-def build_pipeline_runtime(gateway_config: Any) -> TeamsMeetingPipeline:
+def build_pipeline_runtime(gateway_config: Any, *, store: TeamsPipelineStore | None = None) -> TeamsMeetingPipeline:
     teams_sender = None
+    notion_writer = None
+    linear_writer = None
     teams_config = gateway_config.platforms.get(Platform("teams"))
     pipeline_config = build_pipeline_runtime_config(gateway_config)
+    notion_cfg = pipeline_config.get("notion")
+    if isinstance(notion_cfg, dict) and notion_cfg.get("enabled"):
+        notion_writer = NotionWriter()
+    linear_cfg = pipeline_config.get("linear")
+    if isinstance(linear_cfg, dict) and linear_cfg.get("enabled"):
+        linear_writer = LinearWriter()
     if teams_config and teams_config.enabled and (pipeline_config.get("teams_delivery") or {}).get("enabled"):
         try:
             from plugins.platforms.teams.summary_writer import TeamsSummaryWriter
@@ -83,8 +91,12 @@ def build_pipeline_runtime(gateway_config: Any) -> TeamsMeetingPipeline:
         else:
             teams_sender = TeamsSummaryWriter(platform_config=teams_config, graph_client_factory=_graph_client_for)
     return TeamsMeetingPipeline(
-        graph_client=build_graph_client(), store=TeamsPipelineStore(resolve_teams_pipeline_store_path()),
-        config=pipeline_config, teams_sender=teams_sender,
+        graph_client=build_graph_client(),
+        store=store or TeamsPipelineStore(resolve_teams_pipeline_store_path()),
+        config=pipeline_config,
+        notion_writer=notion_writer,
+        linear_writer=linear_writer,
+        teams_sender=teams_sender,
     )
 
 

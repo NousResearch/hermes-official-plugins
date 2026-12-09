@@ -244,6 +244,26 @@ def _vnc_url_from_health(url: str, resp: Any) -> Optional[str]:
     return None
 
 
+def _vnc_url_from_status(url: str) -> Optional[str]:
+    """The noVNC viewer address from camofox-browser's VNC plugin, ``GET /vnc/status`` (404 when it is off).
+
+    The viewer is ``novncPort`` + ``path``; ``vncPort`` is the raw x11vnc port a browser cannot open.
+    """
+    try:
+        with requests.get(f"{url}/vnc/status", timeout=2, headers=_auth_headers()) as resp:
+            data = resp.json() if resp.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return None
+    port = data.get("novncPort")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        return None
+    path = data.get("path")
+    path = path if isinstance(path, str) and path.startswith("/") else "/vnc.html"
+    return f"http://{urlsplit(url).hostname or 'localhost'}:{port}{path}"
+
+
 def check_camofox_available() -> bool:
     """Whether the configured Camofox server answers ``/health`` (records its VNC URL once)."""
     url = get_camofox_url()
@@ -252,7 +272,7 @@ def check_camofox_available() -> bool:
     try:
         with requests.get(f"{url}/health", timeout=5) as resp:
             if resp.status_code == 200 and url not in _vnc_url_by_camofox_url:
-                vnc_url = _vnc_url_from_health(url, resp)
+                vnc_url = _vnc_url_from_health(url, resp) or _vnc_url_from_status(url)
                 if vnc_url:
                     _vnc_url_by_camofox_url[url] = vnc_url
                     _vnc_missing_at.pop(url, None)

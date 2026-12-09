@@ -1,7 +1,7 @@
 name: hermes-mobile-app-connector
 label: Hermes Mobile
 kind: platform
-version: "2.0.0"
+version: "2.0.3"
 manifest_version: 2
 requires_hermes: ">=0.23.6"
 provides_tools:
@@ -26,6 +26,7 @@ provides_hooks:
   - pre_api_request
   - post_llm_call
   - on_session_end
+  - on_tool_start
   - pre_tool_call
   - post_tool_call
   - on_stream_start

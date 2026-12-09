@@ -20,7 +20,7 @@ def test_vnc_url_is_reprobed_after_a_negative_health_result(monkeypatch):
     monkeypatch.setenv("CAMOFOX_URL", "http://camofox.local:9377")
     responses = iter([_health(b'{"ok": true}'),
                       _health(b'{"ok": true, "vncPort": 6080}')])
-    monkeypatch.setattr(client.requests, "get", lambda *a, **k: next(responses))
+    monkeypatch.setattr(client.requests, "get", lambda url, *a, **k: _health(b'{}') if url.endswith("/vnc/status") else next(responses))
     now = [1000.0]
     monkeypatch.setattr("time.monotonic", lambda: now[0])
 

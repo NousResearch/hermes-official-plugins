@@ -6,6 +6,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from gateway.config import Platform
 from qqbot_plugin.constants import (
     MEDIA_TYPE_FILE,
@@ -135,6 +137,34 @@ def _token_ok():
     return _post
 
 
+@pytest.mark.parametrize(("endpoint", "extra", "expected"), [
+    ("/channels/", {}, {"content": "**notice**"}),
+    ("/v2/users/", {}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),
+    ("/v2/users/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
+    ("/v2/groups/", {"markdown_support": True}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),
+    ("/v2/groups/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
+])
+async def test_standalone_text_payload(endpoint, extra, expected):
+    from qqbot_plugin.register import standalone_send
+
+    def post(url, payload):
+        if "getAppAccessToken" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"access_token": "at-1"})
+        if endpoint not in url:
+            return SimpleNamespace(status_code=404)
+        posted.append(payload)
+        return SimpleNamespace(status_code=200, json=lambda: {"id": "text-mid"})
+
+    posted = []
+    config = _pconfig()
+    config.extra.update(extra)
+    with patch.dict("sys.modules", {"httpx": _token_client(post)}):
+        result = await standalone_send(config, "openid-1", "**notice**")
+
+    assert result["message_id"] == "text-mid"
+    assert posted == [expected]
+
+
 class TestSendQqbotMedia:
     def test_media_path_calls_deliver_after_token(self, tmp_path):
         img = tmp_path / "logo.png"
@@ -144,6 +174,7 @@ class TestSendQqbotMedia:
             status_code=200,
             json=lambda: {"access_token": "at-1"},
         )
+        text_posts = []
 
         class _Client:
             def __init__(self, *args, **kwargs):
@@ -156,8 +187,12 @@ class TestSendQqbotMedia:
                 return False
 
             async def post(self, url, json=None, headers=None):
-                assert "getAppAccessToken" in url or url.endswith("getAppAccessToken")
-                return token_resp
+                if "getAppAccessToken" in url:
+                    return token_resp
+                # Standalone text endpoint: the caption is delivered as text,
+                # because QQ msg_type=7 renders only the media field.
+                text_posts.append((url, json))
+                return SimpleNamespace(status_code=200, json=lambda: {"id": "t-1"})
 
         class _HttpxMod:
             AsyncClient = _Client
@@ -187,11 +222,13 @@ class TestSendQqbotMedia:
             )
 
         assert result["success"] is True
+        # Caption goes out as a standalone text message before the media...
+        assert len(text_posts) == 1
+        assert text_posts[0][1]["content"] == "see this"
         deliver.assert_awaited_once()
         _args, kwargs = deliver.await_args
-        assert kwargs.get("caption") == "see this" or (
-            len(_args) >= 6 and _args[5] == "see this"
-        )
+        # ...and no longer rides the media bubble (QQ drops content on msg_type=7).
+        assert kwargs.get("caption") is None
         # chat_id + path
         assert "user-openid" in _args
         assert str(img) in _args

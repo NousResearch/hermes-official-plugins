@@ -475,11 +475,20 @@ class PushHardeningTests(AdapterTestCase):
 
     def test_registered_hooks_match_the_manifest_on_old_and_new_hook_registries(self):
         manifest = load_yaml(PUSH / "plugin.yaml")
+        declared = set(manifest["provides_hooks"])
+        self.assertIn("on_tool_start", declared)
+        self.assertIn("pre_tool_call", declared)
         self.adapter._SESSION_PROMPT_HOOKS = True  # a Hermes that fires every hook the manifest lists
-        for extra in [set(), {"gateway_client_event"}]:
-            with self.subTest(extra=extra):
-                hooks = registered_hooks(self.adapter, self.constants, set(manifest["provides_hooks"]) | extra)
-                self.assertEqual(sorted(hooks), sorted(manifest["provides_hooks"]))
+        cases = [
+            ("new", declared, declared - {"pre_tool_call"}),
+            ("new-extra", declared | {"gateway_client_event"}, declared - {"pre_tool_call"}),
+            ("old", declared - {"on_tool_start"}, declared - {"on_tool_start"}),
+            ("old-extra", (declared - {"on_tool_start"}) | {"gateway_client_event"}, declared - {"on_tool_start"}),
+        ]
+        for label, valid, expected in cases:
+            with self.subTest(case=label):
+                hooks = registered_hooks(self.adapter, self.constants, valid)
+                self.assertEqual(sorted(hooks), sorted(expected))
                 self.assertEqual(len(hooks), len(set(hooks)))
 
     def test_scoped_secrets_are_preferred_over_the_environment(self):
@@ -645,7 +654,46 @@ class UnifiedRuntimeTests(AdapterTestCase):
         with patch.dict("os.environ", {"HERMES_KANBAN_TASK": "task-1"}):
             self.end("local-kanban", "cli")
         self.end("local-kanban-2", "kanban")
+        self.launch("kanban", "cli")
+        self.end("local-kanban-3", "local")
         self.assertEqual(self.sent, [])
+
+    def test_oneshot_runs_are_unattended_while_normal_surfaces_still_notify(self):
+        # Direct platform label or unified-gateway session_source() == "oneshot".
+        self.end("local-oneshot-1", "oneshot")
+        self.launch("oneshot", "cli")
+        self.end("local-oneshot-2", "local")
+        self.end("local-oneshot-3", "cli")
+        with patch.dict("os.environ", {"HERMES_MOBILE_PUSH_HOOK_PLATFORMS": "oneshot"}):
+            self.end("local-oneshot-4", "oneshot")
+        self.assertEqual(self.sent, [])
+        # Normal interactive and automation turns are not suppressed.
+        for source, surface, platform in [
+            ("gui", "desktop", "local"),
+            ("gui", "desktop", "desktop"),
+            ("cli", "cli", "cli"),
+            ("tui", "tui", "tui"),
+            ("ios", "ios", "ios"),
+            ("android", "android", "android"),
+        ]:
+            with self.subTest(source=source, platform=platform):
+                before = len(self.sent)
+                self.launch(source, surface)
+                self.end(f"s-{source}-{platform}", platform)
+                self.assertEqual(len(self.sent) - before, 1)
+        self.policy = None
+        with patch.object(self.adapter, "_webhook_route_delivers_to_push", lambda: False):
+            before = len(self.sent)
+            self.end("s-webhook", "webhook")
+            self.assertEqual(len(self.sent) - before, 1)
+        self.cron = types.SimpleNamespace(job_id="job-1", job_name="Brief")
+        self.cron_platforms["job-1"] = ()
+        redactor = types.ModuleType("agent.redact")
+        redactor.redact_sensitive_text = lambda text, *, force: text
+        with patch.dict(sys.modules, {"agent.redact": redactor, "gateway.response_filters": None}):
+            before = len(self.sent)
+            self.end("local-cron", "cron", body="Brief ready.")
+            self.assertEqual(len(self.sent) - before, 1)
 
     def test_the_creation_label_replaces_the_gateway_platform(self):
         self.launch("gui", "desktop")

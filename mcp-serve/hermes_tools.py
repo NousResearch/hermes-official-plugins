@@ -152,13 +152,15 @@ def register_hermes_tools(mcp: Any, *, reserved: tuple[str, ...] = ()) -> int:
     """Register the available :data:`EXPOSED_TOOLS` on *mcp*; returns how many were registered.
 
     A name in *reserved* (the bridge's own tools) is never replaced."""
+    from .bridge import _wrap_mcp_error_result
+
     count = 0
     for name, spec in available_tool_specs().items():
         if name in reserved:
             continue
         description = spec.get("description") or f"Hermes {name} tool"
         params = spec.get("parameters") or {"type": "object", "properties": {}}
-        mcp.add_tool(_make_handler(name, params, description), name=name, description=description)
+        mcp.add_tool(_wrap_mcp_error_result(_make_handler(name, params, description)), name=name, description=description)
         # The SDK advertises a schema derived from the handler signature, which loses descriptions,
         # enums and item types; clients see Hermes' own schema instead (call validation is unchanged).
         mcp._tool_manager.get_tool(name).parameters = params

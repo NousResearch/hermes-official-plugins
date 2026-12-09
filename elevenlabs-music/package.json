@@ -1,6 +1,6 @@
 {
   "name": "hermes-elevenlabs-music-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "ElevenLabs Music for Hermes Desktop: inline music cards and a music library tab.",
   "license": "MIT",

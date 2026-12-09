@@ -195,6 +195,14 @@ async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> byt
 
 
 _FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003})  # reply target withdrawn/missing → create fallback
+# Feishu's create-message API rejects ``receive_id_type='thread_id'`` with 99992402 for *every*
+# msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
+# chat_id). A topic send therefore has to go through the reply API anchored on a message that
+# already lives in the thread.
+_FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+# thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
+# does not accumulate one entry per topic forever.
+_FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
 
 # Feishu reactions render as prominent badges, unlike Discord/Telegram's
 # small footer emoji — a success badge on every message would add noise, so
@@ -207,6 +215,12 @@ _FEISHU_REACTION_FAILURE = "CrossMark"
 # delete-failures, not a capacity plan.
 _FEISHU_PROCESSING_REACTION_CACHE_SIZE = 1024
 _FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512       # LRU cap for reply-context message text lookups
+
+# Substituted for a quoted reply whose whole body is "@Bot": Feishu puts the quote in
+# ``parent_id`` and the mention as a bare ``@_user_1``, so the text is empty by construction.
+_QUOTED_BARE_MENTION_TEXT = (
+    "(quoted reply: the user only @-mentioned the bot — answer the message they quoted)"
+)
 
 # QR onboarding constants
 _ONBOARD_ACCOUNTS_URLS = {
@@ -329,6 +343,7 @@ class FeishuAdapterSettings:
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
+    reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
 
 
 @dataclass
@@ -693,7 +708,9 @@ def normalize_feishu_message(
             raw_type=normalized_type,
             text_content=alt_text if alt_text != FALLBACK_IMAGE_TEXT else "",
             preferred_message_type="photo", image_keys=[image_key] if image_key else [],
-            relation_kind="image", mentions=mention_refs,
+            relation_kind="image",
+            metadata={"placeholder_text": FALLBACK_IMAGE_TEXT},
+            mentions=mention_refs,
         )
     if normalized_type in {"file", "audio", "media"}:
         media_ref = _build_media_ref_from_payload(payload, resource_type=normalized_type)
@@ -1041,6 +1058,67 @@ def _strip_edge_self_mentions(text: str, mentions: Sequence[FeishuMentionRef]) -
 _WS_ISOLATION_LOCK = threading.Lock()
 _WS_ISOLATION_INSTALLED = False
 _ws_isolation_state = threading.local()  # per WS thread: .loop and .connect_kwargs
+_WS_ENDPOINT_HTTP_TIMEOUT_SECONDS = (10, 30)  # (connect, read) for the SDK's endpoint-discovery POST
+_WS_STUCK_ERROR_CODE = "feishu_ws_stuck"
+_WS_STUCK_AFTER_SECONDS = 600.0  # continuous ``retrying`` before the gateway's reconnect queue takes over
+_WS_STUCK_BUSY_RECHECK_SECONDS = 60.0  # a running turn still sends through this adapter, so wait for it ...
+_WS_STUCK_BUSY_LIMIT_SECONDS = 1800.0  # ... but a wedged session must not keep the link deaf forever
+
+# Per-IP deadline for _connect_with_ip_failover: long enough for a slow-but-healthy CDN edge to
+# finish the TCP+TLS+WS handshake, short enough that one dead edge costs seconds instead of the
+# whole open_timeout (after which the SDK's reconnect ladder backs off minutes).
+_WS_CONNECT_PER_IP_TIMEOUT = 4.0
+
+
+async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:
+    """Dial each resolved IP behind the WS endpoint instead of whichever the resolver listed first.
+
+    The WS endpoint (``msg-frontier.feishu.cn``) is a rotating CDN pool: it resolves to a dozen
+    or so edges and occasionally harbors a dead one that black-holes the TCP/TLS handshake — the
+    SYN goes out and nothing ever comes back, not even an RST. ``websockets.connect`` dials the
+    first resolved address, so landing on a dead edge hangs the whole connect until open_timeout
+    elapses. Resolving here and trying each unique IP with a short per-IP deadline turns that
+    into seconds: the first edge that completes the handshake wins. ``websockets`` only
+    ``setdefault``s ``host`` and keeps ``server_hostname`` pinned to the URI hostname, so the
+    dial IP and the certificate identity stay decoupled. Single-address, unresolvable, or
+    explicitly-pinned endpoints pass straight through to ``connect``, keeping the caller's
+    timeout semantics.
+
+    Upgrade path: replace with happy-eyeballs (RFC 8305) if websockets grows native support, or
+    delete this if the CDN pool stops harboring dead nodes.
+    """
+    import socket as _socket
+    from urllib.parse import urlparse as _urlparse
+
+    if kwargs.get("host") is not None:  # caller already pinned the dial target
+        return await connect(uri, **kwargs)
+    parsed = _urlparse(uri)
+    host = parsed.hostname
+    port = parsed.port or (80 if parsed.scheme == "ws" else 443)
+    if not host:
+        return await connect(uri, **kwargs)
+    try:
+        infos = _socket.getaddrinfo(host, port, type=_socket.SOCK_STREAM)
+    except OSError:
+        return await connect(uri, **kwargs)
+    unique_ips = list(dict.fromkeys(sa[0] for *_, sa in infos))
+    if len(unique_ips) <= 1:
+        return await connect(uri, **kwargs)
+    last_exc: "Optional[Exception]" = None
+    for ip in unique_ips:
+        per_ip: "dict[str, Any]" = dict(kwargs)
+        per_ip["open_timeout"] = None  # the per-IP deadline is asyncio.wait_for below
+        if ip != host:
+            per_ip["host"], per_ip["port"] = ip, port
+        try:
+            return await asyncio.wait_for(connect(uri, **per_ip), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+        except Exception as exc:
+            last_exc = exc
+            logger.debug(
+                "[Feishu] WS connect to %s via %s failed (%s); trying the next resolved IP",
+                host, ip, type(exc).__name__,
+            )
+    raise last_exc or ConnectionError(f"every resolved IP for {host} failed")
 
 
 class _ThreadLocalLoopProxy:
@@ -1059,6 +1137,25 @@ class _ThreadLocalLoopProxy:
         return f"<ThreadLocalLoopProxy target={self._target()!r}>"
 
 
+class _RequestsWithEndpointTimeout:
+    """The SDK module's ``requests``, with a default timeout on ``post``.
+
+    ``Client._get_conn_url`` POSTs with no timeout on the WS thread, so a TCP link stranded by a
+    network change or sleep blocks that thread in a socket read forever: no log line, no retry, a
+    deaf profile. Raising instead lets ``_try_connect`` count it as a failed attempt and retry.
+    """
+
+    def __init__(self, real_requests: Any) -> None:
+        self._real = real_requests
+
+    def post(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", _WS_ENDPOINT_HTTP_TIMEOUT_SECONDS)
+        return self._real.post(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 def _install_lark_ws_isolation(ws_client_module: Any) -> None:
     """Install the thread-dispatching shims once per process (idempotent)."""
     global _WS_ISOLATION_INSTALLED
@@ -1072,12 +1169,21 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             overrides = getattr(_ws_isolation_state, "connect_kwargs", None) or {}
             for key, value in overrides.items():
                 kwargs.setdefault(key, value)
+            # A bare URI (the SDK's call shape) dials through the per-IP failover; anything else
+            # (extra positionals, an already-pinned host) passes through untouched.
+            if len(args) == 1 and isinstance(args[0], str):
+                return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 
         # Keep inspect.signature(websockets.connect) honest — the SDK probes it for ``proxy`` support.
         _dispatch_connect.__wrapped__ = real_connect
         _dispatch_connect.__name__ = getattr(real_connect, "__name__", "connect")
         ws_client_module.websockets.connect = _dispatch_connect
+
+        # Rebinds the SDK module's name only; the process-wide ``requests`` stays untouched.
+        real_requests = getattr(ws_client_module, "requests", None)
+        if real_requests is not None:
+            ws_client_module.requests = _RequestsWithEndpointTimeout(real_requests)
 
         original_receive_loop = ws_client_module.Client._receive_message_loop
 
@@ -1317,6 +1423,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._sdk_executor_closing = False  # set on disconnect so a real teardown isn't resurrected
         self._ws_client = self._ws_future = self._ws_supervisor = self._ws_thread_loop = None
         self._ws_restart_backoff = 5.0
+        self._ws_stuck_timer: Optional[asyncio.TimerHandle] = None
+        self._ws_retrying_since = 0.0
+        self._ws_stuck_notify_task: Optional[asyncio.Future] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._webhook_runner = self._webhook_site = self._event_handler = None
         self._seen_message_ids: dict[str, float] = {}  # message_id → seen_at (time.time())
@@ -1330,6 +1439,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
         self._webhook_anomaly_counts: dict[str, tuple[int, str, float]] = {}  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
+        # thread_id → newest message_id in that topic (LRU). Feishu rejects
+        # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
+        # is routed through the reply API using this anchor.
+        self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -1338,6 +1451,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._chat_locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()  # chat_id → lock (per-chat serial processing, LRU-bounded)
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
+        self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
         self._text_batch_state = FeishuBatchState()
         self._pending_text_batches = self._text_batch_state.events
@@ -1372,11 +1486,26 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         raw_group_rules = extra.get("group_rules", {})
         group_rules: dict[str, FeishuGroupRule] = {}
         if isinstance(raw_group_rules, dict):
+            def _policy_for(rule_cfg: dict[str, Any]) -> str:
+                """Explicit ``policy`` wins; otherwise an allowlist key implies
+                "allowlist" and a blacklist key implies "blacklist". Only a rule
+                with neither key falls back to "open", so a configured list is
+                never silently ignored; an empty allowlist admits no one, as the
+                global allowlist default does.
+                """
+                if "policy" in rule_cfg:
+                    return str(rule_cfg["policy"]).strip().lower()
+                if "allowlist" in rule_cfg:
+                    return "allowlist"
+                if "blacklist" in rule_cfg:
+                    return "blacklist"
+                return "open"
+
             for chat_id, rule_cfg in raw_group_rules.items():
                 if not isinstance(rule_cfg, dict):
                     continue
                 group_rules[str(chat_id)] = FeishuGroupRule(
-                    policy=str(rule_cfg.get("policy", "open")).strip().lower(),
+                    policy=_policy_for(rule_cfg),
                     allowlist=_id_set(rule_cfg.get("allowlist", [])),
                     blacklist=_id_set(rule_cfg.get("blacklist", [])),
                     # Only override when explicitly set — missing vs false must not collapse.
@@ -1424,6 +1553,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             admins=frozenset(_id_set(extra.get("admins", []))),
             default_group_policy=str(extra.get("default_group_policy", "")).strip().lower(),
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
+            reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
         )
 
@@ -1554,6 +1684,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def disconnect(self) -> None:
         """Disconnect from Feishu/Lark."""
         self._running = False
+        self._cancel_ws_stuck_timer()
         if self._ws_supervisor is not None:
             self._ws_supervisor.cancel()
             self._ws_supervisor = None
@@ -1585,7 +1716,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # Send the CLOSE frame BEFORE tearing down the thread loop; otherwise Feishu keeps
         # routing to the stale endpoint until server-side CLOSE-WAIT expires (minutes to hours).
         loop_alive = ws_thread_loop is not None and not ws_thread_loop.is_closed()
-        if ws_client is not None and loop_alive and hasattr(ws_client, "_disconnect"):
+        # A stuck link has no socket to CLOSE and possibly a thread that will never exit. Waiting for
+        # either outlives the runner's disconnect budget, and a detached disconnect finishing after the
+        # replacement connected would release the app lock the replacement now holds.
+        link_stuck = self.fatal_error_code == _WS_STUCK_ERROR_CODE
+        if ws_client is not None and loop_alive and not link_stuck and hasattr(ws_client, "_disconnect"):
             try:
                 future = asyncio.run_coroutine_threadsafe(ws_client._disconnect(), ws_thread_loop)
                 # A CLOSE frame is one control frame; if 5s isn't enough the link is already wedged.
@@ -1613,7 +1748,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
 
         ws_future = self._ws_future
-        if ws_future is not None:
+        if ws_future is not None and link_stuck:
+            # Nobody awaits it now; its eventual CancelledError is expected, not an unretrieved failure.
+            ws_future.add_done_callback(lambda done: done.cancelled() or done.exception())
+        elif ws_future is not None:
             try:
                 logger.debug("[Feishu] Waiting for websocket thread to exit (timeout=10s)")
                 await asyncio.wait_for(asyncio.shield(ws_future), timeout=10.0)
@@ -1812,12 +1950,22 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
         result = self._finalize_send_result(response, failure_message)
         if result.success:
-            state_map[state_id] = {
+            state = {
                 "session_key": session_key,
                 "message_id": result.message_id or "",
                 "chat_id": chat_id,
                 **(extra_state or {}),
             }
+            # Where the card went is also where follow-ups (e.g. the expired-approval notice)
+            # must go: keep the topic routing so they cannot land in the parent chat.
+            thread_metadata = (
+                {k: metadata[k] for k in ("thread_id", "reply_to_message_id") if metadata.get(k)}
+                if metadata else {}
+            )
+            if thread_metadata:
+                state["thread_metadata"] = thread_metadata
+                self._remember_thread_anchor(thread_metadata.get("thread_id"), result.message_id)
+            state_map[state_id] = state
         return result
 
     @staticmethod
@@ -2336,7 +2484,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 _chat = str(state.get("chat_id", "") or chat_id or "")
                 if _chat:
                     try:
-                        await self.send(_chat, t("platform.shared.approval_expired"))
+                        await self.send(
+                            _chat,
+                            t("platform.shared.approval_expired"),
+                            metadata=state.get("thread_metadata"),
+                        )
                     except Exception:
                         logger.debug("[Feishu] expired-approval notice failed", exc_info=True)
         except Exception as exc:
@@ -2498,15 +2650,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             text = _strip_edge_self_mentions(text, mentions)
             if text.startswith("/"):
                 inbound_type = MessageType.COMMAND
-        # Post-strip guard so a pure "@Bot" message (stripped to "") is dropped.
-        if inbound_type == MessageType.TEXT and not text and not media_urls:
-            logger.debug("[Feishu] Ignoring empty text message id=%s", message_id)
-            return
-        if inbound_type != MessageType.COMMAND:
-            hint = _build_mention_hint(mentions)
-            if hint:
-                text = f"{hint}\n\n{text}" if text else hint
-
+        chat_id = getattr(message, "chat_id", "") or ""
         # Only a native ``thread_id`` marks a topic. ``root_id`` is present on every quoted reply
         # too, so using it as a fallback (#19711) turned ordinary quote replies into topic
         # sessions and pushed the bot's answer into a fresh thread (#20548).
@@ -2515,12 +2659,43 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
             or getattr(message, "root_id", None) or None
         )
+        if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
+            r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
+                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,
+            )
+            if r_urls:
+                media_urls.extend(r_urls)
+                media_types.extend(r_types)
+                media_text_inlined.extend(r_inlined)
+                if r_text:
+                    text = f"{text}\n\n{r_text}" if text else r_text
+                if inbound_type == MessageType.TEXT and not text:
+                    inbound_type = self._resolve_media_message_type(r_types[0] if r_types else "", default=MessageType.PHOTO)
+        # Post-strip guard so a pure "@Bot" message (stripped to "") is dropped — unless it is a
+        # quoted reply that actually mentions the bot: Feishu sends the quote in ``parent_id`` and
+        # the mention as a bare ``@_user_1`` placeholder, so "quote a message + only @me" is a
+        # complete request whose text is empty by construction. Dropping it makes the bot look like
+        # it ignored the user. Substitute a directive so the turn answers the quoted message.
+        quoted_parent = getattr(message, "parent_id", None) or getattr(message, "root_id", None)
+        if inbound_type == MessageType.TEXT and not text and not media_urls:
+            if not quoted_parent or not any(ref.is_self for ref in mentions):
+                logger.debug("[Feishu] Ignoring empty text message id=%s", message_id)
+                return
+            text = _QUOTED_BARE_MENTION_TEXT
+            logger.info("[Feishu] Bare mention inside a quoted reply id=%s parent=%s", message_id, quoted_parent)
+        if inbound_type != MessageType.COMMAND:
+            hint = _build_mention_hint(mentions)
+            if hint:
+                text = f"{hint}\n\n{text}" if text else hint
+
+        # Feishu rejects receive_id_type='thread_id', so every reply into this topic needs a
+        # message already inside it: the inbound message is the freshest anchor we have.
+        self._remember_thread_anchor(thread_id, message_id)
         reply_to_text = await self._fetch_message_text(reply_to_message_id) if reply_to_message_id else None
         sender_primary = (
             getattr(sender_id, "open_id", None) or getattr(sender_id, "user_id", None)
             or getattr(sender_id, "union_id", None) or "<unknown>"
         )
-        chat_id = getattr(message, "chat_id", "") or ""
         logger.info(
             "[Feishu] Inbound %s message received: id=%s type=%s chat_id=%s sender=%s:%s text_len=%d media=%d",
             "dm" if chat_type == "p2p" else "group", message_id, inbound_type.value, chat_id,
@@ -2896,6 +3071,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
         inbound_type = self._resolve_normalized_message_type(normalized, media_types)
         text = normalized.text_content
+        if normalized.raw_type == "merge_forward" and text == FALLBACK_FORWARD_TEXT:
+            from .adapter_merge_forward import fetch_merge_forward_text
+
+            text = await fetch_merge_forward_text(self, message_id) or text
         media_text_inlined: list[bool] = []
         inlined_parts: list[str] = []
         is_command = caption_is_command(_strip_edge_self_mentions(text, normalized.mentions))  # "@Hermes /goal x"
@@ -3116,7 +3295,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         union_id = getattr(sender_id, "union_id", None) or None
         primary_id = user_id or open_id
         name_lookup_id = open_id if is_bot else (primary_id or union_id)  # bots/basic_batch only takes open_id
-        display_name = await self._resolve_sender_name_from_api(name_lookup_id, is_bot=is_bot)
+        display_name = await self._resolve_sender_name_from_api(
+            name_lookup_id, is_bot=is_bot,
+            # A tenant user_id lookup needs contact:user.employee_id:readonly, a scope most
+            # installs never grant; open_id / union_id need only contact:user.base:readonly.
+            # Retry with those before reporting a nameless sender.
+            aliases=() if is_bot else (union_id, open_id),
+        )
         return {"user_id": primary_id, "user_name": display_name, "user_id_alt": union_id}
 
     def _get_cached_sender_name(self, sender_id: Optional[str]) -> Optional[str]:
@@ -3130,7 +3315,45 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._sender_name_cache.pop(sender_id, None)
         return None
 
-    async def _resolve_sender_name_from_api(self, sender_id: Optional[str], *, is_bot: bool = False) -> Optional[str]:
+    async def _resolve_sender_name_from_api(
+        self,
+        sender_id: Optional[str],
+        *,
+        is_bot: bool = False,
+        aliases: tuple[Optional[str], ...] = (),
+    ) -> Optional[str]:
+        """Resolve a sender's display name, retrying with *aliases* before giving up.
+
+        ``sender_id`` is the id tier this platform treats as primary — for a tenant member
+        that is the tenant ``user_id``, whose Contact API lookup requires
+        ``contact:user.employee_id:readonly``. Installs that grant only the base scope get
+        ``99991672`` and an empty name, even though the *same* person resolves fine through
+        their ``union_id`` / ``open_id``. Those tiers arrive as ``aliases`` so the sender
+        still shows a name instead of a raw id.
+
+        Failures stay silent — this never blocks the message pipeline.
+        """
+        name = await self._lookup_sender_name(sender_id, is_bot=is_bot)
+        if name or is_bot:
+            return name                     # bots have exactly one lookup tier
+        primary = (sender_id or "").strip()
+        seen = {primary} if primary else set()
+        for alias in aliases:
+            alias = (alias or "").strip()
+            if not alias or alias in seen:
+                continue                     # dedupe: a repeated alias must not cost a lookup
+            seen.add(alias)
+            name = await self._lookup_sender_name(alias, is_bot=False)
+            if name:
+                if primary:
+                    # Cache under the primary id too: the fallback then costs one extra
+                    # lookup once, not on every message.
+                    self._sender_name_cache[primary] = (
+                        name, time.time() + _FEISHU_SENDER_NAME_TTL_SECONDS)
+                return name
+        return None
+
+    async def _lookup_sender_name(self, sender_id: Optional[str], *, is_bot: bool = False) -> Optional[str]:
         """Bots go via bot/basic_batch (contact API has no bot names). Failures are silent — never block the pipeline."""
         trimmed = sender_id.strip() if sender_id and self._client else ""
         if not trimmed:
@@ -3188,15 +3411,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.debug("[Feishu] Failed to fetch bot names for %s", bot_ids, exc_info=True)
             return None
 
-    async def _fetch_message_text(self, message_id: str) -> Optional[str]:
-        if not self._client or not message_id:
+    async def _fetch_parent_message(
+        self, message_id: str,
+    ) -> Optional[tuple[Optional[str], Optional[FeishuNormalizedMessage], str]]:
+        client = getattr(self, "_client", None)
+        if not client or not message_id:
             return None
-        if message_id in self._message_text_cache:
-            self._message_text_cache.move_to_end(message_id)
-            return self._message_text_cache[message_id]
+        parent_cache = self.__dict__.setdefault("_parent_message_cache", OrderedDict())
+        if message_id in parent_cache:
+            parent_cache.move_to_end(message_id)
+            return parent_cache[message_id]
         try:
             request = self._build_get_message_request(message_id)
-            response = await self._run_blocking(self._client.im.v1.message.get, request)
+            response = await self._run_blocking(client.im.v1.message.get, request)
             if not response or getattr(response, "success", lambda: False)() is False:
                 code = getattr(response, "code", "unknown")
                 msg = getattr(response, "msg", "message lookup failed")
@@ -3208,25 +3435,70 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             msg_type = getattr(parent, "msg_type", "") or ""
             raw_content = getattr(body, "content", "") or ""
             parent_mentions = getattr(parent, "mentions", None) if parent else None
-            text = self._extract_text_from_raw_content(
-                msg_type=msg_type, raw_content=raw_content, mentions=parent_mentions,
-            )
-            self._message_text_cache[message_id] = text
-            while len(self._message_text_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
-                self._message_text_cache.popitem(last=False)
-            return text
+            parent_chat_id = str(getattr(parent, "chat_id", "") or "").strip()
+            normalized = self._normalize(msg_type, raw_content, parent_mentions)
+            text = self._extract_text_from_normalized(normalized)
+            cached = (text, normalized, parent_chat_id)
+            parent_cache[message_id] = cached
+            while len(parent_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
+                parent_cache.popitem(last=False)
+            text_cache = self.__dict__.setdefault("_message_text_cache", OrderedDict())
+            text_cache[message_id] = text
+            while len(text_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
+                text_cache.popitem(last=False)
+            return cached
         except Exception:
             logger.warning("[Feishu] Failed to fetch parent message %s", message_id, exc_info=True)
             return None
 
-    def _extract_text_from_raw_content(
-        self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,
-    ) -> Optional[str]:
-        normalized = self._normalize(msg_type, raw_content, mentions)
+    async def _fetch_message_text(self, message_id: str) -> Optional[str]:
+        if not getattr(self, "_client", None) or not message_id:
+            return None
+        text_cache = self.__dict__.setdefault("_message_text_cache", OrderedDict())
+        if message_id in text_cache:
+            text_cache.move_to_end(message_id)
+            return text_cache[message_id]
+        parent_info = await self._fetch_parent_message(message_id)
+        return parent_info[0] if parent_info else None
+
+    async def _fetch_reply_media(
+        self, *, reply_to_message_id: str, chat_id: str, is_command: bool = False,
+    ) -> tuple[list[str], list[str], list[bool], str]:
+        parent_info = await self._fetch_parent_message(reply_to_message_id)
+        if not parent_info:
+            return [], [], [], ""
+        _, parent_normalized, parent_chat_id = parent_info
+        if parent_chat_id and chat_id and parent_chat_id != chat_id:
+            logger.warning(
+                "[Feishu] Refusing cross-chat reply media lookup: parent=%s parent_chat=%s current_chat=%s",
+                reply_to_message_id, parent_chat_id, chat_id,
+            )
+            return [], [], [], ""
+        if not parent_normalized or (not parent_normalized.image_keys and not parent_normalized.media_refs):
+            return [], [], [], ""
+        media_urls, media_types = await self._download_feishu_message_resources(
+            message_id=reply_to_message_id, normalized=parent_normalized,
+        )
+        media_text_inlined: list[bool] = []
+        inlined_parts: list[str] = []
+        for media_url, media_type in zip(media_urls, media_types):
+            extracted = "" if is_command else await self._maybe_extract_text_document(media_url, media_type)
+            media_text_inlined.append(bool(extracted))
+            if extracted:
+                inlined_parts.append(extracted)
+        return media_urls, media_types, media_text_inlined, "\n\n".join(inlined_parts)
+
+    @staticmethod
+    def _extract_text_from_normalized(normalized: FeishuNormalizedMessage) -> Optional[str]:
         if normalized.text_content:
             return normalized.text_content
         placeholder = normalized.metadata.get("placeholder_text") if isinstance(normalized.metadata, dict) else None
         return str(placeholder).strip() or None
+
+    def _extract_text_from_raw_content(
+        self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,
+    ) -> Optional[str]:
+        return self._extract_text_from_normalized(self._normalize(msg_type, raw_content, mentions))
 
     @staticmethod
     def _default_image_media_type(ext: str) -> str:
@@ -3553,27 +3825,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 key_msg_type=resolved_message_type, key_payload=key_payload,
                 media_tag={"tag": "media", "file_key": file_key, "file_name": display_name},
             )
-            # Audio may fail with 99992402 under thread_id routing: retry as a reply to the
-            # thread's last message, then fall back to a plain chat_id send.
-            if (not caption
-                    and not self._response_succeeded(message_response)
-                    and getattr(message_response, "code", None) == 99992402
-                    and resolved_message_type == "audio"
-                    and (metadata or {}).get("thread_id")):
-                payload = json.dumps(key_payload, ensure_ascii=False)
-                thread_msg_id = (metadata or {}).get("reply_to_message_id")
-                if not thread_msg_id:
-                    thread_msg_id = await self._fetch_last_message_in_thread((metadata or {}).get("thread_id"))
-                if thread_msg_id:
-                    logger.info("[Feishu] Audio: retrying via reply API in thread")
-                    message_response = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type="audio", payload=payload, reply_to=thread_msg_id, metadata=metadata,
-                    )
-                if not self._response_succeeded(message_response):
-                    logger.warning("[Feishu] Audio send failed in thread, retrying with chat_id")
-                    message_response = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type="audio", payload=payload, reply_to=None, metadata=None,
-                    )
+            # 99992402 recovery for topic sends lives in _feishu_send_with_retry and covers every
+            # msg_type; it never degrades to a parent-chat send (that would escape the topic).
             return self._finalize_send_result(message_response, "file send failed")
         except Exception as exc:
             logger.error("[Feishu] Failed to send file %s: %s", file_path, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
@@ -3595,12 +3848,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
-        """Fetch the last message_id in a thread for reply-based routing."""
+        """Fetch the newest message_id in a thread, for reply-based routing."""
         if not self._client or not thread_id:
             return None
         try:
             from lark_oapi.api.im.v1 import ListMessageRequest
-            request = ListMessageRequest.builder().container_id_type("thread").container_id(thread_id).page_size(1).build()
+            request = ListMessageRequest.builder().container_id_type("thread").container_id(thread_id).page_size(1).sort_type("ByCreateTimeDesc").build()
             response = await self._run_blocking(self._client.im.v1.message.list, request)
             if self._response_succeeded(response):
                 items = getattr(getattr(response, "data", None), "items", None)
@@ -3610,14 +3863,57 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.debug("[Feishu] Failed to fetch last message in thread %s: %s", thread_id, exc)
         return None
 
+    @property
+    def _thread_anchor_cache(self) -> collections.OrderedDict[str, str]:
+        """thread_id → newest message_id; created lazily so adapters built via ``__new__`` work too."""
+        cache = getattr(self, "_thread_anchors", None)
+        if cache is None:
+            cache = self._thread_anchors = collections.OrderedDict()
+        return cache
+
+    def _remember_thread_anchor(self, thread_id: Optional[str], message_id: Optional[str]) -> None:
+        """Remember the newest message in a topic so later sends can reply into it."""
+        if not thread_id or not message_id:
+            return
+        anchors = self._thread_anchor_cache
+        anchors[str(thread_id)] = str(message_id)
+        anchors.move_to_end(str(thread_id))
+        while len(anchors) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            anchors.popitem(last=False)
+
+    async def _thread_anchor_for(self, thread_id: str) -> Optional[str]:
+        """Anchor message id to reply to for a topic send: cache first, then the API."""
+        anchors = self._thread_anchor_cache
+        anchor = anchors.get(str(thread_id))
+        if anchor:
+            anchors.move_to_end(str(thread_id))
+            return anchor
+        anchor = await self._fetch_last_message_in_thread(str(thread_id))
+        if anchor:
+            self._remember_thread_anchor(thread_id, anchor)
+        return anchor
+
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+        uuid_value: Optional[str] = None,
     ) -> Any:
+        # Feishu drops a second request carrying the same ``uuid`` for an hour. One logical send
+        # keeps one uuid across its retries (``_feishu_send_with_retry`` passes it), so a retry
+        # after a slow-but-delivered attempt is deduplicated; a new send always gets a new one.
+        # Never derive it from the payload: a second identical reply ("Done.") would be dropped.
+        uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
-        effective_reply_to = reply_to or ((metadata or {}).get("reply_to_message_id") if thread_id else None)
+        effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
+        if thread_id and not effective_reply_to:
+            # receive_id_type='thread_id' is rejected with 99992402 by the create API, so a topic
+            # send must be a reply anchored on a message already inside the thread.
+            effective_reply_to = await self._thread_anchor_for(thread_id)
         if effective_reply_to:
+            # ``reply_in_thread`` setting: thread every reply even when the trigger was a
+            # top-level group message (root message creates a fresh thread on reply).
+            always_thread = bool(thread_id) or bool(getattr(self, "_reply_in_thread", False))
             body = self._build_reply_message_body(
-                content=payload, msg_type=msg_type, reply_in_thread=bool(thread_id), uuid_value=str(uuid.uuid4()),
+                content=payload, msg_type=msg_type, reply_in_thread=always_thread, uuid_value=uuid_value,
             )
             request = self._build_reply_message_request(effective_reply_to, body)
             return await self._run_blocking(self._client.im.v1.message.reply, request)
@@ -3629,7 +3925,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         else:
             receive_id, receive_id_type = chat_id, "open_id" if chat_id.startswith("ou_") else "chat_id"
         body = self._build_create_message_body(
-            receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=str(uuid.uuid4()),
+            receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=uuid_value,
         )
         request = self._build_create_message_request(receive_id_type, body)
         return await self._run_blocking(self._client.im.v1.message.create, request)
@@ -3714,6 +4010,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     "ws_link_lost", platform_state="retrying", error_code=None,
                     error_message="Feishu websocket link lost; rebuilding",
                 )
+                self._arm_ws_stuck_timer()
             await asyncio.sleep(backoff)
             if not self._running:
                 return
@@ -3727,6 +4024,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     def _ws_link_up(self, ws_client: Any) -> None:
         """WS thread reports its link is up (SDK receive loop scheduled); re-stamp ``connected`` after a rebuild."""
         if self._running and self._ws_client is ws_client:
+            self._cancel_ws_stuck_timer()
             self._mark_connected()
 
     def _ws_link_retrying(self, ws_client: Any) -> None:
@@ -3736,6 +4034,37 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 "ws_link_lost", platform_state="retrying", error_code=None,
                 error_message="Feishu websocket link lost; reconnecting",
             )
+            self._arm_ws_stuck_timer()
+
+    def _arm_ws_stuck_timer(self) -> None:
+        """Bound ``retrying``: a wedged SDK call neither exits the WS thread nor reaches ``_ws_link_up``.
+
+        Runs on the loop clock, which stops while the machine sleeps, so sleep can't look like a stuck link.
+        """
+        if self._ws_stuck_timer is None:
+            loop = asyncio.get_running_loop()
+            self._ws_retrying_since = loop.time()
+            self._ws_stuck_timer = loop.call_later(_WS_STUCK_AFTER_SECONDS, self._on_ws_stuck_timer)
+
+    def _cancel_ws_stuck_timer(self) -> None:
+        if self._ws_stuck_timer is not None:
+            self._ws_stuck_timer.cancel()
+            self._ws_stuck_timer = None
+
+    def _on_ws_stuck_timer(self) -> None:
+        """Hand a link that stayed ``retrying`` to the gateway, which rebuilds the adapter with its own backoff."""
+        self._ws_stuck_timer = None
+        if not self._running:
+            return
+        loop = asyncio.get_running_loop()
+        stuck_for = loop.time() - self._ws_retrying_since
+        if self._active_sessions and stuck_for < _WS_STUCK_BUSY_LIMIT_SECONDS:
+            self._ws_stuck_timer = loop.call_later(_WS_STUCK_BUSY_RECHECK_SECONDS, self._on_ws_stuck_timer)
+            return
+        message = f"Feishu websocket stayed in reconnect for {stuck_for:.0f}s; rebuilding the adapter"
+        logger.error("[Feishu] %s", message)
+        self._set_fatal_error(_WS_STUCK_ERROR_CODE, message, retryable=True)
+        self._ws_stuck_notify_task = asyncio.ensure_future(self._notify_fatal_error())
 
     async def _connect_websocket(self) -> None:
         if not FEISHU_WEBSOCKET_AVAILABLE:
@@ -3793,15 +4122,39 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> Any:
         last_error: Optional[Exception] = None
         active_reply_to = reply_to
+        # One idempotency key per (send, target): backoff retries reuse it, the create fallback
+        # after a withdrawn reply target is a different request and gets its own.
+        send_uuids: dict[Optional[str], str] = {}
 
         async def _raw(reply_target: Optional[str]) -> Any:
             return await self._send_raw_message(
                 chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_target, metadata=metadata,
+                uuid_value=send_uuids.setdefault(reply_target, str(uuid.uuid4())),
             )
 
         for attempt in range(_FEISHU_SEND_ATTEMPTS):
             try:
                 response = await _raw(active_reply_to)
+                # receive_id_type='thread_id' is not valid (99992402): a topic send whose create
+                # path was still attempted has to be re-sent as a reply anchored in the thread.
+                thread_id = (metadata or {}).get("thread_id")
+                if (not self._response_succeeded(response)
+                        and getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE):
+                    if thread_id:
+                        anchor = await self._thread_anchor_for(thread_id)
+                        if anchor and anchor != active_reply_to:
+                            logger.info(
+                                "[Feishu] thread_id is not a valid receive_id_type; re-sending via the reply API in thread %s",
+                                thread_id,
+                            )
+                            active_reply_to = anchor
+                            continue
+                        logger.warning(
+                            "[Feishu] Thread %s send rejected (99992402) with no reply anchor available; "
+                            "not falling back to the parent chat so the reply cannot escape its topic",
+                            thread_id,
+                        )
+                        return response
                 # Reply target withdrawn/missing → post a new message to the chat instead.
                 if active_reply_to and not self._response_succeeded(response):
                     code = getattr(response, "code", None)
@@ -3820,6 +4173,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         active_reply_to = None
                         response = await _raw(None)
+                if self._response_succeeded(response) and thread_id:
+                    # Keep the anchor fresh: the next send in this topic replies to this message.
+                    self._remember_thread_anchor(thread_id, self._extract_response_field(response, "message_id"))
                 return response
             except Exception as exc:
                 last_error = exc
@@ -4350,6 +4706,11 @@ def app_credentials(extra: dict[str, Any]) -> tuple[str, str]:
 
 
 def _is_connected(config) -> bool:
-    """Feishu counts as connected once app_id is configured."""
+    """Feishu counts as connected once app_id (and env app_secret when env-only) is configured."""
     extra = getattr(config, "extra", {}) or {}
-    return bool(extra.get("app_id"))
+    if extra.get("app_id"):
+        return True
+    return bool(
+        _shared_extra_or_secret(extra, "app_id", "FEISHU_APP_ID")
+        and _shared_extra_or_secret(extra, "app_secret", "FEISHU_APP_SECRET")
+    )

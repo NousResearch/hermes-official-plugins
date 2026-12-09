@@ -1,0 +1,6 @@
+name: google
+kind: model-provider
+version: 1.0.2
+requires_hermes: ">=0.23.6"
+description: Google Gemini (Google AI Ultra plan and Gemini API key)
+author: Nous Research

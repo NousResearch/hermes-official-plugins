@@ -46,7 +46,7 @@ Easiest path — run the built-in installer:
 hermes plugins install google-meet
 hermes meet install                 # PM dependencies + Chromium (transcribe only)
 hermes meet install --realtime      # + pulseaudio-utils / brew blackhole+ffmpeg
-hermes meet auth                    # optional; used by `hermes meet join` only (meet_join joins as a guest)
+hermes meet auth                    # optional; used by `hermes meet join`, and by meet_join only with use_saved_auth=true
 hermes meet setup                   # preflight checks
 ```
 
@@ -91,7 +91,7 @@ Run `hermes meet setup` to preflight local prereqs.
 
 | Tool | Parameters | Use |
 |---|---|---|
-| `meet_join` | `url`, `mode?`, `guest_name?`, `duration?`, `headed?`, `node?` | Start bot |
+| `meet_join` | `url`, `mode?`, `guest_name?`, `duration?`, `headed?`, `use_saved_auth?`, `node?` | Start bot |
 | `meet_status` | `node?` | Liveness + progress |
 | `meet_transcript` | `last?`, `node?` | Read captions |
 | `meet_leave` | `node?` | Close bot |
@@ -103,7 +103,7 @@ Run `hermes meet setup` to preflight local prereqs.
 
 - **The bot outlives your turn.** It stays in the call across turns and leaves on `meet_leave`, when the call ends, when it is removed, when everyone else has been gone for 2 minutes, on `duration`, or when the session that joined it ends (`/new`, exit). The transcript stays in `workspace/meetings/<meeting-id>/transcript.txt`.
 - Captions are only as good as Google Meet's live captions. English-biased, lossy on overlapping speakers.
-- Guest mode sits in the lobby until a host admits. Warn the user. `meet_join` always joins as a guest; the `hermes meet auth` session is only used by `hermes meet join`.
+- Guest mode sits in the lobby until a host admits. Warn the user. `meet_join` joins as a guest by default; pass `use_saved_auth=true` (local only, rejected when `node` is set or no auth file exists) to use the `hermes meet auth` session — when opted in, the bot appears as the user's Google account rather than `guest_name`.
 - **Lobby timeout**: if the host doesn't admit the bot within 5 minutes (configurable via `HERMES_MEET_LOBBY_TIMEOUT` env), the bot leaves and `meet_status` reports `leaveReason: "lobby_timeout"`.
 - **One active meeting per install per location.** A second `meet_join` leaves the first.
 - **Windows not supported.**
@@ -127,7 +127,7 @@ Run `hermes meet setup` to preflight local prereqs.
 | `realtimeDevice` | Audio device name the bot is feeding (e.g. `hermes_meet_src`). |
 | `audioBytesOut` / `lastAudioOutAt` | How much PCM the OpenAI session has produced. |
 | `lastBargeInAt` | Timestamp of the most recent `response.cancel` sent. |
-| `leaveReason` | `duration_expired`, `lobby_timeout`, `denied`, `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
+| `leaveReason` | `duration_expired`, `lobby_timeout`, `denied` (the host refused, or Google turned the guest away right after "Ask to join"), `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
 | `error` | Last error (soft — bot may still be running). |
 
 ## Transcript location

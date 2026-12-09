@@ -290,8 +290,9 @@ def _creation_source(platform):
 
 
 # What a Hermes with the plugin session accessors says about the running turn:
-# ``ctx.turn_client()`` names the client that submitted it, ``ctx.session_viewers()``
-# the clients attached to its session, ``ctx.turn_origin()`` the Hermes producer that
+# ``ctx.turn_client()`` names the client that submitted it, ``ctx.active_clients()``
+# the clients live across the gateway (falling back to ``ctx.session_viewers()``, the
+# clients attached to its session), ``ctx.turn_origin()`` the Hermes producer that
 # started it, where Hermes knows one. A Hermes without them, or an accessor that fails,
 # leaves the fact unknown.
 _UNKNOWN = object()
@@ -416,30 +417,31 @@ def _quiet_while_active():
 
 
 def _active_at_computer(viewer, active_seconds):
-    """Whether *viewer* (one of ``session_viewers()``) is a computer whose user gave input less
-    than *active_seconds* ago and that can get the user's attention itself. A viewer of a shape
-    Hermes does not report (a kind that is not a string, an idle time that is not a number of
-    seconds from 0 up, a ``can_alert`` that is neither a boolean nor ``None``) does not count."""
+    """Whether *viewer* (one of ``active_clients()`` or ``session_viewers()``) is a computer
+    whose user gave input less than *active_seconds* ago and that can get the user's attention
+    itself. A client of a shape Hermes does not report (a kind that is not a string, an idle time
+    that is not a number of seconds from 0 up, a ``can_alert`` that is neither a boolean nor
+    ``None``) does not count."""
     if not isinstance(viewer, dict) or not isinstance(viewer.get("kind"), str):
         return False
     if viewer["kind"] not in _COMPUTER_CLIENT_KINDS:
         return False
     idle, can_alert = viewer.get("idle_seconds"), viewer.get("can_alert")
     if isinstance(idle, bool) or not isinstance(idle, (int, float)):
-        return False  # None: no input seen from it in this session.
+        return False  # None: no input seen from it.
     # The threshold is a finite number of seconds, so NaN and infinity are never within it.
     return 0 <= idle < active_seconds and (can_alert is True or can_alert is None)
 
 
 def _desktop_active(facts, active_seconds):
     """Whether the user is active at a computer (``hermes.desktop_active``), by known *facts*
-    (``_turn_facts``): the turn's client is a Desktop or Webapp, and a Desktop or Webapp attached
-    to the session is active (``_active_at_computer``). That need not be the computer that sent
-    the turn."""
-    client, viewers = facts
+    (``_turn_facts``): the turn's client is a Desktop or Webapp, and a Desktop or Webapp reported
+    as present (via ``active_clients()``, else ``session_viewers()``) is active
+    (``_active_at_computer``). That need not be the computer that sent the turn."""
+    client, present = facts
     if client is None or client.get("kind") not in _COMPUTER_CLIENT_KINDS:
         return False
-    return any(_active_at_computer(viewer, active_seconds) for viewer in viewers)
+    return any(_active_at_computer(viewer, active_seconds) for viewer in present)
 
 
 def _present_for_unattributed_turn(platform, facts):
@@ -450,8 +452,8 @@ def _present_for_unattributed_turn(platform, facts):
     client for it (``turn_client()`` is ``None``), the turn runs on one of Hermes' own surfaces
     (``_OWN_SURFACES``: an app, Desktop, TUI or CLI session; never a messaging platform, the API
     server or the curator, and cron and Kanban runs are decided before) under a platform the hook
-    named, and a Desktop or Webapp attached to its session is active (``_active_at_computer``).
-    Anything else says no."""
+    named, and a Desktop or Webapp reported as present (via ``active_clients()``, else
+    ``session_viewers()``) is active (``_active_at_computer``). Anything else says no."""
     if facts is _UNKNOWN or facts[0] is not None or not platform or platform not in _OWN_SURFACES:
         return False
     origin = _plugin_session_fact("turn_origin")
@@ -461,21 +463,35 @@ def _present_for_unattributed_turn(platform, facts):
     return any(_active_at_computer(viewer, active_seconds) for viewer in facts[1])
 
 
+def _turn_presence():
+    """The computers present for the running turn: ``ctx.active_clients()`` (gateway-wide across
+    live connections) when this Hermes exposes it and answers with a list or tuple, else
+    ``ctx.session_viewers()`` (attached to this session), else ``_UNKNOWN``."""
+    clients = _plugin_session_fact("active_clients")
+    if isinstance(clients, (list, tuple)):
+        return clients
+    viewers = _plugin_session_fact("session_viewers")
+    if isinstance(viewers, (list, tuple)):
+        return viewers
+    return _UNKNOWN
+
+
 def _turn_facts(fields, platform):
-    """What Hermes says about a finished turn whose reply is its own: ``(client, viewers)``, from
-    ``turn_client()`` and ``session_viewers()``. Both or neither: ``_UNKNOWN`` when either accessor
-    is missing, raises or answers in a shape it does not give (``_well_formed_client``, a list).
-    A delegated child's completion and a webhook run's reply are no client's turn: for them
-    neither accessor is read, and their push is today's."""
+    """What Hermes says about a finished turn whose reply is its own: ``(client, present)``, from
+    ``turn_client()`` and ``active_clients()`` (falling back to ``session_viewers()``). Both or
+    neither: ``_UNKNOWN`` when ``turn_client()`` is missing, raises or answers in a shape it does
+    not give (``_well_formed_client``), or when neither presence accessor answers with a list or
+    tuple. A delegated child's completion and a webhook run's reply are no client's turn: for them
+    no accessor is read, and their push is today's."""
     if _delegated_turn(fields) or platform in _WEBHOOK_SURFACES:
         return _UNKNOWN
     client = _plugin_session_fact("turn_client")
     if client is _UNKNOWN or not _well_formed_client(client):
         return _UNKNOWN
-    viewers = _plugin_session_fact("session_viewers")
-    if not isinstance(viewers, (list, tuple)):
+    present = _turn_presence()
+    if present is _UNKNOWN:
         return _UNKNOWN
-    return client, viewers
+    return client, present
 
 
 def _turn_source(fields, platform, facts):
@@ -840,7 +856,7 @@ def _activity_profile():
 
 def _activity_begin(fields):
     """Show this turn on the Live Activity, if a person is watching it: not
-    cron, Kanban, subagents, webhooks or messaging platforms."""
+    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms."""
     session_id = str(fields.get("session_id") or "")
     platform = str(fields.get("platform") or "").lower()  # "subagent" for a delegated child
     tracker = _activity()
@@ -870,7 +886,7 @@ def _activity_turn(args, kwargs):
 
 
 def _on_tool_start(*args, **kwargs):
-    """``pre_tool_call``: the turn uses a tool. Observes only; returns nothing."""
+    """``on_tool_start`` (or ``pre_tool_call`` on older Hermes): the turn uses a tool. Observes only; returns nothing."""
     _report_activity("tool_started", *_activity_turn(args, kwargs))
 
 
@@ -976,7 +992,7 @@ def _on_session_end(*args, **kwargs):
         })
         return
     if (session_id.startswith(_UNATTENDED_SESSION_PREFIXES) or platform in _UNATTENDED_SOURCES
-            or os.getenv("HERMES_KANBAN_TASK")):
+            or os.getenv("HERMES_KANBAN_TASK") or _session_source() in _UNATTENDED_SOURCES):
         return
     if not _gateway_platform_notifies(platform):
         return
@@ -1029,59 +1045,33 @@ def _on_session_end(*args, **kwargs):
 
 
 def _webhook_route_delivers_to_push():
-    """Whether the webhook route this turn runs for delivers its reply through push.
+    """Whether the webhook route this turn runs for already delivers its reply through push.
 
-    The webhook platform names the route in the session's user id
-    (``webhook:<route>``); its ``deliver`` is in the profile's config.yaml or,
-    for routes the agent subscribed, ``webhook_subscriptions.json``, config first,
-    as the adapter reads them. A shared listener reads the process's home, so it
-    is consulted after the profile's. When the route cannot be read the turn
-    notifies: a duplicate beats a missed notification.
+    Asks Hermes' ``webhook_delivery_platforms`` seam (``ctx`` first, then
+    ``hermes_cli.plugin_session``), found by attribute. Only a route whose targets
+    include ``push`` skips this reply's push. ``None``, ``()`` (a log-only route),
+    other targets, an error or a Hermes without the seam all notify: a duplicate
+    beats a missed notification. The route's own files are never read.
     """
-    user_id = _session_env("HERMES_SESSION_USER_ID")
-    if not user_id.startswith("webhook:"):
+    targets = _webhook_delivery_platforms()
+    if not isinstance(targets, (list, tuple, set, frozenset)):
         return False
+    return any(isinstance(target, str) and target.strip().lower() == "push" for target in targets)
+
+
+def _webhook_delivery_platforms():
+    """The running webhook turn's delivery targets from Hermes, or ``None`` when it cannot say."""
+    accessor = getattr(_ctx, "webhook_delivery_platforms", None)
+    if not callable(accessor):
+        try:
+            from hermes_cli.plugin_session import webhook_delivery_platforms as accessor
+        except Exception:
+            return None
     try:
-        route = _webhook_route(user_id[len("webhook:"):])
+        return accessor()
     except Exception:
-        logger.debug("Could not read the webhook route", exc_info=True)
-        return False
-    deliver = route.get("deliver") if isinstance(route, dict) else None
-    targets = deliver if isinstance(deliver, (list, tuple)) else [deliver]
-    return any(str(target or "").strip().lower() == "push" for target in targets)
-
-
-def _webhook_route(name):
-    """The webhook route *name* as the profile's, else the process's, Hermes home defines it."""
-    from hermes_constants import get_hermes_home, get_process_hermes_home
-    homes = [Path(get_hermes_home())]
-    if Path(get_process_hermes_home()) != homes[0]:
-        homes.append(Path(get_process_hermes_home()))
-    for home in homes:
-        for routes in (_webhook_config_routes(home), _webhook_subscriptions(home)):
-            if isinstance(routes, dict) and isinstance(routes.get(name), dict):
-                return routes[name]
-    return None
-
-
-def _webhook_config_routes(home):
-    """The routes config.yaml gives the webhook platform, through Hermes' own gateway config loader."""
-    from gateway.config import load_gateway_config
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    token = set_hermes_home_override(home)
-    try:
-        config = load_gateway_config()
-    finally:
-        reset_hermes_home_override(token)
-    webhook = config.platforms.get(Platform("webhook"))
-    return (getattr(webhook, "extra", None) or {}).get("routes")
-
-
-def _webhook_subscriptions(home):
-    path = Path(home) / "webhook_subscriptions.json"
-    if not path.exists():
+        logger.debug("Could not read webhook_delivery_platforms() for the turn", exc_info=True)
         return None
-    return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
 def _in_delegated_child(*, include_subprocesses=False):
@@ -1595,8 +1585,8 @@ def _first_string(mapping, keys):
 # Desktop's sessions; their agents run as "desktop" ("gui" in a managed worker), and
 # the gateway itself calls them "local".
 _OWN_SURFACES = frozenset({"", "ios", "android", "gui", "web", "desktop", "cli", "tui", "local"})
-# Turns no person waits on: Kanban workers.
-_UNATTENDED_SOURCES = frozenset({"kanban"})
+# Turns no person waits on: Kanban workers and oneshot runs (hermes chat -q / -z).
+_UNATTENDED_SOURCES = frozenset({"kanban", "oneshot"})
 # Turns an incoming webhook started: no person asked, and a silent run says nothing.
 _WEBHOOK_SURFACES = frozenset({"webhook", "msgraph_webhook"})
 # The mobile app's Show Source switch removes these names again: change both together.
@@ -1678,6 +1668,35 @@ def _deliver_in_background(payload, relay=None):
         _delivery_queue.put_nowait((relay_url, install_key, payload))
 
 
+def _host_supports_hook(hook_name):
+    """Whether the host Hermes core advertises *hook_name* in its hook registry.
+
+    Checks ``VALID_HOOKS`` (the live set in ``hermes_cli.plugins``) and
+    ``AVAILABLE_HOOKS`` (alias/forward-compat). Returns ``False`` when
+    ``hermes_cli.plugins`` is unavailable or does not list *hook_name*.
+    """
+    try:
+        from hermes_cli import plugins
+    except Exception:
+        return False
+    for attr in ("VALID_HOOKS", "AVAILABLE_HOOKS"):
+        hooks = getattr(plugins, attr, None)
+        if hooks is not None and not isinstance(hooks, (str, bytes)):
+            try:
+                if hook_name in hooks:
+                    return True
+            except TypeError:
+                continue
+    return False
+
+
+def _tool_start_hook():
+    """Observer hook for tool starts: prefer fail-open ``on_tool_start`` when
+    Hermes core exposes it, falling back to ``pre_tool_call`` only on older
+    cores so Live Activity never sits on the fail-closed policy gate."""
+    return "on_tool_start" if _host_supports_hook("on_tool_start") else "pre_tool_call"
+
+
 def _registration_extras():
     """Registry fields only newer Hermes knows: an unknown keyword would refuse the platform."""
     try:
@@ -1748,7 +1767,9 @@ def register(ctx):
         ctx.register_hook("on_session_end", _on_session_end)
         # What the Live Activity shows of a running turn (activity.py): a
         # tool in use, a reply streaming, an approval answered.
-        ctx.register_hook("pre_tool_call", _on_tool_start)
+        # Prefer fail-open ``on_tool_start`` whenever Hermes core exposes it so
+        # Live Activity never rides on the fail-closed ``pre_tool_call`` gate.
+        ctx.register_hook(_tool_start_hook(), _on_tool_start)
         ctx.register_hook("post_tool_call", _on_tool_end)
         ctx.register_hook("on_stream_start", _on_stream_start)
         ctx.register_hook("post_approval_response", _on_approval_response)

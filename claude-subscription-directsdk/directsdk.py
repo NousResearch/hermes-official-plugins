@@ -31,7 +31,8 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_login, apply_pool_login, pool_login,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
@@ -39,7 +40,8 @@ except ImportError:
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_login, apply_pool_login, pool_login,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 
@@ -760,6 +762,22 @@ def _rate_limit_summary(event) -> "dict | None":
     return summary
 
 
+def _rejected_rate_limit(event):
+    """Epoch reset and rejected plan-window headers from a rejected ``rate_limit_event``, else ``(None, None)``."""
+    info = event.get('rate_limit_info') if isinstance(event, dict) else None
+    if not isinstance(info, dict) or str(info.get('status') or '').strip().lower() != 'rejected':
+        return None, None
+    raw = info.get('resetsAt')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return None, None
+    reset = round(raw / 1000 if raw > 1e11 else raw)
+    headers = {'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-reset': str(reset)}
+    claim = str(info.get('rateLimitType') or '').strip()
+    if claim:
+        headers['anthropic-ratelimit-unified-representative-claim'] = claim
+    return reset, headers
+
+
 def _stderr_tail(native_stderr):
     """The first native stderr lines, for the raised error - a gateway-only failure with
     stderr sent to DEVNULL is undiagnosable (#44): the reporter had to patch the plugin to
@@ -995,6 +1013,7 @@ class Client:
         # The pooled Claude login core selected (`hermes auth add`), or None for the profile's single login. Core
         # rebuilds this client with the next row after a usage limit, so one client keeps one login.
         self._login = pool_login(api_key)
+        self._rejected_console_key = is_console_api_key(api_key)
         # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
         self.api_key = 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
@@ -1148,6 +1167,8 @@ class Client:
                 resolved = resolve_claude(self.command, env)
                 if resolved is None:
                     raise ClaudeCodeMissing(INSTALL_HINT)
+                if self._rejected_console_key:
+                    raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
                 apply_config_dir(env)
                 if self._login:
                     apply_pool_login(env, self._login)
@@ -1308,7 +1329,7 @@ class Client:
                 send(None)
                 watch.stop()
                 assistants, results, stopped, emitted = [], [], False, ''
-                rate_limit = None
+                rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
                 fast = False
@@ -1335,6 +1356,9 @@ class Client:
                         if summary:
                             rate_limit = summary
                             observe_rate_limit(env, summary)
+                        reset, window_headers = _rejected_rate_limit(event)
+                        if reset is not None:
+                            rejected_reset, rejected_window = reset, window_headers
                     elif kind == 'stream_event':
                         native = event['event']
                         if native['type'] == 'message_stop':
@@ -1372,7 +1396,12 @@ class Client:
                 if admission.used:
                     if admission.status != 200 or not admission.capture.complete:
                         # Native's last error is the admission denial; name the first attempt's outcome so reports are diagnosable.
-                        first = f'first upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + (f', relay failure {admission.failure}' if admission.failure else '') + f', native retries denied: {admission.denied}'
+                        failure = ''
+                        if admission.failure:
+                            failure = f', relay failure {admission.failure}'
+                            if admission.failure_source:
+                                failure += f' during {admission.failure_source}'
+                        first = f'first upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + failure + f', native retries denied: {admission.denied}'
                         if admission.error_text():
                             first += ', upstream said: ' + admission.error_text()[:500]
                         # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
@@ -1394,12 +1423,17 @@ class Client:
                         # The child's own HOME, not Hermes': that is where native looked for ~/.claude.
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
-                        if login_confirmed_signed_in(resolved, env):
+                        # Pooled rows only: one bad refresh must not kill the row. A single login keeps the sign-in hint.
+                        if self._login and login_confirmed_signed_in(resolved, env):
                             raise ClaudeAPIError(
                                 f'Native authentication error (login verified signed in; native: {native_error}; '
                                 f'cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', 401)
                         raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}')
-                    raise ClaudeAPIError('Native API error: ' + native_error, NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                    native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
+                    if native_error_code == 'rate_limit' and rejected_reset is not None:
+                        raise ClaudeAPIError('Native API error: ' + native_error, native_status,
+                                             resets_at=rejected_reset, plan_window=rejected_window)
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]

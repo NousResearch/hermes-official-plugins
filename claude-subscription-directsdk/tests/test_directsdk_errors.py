@@ -116,7 +116,7 @@ def test_auxiliary_json_object_is_dropped_before_the_request(profile):
     assert without_unsupported_response_format(extra, profile.name, profile.base_url, 'claude-sonnet-5-5') == {'max_tokens': 5}
 
 
-def _auth_failed(tmp_path, auth_json, *, oauth_token=None):
+def _auth_failed(tmp_path, auth_json, *, oauth_token=None, pooled=True):
     import directsdk_setup
 
     auth_handler = (
@@ -136,7 +136,8 @@ def _auth_failed(tmp_path, auth_json, *, oauth_token=None):
     }
     if oauth_token:
         env['CLAUDE_CODE_OAUTH_TOKEN'] = oauth_token
-    client = directsdk.Client(command=[sys.executable, str(script)], env=env)
+    api_key = (oauth_token or f'claude-config-dir:{tmp_path / "claude-seat"}') if pooled else None
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env, api_key=api_key)
     try:
         with pytest.raises((directsdk_setup.ClaudeCodeLoggedOut, directsdk.ClaudeAPIError)) as raised:
             client.create(**REQUEST)
@@ -145,7 +146,7 @@ def _auth_failed(tmp_path, auth_json, *, oauth_token=None):
         client.close()
 
 
-def test_authentication_failed_stays_transient_when_auth_status_confirms_signed_in(profile, tmp_path):
+def test_authentication_failed_stays_transient_for_pooled_login_confirmed_signed_in(profile, tmp_path):
     import directsdk_setup
     from agent.agent_runtime_helpers import extract_api_error_context
 
@@ -168,4 +169,13 @@ def test_authentication_failed_marks_dead_when_unverified_or_logged_out(profile,
     err = _auth_failed(tmp_path, auth_json, oauth_token=oauth_token)
     assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
     assert err.status_code == 401
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'
+
+
+def test_authentication_failed_single_login_stays_logged_out_even_when_signed_in(profile, tmp_path):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}', pooled=False)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
     assert extract_api_error_context(err).get('reason') == 'invalid_token'

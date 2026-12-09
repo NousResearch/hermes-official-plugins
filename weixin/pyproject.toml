@@ -1,6 +1,6 @@
 [project]
 name = "hermes-weixin"
-version = "2.0.0"
+version = "2.0.2"
 description = "Weixin (personal WeChat) gateway platform for Hermes Agent (official plugin)"
 readme = "README.md"
 license = { text = "MIT" }

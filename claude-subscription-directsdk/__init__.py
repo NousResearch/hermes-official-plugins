@@ -243,8 +243,9 @@ def classify_api_error(error, **_):
 
 profile = ClaudeOAuthDirectSDKProfile(
     name='claude-subscription-directsdk-experimental',
-    display_name='Claude Subscription DirectSDK (Experimental)',
-    description='Claude Subscription DirectSDK (Experimental) (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
+    # Short on purpose (#699): pickers render "<label> · <model>" and a narrow one cuts the model id off.
+    display_name='Claude Code (subscription)',
+    description='Claude Subscription DirectSDK, experimental (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
     api_mode='chat_completions',
     auth_type='external_process',
     supports_health_check=False,

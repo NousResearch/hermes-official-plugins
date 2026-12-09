@@ -1,0 +1,52 @@
+<p align="center">
+  <img src="../assets/google.jpg" alt="Google Gemini official plugin for Hermes Agent" width="100%">
+</p>
+
+# Google Gemini (`google`)
+
+Official Google model-provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Run Gemini models from Google using either:
+
+- **Google AI Ultra plan (`google-ai-ultra`)** — Sign in directly with your personal Google Account via system browser (`Sign in with Google (AI Ultra)`). Includes a separate monthly bonus allowance across all supported release models (`Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 3.5 Flash-Lite`, `Gemini Flash-Lite (Latest)`) with cached input tokens discounted.
+- **Gemini API key (`gemini`)** — Pay-as-you-go inference via `GOOGLE_API_KEY` or `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey) or Vertex Express.
+
+Zero extra Python packages are required — this plugin installs with zero virtualenv rebuilds.
+
+## Install
+
+Installed automatically by default on Hermes Agent `>=0.23.6`, or install manually:
+
+```bash
+hermes plugins install google
+hermes plugins enable google
+```
+
+## Quick Start
+
+### Option 1 — Google AI Ultra plan
+
+```bash
+hermes auth add google-ai-ultra
+```
+
+In Hermes Desktop, open **Settings → Providers → Accounts** and select **Sign in with Google (AI Ultra)**.
+
+- **Check status:** `hermes auth status google-ai-ultra`
+- **Sign out on this device (keeps Google grant):** `hermes auth logout google-ai-ultra`
+- **Disconnect Google Account (revokes grant at Google):** `hermes auth disconnect google-ai-ultra`
+- **Google AI plans:** [https://ai.dev/ultra](https://ai.dev/ultra)
+- **End-user guide:** [https://ai.dev/connect](https://ai.dev/connect)
+- **Data terms:** Requests run under the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
+
+### Option 2 — Gemini API key
+
+Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in `~/.hermes/.env` or via `hermes setup`, then select `gemini` in `hermes model`.
+
+## Documentation
+
+Full guide: [Hermes Agent with Gemini](https://hermes-agent.nousresearch.com/docs/guides/google-gemini)
+
+## License & Fork Notice
+
+MIT — see [LICENSE](LICENSE).
+
+Open-source forks and redistributions of Hermes Agent need their own Google Cloud client registration and must not reuse Nous Research's Client ID. A fork's own client will not receive Google AI Ultra plan access unless Google approves it.

@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.5.2] - 2026-12-08
+
+### Fixed
+
+- `hermes auth add` no longer adds a Claude config directory whose billing `claude auth status` cannot verify (it says why and asks you to fix `claude auth status` first), and an Anthropic Console API key (`sk-ant-api…`) that reached the credential pool is refused with a hint to add a `claude setup-token` token or a signed-in config directory instead of being used, so a pooled login cannot quietly bill API usage (#650, #658, thanks @Pybsama).
+
+## [0.5.1] - 2026-12-08
+
+### Fixed
+
+- A request refused under `extra_usage: stop` or `ask` now tells Hermes when the plan window reopens and which account-wide window (`five_hour` or `seven_day`) is spent, the same way the relay's own limit answer does. With several pooled logins, the refused login is benched as a whole until that reset and the next login takes over; it used to be cooled down for the one requested model only, and Hermes' limit notice named no reset time (#688).
+- When Claude Code itself answers a plan limit (a rejected `rate_limit_event`, no 429 through the relay), Hermes now gets the reset time and the spent account-wide window too, so a pooled login is benched until the real reset and the limit notice names it (#687, thanks @kvnloo).
+- `hermes auth status` puts a rate-limited config-directory login back in rotation when Claude Code's usage check shows every account-wide plan window (5-hour, weekly) under 100%, so a window that reopened early (a reset credit, an early reset) no longer stays benched until the old reset time or a manual `hermes auth reset`. A `claude setup-token` login is not checked (Claude Code reports no usage for a token), and a check that gives no answer leaves the bench as it was (#690).
+- The provider shows as **Claude Code (subscription)** in `hermes model` and editor model pickers, instead of "Claude Subscription DirectSDK (Experimental)": pickers render `<provider> · <model>`, and a narrow ACP dropdown cut the 44-character label's model ids off, so this provider's models could not be told apart. The provider id (`claude-subscription-directsdk-experimental`) is unchanged, so config, credential pools and saved model choices keep working; the description still says experimental (#699).
+- A relay transport failure before the first body byte (a reset mid-stream, or a 180 s idle stall) no longer consumes the one-per-call admission gate: Claude Code's own retry of the same request reaches upstream once, instead of Hermes ending the turn and re-running the whole call. A failure after a body byte reached the client, or on the client write itself, still keeps the gate closed, and the error now names the stage the relay failed at (#664).
+- `hermes auth add` no longer echoes a secret-looking value or expanded path when refusing an invalid Claude login
+  (#651, thanks @100yenadmin).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

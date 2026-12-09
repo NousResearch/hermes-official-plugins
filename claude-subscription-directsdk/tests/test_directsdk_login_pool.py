@@ -96,6 +96,27 @@ def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
     assert load_pool(PLUGIN_NAME).entries() == []
 
 
+@pytest.mark.parametrize("value", ["session-cookie-" + "x" * 40, "claude-wrok"])
+def test_an_invalid_login_is_refused_without_echoing_it(profile, tmp_path, value):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    raw = value if value.startswith("session-") else str(tmp_path / value)
+    with pytest.raises(SystemExit, match="Check the path") as excinfo:
+        login_pool.parse_login(raw)
+    message = str(excinfo.value)
+    assert raw not in message
+    assert os.path.abspath(raw) not in message
+    with pytest.raises(SystemExit) as excinfo:
+        profile.auth_handler("add", SimpleNamespace(api_key=raw, label=None, priority=None))
+    message = str(excinfo.value)
+    assert "Check the path" in message
+    assert raw not in message
+    assert os.path.abspath(raw) not in message
+    assert load_pool(PLUGIN_NAME).entries() == []
+
+
 def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tmp_path, monkeypatch, capsys):
     login_pool = sys.modules[profile.auth_handler.__module__]
     if not login_pool.pool_supported():
@@ -118,6 +139,43 @@ def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tm
     lines = {line.split()[1]: line for line in out.splitlines() if line.strip().startswith("#")}
     assert "rate-limited until" in lines["first"] and "rate-limited" not in lines["second"]
     assert "Requests use 'second'" in out
+
+
+@pytest.mark.parametrize("usage, lifted", [
+    ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 40}]}, True),
+    ({"five_hour": {"utilization": 0.3}, "seven_day": {"utilization": 0.5}}, True),  # legacy 0..1 fractions
+    ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 100}]}, False),
+    ({"limits": []}, False),  # names no account-wide window: nothing says the limit reopened
+    (None, False),  # get_usage gave no answer
+], ids=["open", "legacy-open", "weekly-full", "no-windows", "unanswered"])
+def test_hermes_auth_status_lifts_a_bench_whose_plan_limit_reopened_early(profile, tmp_path, monkeypatch, capsys,
+                                                                          usage, lifted):
+    """#690: a reset credit or an early reset reopens the account before the bench's reset time; `auth status` asks
+    Claude Code's get_usage for each benched directory login and puts it back when every account-wide window has
+    room. A token login is never probed: get_usage answers rate_limits_available: false for any env token."""
+    import time
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import STATUS_EXHAUSTED, load_pool
+    _status_cli(tmp_path, monkeypatch, login_pool, {"loggedIn": True, "subscriptionType": "max"})
+    (tmp_path / "work").mkdir()
+    profile.auth_handler("add", SimpleNamespace(api_key=str(tmp_path / "work"), label="work", priority=None))
+    profile.auth_handler("add", SimpleNamespace(api_key="sk-ant-oat01-pooled", label="token", priority=None))
+    for row in load_pool(PLUGIN_NAME).entries():
+        load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=429, credential_id=row.id,
+                                                         error_context={"reset_at": time.time() + 3600})
+    probed = []
+    monkeypatch.setattr(login_pool, "fetch_usage",
+                        lambda login=None, **_: (probed.append(login), (usage, None if usage else "no answer"))[1],
+                        raising=False)
+    capsys.readouterr()
+    assert profile.auth_handler("status", SimpleNamespace())
+    rows = {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}
+    assert probed == [("config_dir", str(tmp_path / "work"))]
+    assert (rows["work"] != STATUS_EXHAUSTED) is lifted and rows["token"] == STATUS_EXHAUSTED
+    work = next(line for line in capsys.readouterr().out.splitlines() if " work " in line)
+    assert ("back in rotation" in work) is lifted and ("rate-limited until" in work) is not lifted
 
 
 def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
@@ -201,3 +259,100 @@ def test_usage_with_every_pooled_login_out_never_reports_another_account(profile
     snapshot = fetch_account_usage(PLUGIN_NAME)
     assert snapshot.windows == () and "rate-limited or signed out" in (snapshot.unavailable_reason or "")
     assert spawned == []
+
+
+@pytest.mark.parametrize("cli", ["missing", "garbage"])
+def test_hermes_auth_add_refuses_config_dir_when_billing_status_cannot_be_verified(profile, tmp_path, monkeypatch, cli):
+    # #650: for config-dir rows, when `claude auth status` cannot run or gives no JSON answer, billing was never
+    # checked, so `add` refuses to enroll an unverified directory login instead of adding it as selectable.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    if cli == "missing":
+        monkeypatch.setattr(login_pool, "_resolve", lambda command, env: None)
+    else:
+        _status_cli(tmp_path, monkeypatch, login_pool, "Error: timed out")
+    work = tmp_path / "work"
+    work.mkdir()
+    with pytest.raises(SystemExit, match="could not verify Claude login billing"):
+        profile.auth_handler("add", SimpleNamespace(api_key=str(work), label="work", priority=None))
+    assert load_pool(PLUGIN_NAME).entries() == []
+
+
+@pytest.mark.parametrize("cli", ["missing", "garbage"])
+def test_hermes_auth_add_allows_setup_token_when_auth_status_is_unknown(profile, tmp_path, monkeypatch, capsys, cli):
+    # #650 / review: `sk-ant-oat` setup tokens cannot be validated offline via `claude auth status`, so an absent
+    # or unanswered CLI must not block adding a valid token row.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import STATUS_DEAD, load_pool
+    if cli == "missing":
+        monkeypatch.setattr(login_pool, "_resolve", lambda command, env: None)
+    else:
+        _status_cli(tmp_path, monkeypatch, login_pool, "Error: timed out")
+    token = "sk-ant-oat01-" + "t" * 24
+    assert profile.auth_handler("add", SimpleNamespace(api_key=token, label="tok", priority=None))
+    rows = load_pool(PLUGIN_NAME).entries()
+    assert len(rows) == 1
+    assert rows[0].access_token == token and rows[0].last_status != STATUS_DEAD
+    assert "not checked" in capsys.readouterr().out
+
+
+def test_pool_login_and_client_refuse_console_api_key(profile, tmp_path, monkeypatch):
+    # #650: a Console API key written outside `hermes auth add` must never be treated as a pooled OAuth token
+    # or handed to Claude Code as CLAUDE_CODE_OAUTH_TOKEN.
+    import directsdk
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+    console_key = "sk-ant-api03-" + "x" * 30
+    assert directsdk_setup.pool_login(console_key) is None
+    assert directsdk_setup.pool_login("sk-ant-oat01-valid") == ("token", "sk-ant-oat01-valid")
+    marker = tmp_path / "spawned.txt"
+    script = tmp_path / "native.py"
+    script.write_text(f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8")
+    client = directsdk.Client(command=[sys.executable, str(script)], env={"PATH": os.defpath, "HOME": str(tmp_path)},
+                              api_key=console_key)
+    try:
+        with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut, match="Console API key") as excinfo:
+            client.create(**REQUEST)
+        assert excinfo.value.status_code == 401
+        assert extract_api_error_context(excinfo.value)["reason"] == "invalid_token"
+    finally:
+        client.close()
+    assert not marker.exists()
+
+    # Also rejected when read through apply_login() -> current_pool_login() (no api_key passed to Client).
+    try:
+        import agent.credential_pool_plugin as pool_plugin
+    except ImportError:
+        return
+    monkeypatch.setattr(pool_plugin, "external_process_pool_key", lambda provider: console_key)
+    with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut, match="Console API key"):
+        directsdk_setup.apply_login({"PATH": os.defpath})
+
+
+def test_pooled_config_dir_turn_does_not_spawn_extra_auth_status(profile, tmp_path, monkeypatch):
+    # #650 / review: pooled config-dir rows must not spawn an extra `claude auth status` subprocess on the turn path.
+    import directsdk
+    log_path = tmp_path / "calls.jsonl"
+    work = tmp_path / "claude-work"
+    work.mkdir()
+    script = tmp_path / "native.py"
+    prefix = (
+        "import json, sys\n"
+        f"open({str(log_path)!r}, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:3]) + '\\n')\n"
+    )
+    script.write_text(prefix + FAKE, encoding="utf-8")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    for var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        monkeypatch.delenv(var, raising=False)
+    client = directsdk.Client(command=[sys.executable, str(script)], api_key="claude-config-dir:" + str(work))
+    try:
+        assert client.create(**REQUEST).choices[0].message.content == "hello\n"
+    finally:
+        client.close()
+    calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert ["auth", "status"] not in calls
+    assert len(calls) == 1

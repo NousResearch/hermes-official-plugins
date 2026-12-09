@@ -46,14 +46,18 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task, platform_http_client
+from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks
+from hermes_constants import get_hermes_home
+from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
+    TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
-    MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE)
+    MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
+    SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -180,11 +184,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
+        # Monotonic timestamp of the last op-11 heartbeat ACK, reset on every Hello.
+        # A half-open socket keeps accepting op-1 sends, so its ACK going stale is the
+        # only observable that changes (#19821).
+        self._last_ack_at: Optional[float] = None
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
-        self._dedup = MessageDeduplicator(max_size=DEDUP_MAX_SIZE, ttl_seconds=DEDUP_WINDOW_SECONDS)
+        self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
+        self._seen_message_order: list[str] = []
+        self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
+        self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
         self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
         self._access_token: Optional[str] = None
@@ -279,7 +290,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
-            raise RuntimeError(f"Failed to get QQ Bot {what}: {exc}") from exc
+            raise RuntimeError(f"Failed to get QQ Bot {what}: {type(exc).__name__}: {exc}") from exc
 
     def _token_fresh(self) -> bool:
         return bool(self._access_token) and time.time() < self._token_expires_at - 60
@@ -328,16 +339,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         await self._close_ws()
         self._session = aiohttp.ClientSession(trust_env=gateway_trust_env())
         self._ws = await self._session.ws_connect(
-            gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS, proxy=_ws_proxy())
+            gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS,
+            proxy=_ws_proxy(), heartbeat=TRANSPORT_HEARTBEAT_SECONDS)
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
 
     async def _listen_loop(self) -> None:
         """Read WebSocket events and reconnect on errors. Close codes: 4004 → refresh
         token; 4006/4007/49xx → clear session and re-identify; 4008 → rate limited,
-        back off; _FATAL_CLOSE_CODES → stop."""
+        back off; _FATAL_CLOSE_CODES → stop. A wall-clock jump larger than
+        SLEEP_RESUME_THRESHOLD_SECONDS resets backoff state so suspend/wake cycles
+        do not exhaust MAX_RECONNECT_ATTEMPTS."""
         backoff_idx = 0
         connect_time = 0.0
         quick_disconnect_count = 0
+        last_loop_wall = time.time()
 
         async def reconnect() -> None:
             nonlocal backoff_idx, quick_disconnect_count
@@ -347,6 +362,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 backoff_idx += 1
 
         while self._running:
+            now_wall = time.time()
+            wall_jump = now_wall - last_loop_wall
+            last_loop_wall = now_wall
+            if wall_jump > SLEEP_RESUME_THRESHOLD_SECONDS and (backoff_idx or quick_disconnect_count):
+                logger.info(
+                    "[%s] System sleep/wake suspected (wall clock jumped %.0fs); "
+                    "resetting reconnect backoff (was attempt %d)",
+                    self._log_tag, wall_jump, backoff_idx + 1,
+                )
+                backoff_idx = quick_disconnect_count = 0
             try:
                 connect_time = time.monotonic()
                 await self._read_events()
@@ -431,6 +456,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         await asyncio.sleep(delay)
 
         self._heartbeat_interval = 30.0  # reset until Hello
+        self._last_ack_at = None
         try:
             await self._open_gateway_ws()
             self._mark_connected()
@@ -459,13 +485,50 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             elif msg.type in {aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR}:
                 raise RuntimeError("WebSocket closed")
 
+    def _ack_timeout_seconds(self) -> float:
+        """How long an op-1 may go unanswered before the socket is presumed dead.
+
+        Tolerates one lost ACK (2.5x the send interval) but never waits longer than
+        the 60s floor — a deaf adapter is worse than a spurious reconnect.
+        """
+        return max(self._heartbeat_interval * 2.5, 60.0)
+
+    async def _force_reconnect(self) -> None:
+        """Tear down a socket that will not see a clean close.
+
+        A dead peer wedges the WS close handshake, so ``ws.close()`` never returns and
+        ``receive()`` keeps blocking. Abort the transport in that case so the reader
+        raises and ``_listen_loop`` reconnects with Resume.
+        """
+        ws = self._ws
+        if ws is None:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.close(), 5)
+        if not ws.closed:
+            transport = getattr(getattr(getattr(ws, "_response", None), "connection", None), "transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.abort()
+
     async def _heartbeat_loop(self) -> None:
-        """Send op 1 heartbeats with the latest seq at 80% of the Hello interval."""
+        """Send op 1 heartbeats with the latest seq at 80% of the Hello interval, and
+        reconnect when the server stops ACKing them."""
         with contextlib.suppress(asyncio.CancelledError):
             while self._running:
                 await asyncio.sleep(self._heartbeat_interval)
                 if not self._ws or self._ws.closed:
                     continue
+                if self._last_ack_at is not None:
+                    ack_age = time.monotonic() - self._last_ack_at
+                    if ack_age > self._ack_timeout_seconds():
+                        logger.warning(
+                            "[%s] No heartbeat ACK for %.0fs (interval %.1fs) — forcing reconnect",
+                            self._log_tag, ack_age, self._heartbeat_interval)
+                        # Move the window forward so a slow teardown cannot re-fire.
+                        self._last_ack_at = time.monotonic()
+                        self._create_task(self._force_reconnect())
+                        continue
                 try:
                     await self._ws.send_json({"op": 1, "d": self._last_seq})
                 except Exception as exc:
@@ -528,6 +591,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if op == 10:  # Hello — reply with Resume (have session) or Identify
             interval_ms = (d if isinstance(d, dict) else {}).get("heartbeat_interval", 30000)
             self._heartbeat_interval = interval_ms / 1000.0 * 0.8  # 80% of server interval
+            self._last_ack_at = time.monotonic()  # new connection, fresh ACK window
             logger.debug(
                 "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
                 self._log_tag, interval_ms, self._heartbeat_interval)
@@ -546,8 +610,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._create_task(self._on_interaction(d))
             else:
                 logger.debug("[%s] Unhandled dispatch: %s", self._log_tag, t)
-        elif op == 11:  # Heartbeat ACK
-            pass
+        elif op == 11:  # Heartbeat ACK — proof the socket is still readable
+            self._last_ack_at = time.monotonic()
         elif op == 7:  # Server Reconnect
             logger.info("[%s] Server requested reconnect (op 7)", self._log_tag)
             self._close_ws_soon()
@@ -588,11 +652,51 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._last_msg_id[event.source.chat_id] = event.message_id
         await super().handle_message(event)
 
+    def _load_seen_message_ids(self) -> None:
+        try:
+            payload = json.loads(self._dedup_state_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError):
+            logger.warning("[%s] Failed to load dedup state from %s", self._log_tag, self._dedup_state_path, exc_info=True)
+            return
+        seen_data = payload.get("message_ids", {}) if isinstance(payload, dict) else {}
+        if not isinstance(seen_data, dict):
+            return
+        now = time.time()
+        entries = {k: float(v) for k, v in seen_data.items()
+                   if isinstance(k, str) and k.strip() and isinstance(v, (int, float))
+                   and now - float(v) < DEDUP_WINDOW_SECONDS}
+        sorted_ids = sorted(entries, key=lambda k: entries[k], reverse=True)[:DEDUP_MAX_SIZE]
+        self._seen_message_order = list(reversed(sorted_ids))
+        self._seen_message_ids = {k: entries[k] for k in sorted_ids}
+
+    def _persist_seen_message_ids(self) -> None:
+        recent = self._seen_message_order[-DEDUP_MAX_SIZE:]
+        payload = {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}
+        try:
+            atomic_json_write(self._dedup_state_path, payload, indent=None)
+        except OSError:
+            logger.warning("[%s] Failed to persist dedup state to %s", self._log_tag, self._dedup_state_path, exc_info=True)
+
+    async def _is_duplicate_message(self, msg_id: str) -> bool:
+        """True for an id seen within DEDUP_WINDOW_SECONDS, also across restarts (Resume replays, #119848)."""
+        now = time.time()
+        seen_at = self._seen_message_ids.get(msg_id)
+        if seen_at is not None and now - seen_at < DEDUP_WINDOW_SECONDS:
+            return True
+        self._seen_message_ids[msg_id] = now
+        self._seen_message_order.append(msg_id)
+        while len(self._seen_message_order) > DEDUP_MAX_SIZE:
+            self._seen_message_ids.pop(self._seen_message_order.pop(0), None)
+        await asyncio.to_thread(self._persist_seen_message_ids)
+        return False
+
     async def _on_message(self, event_type: str, d: Any) -> None:
         if not isinstance(d, dict):
             return
         msg_id = str(d.get("id", ""))
-        if not msg_id or self._dedup.is_duplicate(msg_id):
+        if not msg_id or await self._is_duplicate_message(msg_id):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
             return
         handler = self._INBOUND_HANDLERS.get(event_type)
@@ -1319,9 +1423,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         headers = await self._auth_headers()
         try:
             resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
-            data = resp.json()
+            data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
             if resp.status_code >= 400:
-                raise RuntimeError(f"QQ Bot API error [{resp.status_code}] {path}: {data.get('message', data)}")
+                qq_code = data.get("code")
+                code_info = f" (QQ code {qq_code})" if qq_code is not None else ""
+                raise RuntimeError(
+                    f"QQ Bot API error [{resp.status_code}] {path}{code_info}: {data.get('message', data)}")
             return data
         except httpx.TimeoutException as exc:
             raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
@@ -1389,13 +1496,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=True)
 
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
-        last_result = SendResult(success=False, error="No chunks")
-        for chunk in chunks:
-            last_result = await self._send_chunk(chat_id, chunk, reply_to)
-            if not last_result.success:
-                return last_result
-            reply_to = None  # only reply_to the first chunk
-        return last_result
+        next_reply_to = reply_to
+
+        async def _send_one(chunk: str) -> SendResult:
+            nonlocal next_reply_to
+            result = await self._send_chunk(chat_id, chunk, next_reply_to)
+            next_reply_to = None  # only reply_to the first chunk
+            return result
+
+        return await send_chunks(chunks, _send_one)
 
     _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
 
@@ -1468,6 +1577,26 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if reply_to:
             body["msg_id"] = reply_to
         return await self._post_message(f"/channels/{channel_id}/messages", body)
+
+    # ── Message recall ──
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Recall a message via ``DELETE /v2/{users|groups}/{chat_id}/messages/{message_id}``
+        (HTTP 200, empty body). QQ only recalls messages younger than ~2 minutes
+        (error 40064004); guild channels have no recall API — return False and
+        callers leave the message."""
+        chat_type = self._guess_chat_type(chat_id)
+        if chat_type not in ("c2c", "group"):
+            return False
+        path = f"{self._messages_path(chat_type, chat_id)}/{message_id}"
+        try:
+            await self._api_request("DELETE", path)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[%s] delete_message failed for %s (message %s): %s",
+                self._log_tag, chat_id, message_id, exc)
+            return False
 
     # ── Inline-keyboard outbound helpers (approval / update-prompt flows) ──
 

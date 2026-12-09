@@ -256,7 +256,10 @@ class TestNonApprovalCardAction:
 
         mock_handle.assert_called_once()
         event = mock_handle.call_args[0][0]
-        assert "/card button" in event.text
+        assert "card_button:button" in event.text
+        assert not event.text.startswith("/")
+        assert event.message_type == feishu_module.MessageType.TEXT
+        assert event.message_id == ""
 
 
 # ===========================================================================

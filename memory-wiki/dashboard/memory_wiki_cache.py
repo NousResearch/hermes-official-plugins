@@ -22,15 +22,20 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import heapq
 import json
 import os
 import threading
 import uuid
 
 CACHE_DIRNAME = "memory-wiki"
-CACHE_FILENAME = "session_units-v3.json"
-_DEFAULT_MAX_UNITS = 2000
-_DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+CACHE_FILENAME = "session_units-v4.json"
+_DEFAULT_MAX_UNITS = 20_000
+_DEFAULT_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _last_active(unit: dict) -> float:
+    return float(unit.get("session", {}).get("last_active") or 0)
 
 _default_caches: dict[Path | None, SessionUnitCache] = {}
 _default_lock = threading.Lock()
@@ -87,6 +92,8 @@ class SessionUnitCache:
         self._lock = threading.Lock()
         self._units: dict[str, dict] = {}
         self._sizes: dict[str, int] = {}  # per-unit serialized size, for the byte bound
+        self._actives: dict[str, float] = {}  # current last_active per cached key
+        self._heap: list[tuple[float, str]] = []  # lazy min-heap of (last_active, key)
         self._bytes = 0
         self._dirty = False
         self._version = 0  # bumped on every store; guards flush bookkeeping
@@ -104,12 +111,32 @@ class SessionUnitCache:
     def store(self, unit: dict) -> None:
         """Memoize ``unit``; persistence is deferred until :meth:`flush`."""
 
+        key = str(unit["session"]["id"])
+        active = _last_active(unit)
+        size = len(json.dumps(unit).encode("utf-8"))
         with self._lock:
-            key = str(unit["session"]["id"])
+            if key not in self._units and self._units:
+                would_overflow = (
+                    len(self._units) >= self._max_units
+                    or self._bytes + size > self._max_bytes
+                )
+                if would_overflow:
+                    oldest = self._peek_oldest_locked()
+                    if oldest is not None and active <= oldest[0]:
+                        # Newer-first scans (e.g. build_daily_logs) visit tail sessions that
+                        # eviction would drop immediately; skip them so we neither churn the
+                        # cache nor mark the sidecar dirty when nothing changed (#678).
+                        return
+            prev_active = self._actives.get(key)
             self._bytes -= self._sizes.pop(key, 0)
             self._units[key] = unit
-            self._sizes[key] = len(json.dumps(unit).encode("utf-8"))
-            self._bytes += self._sizes[key]
+            self._sizes[key] = size
+            self._actives[key] = active
+            if prev_active != active:
+                heapq.heappush(self._heap, (active, key))
+                if len(self._heap) > max(len(self._units) * 4, 64):
+                    self._compact_heap_locked()
+            self._bytes += size
             self._dirty = True
             self._version += 1
             self._evict_locked()
@@ -161,32 +188,41 @@ class SessionUnitCache:
     def _serialize_locked(self) -> str:
         return json.dumps({"units": self._units}, sort_keys=True)
 
+    def _peek_oldest_locked(self) -> tuple[float, str] | None:
+        while self._heap:
+            active, key = self._heap[0]
+            if self._actives.get(key) == active:
+                return active, key
+            heapq.heappop(self._heap)
+        return None
+
+    def _compact_heap_locked(self) -> None:
+        self._heap = [(active, key) for key, active in self._actives.items()]
+        heapq.heapify(self._heap)
+
     def _evict_locked(self) -> None:
         """Drop least-recently-active units until the count/size bounds hold.
 
         Sizes are tracked incrementally — one ``json.dumps`` per stored unit,
-        never a re-encode of the whole store — and victims come from a single
-        sort, so a cold build over hundreds of sessions stays linear in total
-        unit size. The guard keeps at least one unit even when it alone exceeds
-        the byte bound: one pathological session can pin an oversized unit, but
-        eviction can never empty the store.
+        never a re-encode of the whole store — and victims come from a lazy
+        min-heap, so eviction stays O(k log N) instead of re-sorting the whole
+        store on every tail store. The guard keeps at least one unit even when
+        it alone exceeds the byte bound: one pathological session can pin an
+        oversized unit, but eviction can never empty the store.
         """
 
-        def _last_active(unit: dict) -> float:
-            return float(unit.get("session", {}).get("last_active") or 0)
-
-        if len(self._units) <= self._max_units and self._bytes <= self._max_bytes:
-            return
-        order = sorted(self._units, key=lambda key: _last_active(self._units[key]))
-        for key in order:
-            over_count = len(self._units) > self._max_units
-            over_bytes = self._bytes > self._max_bytes and len(self._units) > 1
-            if not over_count and not over_bytes:
+        while len(self._units) > self._max_units or (
+            self._bytes > self._max_bytes and len(self._units) > 1
+        ):
+            oldest = self._peek_oldest_locked()
+            if oldest is None:
                 break
-            self._drop_locked(key)
+            heapq.heappop(self._heap)
+            self._drop_locked(oldest[1])
 
     def _drop_locked(self, key: str) -> None:
         self._bytes -= self._sizes.pop(key, 0)
+        self._actives.pop(key, None)
         del self._units[key]
         self._dirty = True
 
@@ -203,9 +239,12 @@ class SessionUnitCache:
         for unit in units.values():
             if isinstance(unit, dict) and isinstance(unit.get("session"), dict):
                 key = str(unit["session"].get("id"))
+                active = _last_active(unit)
                 self._units[key] = unit
                 self._sizes[key] = len(json.dumps(unit).encode("utf-8"))
+                self._actives[key] = active
                 self._bytes += self._sizes[key]
+        self._compact_heap_locked()
         # A sidecar can outlive a smaller bound (config change, older build). Apply the same
         # count/byte limits a store does, so a warm cache never starts above its own budget.
         self._evict_locked()

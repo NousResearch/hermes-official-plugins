@@ -12,13 +12,14 @@ sessions-table fingerprint is unchanged; ``cache=None`` keeps the original uncac
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
 import importlib.util
 import re
 import sys
 import threading
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 # Keep Han runs intact: these are bounded literal phrases, not semantic segmentation.
 # Include Extension A and supplementary ideographs (e.g. 𠮷), as well as common Han.
 _HAN_RANGES = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af"
+_SUBJECT_SEPARATOR_RE = re.compile(f"[^a-z0-9{_HAN_RANGES}]+")
 _HAN_RE = re.compile(f"[{_HAN_RANGES}]")
 _MIXED_WORD_RE = re.compile(f"[A-Za-z0-9{_HAN_RANGES}]+")
 _CHINESE_QUOTE_RE = re.compile(r"[\"'“‘「『]([^\"'”’」』]{2,80})[\"'”’」』]")
@@ -127,7 +129,7 @@ def slugify_subject(name: str) -> str:
     merging mixed names that happen to share the same Latin suffix).
     """
 
-    slug = re.sub(f"[^a-z0-9{_HAN_RANGES}]+", "-", name.lower()).strip("-")
+    slug = _SUBJECT_SEPARATOR_RE.sub("-", name.lower()).strip("-")
     return slug or "subject"
 
 
@@ -617,12 +619,25 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     across both the subject and the daily-log aggregations. ``day_key`` is
     derived here in local time; cached units keep their day bucket until the
     session's next write, which is an acceptable staleness window.
+
+    Non-conversation sources (``cron``, ``subagent``) are excluded from the
+    subject index (#379) and read only by daily logs (via ``session`` and
+    ``days``), so their units omit top-level ``candidates`` and
+    ``snippets_by_slug`` instead of caching dead-weight subject data (#678).
     """
 
-    candidates = extract_subject_candidates(session, messages)
+    is_non_conversation = session.get("source") in NON_CONVERSATION_SOURCES
+    if is_non_conversation:
+        candidates: list[SubjectCandidate] = []
+        snippets_by_slug: dict[str, list[dict]] = {}
+        session_candidates = None
+    else:
+        candidates = extract_subject_candidates(session, messages)
+        # No fallback snippet: a subject shows only snippets that mention it, so a title-only
+        # subject is not padded with an unrelated first message (#48).
+        snippets_by_slug = _snippets_for_candidates(session, messages, candidates) if candidates else {}
+        session_candidates = candidates
     first_ts = _first_timestamp(session, messages)
-    # No fallback snippet: a subject shows only snippets that mention it, so a title-only
-    # subject is not padded with an unrelated first message (#48).
     return {
         "session": _session_info(session),
         "candidates": [
@@ -638,14 +653,17 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
         "first_seen": first_ts,
         "last_seen": _last_timestamp(session, messages),
         "message_count": len(messages),
-        "snippets_by_slug": (
-            _snippets_for_candidates(session, messages, candidates) if candidates else {}
-        ),
-        "days": _day_buckets(session, messages),
+        "snippets_by_slug": snippets_by_slug,
+        "days": _day_buckets(session, messages, session_candidates=session_candidates),
     }
 
 
-def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
+def _day_buckets(
+    session: dict,
+    messages: list[dict],
+    *,
+    session_candidates: list[SubjectCandidate] | None = None,
+) -> list[dict]:
     """One daily-log bucket per local message day; a message-less session lands on its start day."""
 
     session_started = float(session.get("started_at") or _first_timestamp(session, messages))
@@ -657,6 +675,7 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
     if not messages_by_day:
         messages_by_day[_date_key(session_started)] = []
 
+    reuse_session_candidates = session_candidates is not None and len(messages_by_day) == 1
     buckets = []
     for day_key, day_messages in messages_by_day.items():
         timestamps = [
@@ -664,6 +683,11 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
             for message in day_messages
             if message.get("timestamp") is not None
         ]
+        day_candidates = (
+            session_candidates
+            if reuse_session_candidates
+            else extract_subject_candidates(session, day_messages)
+        )
         buckets.append(
             {
                 "day_key": day_key,
@@ -678,9 +702,11 @@ def _day_buckets(session: dict, messages: list[dict]) -> list[dict]:
                         "source": candidate.source,
                         "user_supported": candidate.user_supported,
                     }
-                    for candidate in extract_subject_candidates(session, day_messages)
+                    for candidate in day_candidates
                 ],
-                "work_items": _work_items_for_session(session, day_messages),
+                "work_items": _work_items_for_session(
+                    session, day_messages, candidates=day_candidates
+                ),
             }
         )
     return buckets
@@ -742,9 +768,8 @@ def _snippets_for_candidates(
         if message.get("role") not in ("user", "assistant"):
             continue
         text = _message_text(message)
-        for candidate in candidates:
-            if _matches_candidate(text, candidate):
-                snippets[candidate.slug].append(_snippet(session, message, text))
+        for candidate in _matching_candidates(text, candidates):
+            snippets[candidate.slug].append(_snippet(session, message, text))
 
     # Keep only the snippets the aggregation can actually surface: per slug the
     # finalize step sorts by (role != "user", timestamp, session_id, message_id)
@@ -762,19 +787,28 @@ def _snippets_for_candidates(
     return snippets
 
 
-def _matches_candidate(text: str, candidate: SubjectCandidate) -> bool:
-    normalized = re.sub(f"[^a-z0-9{_HAN_RANGES}]+", "-", text.lower()).strip("-")
+def _matching_candidates(text: str, candidates: list[SubjectCandidate]) -> Iterator[SubjectCandidate]:
+    if not candidates:
+        return
+    normalized = _SUBJECT_SEPARATOR_RE.sub("-", text.lower()).strip("-")
     if not normalized:
-        return False
-    if f"-{candidate.slug}-" in f"-{normalized}-":
-        return True
-    # Normalize whole-message, quoted and title-case phrases as extraction does.
-    texts = [text, *_QUOTED_PHRASE_RE.findall(text), *_TITLE_CASE_PHRASE_RE.findall(text)]
-    for phrase_text in texts:
-        phrase = _keyword_phrase(phrase_text)
-        if phrase and candidate.slug == slugify_subject(phrase):
-            return True
-    return False
+        return
+    bounded_text = f"-{normalized}-"
+    phrase_slugs: set[str] | None = None
+    for candidate in candidates:
+        if f"-{candidate.slug}-" in bounded_text:
+            yield candidate
+            continue
+        if phrase_slugs is None:
+            # Extract fallback phrases on the first literal miss and reuse them.
+            texts = [text, *_QUOTED_PHRASE_RE.findall(text), *_TITLE_CASE_PHRASE_RE.findall(text)]
+            phrase_slugs = {
+                slugify_subject(phrase)
+                for phrase_text in texts
+                if (phrase := _keyword_phrase(phrase_text))
+            }
+        if candidate.slug in phrase_slugs:
+            yield candidate
 
 
 def _snippet(session: dict, message: dict, text: str) -> dict:
@@ -802,10 +836,16 @@ def _finalize_subject(subject: dict) -> dict:
     return result
 
 
-def _work_items_for_session(session: dict, messages: list[dict]) -> list[dict]:
+def _work_items_for_session(
+    session: dict,
+    messages: list[dict],
+    *,
+    candidates: list[SubjectCandidate] | None = None,
+) -> list[dict]:
     users = []
     support = []
-    candidates = extract_subject_candidates(session, messages)
+    if candidates is None:
+        candidates = extract_subject_candidates(session, messages)
     for message in messages:
         role = message.get("role")
         text = _message_text(message)
@@ -814,7 +854,7 @@ def _work_items_for_session(session: dict, messages: list[dict]) -> list[dict]:
         elif role == "assistant" and text:
             lowered = text.lower()
             if (any(word in lowered for word in ("implemented", "added", "fixed", "updated"))
-                    and any(_matches_candidate(text, candidate) for candidate in candidates)):
+                    and any(_matching_candidates(text, candidates))):
                 item = _work_item(session, message, _classify_work(text), text)
                 if not any(existing["text"] == item["text"] for existing in support):
                     support.append(item)

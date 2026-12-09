@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid
+import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid, wave
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -62,6 +62,8 @@ LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000,
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+MEDIA_DOWNLOAD_RETRY_COUNT = 2
+MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
 MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4  # getuploadurl media_type
 ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5  # item_list entry types
 MSG_TYPE_BOT, MSG_STATE_FINISH = 2, 2
@@ -215,6 +217,9 @@ class ContextTokenStore:
         except Exception as exc:
             logger.warning("weixin: failed to restore context tokens for %s: %s", _safe_id(account_id), exc)
             return
+        if not isinstance(data, dict):
+            logger.warning("weixin: ignoring non-dict context tokens for %s", _safe_id(account_id))
+            return
         restored = {self._key(account_id, u): t for u, t in data.items() if isinstance(t, str) and t}
         self._cache.update(restored)
         if restored:
@@ -359,6 +364,14 @@ async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: byte
 
 
 async def _download_bytes(session: aiohttp.ClientSession, *, url: str, timeout_seconds: float = 60.0) -> bytes:
+    """Download an idempotent media GET with bounded retries.
+
+    CDN connections can close after returning only part of a response.  Reusing
+    the same response cannot recover from that state, so every retry creates a
+    new request and the response context is closed before the next attempt.
+    ``timeout_seconds`` remains the per-attempt limit, keeping the existing
+    timeout contract while allowing a transient failure to recover.
+    """
     from gateway.platforms.base import read_httpx_body_with_limit
     from gateway.platforms.helpers import ssrf_checked_aiohttp_get
 
@@ -370,7 +383,22 @@ async def _download_bytes(session: aiohttp.ClientSession, *, url: str, timeout_s
             response.raise_for_status()
             return await read_httpx_body_with_limit(
                 response, media_type="media", body=response.content.iter_chunked(65536))
-    return await asyncio.wait_for(_do(), timeout=timeout_seconds)
+
+    retries = 0
+    while True:
+        try:
+            return await asyncio.wait_for(_do(), timeout=timeout_seconds)
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError, OSError) as exc:
+            if retries >= MEDIA_DOWNLOAD_RETRY_COUNT:
+                raise
+            retries += 1
+            logger.warning(
+                "Weixin media download attempt %d/%d failed; retrying: %s",
+                retries,
+                MEDIA_DOWNLOAD_RETRY_COUNT + 1,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS)
 
 
 _WEIXIN_CDN_ALLOWLIST: frozenset[str] = frozenset({
@@ -393,11 +421,11 @@ async def _download_and_decrypt_media(
     session: aiohttp.ClientSession, *, cdn_base_url: str, encrypted_query_param: Optional[str], aes_key_b64: Optional[str],
     full_url: Optional[str], timeout_seconds: float,
 ) -> bytes:
-    if encrypted_query_param:
-        url = f"{cdn_base_url.rstrip('/')}/download?encrypted_query_param={quote(encrypted_query_param, safe='')}"
-    elif full_url:
+    if full_url:
         _assert_weixin_cdn_url(full_url)
         url = full_url
+    elif encrypted_query_param:
+        url = f"{cdn_base_url.rstrip('/')}/download?encrypted_query_param={quote(encrypted_query_param, safe='')}"
     else:
         raise RuntimeError("media item had neither encrypt_query_param nor full_url")
     raw = await _download_bytes(session, url=url, timeout_seconds=timeout_seconds)
@@ -541,20 +569,48 @@ def _coerce_bool(value: Any, default: bool = True) -> bool:
     return True if text in {"1", "true", "yes", "on"} else False if text in {"0", "false", "no", "off"} else default
 
 
+def _quoted_prefix(item: dict[str, Any]) -> str:
+    """``[引用: …]`` prefix for one item's ``ref_msg``, or ``""`` when there is no quote.
+
+    iLink delivers quotes in several shapes and both ``ref_msg`` fields are optional. The
+    quoted body can arrive inline (text or media), as a ``title`` alone, or as an opaque
+    ``message_item`` whose ``type`` is not a content type and whose only useful field is a
+    server-side id. For that last shape the previous inline branch returned ``text``
+    unchanged: the quote vanished with no marker and no log line (see #133965). Keep every
+    shape distinguishable instead — a degraded marker is far better than silence.
+    """
+    ref = item.get("ref_msg") or {}
+    ref_item = ref.get("message_item") or {}
+    title = str(ref.get("title") or "").strip()
+    if ref_item.get("type") in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE}:
+        return f"[引用媒体: {title}]" if title else "[引用媒体]"
+    parts = [p for p in (title, _extract_text([ref_item]) if ref_item else "") if p]
+    if parts:
+        return f"[引用: {' | '.join(parts)}]"
+    # Normalise both id candidates *before* choosing: a blank ``msg_id`` must not shadow a
+    # usable ``svr_id`` just because the whitelist runs first.
+    ref_id = next(
+        (c for c in (str(ref_item.get("msg_id") or "").strip(), str(ref.get("svr_id") or "").strip()) if c),
+        "",
+    )
+    # `svr_id` alone is the other id-only shape: dropping it here would leave the early
+    # return contradicting the marker below, silently losing a quote that can be named.
+    if not ref_item and not title and not ref_id:
+        return ""
+    # Shape metadata only: the quoted title/body must never reach routine logs.
+    logger.debug(
+        "[weixin] quoted reply without a delivered body: item_type=%s id_present=%s title_present=%s",
+        ref_item.get("type"), "yes" if ref_id else "no", "yes" if title else "no",
+    )
+    return f"[引用: msg {ref_id}]" if ref_id else "[引用: 内容不可用]"
+
+
 def _extract_text(item_list: list[dict[str, Any]]) -> str:
     for item in item_list:
         if item.get("type") == ITEM_TEXT:
             text = str((item.get("text_item") or {}).get("text") or "")
-            ref = item.get("ref_msg") or {}
-            ref_item = ref.get("message_item") or {}
-            if ref_item.get("type") in {ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE, ITEM_VOICE}:
-                title = ref.get("title") or ""
-                return f"[引用媒体: {title}]\n{text}".strip() if title else f"[引用媒体]\n{text}".strip()
-            if ref_item:
-                parts = [p for p in (str(ref["title"]) if ref.get("title") else "", _extract_text([ref_item])) if p]
-                if parts:
-                    return f"[引用: {' | '.join(parts)}]\n{text}".strip()
-            return text
+            prefix = _quoted_prefix(item)
+            return f"{prefix}\n{text}".strip() if prefix else text
     for item in item_list:
         if item.get("type") == ITEM_VOICE:
             # Tencent's ``voice_item.text`` is their STT output and is wrong for non-Chinese audio.
@@ -573,7 +629,13 @@ def _extract_text(item_list: list[dict[str, Any]]) -> str:
     return ""
 
 
-_MIME_PREFIX_TYPES = (("image/", MessageType.PHOTO), ("video/", MessageType.VIDEO), ("audio/", MessageType.VOICE))
+# An audio MIME alone is an audio *file* (an ITEM_FILE song or recording); only a native ITEM_VOICE is dictation,
+# which _process_message marks per attachment and as the message type.
+_MIME_PREFIX_TYPES = (("image/", MessageType.PHOTO), ("video/", MessageType.VIDEO), ("audio/", MessageType.AUDIO))
+
+# Per-attachment voice intent (``MessageEvent.media_is_voice``) exists only on a core that carries it; an older core
+# still gets the message-level VOICE/AUDIO split.
+_EVENT_HAS_VOICE_FLAGS = "media_is_voice" in getattr(MessageEvent, "__dataclass_fields__", {})
 
 
 def _message_type_from_media(media_types: list[str], text: str) -> MessageType:
@@ -692,6 +754,34 @@ _file_item, _image_item = partial(_media_item, ITEM_FILE), partial(_media_item, 
 _video_item, _voice_item = partial(_media_item, ITEM_VIDEO), partial(_media_item, ITEM_VOICE)
 
 
+def _transcode_silk_to_wav_bytes(silk_data: bytes, sample_rate: int = 24000) -> Optional[bytes]:
+    """Decode Weixin SILK v3 bytes to 16-bit mono WAV bytes using ``pilk`` when available."""
+    try:
+        import pilk  # type: ignore[import-not-found]
+    except ImportError:
+        logger.warning("[Weixin] No SILK decoder available (install pilk); keeping raw .silk voice audio")
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="weixin_silk_") as tmpdir:
+            silk_path = os.path.join(tmpdir, "in.silk")
+            pcm_path = os.path.join(tmpdir, "out.pcm")
+            with open(silk_path, "wb") as f:
+                f.write(silk_data)
+            pilk.decode(silk_path, pcm_path)
+            with open(pcm_path, "rb") as f:
+                pcm_bytes = f.read()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm_bytes)
+        return buf.getvalue()
+    except Exception as exc:
+        logger.warning("[Weixin] Failed to transcode SILK voice to WAV: %s", exc)
+        return None
+
+
 # Inbound media dispatch: item type -> (item key, download timeout, cache fn, mime or None (= guess from
 # file_name), log label). Cache fns are lambdas so monkeypatching the module names takes effect at call time.
 _INBOUND_MEDIA: dict[int, tuple[str, float, Callable[[bytes, str], Awaitable[str]], Optional[str], str]] = {
@@ -728,6 +818,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
+        self._seen_message_ids: dict[str, float] = {}
+        self._seen_message_order: list[str] = []
+        self._dedup_state_path = Path(hermes_home) / "weixin" / "seen_message_ids.json"
+        self._load_seen_message_ids()
         self._account_id = _extra_or_secret(extra, "account_id")
         self._token = str(config.token or extra.get("token") or _wx_secret("WEIXIN_TOKEN", "")).strip()
         self._base_url = _extra_or_secret(extra, "base_url", ILINK_BASE_URL).rstrip("/")
@@ -838,10 +932,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 ret, errcode = response.get("ret", 0), response.get("errcode", 0)
                 if ret not in {0, None} or errcode not in {0, None}:
                     if _is_session_expired(response, ret, errcode):
-                        logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
-                        await asyncio.sleep(600)
-                        consecutive_failures = 0
-                        continue
+                        logger.error("[%s] Session expired; marking adapter fatal and stopping poll loop", self.name)
+                        self._set_fatal_error(
+                            "weixin_session_expired",
+                            "Weixin session expired; re-authenticate with QR login",
+                            retryable=True,
+                        )
+                        await self._notify_fatal_error()
+                        break
                     consecutive_failures += 1
                     logger.warning("[%s] getUpdates failed ret=%s errcode=%s errmsg=%s (%d/%d)", self.name, ret, errcode,
                                    response.get("errmsg", ""), consecutive_failures, MAX_CONSECUTIVE_FAILURES)
@@ -891,18 +989,75 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
 
+    _PERSISTENT_DEDUP_TTL = 86400
+    _PERSISTENT_DEDUP_MAX = 1000
+
+    def _load_seen_message_ids(self) -> None:
+        path = self._dedup_state_path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError):
+            logger.warning("[%s] Failed to load dedup state from %s", self.name, path, exc_info=True)
+            return
+        seen_data = payload.get("message_ids", {}) if isinstance(payload, dict) else {}
+        if not isinstance(seen_data, dict):
+            return
+        now = time.time()
+        valid = {
+            k: float(v)
+            for k, v in seen_data.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, (int, float)) and now - float(v) < self._PERSISTENT_DEDUP_TTL
+        }
+        sorted_ids = sorted(valid, key=lambda k: valid[k], reverse=True)[:self._PERSISTENT_DEDUP_MAX]
+        self._seen_message_order = list(reversed(sorted_ids))
+        self._seen_message_ids = {k: valid[k] for k in sorted_ids}
+
+    def _persist_seen_message_ids(self) -> None:
+        path = self._dedup_state_path
+        try:
+            mkdir_under_hermes_home(path.parent)
+            recent = self._seen_message_order[-self._PERSISTENT_DEDUP_MAX:]
+            atomic_json_write(path, {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}, indent=None)
+        except OSError:
+            logger.warning("[%s] Failed to persist dedup state to %s", self.name, path, exc_info=True)
+
+    async def _is_duplicate_message_id(self, message_id: str) -> bool:
+        seen_ids, seen_order = self._seen_message_ids, self._seen_message_order
+        now = time.time()
+        seen_at = seen_ids.get(message_id)
+        if seen_at is not None and now - seen_at < self._PERSISTENT_DEDUP_TTL:
+            return True
+        seen_ids[message_id] = now
+        seen_order.append(message_id)
+        while len(seen_order) > self._PERSISTENT_DEDUP_MAX:
+            seen_ids.pop(seen_order.pop(0), None)
+        await asyncio.to_thread(self._persist_seen_message_ids)
+        return False
+
     async def _process_message(self, message: dict[str, Any]) -> None:
         assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
         message_id = str(message.get("message_id") or "").strip()
-        if not sender_id or sender_id == self._account_id or (message_id and self._dedup.is_duplicate(message_id)):
+        if not sender_id or sender_id == self._account_id or (message_id and await self._is_duplicate_message_id(message_id)):
             return
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
-        if text and self._dedup.is_duplicate(f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"):
-            logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
-            return
+        words = text.split(maxsplit=1)
+        is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
+        # Identical approval commands can answer different prompts. When creation time is
+        # unavailable, the delivery-ID check above is the only dedup for these commands.
+        created_at = message.get("create_time_ms") if is_approval_command else None
+        has_creation_time = type(created_at) is int and created_at > 0
+        if text and (not is_approval_command or has_creation_time):
+            fingerprint = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
+            if has_creation_time:
+                fingerprint = f"{fingerprint}:{created_at}"
+            if self._dedup.is_duplicate(fingerprint):
+                logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
+                return
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
@@ -916,28 +1071,48 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
         media_paths: list[str] = []
         media_types: list[str] = []
+        failed_downloads: list[str] = []
+        voice_flags: list[bool] = []
         for item in item_list:
             ref_item = (item.get("ref_msg") or {}).get("message_item")
             for candidate in (item, ref_item) if isinstance(ref_item, dict) else (item,):
-                await self._collect_media(candidate, media_paths, media_types)
-        if not text and not media_paths:
+                before = len(media_paths)
+                failed_downloads.extend(await self._collect_media(candidate, media_paths, media_types))
+                voice_flags.extend([candidate.get("type") == ITEM_VOICE] * (len(media_paths) - before))
+        if not text and not media_paths and not failed_downloads:
             return
+        if failed_downloads:
+            failed_note = "\n".join(f"[Attachment download failed: {label}]" for label in failed_downloads)
+            text = f"{text}\n\n{failed_note}" if text else failed_note
         source = self.build_source(chat_id=effective_chat_id, chat_type=chat_type, user_id=sender_id, user_name=sender_id)
+        voice_kwargs = {"media_is_voice": voice_flags} if _EVENT_HAS_VOICE_FLAGS else {}
+        message_type = MessageType.VOICE if any(voice_flags) else _message_type_from_media(media_types, text.lstrip() if is_approval_command else text)
         event = MessageEvent(
-            text=text, message_type=_message_type_from_media(media_types, text), source=source, raw_message=message,
-            message_id=message_id or None, media_urls=media_paths, media_types=media_types, timestamp=datetime.now())
+            text=text, message_type=message_type,
+            source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
+            media_types=media_types, timestamp=datetime.now(), **voice_kwargs)
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
         if event.message_type == MessageType.TEXT:
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
 
-    async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> None:
+    async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
+        """Download one media item and return labels for failed downloads."""
         spec = _INBOUND_MEDIA.get(item.get("type"))
-        path, mime = await self._download_media(item, spec) if spec else (None, "")
+        if not spec:
+            return []
+        if item.get("type") == ITEM_VOICE:
+            voice_item = item.get("voice_item") or {}
+            if not voice_item.get("media") and voice_item.get("text"):
+                # iLink supplied only a transcript; there is no attachment to fetch.
+                return []
+        path, mime = await self._download_media(item, spec)
         if path:
             media_paths.append(path)
             media_types.append(mime)
+            return []
+        return [spec[4]]
 
     async def _download_media(self, item: dict[str, Any], spec: tuple[Any, ...]) -> tuple[Optional[str], str]:
         """Download + decrypt one inbound media item -> (cached path or None, mime). Voice is always downloaded
@@ -959,6 +1134,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             data = await _download_and_decrypt_media(
                 self._poll_session, cdn_base_url=self._cdn_base_url, encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=aes_key_b64, full_url=media.get("full_url"), timeout_seconds=timeout_seconds)
+            if item_key == "voice_item":
+                wav_data = await asyncio.to_thread(_transcode_silk_to_wav_bytes, data)
+                if wav_data is not None:
+                    return await cache_audio_from_bytes_async(wav_data, ".wav"), "audio/wav"
             return await cache_fn(data, filename), mime
         except Exception as exc:
             logger.warning("[%s] %s download failed: %s", self.name, label, exc)

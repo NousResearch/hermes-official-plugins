@@ -1,7 +1,7 @@
 name: weixin
 label: Weixin / WeChat
 kind: platform
-version: 2.0.0
+version: 2.0.2
 description: >
   Weixin (personal WeChat) gateway adapter for Hermes Agent over Tencent's
   iLink Bot API. Long-polls getupdates for inbound messages, echoes each

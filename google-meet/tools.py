@@ -66,6 +66,15 @@ MEET_JOIN_SCHEMA = _schema(
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
      "headed": {"type": "boolean",
                 "description": "Run Chromium headed instead of headless (debug only). Default false."},
+     "use_saved_auth": {
+         "type": "boolean",
+         "description": (
+             "Opt in to join locally using the Google session saved by `hermes meet auth` "
+             "(default false: join as a guest with `guest_name`). When true, the bot appears "
+             "as the user's Google account instead of `guest_name`; fails if no saved auth "
+             "file exists or when `node` is set (remote nodes are not supported yet)."
+         ),
+     },
      "node": _str("Name of a registered remote node to run the bot on (useful when the gateway "
                   "runs on a headless Linux box but the user's Chrome with a signed-in Google "
                   "profile lives on their Mac). Pass 'auto' to use the single registered node. "
@@ -136,19 +145,33 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     mode = (args.get("mode") or "transcribe").strip().lower()
     if mode not in {"transcribe", "realtime"}:
         return _err(f"mode must be 'transcribe' or 'realtime' (got {mode!r})")
+    use_saved_auth = args.get("use_saved_auth", False)
+    if not isinstance(use_saved_auth, bool):
+        return _err("use_saved_auth must be a boolean")
+    node = args.get("node")
+    if use_saved_auth and node:
+        return _err("use_saved_auth is not supported with remote nodes yet — omit `node` to join locally")
     common: dict[str, Any] = dict(
         url=url, guest_name=str(args.get("guest_name") or "Hermes Agent"),
         duration=str(args.get("duration")) if args.get("duration") else None,
         headed=bool(args.get("headed", False)), mode=mode)
 
     def _local():
+        auth_state = None
+        if use_saved_auth:
+            auth_path = pm.auth_state_path()
+            if not auth_path.is_file():
+                return {"ok": False, "error": (
+                    "use_saved_auth is true, but no saved Google auth state exists — "
+                    "run `hermes meet auth` first, or omit use_saved_auth to join as a guest.")}
+            auth_state = str(auth_path)
         if not check_meet_requirements():
             return {"ok": False, "error": (
                 "google_meet plugin prerequisites missing — install with "
                 "`hermes meet install`. Plugin is supported on Linux and macOS only.")}
-        return pm.start(**common, session_id=_kw.get("session_id") or None)
+        return pm.start(**common, auth_state=auth_state, session_id=_kw.get("session_id") or None)
 
-    return _dispatch(args.get("node"), "start_bot", lambda c: c.start_bot(**common), _local)
+    return _dispatch(node, "start_bot", lambda c: c.start_bot(**common), _local)
 
 
 def handle_meet_status(args: dict[str, Any], **_kw) -> str:

@@ -179,6 +179,32 @@ def can_update_reminders():
         return False
 
 
+def can_defer_in_current_run(ctx=None):
+    """Whether this tool call may schedule a follow-up reply. Outside a cron run it may. Inside one
+    (a follow-up carries the device tools, so it could chain the next) only when the profile lets
+    cron runs schedule jobs (``cron.allow_agent_scheduling``). Fails closed inside a cron run, and
+    when Hermes cannot say whether one is running: a Hermes without the seam, or one that raises."""
+    try:
+        current = getattr(ctx, "current_cron_execution", None)
+        if not callable(current):
+            from cron.execution_identity import current_cron_execution as current
+        if current() is None:
+            return True
+    except ImportError:
+        return True  # no Hermes cron here, so no cron run either
+    except Exception:
+        logging.getLogger(__name__).debug("Could not tell whether a cron run is executing", exc_info=True)
+        return False
+    try:
+        allowed = getattr(ctx, "cron_agent_scheduling_allowed", None)
+        if not callable(allowed):
+            from cron.plugin_api import agent_scheduling_allowed as allowed
+        return allowed() is True
+    except Exception:
+        logging.getLogger(__name__).debug("Could not read cron.allow_agent_scheduling", exc_info=True)
+        return False
+
+
 def follow_up(value=None):
     """Schedule this profile's follow-up replies that are ready, as the dashboard routes do.
     False when another process was already doing so or it failed."""
@@ -353,7 +379,8 @@ def register(ctx):
                     if result["status"] not in TERMINAL:
                         result["message"] = "Request saved, not completed. Use mobile_request_result with this ID; do not repeat a write with a new idempotency key."
                         result["wake_status"] = wake_status
-                        if args.get("notify_when_ready", True) and can_deliver_followup():
+                        if (args.get("notify_when_ready", True) and can_defer_in_current_run(ctx)
+                                and can_deliver_followup()):
                             from hermes_constants import get_hermes_home
                             value.defer_reply(request["id"], kwargs.get("user_task") or f"Report the result of {op}.", str(get_hermes_home()))
                             follow_up_at_expiry(value, request["id"])

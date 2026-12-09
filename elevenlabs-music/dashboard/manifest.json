@@ -3,7 +3,7 @@
   "label": "ElevenLabs Music",
   "description": "Backend for the ElevenLabs Music Desktop card and music library: streams the profile's generated tracks.",
   "icon": "Puzzle",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "tab": {
     "path": "/elevenlabs-music",
     "hidden": true

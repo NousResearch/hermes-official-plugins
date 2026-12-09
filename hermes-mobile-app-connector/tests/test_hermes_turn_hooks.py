@@ -44,6 +44,9 @@ def _has_cron_delivery_seam():
     return callable(getattr(plugin_api, "delivery_platforms", None))
 
 
+_NOT_WEBHOOK = object()  # an event no webhook route produced
+
+
 @unittest.skipUnless(_hermes_plugins(), "needs a Hermes checkout on PYTHONPATH (run on the test server)")
 class HermesTurnHookTests(unittest.TestCase):
     def setUp(self):
@@ -194,41 +197,45 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertEqual(self.cron_notifications("origin", origin={"platform": "telegram", "chat_id": "42"}),
                          ["delivery"])
 
+    @unittest.skipUnless(_has_plugin_session_seam("webhook_delivery_platforms"), "needs Hermes' webhook_delivery_platforms seam")
     def test_a_webhook_run_that_delivers_to_push_notifies_through_its_delivery_only(self):
         """A route with ``deliver: push`` sends the run's reply as a delivery; the reply itself must not
-        notify too. Routes come from config.yaml and from webhook_subscriptions.json."""
+        notify too. Hermes says where the route delivers (``webhook_delivery_platforms``), set on the
+        turn's event the way its webhook adapter does; the route files are never read, so files
+        that contradict the event change nothing."""
         import json
 
+        from gateway.platforms.event import MessageEvent
         from gateway.session_context import clear_session_vars, set_session_vars
         from hermes_constants import get_hermes_home
         home = Path(get_hermes_home())
         (home / "config.yaml").write_text(
             f"plugins:\n  enabled: [{PUSH.name}]\n"
             "platforms:\n  webhook:\n    extra:\n      routes:\n"
-            "        builds: {secret: s, deliver: push}\n"
-            "        logged: {secret: s, deliver: log}\n"
-            "        chat: {secret: s, deliver: telegram, deliver_extra: {chat_id: '42'}}\n")
-        subscriptions = home / "webhook_subscriptions.json"
-        subscriptions.write_text(json.dumps({"alerts": {"secret": "s", "deliver": "push"},
-                                             "builds": {"secret": "s", "deliver": "log"}}))
+            "        logged: {secret: s, deliver: push}\n"
+            "        chat: {secret: s, deliver: push}\n")
+        (home / "webhook_subscriptions.json").write_text(json.dumps({
+            "unknown": {"secret": "s", "deliver": "push"}, "builds": {"secret": "s", "deliver": "log"}}))
 
-        def notifications(route):
+        def notifications(route, deliver):
             self.sent.clear()
+            event = MessageEvent(text="build finished")
+            if deliver is not _NOT_WEBHOOK:
+                event.set_webhook_delivery_platforms(deliver)
             tokens = set_session_vars(platform="webhook", chat_id=f"webhook:{route}:1", chat_type="webhook",
                                       user_id=f"webhook:{route}", user_name=route,
-                                      session_id="20261019_090000_webhook")
+                                      session_id="20261019_090000_webhook", turn_event=event)
             try:
                 self.finish("20261019_090000_webhook", "webhook", "The build passed.")
             finally:
                 clear_session_vars(tokens)
             return [p["kind"] for p in self.sent]
 
-        for route, expected in [("builds", []), ("alerts", []), ("logged", ["reply"]),
-                                ("chat", ["reply"]), ("unknown", ["reply"])]:
+        for route, deliver, expected in [("builds", "push", []), ("alerts", ["telegram", "Push"], []),
+                                         ("logged", "log", ["reply"]), ("chat", "telegram", ["reply"]),
+                                         ("unknown", _NOT_WEBHOOK, ["reply"])]:
             with self.subTest(route=route):
-                self.assertEqual(notifications(route), expected)
-        subscriptions.write_text("{not json")
-        self.assertEqual(notifications("alerts"), ["reply"])  # Unreadable: notify rather than not.
+                self.assertEqual(notifications(route, deliver), expected)
 
     @unittest.skipUnless(_has_plugin_session_seam("in_delegated_child"), "needs hermes-agent PR 159657")
     def test_a_finished_subagent_leaves_its_parents_session_watched(self):
@@ -398,12 +405,17 @@ class HermesSessionPromptTests(unittest.TestCase):
             kwargs={"timeout": 5})
         asked.start()
         self.addCleanup(asked.join, 5)
-        # Hermes delivers both hooks off the prompt's path, in order, on its own worker thread.
+        # Hermes delivers both hooks off the prompt's path, in order, on its own worker thread. The
+        # viewer's frames arrive on the fanout's own writer thread, so the secret's frame can land
+        # after its push: wait for both.
+        def secret_frame():
+            return next((frame for frame in list(viewer.frames) if frame.get("method") == "secret"), None)
+
         deadline = time.monotonic() + 10
-        while len(self.sent) < 3:
-            self.assertLess(time.monotonic(), deadline, f"pushes so far: {self.sent}")
+        while len(self.sent) < 3 or secret_frame() is None:
+            self.assertLess(time.monotonic(), deadline, f"pushes so far: {self.sent}; frames: {viewer.frames}")
             time.sleep(0.01)
-        secret = next(frame for frame in list(viewer.frames) if frame.get("method") == "secret")
+        secret = secret_frame()
         self.assertTrue(session_server_requests.resolve({"jsonrpc": "2.0", "id": secret["id"], "result": {"value": ""}}))
         asked.join(5)
         self.adapter._delivery_queue.join()

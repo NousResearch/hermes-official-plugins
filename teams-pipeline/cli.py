@@ -14,6 +14,7 @@ from agent.secret_scope import get_secret
 from .meetings import (
     enrich_meeting_with_call_record, fetch_preferred_transcript_text, list_recording_artifacts, resolve_meeting_reference)
 from .pipeline import TeamsMeetingPipeline
+from .runtime import build_pipeline_runtime
 from .store import TeamsPipelineStore, resolve_teams_pipeline_store_path
 from .subscriptions import (
     build_graph_client, maintain_graph_subscriptions, sync_graph_subscription_record, utc_timestamp)
@@ -174,7 +175,7 @@ def _cmd_show(args) -> None:
 
 
 def _cmd_run(args) -> None:
-    pipeline = TeamsMeetingPipeline(graph_client=build_graph_client(), store=_open_store(args), config={})
+    pipeline = build_pipeline_runtime(load_gateway_config(), store=_open_store(args))
     _print_json(_compact_job(asyncio.run(pipeline.run_job(_text(args, "job_id"))).to_dict()))
 
 

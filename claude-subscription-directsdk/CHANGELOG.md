@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A pooled Claude config-directory login that went signed out (a login that hit its time limit) and was then signed in again with `CLAUDE_CONFIG_DIR=<dir> claude auth login` rejoins rotation by itself once every pooled login is out, at most five minutes after Hermes last checked it, using the same offline `claude auth status` as `hermes auth status`. Before, it stayed out until a manual `hermes auth status` or `hermes auth reset`, so a scheduled job kept failing with "Every login in this profile's … credential pool is signed out" on a login that was already fixed. Needs the first Hermes release after v1.1.2 (core's `recheck_signed_out` hook, hermes-agent d98086e); older cores ignore it.
+
 ## [0.5.14] - 2026-12-29
 
 ### Changed

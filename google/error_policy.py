@@ -2,10 +2,9 @@
 
 Implements the production error matrix for ``/v1beta/interactions:createPerUserQuota``:
 - Separates HTTP 429 into monthly allowance exhaustion (no blind retry, single account-level
-  cooldown across all supported release models when ``Retry-After >= 300s``, Antigravity link
-  for weekly Ultra limits, and ``Use a Gemini API key``, never an upgrade link or Gemini model
-  switcher), transient RPM burst (bounded retry with jitter), and zero-limit unsupported models
-  or features.
+  cooldown across all supported release models when ``Retry-After >= 300s``, and
+  ``Use a Gemini API key``, never an upgrade link or Gemini model switcher), transient RPM burst
+  (bounded retry with jitter), and zero-limit unsupported models or features.
 - Classifies HTTP 403/402 plan eligibility with ``https://ai.dev/ultra`` and ``Gemini API key``
   fallback, separate from missing scope and disabled API/client errors.
 - Classifies HTTP 503/504 transient failures (max 2 retries: 2s, 4s), HTTP 400
@@ -136,13 +135,14 @@ def _allowance_limit_message(reset_after_s: Optional[float]) -> str:
     """Build the approved monthly-allowance 429 message (no upgrade link, no Gemini model switcher)."""
     if reset_after_s is not None and reset_after_s >= ALLOWANCE_RESET_THRESHOLD_S:
         countdown = format_countdown(reset_after_s)
-        reset_clause = f"Your allowance refreshes in {countdown}."
-    else:
-        reset_clause = "Wait for it to reset."
+        return (
+            "You've reached your monthly Google AI Ultra allowance in third-party apps. "
+            f"Your allowance refreshes in {countdown}. "
+            f"Use a Gemini API key ({API_KEY_URL}) or wait for it to reset."
+        )
     return (
         "You've reached your monthly Google AI Ultra allowance in third-party apps. "
-        f"{reset_clause} Continue in Antigravity ({ANTIGRAVITY_URL}) for weekly Ultra limits, "
-        f"or Use a Gemini API key ({API_KEY_URL})."
+        f"Use a Gemini API key ({API_KEY_URL}) or wait for it to reset."
     )
 
 

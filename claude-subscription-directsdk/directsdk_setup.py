@@ -751,6 +751,17 @@ def login_confirmed_signed_in(resolved, env, timeout=10):
     return bool(logged_in and not metered)
 
 
+def pool_has_another_login(login):
+    """Whether this profile's pool holds a login other than ``login`` that is still in rotation: somewhere for core to
+    rotate to. A benched row counts (its bench lifts by itself); a signed-out (DEAD) one does not."""
+    try:
+        from agent.credential_pool import STATUS_DEAD, load_pool
+    except ImportError:
+        return False
+    return any(entry.last_status != STATUS_DEAD and pool_login(entry.access_token) not in (None, login)
+               for entry in load_pool(PLUGIN_ID).entries())
+
+
 def _first_party(env):
     """No inherited auth or backend override: native talks to Anthropic with the CLI's own login."""
     return (not any(env.get(key) for key in BACKEND_OVERRIDES)

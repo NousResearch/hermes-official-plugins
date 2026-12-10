@@ -116,7 +116,21 @@ def test_auxiliary_json_object_is_dropped_before_the_request(profile):
     assert without_unsupported_response_format(extra, profile.name, profile.base_url, 'claude-sonnet-5-5') == {'max_tokens': 5}
 
 
-def _auth_failed(tmp_path, auth_json, *, oauth_token=None, pooled=True):
+def _pool_rows(*rows):
+    """Seed this profile's pool with ``(access_token, dead)`` rows, the way ``hermes auth add`` stores them."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+    from conftest import PLUGIN_NAME
+
+    pool = load_pool(PLUGIN_NAME)
+    for index, (key, dead) in enumerate(rows):
+        entry = pool.add_entry(PooledCredential(
+            provider=PLUGIN_NAME, id=f'row{index}', label=f'row{index}', auth_type=AUTH_TYPE_OAUTH, priority=index,
+            source='manual:claude_config_dir', access_token=key, base_url=f'process://{PLUGIN_NAME}'))
+        if dead:
+            pool.mark_exhausted_and_rotate(status_code=401, credential_id=entry.id, error_context={'reason': 'invalid_token'})
+
+
+def _auth_failed(tmp_path, auth_json, *, oauth_token=None, pooled=True, other_logins=(False,)):
     import directsdk_setup
 
     auth_handler = (
@@ -137,6 +151,9 @@ def _auth_failed(tmp_path, auth_json, *, oauth_token=None, pooled=True):
     if oauth_token:
         env['CLAUDE_CODE_OAUTH_TOKEN'] = oauth_token
     api_key = (oauth_token or f'claude-config-dir:{tmp_path / "claude-seat"}') if pooled else None
+    if pooled:
+        _pool_rows((api_key, False), *((f'claude-config-dir:{tmp_path / f"other-seat-{index}"}', dead)
+                                      for index, dead in enumerate(other_logins)))
     client = directsdk.Client(command=[sys.executable, str(script)], env=env, api_key=api_key)
     try:
         with pytest.raises((directsdk_setup.ClaudeCodeLoggedOut, directsdk.ClaudeAPIError)) as raised:
@@ -177,5 +194,16 @@ def test_authentication_failed_single_login_stays_logged_out_even_when_signed_in
     from agent.agent_runtime_helpers import extract_api_error_context
 
     err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}', pooled=False)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'
+
+
+@pytest.mark.parametrize('other_logins', [(), (True,)], ids=['only-row', 'other-row-signed-out'])
+def test_authentication_failed_last_pooled_login_stays_logged_out_even_when_signed_in(profile, tmp_path, other_logins):
+    # Nothing to rotate to: a bench would read as "cooling down after a rate limit (429)" and hide the sign-in hint.
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}', other_logins=other_logins)
     assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
     assert extract_api_error_context(err).get('reason') == 'invalid_token'

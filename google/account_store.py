@@ -12,6 +12,7 @@ Zero private Hermes core imports so this package remains standalone-ready.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import secrets
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Protocol
@@ -35,9 +37,52 @@ _PATH_LOCKS: dict[str, threading.RLock] = {}
 _REFRESH_PATH_LOCKS: dict[str, threading.RLock] = {}
 _REFRESH_PATH_DEPTH: dict[str, int] = {}
 
+# How long a peer may wait for the cross-process token-rotation lock before failing closed. Google's
+# refresh token is single-use, so a wedged holder (stuck keychain prompt, SIGSTOPped worker) must not
+# park every other Hermes process forever. The worst legitimate critical section is one refresh
+# attempt chain: ~4 token POSTs at _TOKEN_HTTP_TIMEOUT_SECONDS (30s) plus nonce/skew retries.
+REFRESH_LOCK_TIMEOUT_SECONDS = 300.0
+_REFRESH_LOCK_POLL_SECONDS = 0.05
+
 
 class KeychainUnavailable(Exception):
     """Raised when no real OS keychain backend is reachable."""
+
+
+class GoogleRefreshLockTimeout(RuntimeError):
+    """Raised when the cross-process token-rotation lock is not free within the deadline.
+
+    The caller must NOT proceed without the lock: a second process inside the rotation window
+    presents an already-spent single-use refresh token and Google answers ``invalid_grant``.
+    """
+
+
+def _acquire_exclusive_flock(fd: int, *, timeout: float, lock_path: Path) -> None:
+    """Acquire an exclusive ``flock`` on *fd*, failing closed after *timeout* seconds.
+
+    A blocking ``flock`` lets one wedged holder park every Hermes process that needs a refresh
+    (gateway, CLI, cron workers) with no diagnostic. Poll non-blocking instead so the wait stays
+    bounded and the caller can surface a retryable error while keeping stored credentials.
+    """
+    import fcntl
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GoogleRefreshLockTimeout(
+                    f"timed out after {float(timeout):.1f}s waiting for the Google token rotation "
+                    f"lock at {lock_path}; another process is holding it"
+                ) from None
+            time.sleep(min(_REFRESH_LOCK_POLL_SECONDS, remaining))
 
 
 class KeychainBackend(Protocol):
@@ -409,7 +454,7 @@ class GoogleAccountStore:
                 yield
 
     @contextlib.contextmanager
-    def refresh_lock(self) -> Iterator[None]:
+    def refresh_lock(self, timeout: Optional[float] = None) -> Iterator[None]:
         """Re-entrant, thread-safe, cross-process exclusive lock for token rotation.
 
         Google refresh tokens are single-use and rotate on every exchange, so two processes
@@ -419,21 +464,34 @@ class GoogleAccountStore:
         (with depth tracking so same-thread re-entry never deadlocks ``flock`` on a second fd)
         plus an exclusive ``flock`` on a dedicated ``.<store>.refresh.lock`` file so nested
         ``_locked()`` reads/writes inside the critical section never deadlock either.
+
+        Lock hierarchy: ``refresh_lock()`` (this) -> ``_locked()`` (``.<store>.lock``). Take them
+        in that order or not at all; the reverse order lets a process that already holds the file
+        lock block a refresh that is waiting to be released, and the pair deadlocks across
+        processes. Nothing inside the critical section may wait on a lock held by a waiter.
+
+        The ``flock`` is acquired with a bounded wait (``timeout`` seconds, default
+        :data:`REFRESH_LOCK_TIMEOUT_SECONDS`) and raises :class:`GoogleRefreshLockTimeout` rather
+        than parking this process behind a wedged holder forever. ``timeout=0`` probes only.
         """
+        wait_seconds = REFRESH_LOCK_TIMEOUT_SECONDS if timeout is None else float(timeout)
         key, rlock = _refresh_path_lock(self.store_path)
         with rlock:
             depth = _REFRESH_PATH_DEPTH.get(key, 0)
-            _REFRESH_PATH_DEPTH[key] = depth + 1
             fd: Optional[int] = None
             try:
                 if depth == 0 and os.name == "posix":
-                    import fcntl
-
                     _ensure_private_dir(self.store_path.parent)
                     lock_path = self.store_path.parent / f".{self.store_path.name}.refresh.lock"
                     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                    os.fchmod(fd, 0o600)
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        _acquire_exclusive_flock(fd, timeout=wait_seconds, lock_path=lock_path)
+                    except BaseException:
+                        os.close(fd)
+                        fd = None
+                        raise
+                _REFRESH_PATH_DEPTH[key] = depth + 1
                 yield
             finally:
                 new_depth = _REFRESH_PATH_DEPTH.get(key, 1) - 1

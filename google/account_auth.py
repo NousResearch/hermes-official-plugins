@@ -15,12 +15,13 @@ Security boundaries:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 from urllib.parse import urlparse
 
 from hermes_cli.auth_constants import AuthError
@@ -33,7 +34,12 @@ from hermes_cli.auth_oauth_pkce_plugin import (
     start_pkce_session,
 )
 
-from .account_store import GoogleAccountRecord, GoogleAccountStore, KEYCHAIN_REF_PREFIX
+from .account_store import (
+    GoogleAccountRecord,
+    GoogleAccountStore,
+    GoogleRefreshLockTimeout,
+    KEYCHAIN_REF_PREFIX,
+)
 from .dpop import (
     GOOGLE_TOKEN_URL,
     PER_USER_QUOTA_SCOPE,
@@ -646,6 +652,28 @@ def _legacy_reauth_error() -> AuthError:
     )
 
 
+@contextlib.contextmanager
+def _rotation_lock(store: GoogleAccountStore) -> Iterator[None]:
+    """Take the cross-process rotation lock, mapping a wedged holder to a retryable auth error.
+
+    Never fall through without the lock: an unserialized refresh spends a single-use token and
+    Google answers ``invalid_grant``, which this module treats as terminal and which deletes the
+    stored account. Timing out is the safe outcome -- stored credentials are kept and the caller
+    retries once the peer that holds the lock finishes.
+    """
+    try:
+        with store.refresh_lock():
+            yield
+    except GoogleRefreshLockTimeout as exc:
+        raise _err(
+            "Google token refresh is waiting on another Hermes process that is still rotating this "
+            "account's single-use refresh token; stored credentials were kept. Retry shortly.",
+            "google_refresh_transient",
+            relogin=False,
+            retryable=True,
+        ) from exc
+
+
 def refresh_access_token(
     *,
     sub: Optional[str] = None,
@@ -675,7 +703,7 @@ def refresh_access_token(
     if record is None or not record.dpop_jwk_private:
         raise _legacy_reauth_error()
 
-    with _refresh_lock_for(record.sub), owning_store.refresh_lock():
+    with _refresh_lock_for(record.sub), _rotation_lock(owning_store):
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
         # The cross-process lock is what makes this safe: the refresh token is single-use, so a
         # second process refreshing concurrently would otherwise consume an already-spent token

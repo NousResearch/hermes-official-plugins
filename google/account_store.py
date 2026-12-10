@@ -32,6 +32,8 @@ _STORE_FILENAME = "google_accounts.json"
 _NOT_A_KEYCHAIN = ("keyring.backends.fail", "keyring.backends.null", "keyrings.alt")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
+_REFRESH_PATH_LOCKS: dict[str, threading.RLock] = {}
+_REFRESH_PATH_DEPTH: dict[str, int] = {}
 
 
 class KeychainUnavailable(Exception):
@@ -117,6 +119,16 @@ def _path_lock(resolved: Path) -> threading.RLock:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
+
+
+def _refresh_path_lock(resolved: Path) -> tuple[str, threading.RLock]:
+    key = str(resolved.resolve(strict=False))
+    with _PATH_LOCKS_GUARD:
+        lock = _REFRESH_PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _REFRESH_PATH_LOCKS[key] = lock
+        return key, lock
 
 
 def _is_inside_git_repo(path: Path) -> bool:
@@ -398,31 +410,44 @@ class GoogleAccountStore:
 
     @contextlib.contextmanager
     def refresh_lock(self) -> Iterator[None]:
-        """Cross-process exclusive lock for the whole read->refresh->write rotation window.
+        """Re-entrant, thread-safe, cross-process exclusive lock for token rotation.
 
         Google refresh tokens are single-use and rotate on every exchange, so two processes
         refreshing at once make one of them present an already-consumed token and Google answers
-        ``invalid_grant`` ("Your Google Account session expired or was rejected"). The in-process
-        RLock cannot prevent that; this flock can. It uses its own lock file so it never re-enters
-        ``_locked()`` (``flock`` on a second fd in the same process blocks rather than nesting).
+        ``invalid_grant`` ("Your Google Account session expired or was rejected"). An in-process
+        RLock alone cannot serialize gateway/CLI/cron workers; this acquires a per-path RLock
+        (with depth tracking so same-thread re-entry never deadlocks ``flock`` on a second fd)
+        plus an exclusive ``flock`` on a dedicated ``.<store>.refresh.lock`` file so nested
+        ``_locked()`` reads/writes inside the critical section never deadlock either.
         """
-        _ensure_private_dir(self.store_path.parent)
-        lock_path = self.store_path.parent / f".{self.store_path.name}.refresh.lock"
-        if os.name != "posix":
-            yield
-            return
-        import fcntl
-
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        key, rlock = _refresh_path_lock(self.store_path)
+        with rlock:
+            depth = _REFRESH_PATH_DEPTH.get(key, 0)
+            _REFRESH_PATH_DEPTH[key] = depth + 1
+            fd: Optional[int] = None
             try:
+                if depth == 0 and os.name == "posix":
+                    import fcntl
+
+                    _ensure_private_dir(self.store_path.parent)
+                    lock_path = self.store_path.parent / f".{self.store_path.name}.refresh.lock"
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    os.fchmod(fd, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
                 yield
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+                new_depth = _REFRESH_PATH_DEPTH.get(key, 1) - 1
+                if new_depth <= 0:
+                    _REFRESH_PATH_DEPTH.pop(key, None)
+                else:
+                    _REFRESH_PATH_DEPTH[key] = new_depth
+                if fd is not None:
+                    try:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
 
     def _read_raw(self) -> dict[str, Any]:
         if not self.store_path.exists():

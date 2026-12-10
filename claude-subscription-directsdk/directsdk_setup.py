@@ -295,9 +295,9 @@ def apply_config_dir(env):
 
 
 def _select_config_dir(env, config):
-    """Point ``env`` at the login in ``config`` (``~`` expanded), leaving Claude Code's default unexported."""
+    """Point ``env`` at the login in ``config`` (``~`` expanded against ``env``'s home), leaving Claude Code's default unexported."""
     env.pop("CLAUDE_CONFIG_DIR", None)
-    path = os.path.expanduser(config)
+    path = _expand_config_dir(config, env)
     if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(_config_dir(env))):
         env["CLAUDE_CONFIG_DIR"] = path
 
@@ -504,6 +504,14 @@ PROFILE_LOGIN_HINT = (f"This profile has no Claude login of its own, and this He
                       f"`CLAUDE_CONFIG_DIR=<dir> claude auth login`. To let profiles share that login, turn "
                       f"{ISOLATE_LOGINS_SETTING} off in the install's default profile and the profile Hermes was started for "
                       f"(and update any managed setting).")
+SHARED_LOGIN_DIR_HINT = (f"This profile's Claude config directory points to the shared native login (or is relative), "
+                         f"and this Hermes install is set to isolate profile logins ({ISOLATE_LOGINS_SETTING}), so it may "
+                         f"not use the login of the profile this Hermes process was started for. Give it its own login: put "
+                         f"{{0}} (from `claude setup-token`) in this profile's .env, or set this profile's "
+                         f"{CONFIG_DIR_SETTING} plugin setting to an absolute directory outside the shared login logged in "
+                         f"with `CLAUDE_CONFIG_DIR=<dir> claude auth login`. To let profiles share that login, turn "
+                         f"{ISOLATE_LOGINS_SETTING} off in the install's default profile and the profile Hermes was started "
+                         f"for (and update any managed setting).")
 
 
 def apply_profile_credential(env):
@@ -516,7 +524,8 @@ def apply_profile_credential(env):
     ``claude_config_dir`` setting also drops an inherited token so the selected login is used. A served
     profile with neither its own token nor its own directory shares the login this process inherited (one person's
     profiles on one subscription), without the launch profile's gateway headers. When the install owner turns
-    ``isolate_profile_logins`` on, such a profile is refused instead (``ClaudeCodeLoggedOut``), except the profile
+    ``isolate_profile_logins`` on, such a profile (or one whose configured directory is relative or resolves to the
+    shared native login, #729) is refused instead (``ClaudeCodeLoggedOut``), except the profile
     this process was started for (its unstamped launch turns, or a scope stamped with the process home outside
     core's restart-safe cron worker), whose inherited login is its own. With no scope bound,
     ``UnscopedSecretError`` propagates: no child starts on a guess. ``os.environ`` is never changed and no value
@@ -534,12 +543,14 @@ def apply_profile_credential(env):
     selected = setting.strip() if isinstance(setting, str) else ""
     if selected and not (get_secret and _scoped(get_secret, OAUTH_TOKEN_ENV)):
         env.pop(OAUTH_TOKEN_ENV, None)
+    configured_dir = selected
     if routed and not selected:
         if get_secret is None:
             raise UnscopedSecretError(OAUTH_TOKEN_ENV)
         # apply_config_dir read the launch environment; only this profile's own .env may choose.
         own = next(filter(None, (_scoped(get_secret, name) for name in _CONFIG_DIR_ENV)), None)
         if own:
+            configured_dir = own
             _select_config_dir(env, own)
         elif env.get(OAUTH_TOKEN_ENV):
             env.pop("CLAUDE_CONFIG_DIR", None)
@@ -553,6 +564,9 @@ def apply_profile_credential(env):
                 env[OAUTH_TOKEN_ENV] = inherited[OAUTH_TOKEN_ENV]
         else:
             raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV))
+    if routed and configured_dir and not env.get(OAUTH_TOKEN_ENV) and _must_isolate_served_profile():
+        if _resolves_to_shared_native_login(configured_dir, env):
+            raise ClaudeCodeLoggedOut(SHARED_LOGIN_DIR_HINT.format(OAUTH_TOKEN_ENV))
     return env
 
 
@@ -592,13 +606,69 @@ def _child_env(env, *, flag_fetch=False, login=None):
 _REFRESH_LOCK_STALE_S = 60
 
 
+def _env_home(env):
+    home = (env.get("USERPROFILE") or env.get("HOME")) if os.name == "nt" else env.get("HOME")
+    return Path(home) if home else Path.home()
+
+
+def _expand_config_dir(config_dir, env):
+    """Expand a leading ``~`` against ``env``'s home (matching ``os.path.expanduser``'s platform separators)."""
+    raw = config_dir.strip()
+    seps = ("~/", "~\\") if os.name == "nt" else ("~/",)
+    if raw == "~":
+        return str(_env_home(env))
+    if raw.startswith(seps):
+        return str(_env_home(env)) + raw[1:]
+    return os.path.expanduser(raw)
+
+
+def _same_location(path_a, path_b):
+    """Whether two resolved paths name the same directory (symlinks, Windows case/separators, macOS APFS
+    case-insensitivity, and bind mounts when both paths exist)."""
+    if os.path.normcase(path_a) == os.path.normcase(path_b):
+        return True
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def _must_isolate_served_profile():
+    return isolate_profile_logins() and not (_serves_launch_profile() or _scope_is_process_profile())
+
+
+def _shared_login_locations(env):
+    """Resolved locations of the shared native login: ``~/.claude`` under ``env``'s home plus any
+    config directory inherited by a multiplexed launch process. Inside core's restart-safe cron worker
+    ``load_hermes_dotenv`` loads the fired profile's own ``.env`` into ``os.environ``, so ``os.environ``
+    cannot distinguish the launch process's dir from the fired profile's own."""
+    locations = [os.path.realpath(str(_env_home(env) / ".claude"))]
+    if not _in_cron_worker():
+        for name in _CONFIG_DIR_ENV:
+            inherited = (os.environ.get(name) or "").strip()
+            if inherited:
+                locations.append(os.path.realpath(_expand_config_dir(inherited, os.environ)))
+    return locations
+
+
+def _resolves_to_shared_native_login(config_dir, env):
+    """Whether ``config_dir`` is relative (whose target depends on the child's cwd) or resolves (including
+    symlinks, ``..`` segments, and case-insensitive paths) to the shared native login (#729)."""
+    if not isinstance(config_dir, str) or not config_dir.strip():
+        return False
+    expanded = _expand_config_dir(config_dir, env)
+    if not os.path.isabs(expanded):
+        return True
+    candidate = os.path.realpath(expanded)
+    return any(_same_location(candidate, shared) for shared in _shared_login_locations(env))
+
+
 def _config_dir(env):
     """Claude Code's config dir for a child env: CLAUDE_CONFIG_DIR, else ``~/.claude`` by Node's ``os.homedir()``
     (%USERPROFILE% on Windows even when a Git Bash shell sets HOME elsewhere)."""
     if env.get("CLAUDE_CONFIG_DIR"):
-        return Path(env["CLAUDE_CONFIG_DIR"]).expanduser()
-    home = (env.get("USERPROFILE") or env.get("HOME")) if os.name == "nt" else env.get("HOME")
-    return (Path(home) if home else Path.home()) / ".claude"
+        return Path(_expand_config_dir(env["CLAUDE_CONFIG_DIR"], env))
+    return _env_home(env) / ".claude"
 
 
 def reap_orphaned_refresh_lock(env):

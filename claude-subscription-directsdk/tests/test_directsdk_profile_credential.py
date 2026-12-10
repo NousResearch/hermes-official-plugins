@@ -560,11 +560,191 @@ def test_a_profile_dir_naming_the_default_login_is_not_exported(profile, tmp_pat
     CLAUDE_CONFIG_DIR=~/.claude reads as logged out. A profile's own directory that is the CLI default stays
     unexported; any other is exported."""
     monkeypatch.delenv(TOKEN, raising=False)
-    _isolate()
     home = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
     with multiplexed({"CLAUDE_CONFIG_DIR": str(tmp_path / ".claude")}):
         assert _apply({**home, "CLAUDE_CONFIG_DIR": "/launch-login"}) == home
+    _isolate()
+    with multiplexed({"CLAUDE_CONFIG_DIR": str(tmp_path / ".claude")}, home=None):
+        assert _apply({**home, "CLAUDE_CONFIG_DIR": "/launch-login"}) == home
     with multiplexed({"CLAUDE_CONFIG_DIR": str(tmp_path / ".claude-work")}):
         assert _apply(dict(home)) == {**home, "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude-work")}
+
+
+@pytest.mark.parametrize("source", ["setting", "scoped_dir", "scoped_override"])
+@pytest.mark.parametrize("spelling", ["exact", "tilde", "dotdot", "symlink"])
+def test_isolated_served_profile_rejects_configs_resolving_to_shared_native_login(
+    profile, tmp_path, monkeypatch, source, spelling
+):
+    """#729: under isolate_profile_logins, a served profile whose config dir resolves to the shared native
+    ~/.claude login (exact path, ~, .. traversal, or symlink) is refused."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    native = fake_home / ".claude"
+    native.mkdir(parents=True)
+    if spelling == "exact":
+        target = str(native)
+    elif spelling == "tilde":
+        target = "~/.claude"
+    elif spelling == "dotdot":
+        target = str(native / ".." / ".claude")
+    else:
+        link = tmp_path / "claude-link"
+        try:
+            link.symlink_to(native, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks unavailable in this environment")
+        target = str(link)
+    env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    if source == "setting":
+        _isolate(claude_config_dir=target)
+        scope = {}
+    elif source == "scoped_dir":
+        _isolate()
+        scope = {"CLAUDE_CONFIG_DIR": target}
+    else:
+        _isolate()
+        scope = {"CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR": target}
+    with multiplexed(scope), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut) as raised:
+        _apply(dict(env))
+    assert "shared native login" in str(raised.value)
+    # The launch profile itself is still allowed to use its own native login.
+    with multiplexed(scope, home=None):
+        _apply(dict(env))
+
+
+@pytest.mark.parametrize("source", ["setting", "scoped_dir"])
+@pytest.mark.parametrize("relative_path", ["../.claude", ".claude", "~\\.claude"])
+def test_isolated_served_profile_rejects_relative_config_dir(
+    profile, tmp_path, monkeypatch, source, relative_path
+):
+    r"""#729: a relative config dir is resolved by Claude Code against the child's working directory rather than
+    Hermes's cwd (so `../.claude` from `<home>/work` reaches the shared native login), and on POSIX `~\.claude`
+    stays relative while on Windows it expands to `~/.claude`. Isolated served profiles must refuse all of them
+    regardless of Hermes's cwd."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    if source == "setting":
+        _isolate(claude_config_dir=relative_path)
+        scope = {}
+    else:
+        _isolate()
+        scope = {"CLAUDE_CONFIG_DIR": relative_path}
+    with multiplexed(scope), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut) as raised:
+        _apply(dict(env))
+    assert "isolate_profile_logins" in str(raised.value)
+
+
+def test_isolated_served_profile_rejects_launch_process_config_dir(profile, tmp_path, monkeypatch):
+    """#729: if the launch process uses a custom CLAUDE_CONFIG_DIR, a served profile pointing at it is rejected
+    under isolation, while a distinct isolated directory is allowed."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    launch_dir = tmp_path / "launch-claude"
+    launch_dir.mkdir()
+    isolated_dir = tmp_path / "served-claude"
+    isolated_dir.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(launch_dir))
+    home = {"HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home")}
+    _isolate(claude_config_dir=str(launch_dir))
+    with multiplexed({}), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply(dict(home))
+    _isolate(claude_config_dir=str(isolated_dir))
+    with multiplexed({}):
+        assert _apply({**home, "CLAUDE_CONFIG_DIR": str(isolated_dir)})["CLAUDE_CONFIG_DIR"] == str(isolated_dir)
+
+
+def test_isolated_served_profile_rejects_launch_process_config_dir_symlink(profile, tmp_path, monkeypatch):
+    """#729: a symlink resolving to the launch process's custom CLAUDE_CONFIG_DIR is rejected under isolation."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    launch_dir = tmp_path / "launch-claude"
+    launch_dir.mkdir()
+    link = tmp_path / "launch-link"
+    try:
+        link.symlink_to(launch_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(launch_dir))
+    home = {"HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home")}
+    _isolate()
+    with multiplexed({"CLAUDE_CONFIG_DIR": str(link)}), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply(dict(home))
+
+
+def test_cron_worker_allows_fired_profiles_own_config_dir_in_process_env(profile, tmp_path, monkeypatch):
+    """Core's restart-safe cron worker loads the fired profile's own .env into os.environ. That profile's own
+    isolated CLAUDE_CONFIG_DIR must still be allowed, while ~/.claude (or a relative path) is still refused."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    fired_dir = tmp_path / "fired-claude"
+    fired_dir.mkdir()
+    monkeypatch.setenv("_HERMES_CRON_EXTERNAL_WORKER", "exec-1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fired_dir))
+    home = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    _isolate()
+    with multiplexed({"CLAUDE_CONFIG_DIR": str(fired_dir)}):
+        assert _apply(dict(home)) == {**home, "CLAUDE_CONFIG_DIR": str(fired_dir)}
+    with multiplexed({"CLAUDE_CONFIG_DIR": "~/.claude"}), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply(dict(home))
+    with multiplexed({"CLAUDE_CONFIG_DIR": "../.claude"}), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply(dict(home))
+
+
+def test_isolated_served_profile_rejects_samefile_case_variant(profile, tmp_path, monkeypatch):
+    """On case-insensitive POSIX filesystems (default macOS APFS), ~/.CLAUDE and ~/.claude are the same directory
+    even though os.path.normcase and os.path.realpath preserve case; os.path.samefile catches the alias."""
+    import directsdk_setup
+    monkeypatch.delenv(TOKEN, raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    native = fake_home / ".claude"
+    native.mkdir(parents=True)
+    upper = fake_home / ".CLAUDE"
+    native_real = os.path.realpath(str(native))
+    upper_real = os.path.realpath(str(upper))
+    real_samefile = os.path.samefile
+
+    def apfs_samefile(a, b):
+        if {a, b} == {native_real, upper_real}:
+            return True
+        return real_samefile(a, b)
+
+    monkeypatch.setattr(os.path, "samefile", apfs_samefile)
+    home = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    _isolate(claude_config_dir=str(upper))
+    with multiplexed({}), pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+        _apply(dict(home))
+
+
+def test_isolated_served_profile_with_own_token_is_not_rejected_for_default_config_dir(profile, tmp_path, monkeypatch):
+    """Claude Code prefers CLAUDE_CODE_OAUTH_TOKEN over CLAUDE_CONFIG_DIR, so a served profile with its own
+    scoped token is not refused merely because a config dir resolves to ~/.claude."""
+    monkeypatch.delenv(TOKEN, raising=False)
+    fake_home = tmp_path / "home"
+    (fake_home / ".claude").mkdir(parents=True)
+    home = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    _isolate(claude_config_dir=str(fake_home / ".claude"))
+    with multiplexed({TOKEN: PROFILE}):
+        assert _apply(dict(home)) == {**home, TOKEN: PROFILE}
+    _isolate()
+    with multiplexed({TOKEN: PROFILE, "CLAUDE_CONFIG_DIR": str(fake_home / ".claude")}):
+        assert _apply({**home, "CLAUDE_CONFIG_DIR": "/launch-login"}) == {**home, TOKEN: PROFILE}
+    work_dir = str(tmp_path / "claude-work")
+    with multiplexed({TOKEN: PROFILE, "CLAUDE_CONFIG_DIR": work_dir}):
+        assert _apply(dict(home)) == {**home, TOKEN: PROFILE, "CLAUDE_CONFIG_DIR": work_dir}
 
 

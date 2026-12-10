@@ -657,10 +657,18 @@ def _resolves_to_shared_native_login(config_dir, env):
     if not isinstance(config_dir, str) or not config_dir.strip():
         return False
     expanded = _expand_config_dir(config_dir, env)
-    if not os.path.isabs(expanded):
+    parsed = Path(expanded)
+    if not parsed.root:
         return True
     candidate = os.path.realpath(expanded)
-    return any(_same_location(candidate, shared) for shared in _shared_login_locations(env))
+    for shared in _shared_login_locations(env):
+        if _same_location(candidate, shared):
+            return True
+        if os.name == "nt" and not parsed.drive:
+            shared_drive = Path(shared).drive
+            if shared_drive and _same_location(os.path.realpath(shared_drive + expanded), shared):
+                return True
+    return False
 
 
 def _config_dir(env):

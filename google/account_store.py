@@ -34,6 +34,7 @@ _STORE_FILENAME = "google_accounts.json"
 _NOT_A_KEYCHAIN = ("keyring.backends.fail", "keyring.backends.null", "keyrings.alt")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
+_STORE_PATH_DEPTH: dict[str, int] = {}
 _REFRESH_PATH_LOCKS: dict[str, threading.RLock] = {}
 _REFRESH_PATH_DEPTH: dict[str, int] = {}
 
@@ -42,7 +43,18 @@ _REFRESH_PATH_DEPTH: dict[str, int] = {}
 # park every other Hermes process forever. The worst legitimate critical section is one refresh
 # attempt chain: ~4 token POSTs at _TOKEN_HTTP_TIMEOUT_SECONDS (30s) plus nonce/skew retries.
 REFRESH_LOCK_TIMEOUT_SECONDS = 300.0
+STORE_LOCK_TIMEOUT_SECONDS = 30.0
 _REFRESH_LOCK_POLL_SECONDS = 0.05
+_UNSUPPORTED_FLOCK_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "ENOLCK", None),
+    )
+    if e is not None
+)
 
 
 class KeychainUnavailable(Exception):
@@ -57,8 +69,17 @@ class GoogleRefreshLockTimeout(RuntimeError):
     """
 
 
-def _acquire_exclusive_flock(fd: int, *, timeout: float, lock_path: Path) -> None:
+def _acquire_exclusive_flock(
+    fd: int,
+    *,
+    timeout: float,
+    lock_path: Path,
+    allow_unsupported: bool = False,
+) -> bool:
     """Acquire an exclusive ``flock`` on *fd*, failing closed after *timeout* seconds.
+
+    Returns ``True`` when the kernel lock is held and ``False`` only when *allow_unsupported*
+    is set and the backing filesystem reports ``flock`` unsupported (e.g. FUSE/NFS).
 
     A blocking ``flock`` lets one wedged holder park every Hermes process that needs a refresh
     (gateway, CLI, cron workers) with no diagnostic. Poll non-blocking instead so the wait stays
@@ -70,10 +91,17 @@ def _acquire_exclusive_flock(fd: int, *, timeout: float, lock_path: Path) -> Non
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
+            return True
         except OSError as exc:
             if exc.errno == errno.EINTR:
                 continue
+            if allow_unsupported and exc.errno in _UNSUPPORTED_FLOCK_ERRNOS:
+                logger.warning(
+                    "flock unsupported on %s (errno=%s); falling back to in-process lock only",
+                    lock_path,
+                    exc.errno,
+                )
+                return False
             if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
             remaining = deadline - time.monotonic()
@@ -432,26 +460,48 @@ class GoogleAccountStore:
             backend.delete_password(service, account)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        lock = _path_lock(self.store_path)
+    def _locked(self, *, timeout: float = STORE_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+        store_path = self.store_path
+        assert store_path is not None
+        key = str(store_path.resolve(strict=False))
+        lock = _path_lock(store_path)
         with lock:
-            _ensure_private_dir(self.store_path.parent)
-            lock_path = self.store_path.parent / f".{self.store_path.name}.lock"
-            if os.name == "posix":
-                import fcntl
-
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    os.fchmod(fd, 0o600)
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+            depth = _STORE_PATH_DEPTH.get(key, 0)
+            fd: Optional[int] = None
+            flock_held = False
+            try:
+                if depth == 0 and os.name == "posix":
+                    _ensure_private_dir(store_path.parent)
+                    lock_path = store_path.parent / f".{store_path.name}.lock"
+                    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+                    fd = os.open(str(lock_path), flags, 0o600)
                     try:
-                        yield
-                    finally:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
-            else:
+                        with contextlib.suppress(OSError):
+                            os.fchmod(fd, 0o600)
+                        flock_held = _acquire_exclusive_flock(
+                            fd, timeout=timeout, lock_path=lock_path, allow_unsupported=True
+                        )
+                    except BaseException:
+                        os.close(fd)
+                        fd = None
+                        raise
+                _STORE_PATH_DEPTH[key] = depth + 1
                 yield
+            finally:
+                new_depth = _STORE_PATH_DEPTH.get(key, 1) - 1
+                if new_depth <= 0:
+                    _STORE_PATH_DEPTH.pop(key, None)
+                else:
+                    _STORE_PATH_DEPTH[key] = new_depth
+                if fd is not None:
+                    try:
+                        if flock_held:
+                            import fcntl
+
+                            with contextlib.suppress(OSError):
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
 
     @contextlib.contextmanager
     def refresh_lock(self, timeout: Optional[float] = None) -> Iterator[None]:
@@ -479,14 +529,19 @@ class GoogleAccountStore:
         with rlock:
             depth = _REFRESH_PATH_DEPTH.get(key, 0)
             fd: Optional[int] = None
+            flock_held = False
             try:
                 if depth == 0 and os.name == "posix":
                     _ensure_private_dir(self.store_path.parent)
                     lock_path = self.store_path.parent / f".{self.store_path.name}.refresh.lock"
-                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+                    fd = os.open(str(lock_path), flags, 0o600)
                     try:
-                        os.fchmod(fd, 0o600)
-                        _acquire_exclusive_flock(fd, timeout=wait_seconds, lock_path=lock_path)
+                        with contextlib.suppress(OSError):
+                            os.fchmod(fd, 0o600)
+                        flock_held = _acquire_exclusive_flock(
+                            fd, timeout=wait_seconds, lock_path=lock_path, allow_unsupported=True
+                        )
                     except BaseException:
                         os.close(fd)
                         fd = None
@@ -501,9 +556,11 @@ class GoogleAccountStore:
                     _REFRESH_PATH_DEPTH[key] = new_depth
                 if fd is not None:
                     try:
-                        import fcntl
+                        if flock_held:
+                            import fcntl
 
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                            with contextlib.suppress(OSError):
+                                fcntl.flock(fd, fcntl.LOCK_UN)
                     finally:
                         os.close(fd)
 
@@ -701,14 +758,26 @@ class GoogleAccountStore:
         refresh_token: Optional[str] = None,
         refresh_token_expires_at: Optional[int] = None,
         dpop_nonce: Optional[str] = None,
+        expected_refresh_token: Optional[str] = None,
     ) -> Optional[GoogleAccountRecord]:
-        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*."""
+        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*.
+
+        When *expected_refresh_token* is provided, the write only lands if the currently
+        stored refresh token still matches (compare-and-swap under ``_locked()``); otherwise
+        the newer record written by a concurrent re-login is returned untouched.
+        """
         with self._locked():
             state = self._read_raw()
             raw_entry = state["accounts"].get(sub)
             if not isinstance(raw_entry, Mapping):
                 return None
             current = self._hydrate(sub, raw_entry)
+            if (
+                expected_refresh_token is not None
+                and current.refresh_token
+                and current.refresh_token != expected_refresh_token
+            ):
+                return current
             updated = GoogleAccountRecord(
                 sub=current.sub,
                 email=current.email,
@@ -733,10 +802,21 @@ class GoogleAccountStore:
             self._write_raw(state)
             return self._hydrate(sub, serialized)
 
-    def delete_account(self, sub: str) -> bool:
-        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts."""
+    def delete_account(self, sub: str, *, expected_refresh_token: Optional[str] = None) -> bool:
+        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts.
+
+        When *expected_refresh_token* is provided, refuses to delete if a concurrent re-login
+        has already replaced the stored refresh token (atomic under ``_locked()``).
+        """
         with self._locked():
             state = self._read_raw()
+            raw_entry = state["accounts"].get(sub)
+            if not isinstance(raw_entry, Mapping):
+                return False
+            if expected_refresh_token is not None:
+                current = self._hydrate(sub, raw_entry)
+                if current.refresh_token and current.refresh_token != expected_refresh_token:
+                    return False
             entry = state["accounts"].pop(sub, None)
             if not isinstance(entry, Mapping):
                 return False

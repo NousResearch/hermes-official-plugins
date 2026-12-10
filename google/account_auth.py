@@ -525,13 +525,6 @@ def exchange_authorization_code(
 
     dpop_jwk_private = generate_dpop_keypair()
     current_time = time.time() if now is None else float(now)
-    proof = build_code_exchange_proof(
-        dpop_jwk_private,
-        code=code,
-        token_url=token_url,
-        iat=int(current_time),
-        nonce=dpop_nonce,
-    )
     form: dict[str, str] = {
         "grant_type": "authorization_code",
         "code": code,
@@ -542,21 +535,46 @@ def exchange_authorization_code(
     if csec:
         form["client_secret"] = csec
 
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "DPoP": proof,
-    }
-    failure = ""
-    try:
-        response = post(token_url, data=form, headers=headers, timeout=_TOKEN_HTTP_TIMEOUT_SECONDS)
-    except Exception as exc:  # health: allow BLE001 -- decouple httpx exception carrying request secrets
-        failure = type(exc).__name__
-    if failure:
-        # Raised outside except block so the httpx request carrying DPoP/code/secret is never chained.
-        raise _err(f"Google token exchange failed ({failure}).", "google_token_exchange_failed", retryable=True)
+    current_dpop_nonce = dpop_nonce
+    response: Any = None
+    body: dict[str, Any] = {}
+    for nonce_attempt in range(2):
+        proof = build_code_exchange_proof(
+            dpop_jwk_private,
+            code=code,
+            token_url=token_url,
+            iat=int(current_time),
+            nonce=current_dpop_nonce,
+        )
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "DPoP": proof,
+        }
+        failure = ""
+        try:
+            response = post(token_url, data=form, headers=headers, timeout=_TOKEN_HTTP_TIMEOUT_SECONDS)
+        except Exception as exc:  # health: allow BLE001 -- decouple httpx exception carrying request secrets
+            failure = type(exc).__name__
+        if failure:
+            # Raised outside except block so the httpx request carrying DPoP/code/secret is never chained.
+            raise _err(f"Google token exchange failed ({failure}).", "google_token_exchange_failed", retryable=True)
 
-    body = _json_body(response)
+        body = _json_body(response)
+        if response.status_code == 200:
+            break
+        challenge_nonce = _header(response, "DPoP-Nonce")
+        if (
+            nonce_attempt == 0
+            and _is_use_dpop_nonce_error(response.status_code, body, response)
+            and challenge_nonce
+            and challenge_nonce != current_dpop_nonce
+        ):
+            # RFC 9449 §8: authorization server must not consume the code on use_dpop_nonce.
+            current_dpop_nonce = challenge_nonce
+            continue
+        break
+
     if response.status_code != 200:
         err_code = str(body.get("error") or "").strip()
         if err_code in _TERMINAL_REFRESH_ERRORS or err_code in {"invalid_request", "invalid_client", "invalid_scope"}:
@@ -589,7 +607,7 @@ def exchange_authorization_code(
     refresh_token = str(body.get("refresh_token") or "").strip() or None
     rt_ttl = _coerce_positive_int(body.get("refresh_token_expires_in"), DEFAULT_REFRESH_TOKEN_TTL_SECONDS)
     refresh_token_expires_at = int(current_time) + rt_ttl if refresh_token else None
-    response_nonce = _header(response, "DPoP-Nonce") or dpop_nonce
+    response_nonce = _header(response, "DPoP-Nonce") or current_dpop_nonce
 
     existing = account_store.get_account(identity["sub"])
     if not refresh_token and existing is not None and existing.refresh_token and existing.dpop_jwk_private:
@@ -810,22 +828,8 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
-                # Guard against a concurrent re-login that replaced the grant while this refresh ran.
-                current = owning_store.get_account(latest.sub)
-                if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
-                    return {
-                        "access_token": current.access_token or access_token,
-                        "refresh_token": current.refresh_token,
-                        "pool_refresh_token": _pool_refresh_pointer(current),
-                        "expires_in": max(1, int((current.expires_at or expires_at) - now_fn())),
-                        "expires_at": current.expires_at or expires_at,
-                        "refresh_token_expires_at": current.refresh_token_expires_at,
-                        "token_type": str(body.get("token_type") or "Bearer"),
-                        "sub": current.sub,
-                        "email": current.email,
-                        "dpop_nonce": current.dpop_nonce or persisted_nonce,
-                        "storage_backend": current.storage_backend,
-                    }
+                # Guard against a concurrent re-login that replaced the grant while this refresh ran
+                # (atomic compare-and-swap under owning_store._locked()).
                 saved = owning_store.update_tokens(
                     latest.sub,
                     access_token=access_token,
@@ -833,7 +837,22 @@ def refresh_access_token(
                     refresh_token=rotated_rt,
                     refresh_token_expires_at=rt_expires_at,
                     dpop_nonce=persisted_nonce,
+                    expected_refresh_token=real_refresh_token,
                 )
+                if saved is not None and saved.refresh_token and saved.refresh_token != rotated_rt:
+                    return {
+                        "access_token": saved.access_token or access_token,
+                        "refresh_token": saved.refresh_token,
+                        "pool_refresh_token": _pool_refresh_pointer(saved),
+                        "expires_in": max(1, int((saved.expires_at or expires_at) - now_fn())),
+                        "expires_at": saved.expires_at or expires_at,
+                        "refresh_token_expires_at": saved.refresh_token_expires_at,
+                        "token_type": str(body.get("token_type") or "Bearer"),
+                        "sub": saved.sub,
+                        "email": saved.email,
+                        "dpop_nonce": saved.dpop_nonce or persisted_nonce,
+                        "storage_backend": saved.storage_backend,
+                    }
                 return {
                     "access_token": access_token,
                     "refresh_token": rotated_rt,
@@ -885,27 +904,31 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                # Never delete a newer grant written by a concurrent re-login.
-                current = owning_store.get_account(latest.sub)
-                if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
-                    if current.access_token and not is_access_token_expiring(
-                        current.expires_at, margin_seconds=refresh_margin_seconds, now=now_fn()
-                    ):
-                        return {
-                            "access_token": current.access_token,
-                            "refresh_token": current.refresh_token,
-                            "pool_refresh_token": _pool_refresh_pointer(current),
-                            "expires_in": max(1, int((current.expires_at or 0) - now_fn())),
-                            "expires_at": current.expires_at,
-                            "refresh_token_expires_at": current.refresh_token_expires_at,
-                            "token_type": "Bearer",
-                            "sub": current.sub,
-                            "email": current.email,
-                            "dpop_nonce": current.dpop_nonce,
-                            "storage_backend": current.storage_backend,
-                        }
-                else:
-                    owning_store.delete_account(latest.sub)
+                # Atomic compare-and-swap delete under _locked(): never delete a newer grant
+                # written by a concurrent re-login while this refresh was in flight.
+                deleted = owning_store.delete_account(
+                    latest.sub,
+                    expected_refresh_token=real_refresh_token,
+                )
+                if not deleted:
+                    current = owning_store.get_account(latest.sub)
+                    if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
+                        if current.access_token and not is_access_token_expiring(
+                            current.expires_at, margin_seconds=refresh_margin_seconds, now=now_fn()
+                        ):
+                            return {
+                                "access_token": current.access_token,
+                                "refresh_token": current.refresh_token,
+                                "pool_refresh_token": _pool_refresh_pointer(current),
+                                "expires_in": max(1, int((current.expires_at or 0) - now_fn())),
+                                "expires_at": current.expires_at,
+                                "refresh_token_expires_at": current.refresh_token_expires_at,
+                                "token_type": "Bearer",
+                                "sub": current.sub,
+                                "email": current.email,
+                                "dpop_nonce": current.dpop_nonce,
+                                "storage_backend": current.storage_backend,
+                            }
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",

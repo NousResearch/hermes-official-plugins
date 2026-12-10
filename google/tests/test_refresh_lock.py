@@ -522,3 +522,60 @@ def test_ensure_fresh_coalesces_rejected_401_bearer(tmp_path):
     assert r1["access_token"] == "ya29.at_v2"
     assert r2["access_token"] == "ya29.at_v2"
     assert len(calls) == 1, f"expected 1 refresh, got {len(calls)}"
+
+
+def test_store_locked_is_reentrant_and_handles_unsupported_flock(tmp_path, monkeypatch):
+    """_locked() must never self-deadlock on re-entry and must degrade cleanly on ENOLCK/EOPNOTSUPP."""
+    import errno as _errno
+
+    store_path = _seed_account(tmp_path, expires_at=int(time.time()) + 3000)
+    store_mod, store = _open_store(str(store_path))
+
+    # Nested _locked() on the same thread must succeed without self-deadlocking flock.
+    with store._locked(timeout=1.0):
+        with store._locked(timeout=1.0):
+            acct = store.get_account("sub-123")
+            assert acct is not None and acct.refresh_token == "rt_v1"
+
+    # Filesystem returning EOPNOTSUPP / ENOLCK degrades gracefully instead of crashing.
+    if os.name == "posix":
+        import fcntl
+
+        def _unsupported(_fd, _op):
+            raise OSError(_errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(fcntl, "flock", _unsupported)
+        with store.refresh_lock(timeout=1.0):
+            acct2 = store.get_account("sub-123")
+            assert acct2 is not None and acct2.refresh_token == "rt_v1"
+        assert store_mod._REFRESH_PATH_DEPTH == {}
+        assert store_mod._STORE_PATH_DEPTH == {}
+
+
+def test_atomic_cas_update_and_delete_preserve_concurrent_relogin(tmp_path):
+    """expected_refresh_token CAS under _locked() blocks stale writes and deletes atomically."""
+    store_path = _seed_account(tmp_path, expires_at=int(time.time()) + 3000)
+    _store_mod, store = _open_store(str(store_path))
+
+    # Simulate a concurrent re-login replacing rt_v1 -> rt_relogin.
+    store.update_tokens("sub-123", access_token="ya29.new", refresh_token="rt_relogin")
+
+    # Stale writer expecting rt_v1 must neither overwrite nor delete the newer grant.
+    preserved = store.update_tokens(
+        "sub-123",
+        access_token="ya29.stale_write",
+        refresh_token="rt_stale",
+        expected_refresh_token="rt_v1",
+    )
+    assert preserved is not None
+    assert preserved.access_token == "ya29.new"
+    assert preserved.refresh_token == "rt_relogin"
+
+    deleted = store.delete_account("sub-123", expected_refresh_token="rt_v1")
+    assert deleted is False
+    still_there = store.get_account("sub-123")
+    assert still_there is not None and still_there.refresh_token == "rt_relogin"
+
+    # Matching expected_refresh_token succeeds.
+    assert store.delete_account("sub-123", expected_refresh_token="rt_relogin") is True
+    assert store.get_account("sub-123") is None

@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[1]
@@ -608,6 +610,109 @@ def test_provider_keys_require_migrate_secrets_flag(tmp_path: Path):
 
 
 
+
+
+@pytest.mark.parametrize(("host", "provider", "key_slot"), [
+    ("api.minimax.io", "minimax", "MINIMAX_API_KEY"),
+    ("api.minimax.cn", "minimax-cn", "MINIMAX_CN_API_KEY"),
+    ("api.minimaxi.com", "minimax-cn", "MINIMAX_CN_API_KEY"),
+])
+@pytest.mark.parametrize(("path", "api", "mode"), [
+    ("/v1", "openai-completions", "chat_completions"),
+    ("/anthropic", "anthropic-messages", "anthropic_messages"),
+])
+def test_minimax_m4_routes_model_and_key_together(tmp_path, host, provider, key_slot, path, api, mode):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    url = f"https://{host}{path}"
+    config = {
+        "models": {"providers": {"my-models": {"baseUrl": url, "api": api,
+                                               "apiKey": {"source": "env", "id": "SOURCE_MODEL_KEY"}}}},
+        "agents": {"defaults": {"model": {"primary": "Selected model"},
+                                "models": {"my-models/MiniMax-M4": {"alias": "Selected model"}}}},
+    }
+    (source / "openclaw.json").write_text(json.dumps(config))
+    (source / ".env").write_text("SOURCE_MODEL_KEY=fixture-only\n")
+    options = {"provider-keys", "model-config", "full-providers"}
+    def migrate(execute, secrets):
+        return mod.Migrator(source_root=source, target_root=target, workspace_target=None,
+                            execute=execute, overwrite=False, migrate_secrets=secrets,
+                            output_dir=None, selected_options=options).migrate()
+
+    migrate(False, True)
+    assert not (target / ".env").exists()
+    migrate(True, False)
+    assert not (target / ".env").exists()
+    report = migrate(True, True)
+    assert "fixture-only" not in json.dumps(report)
+    assert mod.parse_env_file(target / ".env") == {key_slot: "fixture-only"}
+    data = mod.load_yaml_file(target / "config.yaml")
+    assert data["model"] == {"default": "MiniMax-M4", "provider": provider, "base_url": url, "api_mode": mode}
+    assert not data.get("custom_providers")
+
+
+@pytest.mark.parametrize("dotenv", [True, False])
+def test_minimax_region_env_and_auth_profile(tmp_path, dotenv):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    auth = source / "agents/main/agent"
+    auth.mkdir(parents=True)
+    config = {} if dotenv else {"env": {"vars": {"MINIMAX_CN_API_KEY": "china"}}}
+    (source / "openclaw.json").write_text(json.dumps(config))
+    if dotenv:
+        (source / ".env").write_text("MINIMAX_CN_API_KEY=china\n")
+    (auth / "auth-profiles.json").write_text(json.dumps({"profiles": {
+        "personal:default": {"type": "api_key", "provider": "minimax", "key": "global"}
+    }}))
+    mod.Migrator(source_root=source, target_root=target, workspace_target=None, execute=True,
+                 overwrite=False, migrate_secrets=True, output_dir=None,
+                 selected_options={"provider-keys"}).migrate()
+    assert mod.parse_env_file(target / ".env") == {"MINIMAX_CN_API_KEY": "china", "MINIMAX_API_KEY": "global"}
+
+
+@pytest.mark.parametrize(("name", "url", "custom"), [
+    ("minimax", "https://relay.example/anthropic", False),
+    ("minimax-cn", "https://api.minimaxi.com.relay.example/anthropic", False),
+    ("relay", "https://relay.example/anthropic", True),
+])
+def test_custom_relay_key_does_not_fill_hosted_provider_slots(tmp_path, name, url, custom):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    (source / "openclaw.json").write_text(json.dumps({"models": {"providers": {
+        name: {"baseUrl": url, "api": "anthropic-messages",
+                    "apiKey": "${MINIMAX_API_KEY}"}
+    }}}))
+    (source / ".env").write_text("MINIMAX_API_KEY=relay-fixture\n")
+    mod.Migrator(source_root=source, target_root=target, workspace_target=None, execute=True,
+                 overwrite=False, migrate_secrets=True, output_dir=None,
+                 selected_options={"provider-keys", "full-providers"}).migrate()
+    env = mod.parse_env_file(target / ".env")
+    assert "MINIMAX_API_KEY" not in env
+    assert "ANTHROPIC_API_KEY" not in env
+    assert "MINIMAX_CN_API_KEY" not in env
+    if custom:
+        entry, = mod.load_yaml_file(target / "config.yaml")["custom_providers"]
+        assert entry["base_url"] == url
+        assert env == {entry["key_env"]: "relay-fixture"}
+    else:
+        assert not env
+
+
+def test_full_providers_can_import_a_minimax_secret_ref_independently(tmp_path):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    (source / "openclaw.json").write_text(json.dumps({
+        "env": {"vars": {"REGIONAL_KEY": "fixture-only"}},
+        "models": {"providers": {"minimax": {"baseUrl": "https://api.minimaxi.com/v1",
+                                             "api_key": "${REGIONAL_KEY}"}}}
+    }))
+    mod.Migrator(source_root=source, target_root=target, workspace_target=None, execute=True,
+                 overwrite=False, migrate_secrets=True, output_dir=None,
+                 selected_options={"full-providers"}).migrate()
+    assert mod.parse_env_file(target / ".env") == {"MINIMAX_CN_API_KEY": "fixture-only"}
 
 
 def test_skill_installs_cleanly_under_skills_guard():

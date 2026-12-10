@@ -675,8 +675,11 @@ def refresh_access_token(
     if record is None or not record.dpop_jwk_private:
         raise _legacy_reauth_error()
 
-    with _refresh_lock_for(record.sub):
+    with _refresh_lock_for(record.sub), owning_store.refresh_lock():
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
+        # The cross-process lock is what makes this safe: the refresh token is single-use, so a
+        # second process refreshing concurrently would otherwise consume an already-spent token
+        # and Google would answer invalid_grant ("session expired or was rejected").
         latest = owning_store.get_account(record.sub)
         if latest is None or not latest.dpop_jwk_private:
             raise _legacy_reauth_error()

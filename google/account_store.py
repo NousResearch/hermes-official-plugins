@@ -396,6 +396,34 @@ class GoogleAccountStore:
             else:
                 yield
 
+    @contextlib.contextmanager
+    def refresh_lock(self) -> Iterator[None]:
+        """Cross-process exclusive lock for the whole read->refresh->write rotation window.
+
+        Google refresh tokens are single-use and rotate on every exchange, so two processes
+        refreshing at once make one of them present an already-consumed token and Google answers
+        ``invalid_grant`` ("Your Google Account session expired or was rejected"). The in-process
+        RLock cannot prevent that; this flock can. It uses its own lock file so it never re-enters
+        ``_locked()`` (``flock`` on a second fd in the same process blocks rather than nesting).
+        """
+        _ensure_private_dir(self.store_path.parent)
+        lock_path = self.store_path.parent / f".{self.store_path.name}.refresh.lock"
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
     def _read_raw(self) -> dict[str, Any]:
         if not self.store_path.exists():
             return _empty_state()

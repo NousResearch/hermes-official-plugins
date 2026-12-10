@@ -152,7 +152,7 @@ def test_the_update_tool_is_offered_once_a_supporting_phone_registers(tmp_path, 
 
     plugin.register(Context())
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.setattr(plugin, "wake", lambda *_: None)
     update = tools["mobile_reminder_update"]
     assert set(update["schema"]["parameters"]["required"]) == {"id", "idempotency_key"}
     assert tools["mobile_reminder_create"]["check_fn"] is plugin.has_paired_device

@@ -243,6 +243,42 @@ YAML there and edit those routes outside Desktop.
 account): a tier the route does not offer refuses the spawn with a tool error instead of silently
 running at another tier. An unknown `reasoning_effort` is refused the same way.
 
+#### Optional OpenRouter tool-support check
+
+Set `require_tools: true` under `delegation.backends.model_map` (or on individual routes) to opt in
+to refusing OpenRouter routes whose model does not advertise tool calling (disabled by default; no
+network call is made unless enabled):
+
+```yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      require_tools: true           # optional: require OpenRouter tool support on all OpenRouter routes
+      options:
+        - name: coder
+          description: "Code edits and test runs."
+          provider: openrouter
+          model: google/gemini-2.5-flash
+        - name: search
+          description: "Direct web answer without tools."
+          provider: openrouter
+          model: perplexity/sonar-pro
+          require_tools: false      # optional per-route opt-out from a backend-level check
+```
+
+- When enabled, OpenRouter's public `/api/v1/models` catalog is fetched (no API key sent) and
+  cached for 24 hours at `<HERMES_HOME>/cache/delegation-model-tools.json`.
+- OpenRouter routes whose `supported_parameters` list omits `tools` are refused with a
+  `DelegationRouteError` naming the route and fix. Set `require_tools: false` on a route to opt
+  out of a backend-level check, or set `require_tools: true` on a single route without enabling
+  it globally.
+- Local/custom `base_url` routes and non-OpenRouter providers skip the check. When tool-support
+  metadata is unavailable (offline, unlisted, or `supported_parameters` omitted), dispatch fails
+  open with a warning.
+- `hermes delegation config --show` prints the active check and per-route verdicts (`tools OK`,
+  `no tools`, `tools unknown`, or `tool check off`) only when enabled.
+
 ### Profile routes (`profile_routes`)
 
 ```yaml

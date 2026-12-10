@@ -486,6 +486,24 @@ components:
           description: >
             What this app version can do beyond its grants, such as `reminders.update` and
             `reminders.query`. Absent from older apps, which have none of them; unknown names are ignored.
+        app: {$ref: "#/components/schemas/DeviceApp"}
+    DeviceApp:
+      type: object
+      description: >
+        The app on the device, for what agents tell the user: which app to open or update, and on what
+        kind of device. Absent from Hermes Agent, whose messages name Hermes Agent on an iPhone.
+        Registering again without it clears it.
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 30
+          description: The app's name as the user knows it, on one line.
+        device:
+          type: string
+          description: >
+            `iphone`, `ipad`, `mac` or `android`. Absent or unknown, messages say "device".
     DeviceRegistered:
       type: object
       additionalProperties: false

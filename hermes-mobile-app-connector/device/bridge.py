@@ -18,7 +18,7 @@ _schema_lock = threading.RLock()
 # Legacy data dir name kept so existing device pairings and queued requests survive.
 LEGACY_DATA_DIR_NAME = "hermes-mobile-device-access"
 NAME = LEGACY_DATA_DIR_NAME
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 
 OPERATIONS = {
     "calendar.events": "calendar.read", "calendar.create": "calendar.write",
@@ -46,6 +46,11 @@ WRITES = {"calendar.create", "reminders.create", "reminders.complete", "reminder
 # supports; one that sends none (older Hermes Agent) has none of them, so a request that
 # needs one is refused rather than run by an app that would ignore its arguments.
 FEATURES = {"reminders.update", "reminders.query"}
+# How messages to the agent name the app on a device and the device itself. An app registers
+# its name and kind of device; one that registers neither (every Hermes Agent so far) is
+# Hermes Agent on an iPhone, and its messages keep their wording.
+DEVICE_KINDS = {"iphone": "iPhone", "ipad": "iPad", "mac": "Mac", "android": "Android device"}
+HERMES_AGENT = ("Hermes Agent", "iPhone")
 REMINDER_STATUSES = {"incomplete", "completed", "all"}
 REMINDER_PRIORITIES = {"none", "low", "medium", "high"}
 REMINDER_LIST_ARGUMENTS = {"status", "due_start", "due_end", "include_undated", "completed_start", "completed_end",
@@ -71,9 +76,22 @@ class DeviceUnauthorized(BridgeError):
 
 
 class AccessUnavailable(BridgeError):
-    def __init__(self, message, update_required=False):
+    def __init__(self, message, update_required=False, app=None):
         super().__init__(message)
         self.update_required = update_required
+        self.app = app  # registered_app() of the devices that need the update
+
+
+def registered_app(devices):
+    """The (app name, kind of device) to use in a message about these devices, as devices()
+    lists them: what they registered when they are all one app, with "device" for the kind
+    when they differ in it or registered none. None when any registered no app or they are
+    different apps; the message then names HERMES_AGENT, as before apps could register one."""
+    apps = [device.get("app") for device in devices]
+    if not apps or not all(apps) or len({app["name"] for app in apps}) != 1:
+        return None
+    kinds = {app.get("device") for app in apps}
+    return apps[0]["name"], DEVICE_KINDS.get(kinds.pop(), "device") if len(kinds) == 1 else "device"
 
 
 def required_features(operation, arguments):
@@ -190,7 +208,7 @@ class Store:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, grants TEXT NOT NULL, token TEXT NOT NULL,
-                    seen REAL NOT NULL, scope TEXT NOT NULL, features TEXT NOT NULL);
+                    seen REAL NOT NULL, scope TEXT NOT NULL, features TEXT NOT NULL, app TEXT);
                 CREATE TABLE IF NOT EXISTS requests (
                     id TEXT PRIMARY KEY, device TEXT NOT NULL,
                     operation TEXT NOT NULL, arguments TEXT NOT NULL, idem TEXT UNIQUE,
@@ -203,6 +221,14 @@ class Store:
                     request_id TEXT PRIMARY KEY REFERENCES requests(id), home TEXT NOT NULL,
                     prompt TEXT NOT NULL, job_id TEXT);
             """)
+            # A store from before devices registered their app has no column for it.
+            if "app" not in {row["name"] for row in db.execute("PRAGMA table_info(devices)")}:
+                try:
+                    db.execute("ALTER TABLE devices ADD COLUMN app TEXT")
+                except sqlite3.OperationalError as error:
+                    # The agent and dashboard processes open the store side by side; the other one added it.
+                    if "duplicate column" not in str(error).lower():
+                        raise
         self.path.chmod(0o600)
 
     @contextmanager
@@ -236,9 +262,18 @@ class Store:
         db.execute("DELETE FROM replies WHERE request_id IN (SELECT id FROM requests WHERE created<?)", (now - 86400,))
         db.execute("DELETE FROM requests WHERE created<?", (now - 86400,))
 
-    def register(self, device, name, grants, token, scope=None, features=None):
+    def register(self, device, name, grants, token, scope=None, features=None, app=None):
         if not device or len(device) > 128 or len(name) > 128 or len(token) < 32:
             raise BridgeError("Invalid device registration")
+        if app is not None:
+            label, kind = (app.get("name"), app.get("device")) if isinstance(app, dict) else (None, None)
+            # The name goes into messages the agent reads and relays, so it is one printable line
+            # no longer than an app's name in the App Store or on Google Play.
+            if (not isinstance(label, str) or not label.strip() or len(label) > 30 or not label.isprintable()
+                    or (kind is not None and not isinstance(kind, str))):
+                raise BridgeError("Invalid device app")
+            # A newer app may name a kind of device this plugin does not know; messages then say "device".
+            app = {"name": label.strip(), **({"device": kind} if kind in DEVICE_KINDS else {})}
         if features is not None and (not isinstance(features, list) or len(features) > 64
                                      or not all(isinstance(f, str) for f in features)):
             raise BridgeError("Invalid device features")
@@ -264,11 +299,11 @@ class Store:
             health_changed = (old_scope.get("health_metrics", []) != scope["health_metrics"]
                               or old_scope.get("health_write_metrics", []) != scope["health_write_metrics"])
             contacts_changed = old_scope.get("contact_fields", []) != scope["contact_fields"]
-            db.execute("""INSERT INTO devices(id,name,grants,token,seen,scope,features) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id)
+            db.execute("""INSERT INTO devices(id,name,grants,token,seen,scope,features,app) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id)
                 DO UPDATE SET name=excluded.name,grants=excluded.grants,token=excluded.token,seen=excluded.seen,scope=excluded.scope,
-                features=excluded.features""",
+                features=excluded.features,app=excluded.app""",
                 (device, name, encode(sorted(grants)), hashlib.sha256(token.encode()).hexdigest(), self.clock(), encode(scope),
-                 encode(features)))
+                 encode(features), encode(app) if app else None))
             # Permission withdrawal invalidates already queued work and cached results.
             rows = db.execute("SELECT id,operation,arguments FROM requests WHERE device=?", (device,)).fetchall()
             for row in rows:
@@ -310,11 +345,14 @@ class Store:
                     raise BridgeError("weekdays lists days such as monday or saturday")
 
     @staticmethod
-    def _outdated(needed):
+    def _outdated(needed, app=None):
         what = "edit reminders" if "reminders.update" in needed else (
             "choose a Reminders list or priority, or filter and page reminders")
-        raise AccessUnavailable(f"The Hermes Agent app on the iPhone is too old to {what}. Ask the user to update Hermes Agent "
-                                "from the App Store, then try again.", update_required=True)
+        name, kind = app or HERMES_AGENT
+        # Only Hermes Agent is known to come from the App Store.
+        source = "" if app else " from the App Store"
+        raise AccessUnavailable(f"The {name} app on the {kind} is too old to {what}. Ask the user to update {name}"
+                                f"{source}, then try again.", update_required=True, app=app)
 
     @staticmethod
     def _check_reminder(operation, arguments):
@@ -378,11 +416,16 @@ class Store:
         if "priority" in arguments and arguments["priority"] not in REMINDER_PRIORITIES:
             raise BridgeError("priority is none, low, medium or high")
 
+    @staticmethod
+    def _device(row):
+        # A device that registered no app lists none, so its entry reads as it always has.
+        return {"id": row["id"], "name": row["name"], "grants": json.loads(row["grants"]), "scope": json.loads(row["scope"]),
+                "features": json.loads(row["features"]), "last_seen": row["seen"],
+                **({"app": json.loads(row["app"])} if row["app"] else {})}
+
     def devices(self):
         with self.db() as db:
-            return [{"id": r["id"], "name": r["name"], "grants": json.loads(r["grants"]), "scope": json.loads(r["scope"]),
-                     "features": json.loads(r["features"]), "last_seen": r["seen"]}
-                    for r in db.execute("SELECT * FROM devices ORDER BY id")]
+            return [self._device(row) for row in db.execute("SELECT * FROM devices ORDER BY id")]
 
     def _authorized(self, db, device, token):
         row = db.execute("SELECT * FROM devices WHERE id=?", (device,)).fetchone()
@@ -416,7 +459,7 @@ class Store:
             needed = required_features(operation, arguments)
             supported = [r for r in choices if needed <= set(json.loads(r["features"]))]
             if not supported:
-                self._outdated(needed)
+                self._outdated(needed, registered_app(map(self._device, choices)))
             choices = supported
             if len(choices) != 1:
                 raise BridgeError("More than one device is available. Choose a device_id from mobile_devices.")
@@ -522,9 +565,18 @@ class Store:
     def ready_replies(self):
         """Replies not yet scheduled whose request finished or is overdue."""
         with self.db() as db:
-            return [dict(r) for r in db.execute(f"""SELECT replies.* FROM replies JOIN requests ON requests.id=replies.request_id
+            rows = db.execute(f"""SELECT replies.*, devices.app FROM replies JOIN requests ON requests.id=replies.request_id
+                LEFT JOIN devices ON devices.id=requests.device
                 WHERE replies.job_id IS NULL AND (requests.status NOT IN ('pending','running') OR {DEADLINE}<=?) LIMIT 20""",
-                (self.clock(),))]
+                (self.clock(),)).fetchall()
+            replies = []
+            for row in rows:
+                reply = dict(row)
+                # The app the reply asks the user to open: the one the request's device registered.
+                app = reply.pop("app")
+                reply["app_name"] = json.loads(app)["name"] if app else HERMES_AGENT[0]
+                replies.append(reply)
+            return replies
 
     def reply_due(self, request_id):
         """When the request's unscheduled reply becomes ready (now or earlier if it is), or None once

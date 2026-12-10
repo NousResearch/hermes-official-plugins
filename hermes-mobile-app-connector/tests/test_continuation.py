@@ -156,7 +156,7 @@ def test_pending_tool_result_without_cron_seam_omits_followup_and_does_not_defer
 
     plugin.register(Context())
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: "Background refresh requested; iOS delivery is best effort.")
+    monkeypatch.setattr(plugin, "wake", lambda *_: "Background refresh requested; iOS delivery is best effort.")
 
     result = json.loads(asyncio.run(handlers["mobile_location"]({"wait_seconds": 0})))
     assert result["status"] == "pending"

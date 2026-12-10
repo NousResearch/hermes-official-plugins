@@ -1,6 +1,6 @@
 [project]
 name = "hermes-mobile-app-connector"
-version = "2.0.3"
+version = "2.0.4"
 description = "Push notifications and paired mobile device capabilities for Hermes Agent (official plugin)"
 readme = "README.md"
 license = { text = "MIT" }

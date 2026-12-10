@@ -71,6 +71,8 @@ Pair your Hermes install from the mobile app's notification and Device Access se
 3. Notifications, device wakes, and `deliver: push` cron deliveries work immediately without restarting the gateway.
 4. For Device Access, the app registers per-profile device grants and scopes via `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` (every agent starts with no device access).
 
+An app other than Hermes Agent adds `app` to that registration, such as `{"name": "Companion", "device": "mac"}` (`device` is `iphone`, `ipad`, `mac` or `android`). The tools then name that app and kind of device when they tell the agent what to ask of the user: to open the app, to share something with the agent, or to update the app. A device that registers no `app` is named as Hermes Agent on an iPhone.
+
 Values the operator configured always win over stored pairing and are the way to configure push without the app: `relay_url` and `install_key` under `platforms.push` in the profile's `config.yaml` first, then environment variables (or Hermes profile scoped secrets). `POST /pair` leaves operator values untouched and never writes them to `pairing.json`; it returns the configured install key, its `install_id`, and URL, and reports `"source": "config"` (from `platforms.push`) or `"source": "environment"`. A supplied `install_key` that differs from the configured one answers `409`. `GET /pair` reports the same settings without the key. `DELETE /pair` removes only the plugin's stored `pairing.json` and leaves configured values and the preview key intact.
 
 A running gateway reads the effective settings on every send, so a re-pair to a new relay URL or a `DELETE /pair` takes effect without a restart; after an unpair (with nothing configured) a send reports push as not configured and makes no request.
@@ -126,7 +128,7 @@ Mounted under `/api/plugins/hermes-mobile-app-connector/` (see `openapi.yaml` fo
 - `DELETE /api/plugins/hermes-mobile-app-connector/pair` — remove the plugin's stored `pairing.json` without touching environment values or the preview key.
 - `GET /api/plugins/hermes-mobile-app-connector/sessions/silent` — newest scheduled and webhook runs (up to 1,000) whose final reply was a silence marker.
 - `GET /api/plugins/hermes-mobile-app-connector/setup` — protocol version, plugin version, readiness state, and live profile names.
-- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, and features for a profile.
+- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, features, and app for a profile.
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/pending` — claim up to four waiting requests under a 35-second lease (requires `X-Hermes-Mobile-Device-Token`).
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/results/{request_id}` — submit the result for a claimed request (requires `X-Hermes-Mobile-Device-Token`).
 - `GET /api/plugins/hermes-mobile-app-connector/requests/{request_id}` — inspect a request's recorded state and result.

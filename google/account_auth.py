@@ -754,11 +754,11 @@ def refresh_access_token(
 
         current_nonce = latest.dpop_nonce
         clock_offset = 0
-        retried_nonce = False
+        nonce_retries = 0
         retried_skew = False
         retried_client = False
 
-        for _attempt in range(4):
+        for _attempt in range(5):
             local_now = float(now_fn())
             proof = build_refresh_proof(
                 latest.dpop_jwk_private,
@@ -810,6 +810,22 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
+                # Guard against a concurrent re-login that replaced the grant while this refresh ran.
+                current = owning_store.get_account(latest.sub)
+                if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
+                    return {
+                        "access_token": current.access_token or access_token,
+                        "refresh_token": current.refresh_token,
+                        "pool_refresh_token": _pool_refresh_pointer(current),
+                        "expires_in": max(1, int((current.expires_at or expires_at) - now_fn())),
+                        "expires_at": current.expires_at or expires_at,
+                        "refresh_token_expires_at": current.refresh_token_expires_at,
+                        "token_type": str(body.get("token_type") or "Bearer"),
+                        "sub": current.sub,
+                        "email": current.email,
+                        "dpop_nonce": current.dpop_nonce or persisted_nonce,
+                        "storage_backend": current.storage_backend,
+                    }
                 saved = owning_store.update_tokens(
                     latest.sub,
                     access_token=access_token,
@@ -832,8 +848,13 @@ def refresh_access_token(
                     "storage_backend": (saved or latest).storage_backend,
                 }
 
-            if _is_use_dpop_nonce_error(response.status_code, body, response) and response_nonce and not retried_nonce:
-                retried_nonce = True
+            if (
+                _is_use_dpop_nonce_error(response.status_code, body, response)
+                and response_nonce
+                and response_nonce != current_nonce
+                and nonce_retries < 2
+            ):
+                nonce_retries += 1
                 current_nonce = response_nonce
                 owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
                 continue
@@ -864,7 +885,27 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                owning_store.delete_account(latest.sub)
+                # Never delete a newer grant written by a concurrent re-login.
+                current = owning_store.get_account(latest.sub)
+                if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
+                    if current.access_token and not is_access_token_expiring(
+                        current.expires_at, margin_seconds=refresh_margin_seconds, now=now_fn()
+                    ):
+                        return {
+                            "access_token": current.access_token,
+                            "refresh_token": current.refresh_token,
+                            "pool_refresh_token": _pool_refresh_pointer(current),
+                            "expires_in": max(1, int((current.expires_at or 0) - now_fn())),
+                            "expires_at": current.expires_at,
+                            "refresh_token_expires_at": current.refresh_token_expires_at,
+                            "token_type": "Bearer",
+                            "sub": current.sub,
+                            "email": current.email,
+                            "dpop_nonce": current.dpop_nonce,
+                            "storage_backend": current.storage_backend,
+                        }
+                else:
+                    owning_store.delete_account(latest.sub)
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",
@@ -898,6 +939,7 @@ def ensure_fresh_access_token(
     *,
     sub: Optional[str] = None,
     force: bool = False,
+    rejected_access_token: Optional[str] = None,
     client_secret: Optional[str] = None,
     store: Optional[GoogleAccountStore] = None,
     http_post: Optional[Callable[..., Any]] = None,
@@ -905,15 +947,27 @@ def ensure_fresh_access_token(
     now_fn: Callable[[], float] = time.time,
     margin_seconds: int = PROACTIVE_REFRESH_MARGIN_SECONDS,
 ) -> dict[str, Any]:
-    """Return a valid Google access token, proactively refreshing when < 300s remain (or if *force*)."""
+    """Return a valid Google access token, proactively refreshing when < 300s remain (or if *force*).
+
+    When *rejected_access_token* is passed with ``force=True`` (e.g. after HTTP 401), callers
+    coalesce under the cross-process rotation lock: if a peer already rotated away from the
+    rejected token, the waiter adopts the fresh bearer instead of burning another single-use
+    refresh token.
+    """
     account_store = store or GoogleAccountStore()
     effective_store, _ = account_store.resolve_effective_store()
     record = effective_store.get_account(sub)
     if record is None:
         raise _err("No signed-in Google AI Ultra account found. Sign in with Google first.",
                    "google_not_signed_in", relogin=True)
-    if not force and record.access_token and not is_access_token_expiring(
-        record.expires_at, margin_seconds=margin_seconds, now=now_fn()
+    rejected = str(rejected_access_token or "").strip() or None
+    if (
+        not force
+        and record.access_token
+        and record.access_token != rejected
+        and not is_access_token_expiring(
+            record.expires_at, margin_seconds=margin_seconds, now=now_fn()
+        )
     ):
         return {
             "access_token": record.access_token,
@@ -922,15 +976,16 @@ def ensure_fresh_access_token(
             "email": record.email,
             "dpop_nonce": record.dpop_nonce,
         }
+    caller_tok = rejected or (record.access_token if force else None)
     return refresh_access_token(
         sub=record.sub,
-        caller_access_token=record.access_token if force else None,
+        caller_access_token=caller_tok,
         client_secret=client_secret,
         store=effective_store,
         http_post=http_post,
         http_get=http_get,
         now_fn=now_fn,
-        adopt_fresh=not force,
+        adopt_fresh=(not force) or bool(rejected),
         refresh_margin_seconds=margin_seconds,
     )
 

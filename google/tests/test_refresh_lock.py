@@ -392,3 +392,133 @@ def test_concurrent_cross_process_refresh_single_use_token(tmp_path, adopt_fresh
     assert record is not None, "the stored Google account was deleted by a spurious invalid_grant"
     assert record.refresh_token == f"rt_v{1 + expected_calls}", record.refresh_token
     assert (record.expires_at or 0) > time.time(), "the winner's access token was not persisted"
+
+
+def test_refresh_handles_double_dpop_nonce_rotation(tmp_path):
+    """Two consecutive distinct DPoP-Nonce challenges must both retry cleanly and persist the latest nonce."""
+    store_path = _seed_account(tmp_path, expires_at=int(time.time()) - 60)
+    _store_mod, store = _open_store(str(store_path))
+    auth_mod = load_plugin_module("account_auth")
+
+    seen_nonces = []
+
+    class _Resp:
+        def __init__(self, status_code, body, headers=None):
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, *, data, headers, timeout):
+        # Decode payload of DPoP JWT to observe nonce progression
+        dpop_parts = headers["DPoP"].split(".")
+        pad = "=" * ((4 - len(dpop_parts[1]) % 4) % 4)
+        import base64
+        claims = json.loads(base64.urlsafe_b64decode(dpop_parts[1] + pad))
+        seen_nonces.append(claims.get("nonce"))
+        if len(seen_nonces) == 1:
+            return _Resp(400, {"error": "use_dpop_nonce"}, {"DPoP-Nonce": "nonce-2"})
+        if len(seen_nonces) == 2:
+            return _Resp(400, {"error": "use_dpop_nonce"}, {"DPoP-Nonce": "nonce-3"})
+        return _Resp(
+            200,
+            {"access_token": "ya29.at_v2", "refresh_token": "rt_v2", "expires_in": 3600},
+            {"DPoP-Nonce": "nonce-4"},
+        )
+
+    res = auth_mod.refresh_access_token(
+        sub="sub-123",
+        client_id="cid-test",
+        client_secret="csec-test",
+        store=store,
+        http_post=fake_post,
+    )
+    assert seen_nonces == ["nonce_v1", "nonce-2", "nonce-3"]
+    assert res["access_token"] == "ya29.at_v2"
+    assert store.get_account("sub-123").dpop_nonce == "nonce-4"
+
+
+def test_concurrent_relogin_is_not_deleted_by_stale_invalid_grant(tmp_path):
+    """If a concurrent re-login replaces the grant while a refresh is in flight, 400 invalid_grant must not delete it."""
+    store_path = _seed_account(tmp_path, expires_at=int(time.time()) - 60)
+    _store_mod, store = _open_store(str(store_path))
+    auth_mod = load_plugin_module("account_auth")
+
+    class _Resp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.headers = {}
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, *, data, headers, timeout):
+        # Simulate concurrent re-login writing a fresh grant while our POST was in flight
+        store.update_tokens(
+            "sub-123",
+            access_token="ya29.fresh_relogin",
+            expires_at=int(time.time()) + 3500,
+            refresh_token="rt_relogin_new",
+        )
+        return _Resp(400, {"error": "invalid_grant"})
+
+    res = auth_mod.refresh_access_token(
+        sub="sub-123",
+        client_id="cid-test",
+        client_secret="csec-test",
+        store=store,
+        http_post=fake_post,
+    )
+    assert res["access_token"] == "ya29.fresh_relogin"
+    acct = store.get_account("sub-123")
+    assert acct is not None
+    assert acct.refresh_token == "rt_relogin_new"
+
+
+def test_ensure_fresh_coalesces_rejected_401_bearer(tmp_path):
+    """Two forced 401 refreshes for the same rejected token coalesce into a single token exchange."""
+    store_path = _seed_account(tmp_path, expires_at=int(time.time()) + 3000)
+    _store_mod, store = _open_store(str(store_path))
+    auth_mod = load_plugin_module("account_auth")
+
+    calls = []
+
+    class _Resp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.headers = {}
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, *, data, headers, timeout):
+        calls.append(data["refresh_token"])
+        return _Resp(
+            200,
+            {"access_token": "ya29.at_v2", "refresh_token": "rt_v2", "expires_in": 3600},
+        )
+
+    r1 = auth_mod.ensure_fresh_access_token(
+        sub="sub-123",
+        force=True,
+        rejected_access_token="at_v1",
+        client_secret="csec-test",
+        store=store,
+        http_post=fake_post,
+    )
+    # Second caller arrives with the same rejected bearer after r1 already rotated disk to ya29.at_v2
+    r2 = auth_mod.ensure_fresh_access_token(
+        sub="sub-123",
+        force=True,
+        rejected_access_token="at_v1",
+        client_secret="csec-test",
+        store=store,
+        http_post=fake_post,
+    )
+    assert r1["access_token"] == "ya29.at_v2"
+    assert r2["access_token"] == "ya29.at_v2"
+    assert len(calls) == 1, f"expected 1 refresh, got {len(calls)}"

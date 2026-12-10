@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 # fmt: off
 _MESSAGES: dict[str, dict[str, str]] = {
     'en': {
+        'gateway.notify.plain_fallback_prefix': '(Response formatting failed, plain text:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Always',
         'platform.feishu.approval.action_session': 'Session',
         'platform.feishu.approval.resolved_always': 'Approved permanently',
@@ -50,6 +51,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Approval expired — the command was not run (it already timed out or was resolved elsewhere).',
     },
     'af': {
+        'gateway.notify.plain_fallback_prefix': '(Antwoordformatering het misluk, gewone teks:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Altyd',
         'platform.feishu.approval.action_session': 'Sessie',
         'platform.feishu.approval.resolved_always': 'Permanent goedgekeur',
@@ -83,6 +85,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Goedkeuring het verval — die opdrag is nie uitgevoer nie (dit het reeds uitgetel of is elders afgehandel).',
     },
     'ar': {
+        'gateway.notify.plain_fallback_prefix': '(فشل تنسيق الرد، نص عادي:)\n\n{content}',
         'platform.feishu.approval.action_always': 'دائمًا',
         'platform.feishu.approval.action_session': 'الجلسة',
         'platform.feishu.approval.resolved_always': 'تمت الموافقة بشكل دائم',
@@ -116,6 +119,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ انتهت صلاحية الموافقة — لم يُنفَّذ الأمر (انتهت مهلته أو حُسم في مكان آخر).',
     },
     'de': {
+        'gateway.notify.plain_fallback_prefix': '(Formatierung der Antwort fehlgeschlagen, Klartext:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Dauerhaft',
         'platform.feishu.approval.action_session': 'Sitzung',
         'platform.feishu.approval.resolved_always': 'Dauerhaft genehmigt',
@@ -149,6 +153,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Genehmigung abgelaufen — der Befehl wurde nicht ausgeführt (Zeitüberschreitung oder bereits anderswo entschieden).',
     },
     'es': {
+        'gateway.notify.plain_fallback_prefix': '(Falló el formato de la respuesta, texto sin formato:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Siempre',
         'platform.feishu.approval.action_session': 'Sesión',
         'platform.feishu.approval.resolved_always': 'Aprobado permanentemente',
@@ -182,6 +187,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Aprobación expirada — el comando no se ejecutó (ya se agotó el tiempo o se resolvió en otro lugar).',
     },
     'fr': {
+        'gateway.notify.plain_fallback_prefix': '(Response formatting failed, plain text:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Toujours',
         'platform.feishu.approval.action_session': 'Session',
         'platform.feishu.approval.resolved_always': 'Approuvé définitivement',
@@ -215,6 +221,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': "⌛ Approbation expirée — la commande n'a pas été exécutée (délai dépassé ou déjà résolue ailleurs).",
     },
     'ga': {
+        'gateway.notify.plain_fallback_prefix': '(Theip ar fhormáidiú an fhreagra, gnáth-théacs:)\n\n{content}',
         'platform.feishu.approval.action_always': 'I gcónaí',
         'platform.feishu.approval.action_session': 'Seisiún',
         'platform.feishu.approval.resolved_always': 'Ceadaithe go buan',
@@ -248,6 +255,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Tá an cead imithe in éag — níor ritheadh an t-ordú (chuaigh sé thar am cheana nó réitíodh é in áit eile).',
     },
     'hu': {
+        'gateway.notify.plain_fallback_prefix': '(A válasz formázása nem sikerült, egyszerű szöveg:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Mindig',
         'platform.feishu.approval.action_session': 'Munkamenet',
         'platform.feishu.approval.resolved_always': 'Véglegesen jóváhagyva',
@@ -281,6 +289,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ A jóváhagyás lejárt — a parancs nem futott le (időtúllépés, vagy máshol már eldőlt).',
     },
     'it': {
+        'gateway.notify.plain_fallback_prefix': '(Formattazione della risposta non riuscita, testo semplice:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Sempre',
         'platform.feishu.approval.action_session': 'Sessione',
         'platform.feishu.approval.resolved_always': 'Approvato in modo permanente',
@@ -314,6 +323,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Approvazione scaduta — il comando non è stato eseguito (timeout già scattato o risolto altrove).',
     },
     'ja': {
+        'gateway.notify.plain_fallback_prefix': '(応答の書式設定に失敗したため、プレーンテキストで表示します:)\n\n{content}',
         'platform.feishu.approval.action_always': '常に',
         'platform.feishu.approval.action_session': 'セッション中',
         'platform.feishu.approval.resolved_always': '永続的に承認',
@@ -347,6 +357,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ 承認の有効期限が切れました — コマンドは実行されませんでした（すでにタイムアウトしたか、別の場所で処理済みです）。',
     },
     'ko': {
+        'gateway.notify.plain_fallback_prefix': '(응답 서식 지정에 실패해 일반 텍스트로 표시해요:)\n\n{content}',
         'platform.feishu.approval.action_always': '항상',
         'platform.feishu.approval.action_session': '세션',
         'platform.feishu.approval.resolved_always': '영구 승인됨',
@@ -380,6 +391,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ 승인이 만료되어 명령이 실행되지 않았어요 (이미 시간 초과되었거나 다른 곳에서 처리됨).',
     },
     'pt': {
+        'gateway.notify.plain_fallback_prefix': '(Falha na formatação da resposta, texto simples:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Sempre',
         'platform.feishu.approval.action_session': 'Sessão',
         'platform.feishu.approval.resolved_always': 'Aprovado permanentemente',
@@ -413,6 +425,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Aprovação expirada — o comando não foi executado (já excedeu o tempo limite ou foi resolvido em outro lugar).',
     },
     'ru': {
+        'gateway.notify.plain_fallback_prefix': '(Форматирование ответа не удалось, обычный текст:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Всегда',
         'platform.feishu.approval.action_session': 'На сеанс',
         'platform.feishu.approval.resolved_always': 'Одобрено навсегда',
@@ -446,6 +459,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Срок одобрения истёк — команда не выполнена (уже сработал тайм-аут или решение принято в другом месте).',
     },
     'tr': {
+        'gateway.notify.plain_fallback_prefix': '(Yanıt biçimlendirilemedi, düz metin:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Her zaman',
         'platform.feishu.approval.action_session': 'Oturum',
         'platform.feishu.approval.resolved_always': 'Kalıcı olarak onaylandı',
@@ -479,6 +493,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Onay süresi doldu — komut çalıştırılmadı (zaten zaman aşımına uğradı veya başka bir yerde sonuçlandı).',
     },
     'uk': {
+        'gateway.notify.plain_fallback_prefix': '(Не вдалося відформатувати відповідь, звичайний текст:)\n\n{content}',
         'platform.feishu.approval.action_always': 'Завжди',
         'platform.feishu.approval.action_session': 'На сеанс',
         'platform.feishu.approval.resolved_always': 'Схвалено назавжди',
@@ -512,6 +527,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ Час схвалення минув — команду не виконано (час уже вичерпано або її вирішено в іншому місці).',
     },
     'zh-hant': {
+        'gateway.notify.plain_fallback_prefix': '（回應格式化失敗，以純文字顯示：）\n\n{content}',
         'platform.feishu.approval.action_always': '永久',
         'platform.feishu.approval.action_session': '本次工作階段',
         'platform.feishu.approval.resolved_always': '已永久批准',
@@ -545,6 +561,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         'platform.shared.approval_expired': '⌛ 批准已逾期 — 指令未執行（已逾時或已在其他地方處理）。',
     },
     'zh': {
+        'gateway.notify.plain_fallback_prefix': '（响应格式化失败，以下为纯文本：）\n\n{content}',
         'platform.feishu.approval.action_always': '始终',
         'platform.feishu.approval.action_session': '本会话',
         'platform.feishu.approval.resolved_always': '已永久批准',

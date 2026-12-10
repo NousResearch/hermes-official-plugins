@@ -316,7 +316,14 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     user content that only carries functionResponse parts (or vice versa) — Gemini 3 accepts the fold but
     reads the text as a continuation of the tool result and returns an empty candidate (parallel
     functionResponse + functionResponse still merge); 3) the split pair stays API-valid via an interposed
-    placeholder model turn."""
+    placeholder model turn; 4) leading orphan functionResponse turns are dropped and a leading model
+    functionCall gets a placeholder user turn."""
+    # Drop leading orphan functionResponse turns before merging so a trimmed history starting with
+    # tool results neither trips HTTP 400 ("function response turn comes immediately after a function
+    # call turn") nor inserts a spurious interrupted-response turn before the first human message.
+    start = 0
+    while start < len(contents) and contents[start]["role"] == "user" and _has_function_response(contents[start]):
+        start += 1
     merged: list[dict[str, Any]] = []
     # Compatibility contract for native Gemini generateContent: 1) Same-role adjacent contents still merge
     # in general (strict user/model alternation for ordinary text turns and parallel tool-result grouping;
@@ -329,7 +336,7 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # unsafe to emit (#55125 — the reason this merge exists), the split pair is kept API-valid by
     # interposing a placeholder model turn between the functionResponse content and the human text content,
     # mirroring gemini-cli's INTERRUPTED_RESPONSE_PLACEHOLDER repair.
-    for content in contents:
+    for content in contents[start:]:
         prev = merged[-1] if merged else None
         same_role = prev is not None and prev["role"] == content["role"]
         if same_role and content["role"] == "user" and _has_function_response(prev) != _has_function_response(content):

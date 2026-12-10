@@ -25,6 +25,7 @@ from typing import Any, Iterator, Optional
 from .native_adapter import (
     _FREE_TIER_GUIDANCE,
     _SKIP_SIGNATURE,
+    _TRIMMED_HISTORY_PLACEHOLDER,
     GeminiAPIError,
     _response_text,
     gemini_http_error,
@@ -169,6 +170,17 @@ def _assistant_steps(message: dict[str, Any], names: dict[str, str]) -> list[dic
     return steps
 
 
+def _opens_with_function_call(steps: list[dict[str, Any]]) -> bool:
+    """True when the leading model turn (before any user_input or function_result) carries a function_call."""
+    for step in steps:
+        kind = step.get("type")
+        if kind == "function_call":
+            return True
+        if kind not in ("thought", "model_output"):
+            return False
+    return False
+
+
 def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
@@ -189,6 +201,17 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
                 steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
             else:
                 steps.append({"type": "user_input", "content": blocks})
+    # Drop any leading orphan function_result steps left when history trimming slices past the
+    # preceding assistant tool call (HTTP 400 "function response turn comes immediately after a
+    # function call turn"), before checking whether the remaining history opens with a function_call.
+    while steps and steps[0].get("type") == "function_result":
+        steps.pop(0)
+    # Interactions enforces the same turn-order rule as generateContent: a model function_call turn
+    # must follow a user_input or function_result step (HTTP 400 "function call turn comes immediately
+    # after a user turn or after a function response turn"). History trimming or compaction can leave
+    # a model function_call first, so open with a placeholder user_input step.
+    if _opens_with_function_call(steps):
+        steps.insert(0, {"type": "user_input", "content": [{"type": "text", "text": _TRIMMED_HISTORY_PLACEHOLDER}]})
     joined = "\n".join(part for part in system if part).strip()
     return steps, joined or None
 

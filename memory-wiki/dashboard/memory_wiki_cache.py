@@ -230,7 +230,14 @@ class SessionUnitCache:
         if self._path is None:
             return
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            # On disk the limit covers the JSON envelope and keys as well as the units.
+            # Reject on the opened descriptor, and bound the read even if the file grows.
+            with self._path.open("rb") as fh:
+                if os.fstat(fh.fileno()).st_size > self._max_bytes:
+                    return
+                raw = fh.read(self._max_bytes + 1)
+            if len(raw) > self._max_bytes:
+                return
             units = json.loads(raw).get("units", {})
         except (OSError, ValueError, AttributeError):
             return  # missing, corrupt, or future-format sidecar: rebuild from scratch

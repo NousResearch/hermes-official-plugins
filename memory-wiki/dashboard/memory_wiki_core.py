@@ -18,7 +18,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -462,12 +462,14 @@ _SINGLE_DAY_SESSION_BUDGET = 500
 _SINGLE_DAY_MESSAGE_BUDGET = 20_000
 
 
-def _day_epoch_bounds(date: str) -> tuple[float, float]:
-    """Return UTC [start, end) epoch timestamps for a ``YYYY-MM-DD`` date."""
-    from datetime import timezone as _utc_tz
-
-    start = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=_utc_tz.utc).timestamp()
-    return start, start + 86400.0
+def _day_epoch_bounds(date: str) -> tuple[float, float] | None:
+    """Return [start, end) in the same local calendar as ``_date_key``."""
+    try:
+        start = datetime.strptime(date, "%Y-%m-%d")
+        # Convert the two civil midnights separately: a DST day is not 86,400 seconds.
+        return start.timestamp(), (start + timedelta(days=1)).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _sessions_for_day(
@@ -478,7 +480,10 @@ def _sessions_for_day(
     max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
 ) -> list[dict]:
     """Return sessions overlapping ``date``, bounded by session and message budgets."""
-    day_start, day_end = _day_epoch_bounds(date)
+    bounds = _day_epoch_bounds(date)
+    if bounds is None:
+        return []
+    day_start, day_end = bounds
     sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
     selected: list[dict] = []
     msg_total = 0

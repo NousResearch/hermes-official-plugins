@@ -75,15 +75,59 @@ def _memory_cache():
     return cache.default_cache(cache_dir)
 
 
+class _StoreReader:
+    """The two reads memory_wiki_core makes (``list_sessions_rich`` / ``get_messages``), served by the storage
+    interface's read-only handle. Same rows as the deprecated ``hermes_state.SessionDB`` (which forwards to these
+    same repository calls); ``hermes_state`` is removed in a later Hermes release."""
+
+    def __init__(self, db_path: Path):
+        from persistence_assembly import open_persistence_reader
+
+        self._handle = open_persistence_reader(db_path)
+        self._store = self._handle.__enter__()
+        try:
+            self._store.ready()  # open now, as SessionDB(read_only=True) did, so a bad store fails here
+        except BaseException:
+            self.close()
+            raise
+
+    def list_sessions_rich(self, *, limit=20, offset=0, include_children=False, order_by_last_active=False,
+                           exclude_sources=None, include_hidden=False):
+        from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+
+        query = SessionQuery(
+            exclude_sources=tuple(exclude_sources or ()), include_children=include_children,
+            order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT,
+            include_hidden=include_hidden)
+        window = SessionWindow(limit=None if limit is not None and limit < 0 else limit, offset=max(offset, 0))
+        return [entry.as_list_row() for entry in self._store.sessions.list_sessions(query, window)]
+
+    def get_messages(self, session_id):
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+        request = TranscriptRead(view=TranscriptView.ACTIVE)
+        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, request)]
+
+    def close(self):
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            handle.__exit__(None, None, None)
+
+
 def _open_db():
     """Read-only handle on the active profile's ``state.db``; ``None`` when it does not exist yet."""
     from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
 
     db_path = get_hermes_home() / "state.db"
     if not db_path.exists():
         return None
-    return SessionDB(db_path=db_path, read_only=True)
+    try:
+        import persistence_assembly  # noqa: F401  (Hermes with the storage interface)
+    except ImportError:  # older Hermes: only the SessionDB API exists
+        from hermes_state import SessionDB
+
+        return SessionDB(db_path=db_path, read_only=True)
+    return _StoreReader(db_path)
 
 
 def _clamp(value: int, low: int, high: int) -> int:

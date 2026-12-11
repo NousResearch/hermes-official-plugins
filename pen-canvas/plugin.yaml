@@ -1,0 +1,17 @@
+name: pen-canvas
+label: Pen Canvas
+kind: standalone
+version: 0.1.0
+author: NousResearch
+homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/pen-canvas
+description: >
+  Design together with Hermes on a live pen.dev canvas beside the chat, in Hermes Desktop and the Hermes
+  Webapp. The Desktop half embeds the hosted pen.dev editor (no pen.dev app or account needed); one tool,
+  `pen_canvas`, lets the agent read pen's design guides, change the canvas through pen's own editor
+  tools, take screenshots and see what you selected. Pictures come from the image model you already use
+  in Hermes (`hermes tools` → Image Generation), saved next to the canvas. Every canvas is a real `.pen`
+  file in your Hermes home (`pens/`).
+requires_hermes: ">=1.0.0"
+provides_tools:
+  - pen_canvas
+provides_hooks: []

@@ -33,6 +33,10 @@ declare module '@hermes/plugin-sdk' {
     name: string
     payload: unknown
     sessionId: string
+    /** Aborted once the Python half stopped waiting (older hosts: absent). */
+    signal?: AbortSignal
+    /** The chat belongs to the profile `ctx.rest` talks to (older hosts: absent). */
+    windowServesProfile?: boolean
     windowShowsSession: boolean
   }
 

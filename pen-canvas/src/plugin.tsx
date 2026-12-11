@@ -308,9 +308,10 @@ function createCanvas(ctx: PluginContext) {
     const sessionId = request.sessionId
     const ours = Boolean(live && live.sessionId === sessionId)
 
-    if (!ours && !request.windowShowsSession) {
-      // Every attached window gets the request: one showing neither this chat nor its canvas leaves it
-      // to the one that does (with none, the tool hears so at once).
+    // The host asks one window at a time. Another profile's chat is never ours to act on (its canvases
+    // live in that profile's library, which `ctx.rest` here cannot reach), and a window showing neither
+    // this chat nor its canvas leaves it to the next (with none, the tool hears so at once).
+    if (request.windowServesProfile === false || (!ours && !request.windowShowsSession)) {
       return request.decline()
     }
 
@@ -350,6 +351,10 @@ function createCanvas(ctx: PluginContext) {
           return {
             error: `The canvas has no tool named '${name}'. Its tools are: ${bridge.toolNames.join(', ')}. Every change is execute({input: '<pen script>'}); read read_skill({path: 'execute.md'}) for the API.`
           }
+        }
+
+        if (request.signal?.aborted) {
+          throw new Error('The tool stopped waiting before the canvas was ready; nothing was changed.')
         }
 
         return bridge.callTool(name, args)

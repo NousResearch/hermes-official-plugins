@@ -95,6 +95,36 @@ class QQCloseError(Exception):
         super().__init__(f"WebSocket closed (code={self.code}, reason={self.reason})")
 
 
+def _parse_int_code(value: Any) -> Optional[int]:
+    """Parse a QQ numeric error code field, rejecting booleans and non-numeric values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class QQBotAPIError(RuntimeError):
+    """Raised on QQ Bot REST HTTP >= 400 responses; carries structured status and QQ error codes."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        qq_code: Optional[int] = None,
+        err_code: Optional[int] = None,
+    ) -> None:
+        self.status_code = status_code
+        self.qq_code = qq_code
+        self.err_code = err_code
+        super().__init__(message)
+
+    @property
+    def error_codes(self) -> tuple[int, ...]:
+        """Structured integer QQ error codes reported by the API (err_code, code)."""
+        return tuple(c for c in (self.err_code, self.qq_code) if c is not None)
 
 
 def check_qq_requirements() -> bool:
@@ -1425,10 +1455,21 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
             data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
             if resp.status_code >= 400:
-                qq_code = data.get("code")
-                code_info = f" (QQ code {qq_code})" if qq_code is not None else ""
-                raise RuntimeError(
-                    f"QQ Bot API error [{resp.status_code}] {path}{code_info}: {data.get('message', data)}")
+                payload = data if isinstance(data, dict) else {}
+                qq_code = _parse_int_code(payload.get("code"))
+                err_code = _parse_int_code(payload.get("err_code"))
+                code_parts = []
+                if qq_code is not None:
+                    code_parts.append(f"QQ code {qq_code}")
+                if err_code is not None and err_code != qq_code:
+                    code_parts.append(f"err_code {err_code}")
+                code_info = f" ({', '.join(code_parts)})" if code_parts else ""
+                raise QQBotAPIError(
+                    f"QQ Bot API error [{resp.status_code}] {path}{code_info}: {payload.get('message', data)}",
+                    status_code=resp.status_code,
+                    qq_code=qq_code,
+                    err_code=err_code,
+                )
             return data
         except httpx.TimeoutException as exc:
             raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
@@ -1507,6 +1548,34 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return await send_chunks(chunks, _send_one)
 
     _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
+    # Structured QQ Bot OpenAPI v2 error codes (``err_code`` / ``code``) whose failure is
+    # permanent for this request (unlike generic HTTP 400 or rate-limit code 22009).
+    _FINAL_QQ_ERROR_CODES: frozenset[int] = frozenset({
+        40034005,  # passive reply msg_id expired
+        40054005,  # duplicate (msg_id, msg_seq) deduplicated
+        40034102,  # proactive message permission denied
+        11251,     # missing API permission
+        11253,     # missing proactive/send permission
+    })
+
+    @classmethod
+    def _is_final_qq_error_code(cls, codes: tuple[int, ...]) -> bool:
+        return any(code in cls._FINAL_QQ_ERROR_CODES for code in codes)
+
+    def _send_retry_is_final(self, result: "SendResult") -> bool:
+        """True when a failed send carries a terminal QQ error code field (never matches message text)."""
+        raw = getattr(result, "raw_response", None)
+        if not isinstance(raw, dict):
+            return False
+        codes = tuple(
+            c for c in (
+                _parse_int_code(raw.get("err_code")),
+                _parse_int_code(raw.get("qq_code")),
+                _parse_int_code(raw.get("code")),
+            )
+            if c is not None
+        )
+        return self._is_final_qq_error_code(codes)
 
     async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
         last_exc: Optional[Exception] = None
@@ -1518,8 +1587,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 return await sender(chat_id, content, reply_to)
             except Exception as exc:
                 last_exc = exc
-                if any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
-                    break  # permanent — don't retry
+                if isinstance(exc, QQBotAPIError):
+                    if self._is_final_qq_error_code(exc.error_codes):
+                        break  # terminal QQ business error code — don't retry
+                elif any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
+                    break  # non-QQAPI permanent error — don't retry
                 if attempt < 2:
                     delay = 1.0 * (2 ** attempt)
                     logger.warning("[%s] send retry %d/3 after %.1fs: %s", self._log_tag, attempt + 1, delay, exc)
@@ -1527,6 +1599,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         error_msg = (str(last_exc) or type(last_exc).__name__) if last_exc else "Unknown error"
         logger.error("[%s] Send failed: %s", self._log_tag, error_msg)
+        if isinstance(last_exc, QQBotAPIError):
+            retryable = not self._is_final_qq_error_code(last_exc.error_codes)
+            raw_error = {
+                "status_code": last_exc.status_code,
+                "qq_code": last_exc.qq_code,
+                "err_code": last_exc.err_code,
+            }
+            return SendResult(success=False, error=error_msg, retryable=retryable, raw_response=raw_error)
         retryable = not any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
         return SendResult(success=False, error=error_msg, retryable=retryable)
 

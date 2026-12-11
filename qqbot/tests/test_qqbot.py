@@ -1286,3 +1286,138 @@ class TestReadEventsClosedWsGuard:
         with pytest.raises(RuntimeError):
             asyncio.run(adapter._read_events())
 
+
+# ---------------------------------------------------------------------------
+# Structured QQ error-code classification
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotErrorCodeClassification:
+    """Verify send error classification keys on structured QQ code / err_code fields, not error text."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_api_request_captures_qq_code_and_err_code(self):
+        """_api_request raises QQBotAPIError (a RuntimeError subclass) carrying code and err_code."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._auth_headers = mock.AsyncMock(return_value={"Authorization": "QQBot tok"})
+        fake_resp = mock.MagicMock(status_code=400, content=b"{}")
+        fake_resp.json.return_value = {
+            "message": "回复消息msg_id已过期",
+            "code": 22009,
+            "err_code": 40034005,
+        }
+        fake_client = mock.MagicMock()
+        fake_client.request = mock.AsyncMock(return_value=fake_resp)
+        adapter._http_client = fake_client
+
+        with pytest.raises(QQBotAPIError) as exc_info:
+            await adapter._api_request("POST", "/v2/groups/g1/messages", {"content": "hi"})
+
+        exc = exc_info.value
+        assert isinstance(exc, RuntimeError)
+        assert exc.status_code == 400
+        assert exc.qq_code == 22009
+        assert exc.err_code == 40034005
+        assert "(QQ code 22009, err_code 40034005)" in str(exc)
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_stops_immediately_on_terminal_qq_err_code(self):
+        """Terminal QQ error code (e.g. 40034005 expired msg_id) does not retry and returns retryable=False."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (err_code 40034005): expired",
+                status_code=400,
+                err_code=40034005,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert len(attempts) == 1
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert adapter._send_retry_is_final(result) is True
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_still_retries_non_final_http_400_errors(self, monkeypatch):
+        """HTTP 400 with a retryable/non-final QQ code (e.g. 22009 rate limit) must still retry."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        monkeypatch.setattr(asyncio, "sleep", mock.AsyncMock())
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(len(attempts) + 1)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (QQ code 22009): msg limit exceed",
+                status_code=400,
+                qq_code=22009,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 3
+        assert result.success is False
+        assert result.retryable is True
+        assert adapter._send_retry_is_final(result) is False
+
+    def test_send_retry_is_final_ignores_error_text_without_structured_code(self):
+        """Error text containing '400', 'msgid', or '过期' without a terminal QQ code must NOT be treated as final."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="QQ Bot API error [400]: msgid已经过期")
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="transient", raw_response={"qq_code": 22009})
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="expired", raw_response={"err_code": 40034005})
+        ) is True
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="denied", raw_response={"code": 40034102})
+        ) is True
+
+    @pytest.mark.asyncio
+    async def test_send_with_retry_bypasses_fallback_on_terminal_qq_error_code(self):
+        """_send_with_retry must not trigger plain-text fallback when SendResult carries a terminal QQ code."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        send_calls = []
+
+        async def fake_send(chat_id, content, reply_to=None, metadata=None):
+            send_calls.append((content, reply_to))
+            return SendResult(
+                success=False,
+                error="QQ Bot API error [400] (err_code 40034005): expired",
+                retryable=False,
+                raw_response={"status_code": 400, "qq_code": None, "err_code": 40034005},
+            )
+
+        adapter.send = fake_send
+        result = await adapter._send_with_retry("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert result.success is False
+        assert len(send_calls) == 1
+

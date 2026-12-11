@@ -57,6 +57,7 @@ PARAMETER = "option"
 #: Entry keys copied into the route (same meaning as the matching core route fields).
 ROUTE_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier")
 DAYBREAK_KEY = "daybreak"
+REQUIRE_TOOLS_KEY = "require_tools"
 _warned: set[str] = set()
 
 
@@ -87,14 +88,36 @@ def _entry_problem(entry: Any) -> str:
         return f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
     if daybreak is True and not _is_codex(_text(entry, "provider")):
         return f"sets {DAYBREAK_KEY}: true, which needs provider: openai-codex"
+    req_tools = entry.get(REQUIRE_TOOLS_KEY)
+    if req_tools is not None and not isinstance(req_tools, bool):
+        return f"has {REQUIRE_TOOLS_KEY}: {req_tools!r}; use true or false"
     return ""
 
 
-def _is_codex(provider: str) -> bool:
+def _normalize_provider(provider: str) -> str:
     if not provider:
-        return False
+        return ""
     from hermes_cli.models import normalize_provider
-    return normalize_provider(provider) == "openai-codex"
+    return normalize_provider(provider)
+
+
+def _is_codex(provider: str) -> bool:
+    return _normalize_provider(provider) == "openai-codex"
+
+
+def _is_openrouter(provider: str) -> bool:
+    return _normalize_provider(provider) == "openrouter"
+
+
+def configured_require_tools(settings: Mapping[str, Any]) -> bool:
+    """Opt-in OpenRouter tool-support check (defaults to ``False``)."""
+    raw = settings.get(REQUIRE_TOOLS_KEY)
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        _warn_once("%s.%s must be true or false; ignoring it.", SETTINGS_PATH, REQUIRE_TOOLS_KEY)
+        return False
+    return raw
 
 
 def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -123,7 +146,8 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         if isinstance(entry.get("fallback_providers"), list):
             route["fallback_providers"] = list(entry["fallback_providers"])
         options[name] = {"description": _text(entry, "description"), "route": route,
-                         "daybreak": entry.get(DAYBREAK_KEY) is True}
+                         "daybreak": entry.get(DAYBREAK_KEY) is True,
+                         REQUIRE_TOOLS_KEY: entry.get(REQUIRE_TOOLS_KEY)}
     return options
 
 
@@ -172,6 +196,31 @@ def _daybreak_route(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
     return {**route, "request_overrides": {**overrides, "extra_body": extra_body}}
 
 
+def _tool_support_guard(name: str, route: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Refuse an OpenRouter route whose model definitively lacks tool support.
+
+    Custom ``base_url`` endpoints and non-OpenRouter providers skip the guard. When tool-support
+    metadata cannot be resolved (offline, unlisted, or ``supported_parameters`` omitted), dispatch
+    fails open.
+    """
+    if _text(route, "base_url") or not _is_openrouter(_text(route, "provider")):
+        return route
+    model = _text(route, "model")
+    if not model:
+        return route
+    from . import tool_support
+    supported = tool_support.supports_tools(model)
+    if supported is None:
+        _warn_once("Option %r (%s): OpenRouter tool support unavailable; allowing dispatch.", name, model)
+        return route
+    if not supported:
+        from agent.delegation_provider import DelegationRouteError
+        raise DelegationRouteError(
+            f"Option {name!r} ({model}) does not advertise tool support on OpenRouter. "
+            f"Repoint to a tool-capable model or set {REQUIRE_TOOLS_KEY}: false.")
+    return route
+
+
 class ModelMapDelegationProvider(DelegationProvider):
     """``delegation.backend: model_map``: the model picks a named model option per subagent, from the
     options in ``delegation.backends.model_map``."""
@@ -189,10 +238,10 @@ class ModelMapDelegationProvider(DelegationProvider):
         return "The agent picks a named model route for each subagent."
 
     def snapshot_settings(self, config: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Pin active routes, not the saved preset library, into the session database."""
+        """Pin active routes and opt-in tool guard, not the saved preset library, into the session database."""
         from copy import deepcopy
         settings = self.settings(config)
-        return deepcopy({key: settings[key] for key in ("options", "default") if key in settings})
+        return deepcopy({key: settings[key] for key in ("options", "default", REQUIRE_TOOLS_KEY) if key in settings})
 
     @property
     def route_keys(self) -> tuple[str, ...]:
@@ -236,4 +285,8 @@ class ModelMapDelegationProvider(DelegationProvider):
         route = options[chosen]["route"]
         if options[chosen]["daybreak"]:
             route = _daybreak_route(chosen, route)
+        require_default = configured_require_tools(settings)
+        route_req = options[chosen][REQUIRE_TOOLS_KEY]
+        if route_req is True or (route_req is None and require_default):
+            route = _tool_support_guard(chosen, route)
         return {**route, "label": chosen}

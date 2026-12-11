@@ -265,12 +265,13 @@ class SecurityService:
         return {'total': len(excluded), 'byReason': reasons, 'items': listed[:limit], 'itemsTruncated': len(listed) > limit}
 
     @classmethod
-    def _summarized(cls, scan):
+    def _summarized(cls, scan, excluded_limit=500):
         """A scan row for reads: the stored exclusion list can exceed the dashboard response cap."""
-        excluded = scan['options'].get('excluded')
+        options = scan.get('options')
+        excluded = options.get('excluded') if isinstance(options, dict) else None
         if not isinstance(excluded, list):
             return scan
-        return {**scan, 'options': {**scan['options'], 'excluded': cls._excluded_summary(excluded)}}
+        return {**scan, 'options': {**options, 'excluded': cls._excluded_summary(excluded, limit=excluded_limit)}}
 
     def start_scan(self, *, user_authorized=False, authorization_source=None, background_dependencies=False,
                    background=False, **opts):
@@ -885,21 +886,28 @@ class SecurityService:
             return json.loads(read_artifact(scan_dir(self.data_dir, scan_id), 'coverage.json'))
         return build_coverage(scan, self.store.inventory(scan_id), self.store.coverage_units(scan_id), self._attempts(scan_id), self._packets(scan), self._candidates(scan_id))
 
-    def coverage_view(self, scan_id):
+    def coverage_view(self, scan_id, limit=500):
         """Coverage for the workbench and agent reads: files a focused standard scan skipped by design
-        are counted by reason, not listed one by one (tens of thousands of paths on a large
-        repository). coverage.json in the sealed report keeps the full list."""
+        and files outside a scoped scan are counted by reason, not listed one by one (tens of
+        thousands of paths on a large repository); the remaining listed paths are capped.
+        coverage.json in the sealed report keeps the full list."""
         result = self.coverage(scan_id)
         files = result.get('files', {})
-        kept, by_design = [], {}
-        for item in files.get('excluded', []):
+        raw = files.get('excluded', [])
+        kept, by_design, by_reason = [], {}, {}
+        for item in raw:
             reason = str(item.get('reason', ''))
+            by_reason[reason] = by_reason.get(reason, 0) + 1
             if reason.startswith('standard_'):
                 by_design[reason] = by_design.get(reason, 0) + 1
-            else:
+            elif reason != 'out_of_scope':
                 kept.append(item)
-        if by_design:
-            result['files'] = {**files, 'excluded': kept, 'excludedByDesign': dict(sorted(by_design.items()))}
+        if by_design or len(kept) != len(raw) or len(kept) > limit:
+            updated = {**files, 'excluded': kept[:limit], 'excludedTotal': len(raw),
+                       'excludedByReason': dict(sorted(by_reason.items())), 'excludedTruncated': len(kept) > limit}
+            if by_design:
+                updated['excludedByDesign'] = dict(sorted(by_design.items()))
+            result['files'] = updated
         return result
 
     def finalize(self, scan_id):
@@ -1073,7 +1081,8 @@ class SecurityService:
 
     def list_scans(self, **filters):
         self._filters(filters, {'q', 'status', 'repo_key', 'limit', 'offset'})
-        return self.store.list_scans(**filters)
+        result = self.store.list_scans(**filters)
+        return {**result, 'items': [self._summarized(item, excluded_limit=0) for item in result['items']]}
 
     def workbench_scans(self, *, q=None, status=None, mode=None, repo_key=None, limit=50, offset=0):
         """Read-only SQL pagination including the desktop's scan-mode and repository filters."""
@@ -1100,7 +1109,7 @@ class SecurityService:
         for item in items:
             item['stall'] = self.stall(item)
             item['timing'] = timing.scan_timing(item, now)
-        return {'items': [self._summarized(item) for item in items], 'total': total}
+        return {'items': [self._summarized(item, excluded_limit=0) for item in items], 'total': total}
 
     def workbench_findings(self, *, q=None, triage=None, severity=None, evidence_state=None,
                            validation_level=None, repo_key=None, folder=None, owasp=None,

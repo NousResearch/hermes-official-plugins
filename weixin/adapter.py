@@ -357,23 +357,45 @@ async def _get_upload_url(
 class _RetryableCDNUploadError(RuntimeError):
     """Transient CDN upload failure (HTTP 5xx other than invalid-content codes) that can be retried."""
 
+    def __init__(self, message: str, *, status: int, error_code: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_code = error_code
+
+
+async def _read_error_snippet(response: Any, *, max_bytes: int = 1024, max_chars: int = 200) -> str:
+    """Read a bounded, UTF-8-safe snippet from an error response body."""
+    content = getattr(response, "content", None)
+    reader = getattr(content, "read", None)
+    if callable(reader):
+        chunk = await reader(max_bytes)
+        if isinstance(chunk, (bytes, bytearray, memoryview)):
+            return bytes(chunk[:max_bytes]).decode("utf-8", errors="replace")[:max_chars]
+        return str(chunk)[:max_chars]
+    return (await response.text())[:max_chars]
+
 
 async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
     """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors."""
     async def _do() -> str:
-        async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
+        async with session.post(
+            upload_url,
+            data=ciphertext,
+            headers={"Content-Type": "application/octet-stream"},
+            allow_redirects=False,
+        ) as response:
             encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
             if encrypted_param:
                 await response.read()
                 return encrypted_param
-            raw = (await response.text())[:200]
+            raw = await _read_error_snippet(response)
             if response.status == 200:
                 raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}")
-            error_code = (response.headers.get("x-error-code") or "").strip()
+            error_code = " ".join((response.headers.get("x-error-code") or "").split())[:64]
             code_suffix = f" (x-error-code={error_code})" if error_code else ""
             msg = f"CDN upload HTTP {response.status}{code_suffix}: {raw}"
-            if response.status >= 500 and error_code not in _CDN_NON_RETRYABLE_ERROR_CODES:
-                raise _RetryableCDNUploadError(msg)
+            if 500 <= response.status < 600 and error_code not in _CDN_NON_RETRYABLE_ERROR_CODES:
+                raise _RetryableCDNUploadError(msg, status=response.status, error_code=error_code)
             raise RuntimeError(msg)
 
     retries = 0
@@ -385,12 +407,16 @@ async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: byte
                 raise
             retries += 1
             delay = MEDIA_UPLOAD_RETRY_DELAY_SECONDS * retries
+            if isinstance(exc, _RetryableCDNUploadError):
+                reason = f"HTTP {exc.status} (x-error-code={exc.error_code})" if exc.error_code else f"HTTP {exc.status}"
+            else:
+                reason = type(exc).__name__
             logger.warning(
                 "Weixin media upload attempt %d/%d failed; retrying in %.1fs: %s",
                 retries,
                 MEDIA_UPLOAD_RETRY_COUNT + 1,
                 delay,
-                exc or type(exc).__name__,
+                reason,
             )
             await asyncio.sleep(delay)
 

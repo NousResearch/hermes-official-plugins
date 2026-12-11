@@ -243,6 +243,38 @@ YAML there and edit those routes outside Desktop.
 account): a tier the route does not offer refuses the spawn with a tool error instead of silently
 running at another tier. An unknown `reasoning_effort` is refused the same way.
 
+#### Optional OpenRouter input cost cap
+
+Set `max_input_usd_per_m` under `delegation.backends.model_map` to opt in to a per-million-input-token
+cap on OpenRouter routes (disabled by default; no network call is made unless configured):
+
+```yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      max_input_usd_per_m: 0.75   # optional USD / 1M input tokens (OpenRouter routes only)
+      options:
+        - name: fast
+          description: "Cheap and quick: lookups and summaries."
+          provider: openrouter
+          model: google/gemini-2.5-flash-lite
+        - name: deep
+          description: "Careful design work."
+          provider: openrouter
+          model: anthropic/claude-sonnet-5.5
+          cost_cap_exempt: true   # optional per-route opt-out from the cap
+```
+
+- When enabled, OpenRouter input prices are fetched from the public `/api/v1/models` endpoint (no
+  API key sent) and cached for 24 hours at `<HERMES_HOME>/cache/delegation-model-pricing.json`.
+- Non-exempt OpenRouter routes over the cap are refused with a `DelegationRouteError` naming the
+  route and fix. Set `cost_cap_exempt: true` on a route to exempt it.
+- Local/custom `base_url` routes and non-OpenRouter providers skip the cap. When a model's price
+  cannot be resolved (offline, unlisted, or dynamic pricing), dispatch fails open with a warning.
+- `hermes delegation config --show` prints the active cap and per-route verdicts (`OK`, `OVER cap`,
+  `exempt`, or `cost unknown`) only when `max_input_usd_per_m` is configured.
+
 ### Profile routes (`profile_routes`)
 
 ```yaml

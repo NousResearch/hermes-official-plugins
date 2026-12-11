@@ -45,6 +45,7 @@ never run without the program.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Mapping, Optional
 
 from agent.delegation_provider import DelegationProvider
@@ -57,6 +58,8 @@ PARAMETER = "option"
 #: Entry keys copied into the route (same meaning as the matching core route fields).
 ROUTE_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier")
 DAYBREAK_KEY = "daybreak"
+COST_CAP_KEY = "max_input_usd_per_m"
+COST_CAP_EXEMPT_KEY = "cost_cap_exempt"
 _warned: set[str] = set()
 
 
@@ -87,14 +90,37 @@ def _entry_problem(entry: Any) -> str:
         return f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
     if daybreak is True and not _is_codex(_text(entry, "provider")):
         return f"sets {DAYBREAK_KEY}: true, which needs provider: openai-codex"
+    exempt = entry.get(COST_CAP_EXEMPT_KEY)
+    if exempt is not None and not isinstance(exempt, bool):
+        return f"has {COST_CAP_EXEMPT_KEY}: {exempt!r}; use true or false"
     return ""
 
 
-def _is_codex(provider: str) -> bool:
+def _normalize_provider(provider: str) -> str:
     if not provider:
-        return False
+        return ""
     from hermes_cli.models import normalize_provider
-    return normalize_provider(provider) == "openai-codex"
+    return normalize_provider(provider)
+
+
+def _is_codex(provider: str) -> bool:
+    return _normalize_provider(provider) == "openai-codex"
+
+
+def _is_openrouter(provider: str) -> bool:
+    return _normalize_provider(provider) == "openrouter"
+
+
+def configured_cost_cap(settings: Mapping[str, Any]) -> Optional[float]:
+    """Opt-in OpenRouter input cost cap (USD per million input tokens), or ``None`` when unset/invalid."""
+    raw = settings.get(COST_CAP_KEY)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+        _warn_once("%s.%s must be a non-negative number (USD per million input tokens); ignoring it.",
+                   SETTINGS_PATH, COST_CAP_KEY)
+        return None
+    return float(raw)
 
 
 def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -123,7 +149,8 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         if isinstance(entry.get("fallback_providers"), list):
             route["fallback_providers"] = list(entry["fallback_providers"])
         options[name] = {"description": _text(entry, "description"), "route": route,
-                         "daybreak": entry.get(DAYBREAK_KEY) is True}
+                         "daybreak": entry.get(DAYBREAK_KEY) is True,
+                         COST_CAP_EXEMPT_KEY: entry.get(COST_CAP_EXEMPT_KEY) is True}
     return options
 
 
@@ -172,6 +199,30 @@ def _daybreak_route(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
     return {**route, "request_overrides": {**overrides, "extra_body": extra_body}}
 
 
+def _cost_guard(name: str, route: Mapping[str, Any], cap: float) -> Mapping[str, Any]:
+    """Refuse a non-exempt OpenRouter route over ``cap`` USD per million input tokens.
+
+    Custom ``base_url`` endpoints and non-OpenRouter providers skip the guard. When a model's
+    price cannot be resolved (offline, unlisted, or dynamic pricing), dispatch fails open.
+    """
+    if _text(route, "base_url") or not _is_openrouter(_text(route, "provider")):
+        return route
+    model = _text(route, "model")
+    if not model:
+        return route
+    from . import pricing
+    price = pricing.input_price_per_m(model)
+    if price is None:
+        _warn_once("Option %r (%s): OpenRouter input price unavailable; allowing dispatch.", name, model)
+        return route
+    if price > cap:
+        from agent.delegation_provider import DelegationRouteError
+        raise DelegationRouteError(
+            f"Option {name!r} ({model}) costs {pricing.format_usd_per_m(price)}/M input, over the "
+            f"{pricing.format_usd_per_m(cap)}/M cap. Repoint to a cheaper model or set {COST_CAP_EXEMPT_KEY}: true.")
+    return route
+
+
 class ModelMapDelegationProvider(DelegationProvider):
     """``delegation.backend: model_map``: the model picks a named model option per subagent, from the
     options in ``delegation.backends.model_map``."""
@@ -189,10 +240,10 @@ class ModelMapDelegationProvider(DelegationProvider):
         return "The agent picks a named model route for each subagent."
 
     def snapshot_settings(self, config: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Pin active routes, not the saved preset library, into the session database."""
+        """Pin active routes and opt-in cap, not the saved preset library, into the session database."""
         from copy import deepcopy
         settings = self.settings(config)
-        return deepcopy({key: settings[key] for key in ("options", "default") if key in settings})
+        return deepcopy({key: settings[key] for key in ("options", "default", COST_CAP_KEY) if key in settings})
 
     @property
     def route_keys(self) -> tuple[str, ...]:
@@ -236,4 +287,7 @@ class ModelMapDelegationProvider(DelegationProvider):
         route = options[chosen]["route"]
         if options[chosen]["daybreak"]:
             route = _daybreak_route(chosen, route)
+        cap = configured_cost_cap(settings)
+        if cap is not None and not options[chosen][COST_CAP_EXEMPT_KEY]:
+            route = _cost_guard(chosen, route, cap)
         return {**route, "label": chosen}

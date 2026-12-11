@@ -2,7 +2,7 @@
 
 The Hermes plugin loader imports a directory plugin as a package (``hermes_plugins.<slug>``) so the
 relative imports in ``__init__.py`` resolve; tests mirror that under a stable alias. Hermes core
-(``hermes_cli``, ``model_tools``, ``hermes_state``) must be importable: run with a hermes-agent
+(``hermes_cli``, ``model_tools``, ``persistence_assembly``) must be importable: run with a hermes-agent
 checkout on ``PYTHONPATH``.
 """
 

@@ -484,8 +484,14 @@ components:
           maxItems: 64
           items: {type: string}
           description: >
-            What this app version can do beyond its grants, such as `reminders.update` and
-            `reminders.query`. Absent from older apps, which have none of them; unknown names are ignored.
+            What this app version can do beyond its grants, such as `reminders.update`,
+            `reminders.query` and `calendar.update`. Absent from older apps, which have none of them;
+            unknown names are ignored. An app registers `calendar.update` once it runs the
+            `calendar.update` operation (grant `calendar.write`): arguments `id` (an event id from
+            `calendar.events` or `calendar.create`) and at least one of `title`, `start`, `end`,
+            `notes` (an empty string clears them) and `calendar_id` (move to that shared calendar);
+            omitted fields stay unchanged, and an event outside the shared writable calendars answers
+            `unavailable`.
     DeviceRegistered:
       type: object
       additionalProperties: false
@@ -507,7 +513,7 @@ components:
             - {type: "null"}
         operation:
           type: string
-          description: Such as `calendar.events` or `reminders.create`.
+          description: Such as `calendar.events`, `calendar.update` or `reminders.create`.
         arguments:
           type: object
           additionalProperties: true

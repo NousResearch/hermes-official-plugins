@@ -23,6 +23,7 @@ ALL_DEVICE_TOOLS = {
     "mobile_request_result",
     "mobile_calendar_events",
     "mobile_calendar_create",
+    "mobile_calendar_update",
     "mobile_reminders_list",
     "mobile_reminder_create",
     "mobile_reminder_complete",
@@ -81,25 +82,30 @@ def test_all_device_tools_gate_on_paired_device_without_creating_bridge_db(tmp_p
     plugin.register(Context())
     assert set(tools) == ALL_DEVICE_TOOLS
 
-    # All 15 non-update tools share one check_fn (one cached probe per pass); update uses can_update_reminders.
+    # All non-update tools share one check_fn (one cached probe per pass); the update tools check their feature.
+    feature_checks = {"mobile_reminder_update": plugin.can_update_reminders,
+                      "mobile_calendar_update": plugin.can_update_calendar}
     for name, entry in tools.items():
-        if name == "mobile_reminder_update":
-            assert entry["check_fn"] is plugin.can_update_reminders
-        else:
-            assert entry["check_fn"] is plugin.has_paired_device
+        assert entry["check_fn"] is feature_checks.get(name, plugin.has_paired_device)
 
     # Unpaired home: every tool's check_fn returns False and neither plugin-data nor bridge.db is created.
     assert [name for name, entry in tools.items() if entry["check_fn"]()] == []
     assert not (home / "plugin-data").exists()
 
-    # After pairing a device without reminders.update: the 15 base tools pass, update stays off.
+    # After pairing a device without the update features: the base tools pass, the update tools stay off.
     store = bridge.open_store(home)
     store.register("phone", "Phone", ["location.read"], TOKEN)
     offered = {name for name, entry in tools.items() if entry["check_fn"]()}
-    assert offered == ALL_DEVICE_TOOLS - {"mobile_reminder_update"}
+    assert offered == ALL_DEVICE_TOOLS - set(feature_checks)
 
-    # After enabling reminders.write + reminders.update feature: all 16 tools pass.
+    # After enabling reminders.write + reminders.update feature: reminder editing is offered.
     store.register("phone", "Phone", ["reminders.write"], TOKEN, features=["reminders.update"])
+    offered = {name for name, entry in tools.items() if entry["check_fn"]()}
+    assert offered == ALL_DEVICE_TOOLS - {"mobile_calendar_update"}
+
+    # With calendar.write + calendar.update as well: every tool passes.
+    store.register("phone", "Phone", ["reminders.write", "calendar.write"], TOKEN,
+                   scope={"calendar_ids": ["work"]}, features=["reminders.update", "calendar.update"])
     offered = {name for name, entry in tools.items() if entry["check_fn"]()}
     assert offered == ALL_DEVICE_TOOLS
 
@@ -217,7 +223,8 @@ store.register("phone", "Phone", ["location.read"], "a" * 32)
 invalidate_check_fn_cache()
 after_pair = mobile_names()
 
-store.register("phone", "Phone", ["reminders.write"], "a" * 32, features=["reminders.update"])
+store.register("phone", "Phone", ["reminders.write", "calendar.write"], "a" * 32, scope={"calendar_ids": ["work"]},
+               features=["reminders.update", "calendar.update"])
 invalidate_check_fn_cache()
 after_update_feature = mobile_names()
 
@@ -253,5 +260,5 @@ def test_hermes_discovery_offers_zero_device_tools_until_a_device_is_paired(tmp_
     result = json.loads(out.read_text())
     assert result["before"] == []
     assert result["before_db_exists"] is False
-    assert set(result["after_pair"]) == ALL_DEVICE_TOOLS - {"mobile_reminder_update"}
+    assert set(result["after_pair"]) == ALL_DEVICE_TOOLS - {"mobile_reminder_update", "mobile_calendar_update"}
     assert set(result["after_update_feature"]) == ALL_DEVICE_TOOLS

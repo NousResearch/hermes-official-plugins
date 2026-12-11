@@ -16,7 +16,7 @@ OLD_PUSH = "hermes-mobile-push"
 OLD_DEVICE = "hermes-mobile-device-access"
 RELAY_URL_ENV = "HERMES_MOBILE_PUSH_RELAY_URL"
 INSTALL_KEY_ENV = "HERMES_MOBILE_PUSH_INSTALL_KEY"
-DEVICE_TOOLS = 16
+DEVICE_TOOLS = 17
 
 # A stand-in for the legacy push plugin (the real one is not available to CI). Like the real one it
 # registers the ``push`` platform under its own plugin name and the turn hooks, and sends a finished

@@ -29,7 +29,7 @@ Registers the send-only `push` gateway platform (`deliver: push` for cron jobs a
 
 ### Paired device capabilities
 
-Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
+Provides 17 tools in the `mobile_device` toolset backed by a per-profile durable SQLite queue. The mobile app claims requests, executes them against the phone's native APIs, and posts timestamped results. The phone never runs the agent.
 
 | Capability | iOS | Android |
 |---|---|---|
@@ -46,6 +46,7 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_devices` | — | Paired devices for the current profile, their grants, selected calendars, and shared Health categories |
 | `mobile_calendar_events` | Calendar read | Up to 50 events from shared calendars over at most 31 days |
 | `mobile_calendar_create` | Calendar write | One new event |
+| `mobile_calendar_update` | Calendar write | Changes to one event in a shared calendar (advertised when a paired device supports `calendar.update`) |
 | `mobile_reminders_list` | Reminders read | Page of reminders with the user's lists |
 | `mobile_reminder_create` | Reminders write | One reminder |
 | `mobile_reminder_update` | Reminders write | Changes to one reminder (advertised when a paired device supports `reminders.update`) |
@@ -59,6 +60,8 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_timer_start` | Alarms | One countdown timer |
 | `mobile_alarm_cancel` | Alarms | Cancellation of one alarm or timer |
 | `mobile_request_result` | Current profile | Status and result of an earlier request |
+
+`mobile_calendar_update` queues a `calendar.update` request (a write: it needs an `idempotency_key`) whose arguments are the event's `id`, as `calendar.events` and `calendar.create` return it, and at least one of `title`, `start`, `end` (ISO 8601 with a timezone), `notes` (replacing the old notes; an empty string clears them) and `calendar_id` (move the event to that calendar). Fields left out stay as they are. Hermes refuses a `calendar_id` outside the shared calendars and an `end` before `start`; the app answers `unavailable` when the event is not in a shared writable calendar, when only one bound is given and the event would end before it starts, and saves a repeating event's change for that occurrence only. Only an app that registers the `calendar.update` feature receives these requests: with an older one the tool is not offered, and a request asks the user to update the app.
 
 A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
 

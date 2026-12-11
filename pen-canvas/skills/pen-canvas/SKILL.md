@@ -1,6 +1,6 @@
 ---
 name: pen-canvas
-description: Use when designing on the pen.dev canvas; pages, images.
+description: Use when designing on a pen.dev canvas or importing a site.
 version: 0.1.0
 author: Teknium (teknium1), Hermes Agent
 license: MIT
@@ -23,6 +23,7 @@ It does not export code: when the user wants HTML, build it from the finished de
   slide or component.
 - The user points at the canvas: "this", "these", "the selected …", "make it bluer".
 - A design needs pictures (hero photos, illustrations, textures).
+- The user wants a website (theirs, a competitor's, a reference) on the canvas to edit or restyle.
 
 ## Prerequisites
 
@@ -30,6 +31,7 @@ It does not export code: when the user wants HTML, build it from the finished de
   chat the tool answers that no window is attached: say so and stop.
 - For pictures, an image model set up in Hermes (`hermes tools` → Image Generation). No pen.dev
   account or app is needed.
+- For a web import, the browser tools (`browser_exec`): the import captures the page your browser shows.
 
 ## How to Run
 
@@ -45,6 +47,7 @@ called by name with their own arguments (`action='execute', args={input: '<pen s
 | `get_style` | `{}` | the document's palette, type, spacing |
 | `execute` | `{input}` | every change: Insert / Update / Get / Delete / Print / TakeScreenshot |
 | `generate_image` | `{prompt, node_id?, aspect_ratio?, name?}` | picture from the user's image model |
+| `import` | `{selector?, width?, name?}` | the page your browser shows, as an editable frame (1440 px wide unless `width`) |
 | `selection` | `{}` | what the user selected |
 | `list` / `close` / `schema` | `{}` | library, put the tab away, re-read tools |
 
@@ -61,6 +64,11 @@ called by name with their own arguments (`action='execute', args={input: '<pen s
    frame. Without `node_id`, use the returned `fill` in your next `execute`.
 6. `TakeScreenshot` the page, then `vision_analyze` the saved file before telling the user it is done.
 7. When the user says "this", call `selection` first and work on those node ids.
+8. Web pages: open the page with `browser_exec` (dismiss cookie banners, sign in if the user asks),
+   then `import` (`selector` for one part of the page). It adds one frame named after the page, with
+   real text, layout and images, to this chat's canvas, opening one named after the page when none is
+   open. `Print` the new frame's top-level children before editing it: imported names come from the
+   page's markup, so find nodes by their text, not by guessed names.
 
 ## Pitfalls
 
@@ -70,6 +78,12 @@ called by name with their own arguments (`action='execute', args={input: '<pen s
 - `generate_image` spends the user's image credits: one image per slot, no speculative batches. If it
   fails after generating, ask before retrying.
 - Results are capped; ask `Print` for one node, not the whole document.
+- Never rebuild a page by hand when the user asked to import it: `import` brings the real one.
+- An imported page keeps the DOM's stacking: a decorative background can sit above the content, and
+  animated text can come in twice (both states). Screenshot after each change and move or disable the
+  extra layer rather than covering it.
+- A replacement hero image must stay visible: if text needs contrast, use a light wash over part of the
+  image, not one that hides it.
 - The user edits too. Re-read with `Print` or `selection` before changing something they touched.
 
 ## Verification

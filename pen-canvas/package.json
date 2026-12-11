@@ -7,12 +7,17 @@
   "type": "module",
   "scripts": {
     "test": "node --experimental-strip-types --test tests/bridge.test.mjs",
-    "build": "esbuild src/plugin.tsx --bundle --format=esm --platform=browser --jsx=automatic --minify --legal-comments=none --external:@hermes/plugin-sdk --external:react --external:react/jsx-runtime --outfile=desktop/plugin.js",
-    "typecheck": "tsc --noEmit"
+    "build": "npm run build:desktop && npm run build:capture",
+    "typecheck": "tsc --noEmit",
+    "build:desktop": "esbuild src/plugin.tsx --bundle --format=esm --platform=browser --jsx=automatic --minify --legal-comments=none --external:@hermes/plugin-sdk --external:react --external:react/jsx-runtime --outfile=desktop/plugin.js",
+    "build:capture": "esbuild src/capture.ts --bundle --format=iife --platform=browser --minify --legal-comments=none --alias:node:events=events --inject:src/buffer-shim.ts --outfile=capture/pen-capture.js"
   },
   "devDependencies": {
+    "@pen.dev/sdk": "0.1.0",
     "@types/react": "19.1.12",
+    "buffer": "6.0.3",
     "esbuild": "0.28.1",
+    "events": "3.3.0",
     "typescript": "5.9.2"
   }
 }

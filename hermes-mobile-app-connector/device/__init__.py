@@ -16,6 +16,7 @@ from .bridge import (
     HEALTH_INTERVALS,
     HEALTH_METRICS,
     HEALTH_WRITE_METRICS,
+    HERMES_AGENT,
     REMINDER_PRIORITIES,
     REMINDER_STATUSES,
     TERMINAL,
@@ -24,6 +25,7 @@ from .bridge import (
     BridgeError,
     open_store,
     read_devices_readonly,
+    registered_app,
     store_path,
 )
 from .continuation import cron_api_available, reconcile
@@ -33,10 +35,26 @@ def dumps(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def setup_instruction(owner):
-    return (f"Ask the user to open Hermes Agent Settings → Device Access, select agent '{owner}', "
-            "and choose the calendars or data categories to share. Stop here until they enable access. "
-            "Retrying tools or inspecting server files cannot grant iPhone access.")
+def setup_instruction(owner, app=None):
+    """What to tell the user when nothing is shared with this agent. app is registered_app() of
+    the profile's devices; another app's screens are its own, so only Hermes Agent's are named."""
+    name, kind = app or HERMES_AGENT
+    steps = (f"open {name} on the {kind} and choose the calendars or data categories to share with agent '{owner}'"
+             if app else
+             f"open Hermes Agent Settings → Device Access, select agent '{owner}', "
+             "and choose the calendars or data categories to share")
+    return (f"Ask the user to {steps}. Stop here until they enable access. "
+            f"Retrying tools or inspecting server files cannot grant {kind} access.")
+
+
+def named_app(value, device_id=None):
+    """registered_app() of one of the profile's devices, or of all of them. When the store cannot
+    be read just now this is None: the message names Hermes Agent rather than fail its tool call."""
+    try:
+        return registered_app(device for device in value.devices() if device_id in (None, device["id"]))
+    except Exception:
+        logging.getLogger(__name__).exception("Device app lookup failed")
+        return None
 
 
 def store():
@@ -83,15 +101,15 @@ def relay_url_allowed(relay_url):
     return _pairing.relay_url_allowed(relay_url)
 
 
-def wake(device_id):
+def wake(device_id, app_name=HERMES_AGENT[0]):
     resolved = _pairing.resolve_relay_settings()
     if not resolved.raw_relay_url or not resolved.install_key:
-        return "Push is not configured; Hermes Agent will fetch this request when opened."
+        return f"Push is not configured; {app_name} will fetch this request when opened."
     if resolved.url_refused:
         logging.getLogger(__name__).warning("Device wake skipped: HERMES_MOBILE_PUSH_RELAY_URL must start with https:// "
                                             "(http:// only for localhost), as the install key travels with the request.")
         return ("Background refresh unavailable: the push relay URL must start with https:// (http:// only for "
-                "localhost). Hermes Agent will fetch this request when opened.")
+                f"localhost). {app_name} will fetch this request when opened.")
     try:
         request = urllib.request.Request(f"{resolved.relay_url}/devices/{quote(device_id, safe='')}/wake",
             data=b"{}", method="POST", headers={"Authorization": f"Bearer {resolved.install_key}", "Content-Type": "application/json",
@@ -101,7 +119,7 @@ def wake(device_id):
         return "Background refresh requested; iOS delivery is best effort."
     except Exception as error:
         logging.getLogger(__name__).debug("Device wake failed: %s", error)
-        return "Background refresh unavailable; Hermes Agent will fetch this request when opened."
+        return f"Background refresh unavailable; {app_name} will fetch this request when opened."
 
 
 def can_deliver_followup():
@@ -245,19 +263,25 @@ def at_expiry(value, request_id, attempt):
     follow_up_at_expiry(value, request_id, attempt)
 
 
-def with_current_access(value, result):
-    """Refresh access after waiting, including when polling an older request."""
+def with_current_access(value, result, device_id=None, kind=None):
+    """Refresh access after waiting, including when polling an older request. The note names the
+    kind of device the answer is about: kind when the caller knows it, else that of the answer's
+    request or of device_id, the device the call named."""
     try:
-        result["current_access"] = {"profile": value.profile, "devices": value.devices()}
+        devices = value.devices()
     except Exception:
         logging.getLogger(__name__).exception("Device access refresh failed")
         return result
+    result["current_access"] = {"profile": value.profile, "devices": devices}
+    if kind is None:
+        device_id = result.get("device_id") or device_id
+        kind = (registered_app(d for d in devices if device_id in (None, d["id"])) or HERMES_AGENT)[1]
     result["access_note"] = (
         "current_access is the latest server-synced sharing configuration, not the scope of an older result. "
         "It supersedes calendar/access details remembered from earlier conversation. "
         "An empty event list does not mean calendar access is missing. "
         "If the user changed sharing and these details disagree, refresh mobile_devices; "
-        "the iPhone may still need to sync."
+        f"the {kind} may still need to sync."
     )
     return result
 
@@ -369,12 +393,15 @@ def register(ctx):
         def make_handler(op):
             async def handle(args, **kwargs):
                 value = store()
+                target = args.get("device_id")
                 try:
                     arguments = {k: v for k, v in args.items() if k not in {"device_id", "wait_seconds", "idempotency_key", "notify_when_ready"}}
                     request = value.request(op, arguments, device=args.get("device_id"), idempotency_key=args.get("idempotency_key"))
-                    wake_status = None
+                    wake_status = kind = None
                     if request["status"] not in TERMINAL:
-                        wake_status = await asyncio.to_thread(wake, request["device_id"])
+                        # One lookup names the app in the wake status and the device in the access note.
+                        app_name, kind = named_app(value, request["device_id"]) or HERMES_AGENT
+                        wake_status = await asyncio.to_thread(wake, request["device_id"], app_name)
                     result = await await_result(value, request["id"], args.get("wait_seconds", 20))
                     if result["status"] not in TERMINAL:
                         result["message"] = "Request saved, not completed. Use mobile_request_result with this ID; do not repeat a write with a new idempotency key."
@@ -385,17 +412,20 @@ def register(ctx):
                             value.defer_reply(request["id"], kwargs.get("user_task") or f"Report the result of {op}.", str(get_hermes_home()))
                             follow_up_at_expiry(value, request["id"])
                             result["followup"] = "A one-shot Hermes reply will be scheduled after the result arrives or the request expires."
-                    return dumps(with_current_access(value, result))
+                    return dumps(with_current_access(value, result, kind=kind))
                 except AccessUnavailable as error:
                     if error.update_required:
+                        name, kind = error.app or HERMES_AGENT
                         return dumps(with_current_access(value,
                             {"status": "unavailable", "error": str(error), "retryable": False, "update_required": True,
-                             "message": "Tell the user to update Hermes Agent on the iPhone. Stop here; retrying cannot help."}))
+                             "message": f"Tell the user to update {name} on the {kind}. Stop here; retrying cannot help."},
+                            kind=kind))
+                    app = named_app(value, target)
                     return dumps(with_current_access(value,
-                        {"status": "unavailable", "error": str(error), "retryable": False,
-                         "setup_required": True, "message": setup_instruction(value.profile)}))
+                        {"status": "unavailable", "error": str(error), "retryable": False, "setup_required": True,
+                         "message": setup_instruction(value.profile, app)}, kind=(app or HERMES_AGENT)[1]))
                 except (BridgeError, ValueError, KeyError) as error:
-                    return dumps(with_current_access(value, {"status": "failed", "error": str(error)}))
+                    return dumps(with_current_access(value, {"status": "failed", "error": str(error)}, target))
             return handle
         add(name, description, fields, required, make_handler(operation),
             check_fn=can_update_reminders if operation == "reminders.update" else has_paired_device)

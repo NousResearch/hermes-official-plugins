@@ -83,8 +83,13 @@ platforms:
       markdown_support: true       # QQ markdown (msg_type 2); config only
       dm_policy: "pairing"         # pairing | open | allowlist | disabled
       allow_from: ["user_openid_1"]
-      group_policy: "allowlist"    # open | allowlist | disabled
+      group_policy: "allowlist"    # open | allowlist | disabled | pairing
       group_allow_from: ["group_openid_1"]
+      group_require_mention: true  # true = reply only when @-ed; false = every group message
+      group_history_limit: 20      # non-@ lines kept until the next @ (0 disables)
+      groups:
+        "group_openid_1":
+          require_mention: false   # this group overrides group_require_mention
       stt:
         provider: "zai"            # zai / glm (GLM-ASR) or openai (Whisper)
         baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4"
@@ -156,8 +161,10 @@ or share a hosted link instead.
 
 - **Bot disconnects immediately:** wrong App ID / Secret, missing intents, or a sandbox-only bot.
 - **Voice not transcribed:** check for `asr_refer_text`, then `QQ_STT_API_KEY` / `extra.stt`, then the gateway log.
-- **Messages not delivered:** intents enabled at q.qq.com, `QQ_ALLOWED_USERS` / group policy, the bot
-  @-mentioned in groups, `QQBOT_HOME_CHANNEL` for cron.
+- **Messages not delivered:** intents enabled at q.qq.com, `QQ_ALLOWED_USERS` / group policy (`group_policy`
+  must admit the group via `open` or an allowlist entry). Mention mode (the default) replies only when the bot
+  is **@mentioned**; set `group_require_mention: false` to reply to every group message (which also needs the
+  QQ console permission that delivers `GROUP_MESSAGE_CREATE`). Check `QQBOT_HOME_CHANNEL` for cron.
 - **Connection errors:** reachability of `api.sgroup.qq.com` and the WebSocket gateway; proxy env vars
   (`WSS_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`) are honoured.
 

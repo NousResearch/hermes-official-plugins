@@ -1506,7 +1506,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         return await send_chunks(chunks, _send_one)
 
-    _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
+    # QQ returns permanent-error descriptions in Chinese (e.g. "请求参数msg_id无效或越权"),
+    # which never matched the English keywords, so a permanent 40034024/40034128 was
+    # classified retryable and retried 3x2 times (~20s of doomed retries per reply).
+    # Match the numeric QQ codes and the Chinese keywords too.
+    _PERMANENT_SEND_ERRORS = (
+        "invalid", "forbidden", "not found",
+        "40034024", "40034128", "40034129", "40034130",
+        "无效", "越权", "超限",
+    )
 
     async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
         last_exc: Optional[Exception] = None
@@ -1519,6 +1527,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except Exception as exc:
                 last_exc = exc
                 if any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
+                    # Forensic line: which msg_id/chat failed permanently (40034024 class),
+                    # so delivery failures are diagnosable without payload dumps.
+                    logger.warning(
+                        "[%s] permanent send failure: chat=%s reply_to=%s len=%d: %s",
+                        self._log_tag, chat_id, (reply_to or "-")[:24], len(content), exc,
+                    )
                     break  # permanent — don't retry
                 if attempt < 2:
                     delay = 1.0 * (2 ** attempt)

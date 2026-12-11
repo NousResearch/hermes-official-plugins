@@ -214,14 +214,26 @@ delegation:
           provider: openai-codex
           model: gpt-6-sol               # the real base model
           daybreak: true                 # OpenAI Daybreak trusted access for this route only
+        - name: coder
+          description: "Writes and debugs code."
+          model: coder                   # a model_aliases name: no provider or base_url needed
+          reasoning_effort: high
       default: fast                      # optional: route for tasks that pick none
 ```
 
 Route keys: `name` and `description` (required), `model` (required), `provider` and/or `base_url`
-(at least one), and optionally `daybreak` (below), `reasoning_effort`, `service_tier`, `fallback_providers`, `api_key`
+(at least one, unless `model` names a `model_aliases` entry), and optionally `daybreak` (below), `reasoning_effort`, `service_tier`, `fallback_providers`, `api_key`
 and `api_mode`, the last five each meaning the same as the matching `delegation.*` key. Prefer `provider:` over `api_key:`: provider
 credentials stay in `.env` / `auth.json`, while an `api_key` here is stored in `config.yaml` in plain
 text. Malformed routes and repeated names are skipped with a warning in `hermes logs`.
+
+A route with neither `provider` nor `base_url` runs on the `model_aliases` entry its `model` names
+(matched case-insensitively, as `/model` does): that entry's model, provider and endpoint, read when
+each task is routed. Editing the entry moves every route that names it, so a role's model is set in
+one place. A raw model ID with no provider, or a name that is no `model_aliases` entry, is skipped
+with a warning. An entry with a `base_url` must carry its own `api_key` or `key_env`, so a subagent
+never sends the parent's key to another endpoint. A route that sets `provider` or `base_url` uses
+its `model` as written.
 
 `daybreak: true` runs the route with OpenAI's Daybreak trusted-access program
 (`access_programs.cyber: daybreak_blue`), the request field Hermes sends when the Daybreak switch is

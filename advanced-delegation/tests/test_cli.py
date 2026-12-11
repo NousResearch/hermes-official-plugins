@@ -349,3 +349,22 @@ def test_a_refused_write_ends_with_the_reason_and_exit_1(terminal, capsys, home,
     assert _run("config") == 1
     assert "nix" in capsys.readouterr().err.lower()
     assert not (home / "config.yaml").exists()
+
+
+def test_editing_a_route_on_a_model_alias_keeps_it_on_the_alias(terminal, home):
+    _write(home, {"model_aliases": {"coder": {"model": "m1", "provider": "openrouter"}},
+                  "delegation": {"backends": {"model_map": {"options": [
+                      {"name": "coder", "description": "Writes code.", "model": "coder", "reasoning_effort": "high",
+                       "fallback_providers": [{"provider": "anthropic", "model": "claude-haiku-5"}]}]}}}})
+    terminal.menu(DOWN, ENTER)                 # Model routes
+    terminal.menu(ENTER)                       # routes list -> "coder"
+    terminal.menu(ENTER)                       # route actions -> "Edit"
+    terminal.type("", "Writes and debugs code.")
+    terminal.menu(ENTER)                       # provider picker opens on "Model alias coder  ← current"
+    terminal.menu(QUIT)                        # reasoning picker: cancel keeps the current effort
+    terminal.menu(QUIT)                        # leave the editor without changing the mode
+    _run("config")
+    assert "Model alias coder" in terminal.shown(3)
+    assert _config(home)["delegation"]["backends"]["model_map"]["options"] == [{
+        "name": "coder", "description": "Writes and debugs code.", "model": "coder", "reasoning_effort": "high",
+        "fallback_providers": [{"provider": "anthropic", "model": "claude-haiku-5"}]}]

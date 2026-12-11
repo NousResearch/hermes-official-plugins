@@ -272,7 +272,8 @@ def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Op
     route = {"name": name, "description": description, **where}
     # Keys this editor does not ask about (fallback_providers, ...) survive an edit of the same endpoint.
     same_endpoint = where.get("provider", "") == _text(existing.get("provider")) and \
-        where.get("base_url", "") == _text(existing.get("base_url"))
+        where.get("base_url", "") == _text(existing.get("base_url")) and \
+        (bool(where.get("provider") or where.get("base_url")) or where["model"] == _text(existing.get("model")))
     for key, value in existing.items():
         if key not in route and key not in store.ROUTE_KEYS and (same_endpoint or key == "fallback_providers"):
             route[key] = value
@@ -301,6 +302,10 @@ def _pick_where(existing: Mapping[str, Any]) -> Optional[dict[str, str]]:
         rows = []
     entries = format_aux_picker_entries(rows, current_provider=current_provider, current_base_url=current_url)
     entries.append(("__custom__", "Custom endpoint (direct URL)" + ("  ← current" if current_url else ""), []))
+    # A route on a model_aliases entry keeps following the entry unless another provider is picked.
+    mapped = not (current_provider or current_url) and current_model and store.alias_route(current_model) != ({}, "")
+    if mapped:
+        entries.insert(0, ("__alias__", f"Model alias {current_model}  ← current", []))
     slugs = [slug for slug, _, _ in entries]
     selected = slugs.index(current_provider) if current_provider in slugs else (
         len(entries) - 1 if current_url else 0)
@@ -309,6 +314,8 @@ def _pick_where(existing: Mapping[str, Any]) -> Optional[dict[str, str]]:
     if idx < 0:
         return None
     slug, _, models = entries[idx]
+    if slug == "__alias__":
+        return {"model": current_model}
     if slug == "__custom__":
         url = _ask("Base URL (OpenAI-compatible, e.g. http://localhost:8080/v1)", current_url)
         model = _ask("Model", current_model) if url else ""

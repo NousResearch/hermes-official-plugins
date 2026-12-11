@@ -379,6 +379,21 @@ def test_sync_prefers_config_get_and_warns_outside_model_routes(rl, ledger, monk
     assert "delegation mode is 'default'" in capsys.readouterr().err
 
 
+def test_sync_keeps_explicit_routes_when_the_backend_lookup_fails(rl, ledger, monkeypatch, capsys):
+    """A failed backend lookup must not drop the explicit routes for one providerless entry."""
+    options = OPTIONS + [{"name": "coder", "description": "Writes code.", "model": "coder"}]
+
+    def fake_run(cmd, timeout=None):
+        if cmd[1:3] == ["config", "get"] and cmd[3].endswith("options"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(options), stderr="")
+        return SimpleNamespace(returncode=2, stdout="", stderr="config read failed")
+
+    monkeypatch.setattr(rl, "_run", fake_run)
+    rl.cmd_sync_routes(SimpleNamespace(source=None, hermes="hermes"))
+    assert [r["name"] for r in rl.load_ladder()] == ["fast", "standard", "deep"]
+    assert "#4 (coder)" in capsys.readouterr().err
+
+
 def test_sync_falls_back_to_show_on_an_older_core(rl, ledger, monkeypatch):
     def fake_run(cmd, timeout=None):
         if cmd[1] == "config":
@@ -536,3 +551,84 @@ def test_skill_loads_through_the_real_plugin_manager(tmp_path, plugin_root):
         assert (Path(entry["path"]).parent / "scripts" / "route_ledger.py").is_file()
     finally:
         manager.unload()
+
+
+def test_a_nameless_sibling_does_not_abort_sync_of_the_valid_routes(rl, tmp_path):
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "fast", "description": "Cheap.", "provider": "openrouter", "model": "m1"},
+               {"description": "Nameless.", "provider": "openrouter", "model": "m2"},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+    path.write_text(yaml.safe_dump({"model_aliases": {"coder": {"model": "model-a", "provider": "provider-a"}}}),
+                    encoding="utf-8")
+    warnings = []
+    routes = rl.parse_show(store.describe(section), warnings)
+    assert [r["name"] for r in routes] == ["fast", "coder"]
+    assert warnings == []
+
+
+def test_a_blank_summary_before_a_valid_alias_route_skips_only_itself(rl, tmp_path):
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "blank", "description": "No model."},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+    path.write_text(yaml.safe_dump({"model_aliases": {"coder": {"model": "model-a", "provider": "provider-a"}}}),
+                    encoding="utf-8")
+    warnings = []
+    routes = rl.parse_show(store.describe(section), warnings)
+    assert [r["name"] for r in routes] == ["coder"]
+    assert len(warnings) == 1 and "blank" in warnings[0]
+
+
+def test_a_descriptionless_sibling_is_left_out_of_the_ledger(rl, tmp_path):
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "fast", "description": "Cheap.", "provider": "openrouter", "model": "m1"},
+               {"name": "nodesc", "provider": "openrouter", "model": "m2"},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+    path.write_text(yaml.safe_dump({"model_aliases": {"coder": {"model": "model-a", "provider": "provider-a"}}}),
+                    encoding="utf-8")
+    routes = rl.parse_show(store.describe(section), [])
+    assert [r["name"] for r in routes] == ["fast", "coder"]
+
+
+def test_a_route_on_a_model_aliases_entry_syncs_from_show_with_the_entrys_current_target(rl, tmp_path, monkeypatch):
+    """The ledger fingerprints what the route runs on, so repointing the entry changes the route's fingerprint."""
+    import hermes_yaml as yaml
+    from advanced_delegation_plugin import store
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+    options = [{"name": "coder", "description": "Writes code.", "model": "coder", "reasoning_effort": "high"},
+               {"name": "typo", "description": "Names no alias.", "model": "codr", "reasoning_effort": "high"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options}}}
+
+    def sync(target):
+        path.write_text(yaml.safe_dump({"model_aliases": {"coder": target}}), encoding="utf-8")
+        warnings = []
+        return rl.parse_show(store.describe(section), warnings), warnings
+
+    (route,), warnings = sync({"model": "model-a", "provider": "provider-a"})
+    assert route["fingerprint"] == "provider-a:model-a@high"
+    assert warnings == ["skipped malformed route #2 (typo): needs a provider or base_url and a model"]
+    (route,), _ = sync({"model": "model-b", "provider": "provider-b"})
+    assert route["fingerprint"] == "provider-b:model-b@high"
+    with pytest.raises(ValueError, match="model_aliases entry"):
+        rl.parse_options_json(options, defer_alias_routes=True)  # only Hermes resolves the entry: defer to --show
+
+
+def test_a_saved_json_export_keeps_explicit_routes_and_warns_on_a_providerless_one(rl):
+    options = [{"name": "fast", "description": "Cheap.", "provider": "openrouter", "model": "m1"},
+               {"name": "coder", "description": "Writes code.", "model": "coder"}]
+    warnings = []
+    routes = rl.parse_any(json.dumps(options), warnings)
+    assert [r["name"] for r in routes] == ["fast"]
+    assert len(warnings) == 1 and "#2 (coder)" in warnings[0] and "--show" in warnings[0]

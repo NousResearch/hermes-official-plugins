@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
+from urllib.parse import urlsplit
 
 try:
     from ruamel import yaml
@@ -35,11 +36,36 @@ SKILL_CATEGORY_DESCRIPTION = (
     "Skills migrated from an OpenClaw workspace."
 )
 SKILL_CONFLICT_MODES = {"skip", "overwrite", "rename"}
-SUPPORTED_SECRET_TARGETS={
+NATIVE_PROVIDER_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "minimax-cn": "MINIMAX_CN_API_KEY",
+}
+NATIVE_PROVIDER_HOSTS = {
+    "api.openai.com": "openai",
+    "openrouter.ai": "openrouter",
+    "api.anthropic.com": "anthropic",
+    "api.deepseek.com": "deepseek",
+    "generativelanguage.googleapis.com": "google",
+    "api.groq.com": "groq",
+    "api.minimax.io": "minimax",
+    "api.minimax.cn": "minimax-cn",
+    "api.minimaxi.com": "minimax-cn",
+}
+
+
+SUPPORTED_SECRET_TARGETS = {
     "TELEGRAM_BOT_TOKEN",
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
     "ELEVENLABS_API_KEY",
     "VOICE_TOOLS_OPENAI_KEY",
 }
@@ -337,6 +363,32 @@ def ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def native_provider(name: str, base_url: Any) -> Optional[str]:
+    """An explicit endpoint owns its credentials. Protocol names do not identify a vendor."""
+    if not base_url:
+        name = name.lower().replace("_", "-")
+        return name if name in NATIVE_PROVIDER_KEYS else None
+    if not isinstance(base_url, str):
+        return None
+    try:
+        url = urlsplit(base_url.strip())
+        if (url.scheme != "https" or url.username is not None or url.password is not None
+                or url.port not in (None, 443) or url.query or url.fragment):
+            return None
+        return NATIVE_PROVIDER_HOSTS.get(url.hostname or "")
+    except ValueError:
+        return None
+
+
+def secret_env_reference(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        match = re.fullmatch(r"\$\{(\w+)\}", value.strip())
+        return match.group(1) if match else None
+    if isinstance(value, dict) and value.get("source") == "env" and isinstance(value.get("id"), str):
+        return value["id"]
+    return None
+
+
 def resolve_secret_input(value: Any, env: Optional[dict[str, str]] = None) -> Optional[str]:
     """Resolve an OpenClaw SecretInput value to a plain string.
 
@@ -345,18 +397,11 @@ def resolve_secret_input(value: Any, env: Optional[dict[str, str]] = None) -> Op
     - An env template: "${OPENROUTER_API_KEY}"
     - A SecretRef object: {"source": "env", "id": "OPENROUTER_API_KEY"}
     """
+    ref = secret_env_reference(value)
+    if ref:
+        return (env or {}).get(ref, "").strip() or None
     if isinstance(value, str):
-        # Check for env template: "${VAR_NAME}"
-        m = re.match(r"^\$\{(\w+)\}$", value.strip())
-        if m and env:
-            return env.get(m.group(1), "").strip() or None
         return value.strip() or None
-    if isinstance(value, dict):
-        source = value.get("source", "")
-        ref_id = value.get("id", "")
-        if source == "env" and ref_id and env:
-            return env.get(ref_id, "").strip() or None
-        # File/exec sources can't be resolved here — return None
     return None
 
 
@@ -1726,19 +1771,37 @@ class Migrator:
             return
         self.migrate_provider_keys(config)
 
+    def provider_source_env(self, config: dict[str, Any]) -> dict[str, str]:
+        # The .env file takes precedence over env.<name> and env.vars.<name>.
+        json_env = config.get("env")
+        json_env = json_env if isinstance(json_env, dict) else {}
+        nested = json_env.get("vars")
+        sources = [nested if isinstance(nested, dict) else {}, json_env, self.load_openclaw_env()]
+        return {k: v for source in sources for k, v in source.items() if isinstance(v, str)}
+
     def migrate_provider_keys(self, config: dict[str, Any]) -> None:
         secret_additions: dict[str, str] = {}
-
-        # Extract provider API keys from models.providers
-        # Note: apiKey values can be strings, env templates, or SecretRef objects
-        openclaw_env = self.load_openclaw_env()
+        openclaw_env = self.provider_source_env(config)
+        # A source env name may belong to a regional provider or an explicit relay.
+        # Do not also import its value into a different vendor's default slot.
+        redirected_vars = set()
         providers = config.get("models", {}).get("providers", {})
         if isinstance(providers, dict):
             for provider_name, provider_cfg in providers.items():
                 if not isinstance(provider_cfg, dict):
                     continue
-                raw_key = provider_cfg.get("apiKey")
+                provider = native_provider(provider_name, provider_cfg.get("baseUrl"))
+                env_var = NATIVE_PROVIDER_KEYS.get(provider)
+                raw_key = provider_cfg.get("apiKey") or provider_cfg.get("api_key")
+                reference = secret_env_reference(raw_key)
+                if reference and reference != env_var:
+                    redirected_vars.add(reference)
+                named_slot = NATIVE_PROVIDER_KEYS.get(native_provider(provider_name, None))
+                if named_slot and named_slot != env_var:
+                    redirected_vars.add(named_slot)
                 api_key = resolve_secret_input(raw_key, openclaw_env)
+                if raw_key is None and named_slot and provider in {"minimax", "minimax-cn"}:
+                    api_key = openclaw_env.get(named_slot, "").strip()
                 if not api_key:
                     # Warn if a SecretRef with file/exec source was silently unresolvable
                     if isinstance(raw_key, dict) and raw_key.get("source") in {"file", "exec"}:
@@ -1751,31 +1814,6 @@ class Migrator:
                             f"that cannot be auto-migrated. Add this key manually via: hermes config set",
                         )
                     continue
-
-                base_url = provider_cfg.get("baseUrl", "")
-                api_type = provider_cfg.get("api", "")
-                env_var = None
-
-                # Match by baseUrl first
-                if isinstance(base_url, str):
-                    if "openrouter" in base_url.lower():
-                        env_var = "OPENROUTER_API_KEY"
-                    elif "openai.com" in base_url.lower():
-                        env_var = "OPENAI_API_KEY"
-                    elif "anthropic" in base_url.lower():
-                        env_var = "ANTHROPIC_API_KEY"
-
-                # Match by api type
-                if not env_var and isinstance(api_type, str) and api_type == "anthropic-messages":
-                    env_var = "ANTHROPIC_API_KEY"
-
-                # Match by provider name
-                if not env_var:
-                    name_lower = provider_name.lower()
-                    if name_lower == "openrouter":
-                        env_var = "OPENROUTER_API_KEY"
-                    elif "openai" in name_lower:
-                        env_var = "OPENAI_API_KEY"
 
                 if env_var:
                     secret_additions[env_var] = api_key
@@ -1796,7 +1834,6 @@ class Migrator:
 
         # Also check the OpenClaw .env file — many users store keys there
         # instead of inline in openclaw.json
-        openclaw_env = self.load_openclaw_env()
         env_key_mapping = {
             "OPENROUTER_API_KEY": "OPENROUTER_API_KEY",
             "OPENAI_API_KEY": "OPENAI_API_KEY",
@@ -1807,26 +1844,12 @@ class Migrator:
             "GEMINI_API_KEY": "GEMINI_API_KEY",
             "ZAI_API_KEY": "ZAI_API_KEY",
             "MINIMAX_API_KEY": "MINIMAX_API_KEY",
+            "MINIMAX_CN_API_KEY": "MINIMAX_CN_API_KEY",
         }
         for oc_key, hermes_key in env_key_mapping.items():
             val = openclaw_env.get(oc_key, "").strip()
-            if val and hermes_key not in secret_additions:
+            if val and oc_key not in redirected_vars and hermes_key not in secret_additions:
                 secret_additions[hermes_key] = val
-
-        # Check the openclaw.json "env" sub-object — some OpenClaw setups
-        # store API keys here instead of in a separate .env file.
-        # Keys can be at env.<KEY> or env.vars.<KEY>.
-        json_env = config.get("env")
-        if isinstance(json_env, dict):
-            env_vars = json_env.get("vars")
-            sources = [json_env]
-            if isinstance(env_vars, dict):
-                sources.append(env_vars)
-            for src in sources:
-                for oc_key, hermes_key in env_key_mapping.items():
-                    val = src.get(oc_key)
-                    if isinstance(val, str) and val.strip() and hermes_key not in secret_additions:
-                        secret_additions[hermes_key] = val.strip()
 
         # Check per-agent auth-profiles.json for additional credentials
         auth_profiles_path = self.source_root / "agents" / "main" / "agent" / "auth-profiles.json"
@@ -1843,13 +1866,15 @@ class Migrator:
                         api_key = profile_data.get("key", "") or profile_data.get("apiKey", "")
                         if not isinstance(api_key, str) or not api_key.strip():
                             continue
-                        name_lower = profile_name.lower()
-                        if "openrouter" in name_lower and "OPENROUTER_API_KEY" not in secret_additions:
-                            secret_additions["OPENROUTER_API_KEY"] = api_key.strip()
-                        elif "openai" in name_lower and "OPENAI_API_KEY" not in secret_additions:
-                            secret_additions["OPENAI_API_KEY"] = api_key.strip()
-                        elif "anthropic" in name_lower and "ANTHROPIC_API_KEY" not in secret_additions:
-                            secret_additions["ANTHROPIC_API_KEY"] = api_key.strip()
+                        provider_name = profile_data.get("provider") or profile_name.partition(":")[0]
+                        if not isinstance(provider_name, str):
+                            continue
+                        cfg = providers.get(provider_name, {}) if isinstance(providers, dict) else {}
+                        base_url = cfg.get("baseUrl") if isinstance(cfg, dict) else None
+                        provider = native_provider(provider_name, base_url)
+                        env_var = NATIVE_PROVIDER_KEYS.get(provider)
+                        if env_var:
+                            secret_additions.setdefault(env_var, api_key.strip())
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -1909,13 +1934,33 @@ class Migrator:
                     model_str = api_id
                     break
 
+        native_model = None
+        provider_name, separator, model_id = model_str.partition("/")
+        providers = (config.get("models") or {}).get("providers") or {}
+        provider_cfg = providers.get(provider_name, {}) if isinstance(providers, dict) else {}
+        if separator and model_id and isinstance(provider_cfg, dict):
+            base_url = provider_cfg.get("baseUrl")
+            provider = native_provider(provider_name, base_url)
+            if provider in {"minimax", "minimax-cn"}:
+                native_model = {"default": model_id, "provider": provider}
+                if base_url:
+                    native_model["base_url"] = base_url.rstrip("/")
+                    path = urlsplit(base_url).path.rstrip("/")
+                    anthropic = path.endswith("/anthropic") or (not path and provider_cfg.get("api") == "anthropic-messages")
+                    native_model["api_mode"] = "anthropic_messages" if anthropic else "chat_completions"
+
         if yaml is None:
             self.record("model-config", source_path, destination, "error", "ruamel.yaml is not available")
             return
 
         hermes_config = load_yaml_file(destination)
         current_model = hermes_config.get("model")
-        if current_model == model_str:
+        if native_model is not None:
+            settings = dict(current_model) if isinstance(current_model, dict) else {}
+            for key in ("base_url", "api_mode", "api_key", "api", "key_env", "api_key_env"):
+                settings.pop(key, None)
+            native_model = {**settings, **native_model}
+        if current_model == (native_model if native_model is not None else model_str):
             self.record("model-config", source_path, destination, "skipped", "Model already set to the same value")
             return
         if current_model and not self.overwrite:
@@ -1925,7 +1970,9 @@ class Migrator:
         if self.execute:
             backup_path = self.maybe_backup(destination)
             existing_model = hermes_config.get("model")
-            if isinstance(existing_model, dict):
+            if native_model is not None:
+                hermes_config["model"] = native_model
+            elif isinstance(existing_model, dict):
                 existing_model["default"] = model_str
             else:
                 hermes_config["model"] = {"default": model_str}
@@ -2672,21 +2719,34 @@ class Migrator:
         custom_providers = hermes_cfg.get("custom_providers") or []
         added = 0
 
-        # Well-known providers: just extract API keys
-        WELL_KNOWN = {"openrouter", "openai", "anthropic", "deepseek", "google", "groq"}
+        source_env = self.provider_source_env(config) if self.migrate_secrets else {}
 
         for prov_name, prov_cfg in providers.items():
             if not isinstance(prov_cfg, dict):
                 continue
 
-            # Extract API key to .env
-            api_key = prov_cfg.get("apiKey") or prov_cfg.get("api_key")
-            if api_key and self.migrate_secrets:
+            base_url = prov_cfg.get("baseUrl")
+            native = native_provider(prov_name, base_url)
+            named = native_provider(prov_name, None)
+            raw_key = prov_cfg.get("apiKey") or prov_cfg.get("api_key")
+            api_key = resolve_secret_input(raw_key, source_env) if self.migrate_secrets else None
+            if native:
+                # The regional providers already exist in Hermes. A custom entry would shadow them.
+                if api_key and "provider-keys" not in self.selected_options:
+                    self.merge_env_values({NATIVE_PROVIDER_KEYS[native]: api_key}, "provider-keys",
+                                          self.source_root / "openclaw.json")
+                if named or native in {"minimax", "minimax-cn"}:
+                    continue
+            if not base_url and api_key:
+                # Keep the existing name-based import for providers using their default endpoint.
                 env_key = f"{prov_name.upper().replace('-', '_')}_API_KEY"
                 self._set_env_var(env_key, api_key, f"models.providers.{prov_name}.apiKey")
+            if base_url and named:
+                self.record("full-providers", f"models.providers.{prov_name}", None, "skipped",
+                            "Custom endpoint shares a built-in provider name; configure it with a separate name in Hermes")
+                continue
 
-            # For non-well-known providers, create custom_providers entry
-            if prov_name.lower() not in WELL_KNOWN and prov_cfg.get("baseUrl"):
+            if base_url:
                 # Check if already exists
                 existing_names = {p.get("name", "").lower() for p in custom_providers}
                 if prov_name.lower() in existing_names and not self.overwrite:
@@ -2705,12 +2765,20 @@ class Migrator:
                     "google-generative-ai": "chat_completions",
                     "cohere": "chat_completions",
                 }
+                # Keep relay credentials out of native vendors' environment variables.
+                # Encode punctuation so two different names (e.g. my-proxy/my_proxy) cannot share a key.
+                env_name = re.sub(r"[^A-Z0-9]", lambda m: f"_{ord(m[0]):X}_", prov_name.upper())
+                env_key = NATIVE_PROVIDER_KEYS.get(native) or f"OPENCLAW_{env_name}_API_KEY"
+                if api_key:
+                    self.merge_env_values({env_key: api_key}, "full-providers", self.source_root / "openclaw.json")
                 entry = {
                     "name": prov_name,
                     "base_url": prov_cfg["baseUrl"],
-                    "api_key": "",  # referenced from .env
+                    "key_env": env_key,
                     "api_mode": api_mode_map.get(api_type, "chat_completions"),
                 }
+                if prov_name.lower() in existing_names:
+                    custom_providers = [p for p in custom_providers if p.get("name", "").lower() != prov_name.lower()]
                 custom_providers.append(entry)
                 added += 1
                 self.record("full-providers", f"models.providers.{prov_name}",

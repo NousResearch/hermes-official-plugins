@@ -1,14 +1,22 @@
 """Weixin media CDN uploads retry transient 5xx/transport failures without retrying permanent errors."""
 
 import asyncio
+import gc
+import gzip
 import io
 import logging
+import time
+import tracemalloc
 import unicodedata
+import warnings
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import pytest
 from weixin_plugin import adapter as weixin
 
 aiohttp = pytest.importorskip("aiohttp")
+multidict = pytest.importorskip("multidict")
 
 
 class _UploadResponse:
@@ -853,3 +861,383 @@ async def test_real_aiohttp_403_dirty_header_and_body_log_cleanly_to_strict_utf8
         logged
         == "upload failed: CDN upload HTTP 403 (x-error-code=foobar): ERR 错误reversed"
     )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        chr(0xDC9D) * 50_000,
+        "\x9d" * 50_000,
+        "\x90" * 50_000,
+        chr(0xDC9F) * 50_000,
+        "\x1b[" + ("0" * 100_000),
+        "\x1b]" * 50_000,
+        "\x1bP" * 50_000,
+        (chr(0xDC9D) + "\x90\x9d" + chr(0xDC9F)) * 12_500,
+    ],
+)
+def test_ansi_escape_re_and_sanitize_stay_linear_on_adversarial_inputs(payload):
+    t0 = time.perf_counter()
+    weixin._ANSI_ESCAPE_RE.sub("", payload)
+    sanitized = weixin._sanitize_header_token(payload)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5
+    _assert_safe_utf8_text(sanitized)
+
+
+def test_sanitize_header_token_strips_terminated_c1_osc_and_dcs_sequences():
+    assert weixin._sanitize_header_token("\x9d2;pwned\x9cclean") == "clean"
+    assert weixin._sanitize_header_token("\udc9d2;pwned\udc9cclean") == "clean"
+    assert weixin._sanitize_header_token("\x901$r\x9cclean") == "clean"
+    assert weixin._sanitize_header_token("\udc9fapc\udc9cclean") == "clean"
+
+
+@pytest.mark.asyncio
+async def test_extract_error_codes_caps_duplicate_headers_and_handles_mapping_proxies(
+    monkeypatch,
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+
+    surrogate_headers = multidict.CIMultiDict(
+        [("x-error-code", "\udc9d" * 8192) for _ in range(100)]
+    )
+    t0 = time.perf_counter()
+    assert weixin._extract_error_codes(surrogate_headers) == []
+    assert time.perf_counter() - t0 < 0.5
+
+    huge_ascii_headers = multidict.CIMultiDict(
+        [("x-error-code", "z" * 8192) for _ in range(1000)]
+    )
+    t1 = time.perf_counter()
+    ascii_codes = weixin._extract_error_codes(huge_ascii_headers)
+    assert time.perf_counter() - t1 < 0.5
+    assert ascii_codes == ["z" * 64]
+
+    many_short_headers = multidict.CIMultiDict(
+        [("x-error-code", f"-{i}") for i in range(1000)]
+    )
+    short_codes = weixin._extract_error_codes(many_short_headers)
+    assert len(short_codes) == weixin._CDN_MAX_ERROR_CODE_HEADERS
+
+    class _CustomMapping(Mapping):
+        def __init__(self, data: dict[str, str]):
+            self._data = data
+
+        def __getitem__(self, key: str) -> str:
+            return self._data[key]
+
+        def __iter__(self):
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    proxy_headers = MappingProxyType({"X-Error-Code": "-5102031"})
+    assert weixin._extract_error_codes(proxy_headers) == ["-5102031"]
+    assert weixin._extract_error_codes(
+        _CustomMapping({"X-ERROR-CODE": "-5104001, -5102031"})
+    ) == ["-5104001", "-5102031"]
+
+    response = _UploadResponse(500, headers=proxy_headers, body="bad payload")
+    session = _UploadSession(response)
+    with pytest.raises(
+        RuntimeError,
+        match=r"CDN upload HTTP 500 \(x-error-code=-5102031\): bad payload",
+    ) as exc_info:
+        await weixin._upload_ciphertext(
+            session, ciphertext=b"cipher", upload_url="https://cdn.example/upload"
+        )
+    assert type(exc_info.value) is RuntimeError
+    assert session.calls == 1
+    assert response.closed
+
+
+@pytest.mark.asyncio
+async def test_real_aiohttp_200_gzip_bomb_does_not_read_body_or_oom(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    bomb = gzip.compress(b"A" * (50 * 1024 * 1024))
+    calls = 0
+
+    async def handle_client(reader, writer):
+        nonlocal calls
+        calls += 1
+        await _drain_http_request(reader)
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"x-encrypted-param: valid-enc-param\r\n"
+            b"Content-Encoding: gzip\r\n"
+            + f"Content-Length: {len(bomb)}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            )
+            + bomb
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            tracemalloc.start()
+            try:
+                t0 = time.perf_counter()
+                async with aiohttp.ClientSession(trust_env=False) as session:
+                    result = await weixin._upload_ciphertext(
+                        session,
+                        ciphertext=b"cipher",
+                        upload_url=f"http://127.0.0.1:{port}/upload",
+                    )
+                    acquired = len(session.connector._acquired)
+                elapsed = time.perf_counter() - t0
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        gc.collect()
+        resource_warnings = [
+            w for w in caught if issubclass(w.category, ResourceWarning)
+        ]
+
+    assert result == "valid-enc-param"
+    assert calls == 1
+    assert acquired == 0
+    assert elapsed < 0.5
+    assert peak < 8 * 1024 * 1024
+    assert not resource_warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_response", "stall"),
+    [
+        (
+            (
+                b"HTTP/1.1 200 OK\r\n"
+                b"x-encrypted-param: valid-enc-param\r\n"
+                b"Content-Length: 50000\r\n\r\n"
+            ),
+            True,
+        ),
+        (
+            (
+                b"HTTP/1.1 200 OK\r\n"
+                b"x-encrypted-param: valid-enc-param\r\n"
+                b"Content-Length: 500\r\n"
+                b"Connection: close\r\n\r\n"
+                b"partial"
+            ),
+            False,
+        ),
+        (
+            (
+                b"HTTP/1.1 200 OK\r\n"
+                b"x-encrypted-param: valid-enc-param\r\n"
+                b"Content-Encoding: gzip\r\n"
+                b"Content-Length: 10\r\n"
+                b"Connection: close\r\n\r\n"
+                b"notgzip!!!"
+            ),
+            False,
+        ),
+    ],
+)
+async def test_real_aiohttp_200_stalled_truncated_or_corrupt_gzip_body_succeeds_immediately(
+    monkeypatch, raw_response, stall
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    calls = 0
+
+    async def handle_client(reader, writer):
+        nonlocal calls
+        calls += 1
+        await _drain_http_request(reader)
+        writer.write(raw_response)
+        await writer.drain()
+        if stall:
+            try:
+                await asyncio.wait_for(reader.read(1), timeout=1.0)
+            except TimeoutError:
+                pass
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            result = await weixin._upload_ciphertext(
+                session,
+                ciphertext=b"cipher",
+                upload_url=f"http://127.0.0.1:{port}/upload",
+            )
+            acquired = len(session.connector._acquired)
+
+    assert result == "valid-enc-param"
+    assert calls == 1
+    assert acquired == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_header_value",
+    [
+        b"\x80\xff",
+        b"\x0b",
+        b"\xc2\xa0",
+        b"   ",
+        b"\x1b[31mparam\x1b[0m",
+        "param\u202e".encode(),
+    ],
+)
+async def test_real_aiohttp_200_invalid_x_encrypted_param_fails_fast_with_safe_utf8(
+    monkeypatch, raw_header_value
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    calls = 0
+
+    async def handle_client(reader, writer):
+        nonlocal calls
+        calls += 1
+        await _drain_http_request(reader)
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"x-encrypted-param: " + raw_header_value + b"\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            with pytest.raises(RuntimeError) as exc_info:
+                await weixin._upload_ciphertext(
+                    session,
+                    ciphertext=b"cipher",
+                    upload_url=f"http://127.0.0.1:{port}/upload",
+                )
+            acquired = len(session.connector._acquired)
+
+    assert type(exc_info.value) is RuntimeError
+    assert calls == 1
+    assert acquired == 0
+    _assert_safe_utf8_text(str(exc_info.value))
+
+
+@pytest.mark.asyncio
+async def test_200_whitespace_only_or_internal_space_x_encrypted_param_fails_fast(
+    monkeypatch,
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    for bad_value in ("   ", "\x0b", "\xa0", "foo bar", "foo\udc80bar"):
+        response = _UploadResponse(200, headers={"x-encrypted-param": bad_value})
+        session = _UploadSession(response)
+        with pytest.raises(RuntimeError) as exc_info:
+            await weixin._upload_ciphertext(
+                session, ciphertext=b"cipher", upload_url="https://cdn.example/upload"
+            )
+        assert type(exc_info.value) is RuntimeError
+        assert session.calls == 1
+        assert response.closed
+        _assert_safe_utf8_text(str(exc_info.value))
+
+
+@pytest.mark.asyncio
+async def test_real_aiohttp_outer_timeout_during_non_retryable_snippet_read_fails_fast(
+    monkeypatch,
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(weixin, "_CDN_UPLOAD_TIMEOUT_SECONDS", 0.08, raising=False)
+    monkeypatch.setattr(
+        weixin, "_CDN_ERROR_SNIPPET_TIMEOUT_SECONDS", 5.0, raising=False
+    )
+    calls = 0
+
+    async def handle_client(reader, writer):
+        nonlocal calls
+        calls += 1
+        await _drain_http_request(reader)
+        writer.write(
+            b"HTTP/1.1 500 Internal Server Error\r\n"
+            b"x-error-code: -5102031\r\n"
+            b"Content-Length: 1000\r\n\r\n"
+        )
+        await writer.drain()
+        try:
+            await asyncio.wait_for(reader.read(1), timeout=1.0)
+        except TimeoutError:
+            pass
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            with pytest.raises(
+                RuntimeError, match=r"CDN upload HTTP 500 \(x-error-code=-5102031\):"
+            ) as exc_info:
+                await weixin._upload_ciphertext(
+                    session,
+                    ciphertext=b"cipher",
+                    upload_url=f"http://127.0.0.1:{port}/upload",
+                )
+            acquired = len(session.connector._acquired)
+
+    assert type(exc_info.value) is RuntimeError
+    assert calls == 1
+    assert acquired == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_non_retryable_headers", [False, True])
+async def test_real_aiohttp_external_cancellation_propagates_cleanly(
+    monkeypatch, send_non_retryable_headers
+):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0, raising=False)
+    monkeypatch.setattr(weixin, "_CDN_UPLOAD_TIMEOUT_SECONDS", 10.0, raising=False)
+    monkeypatch.setattr(
+        weixin, "_CDN_ERROR_SNIPPET_TIMEOUT_SECONDS", 5.0, raising=False
+    )
+
+    ready = asyncio.Event()
+
+    async def handle_client(reader, writer):
+        await _drain_http_request(reader)
+        if send_non_retryable_headers:
+            writer.write(
+                b"HTTP/1.1 500 Internal Server Error\r\n"
+                b"x-error-code: -5102031\r\n"
+                b"Content-Length: 1000\r\n\r\n"
+            )
+            await writer.drain()
+        ready.set()
+        try:
+            await asyncio.wait_for(reader.read(1), timeout=2.0)
+        except TimeoutError:
+            pass
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        async with aiohttp.ClientSession(trust_env=False) as session:
+            task = asyncio.create_task(
+                weixin._upload_ciphertext(
+                    session,
+                    ciphertext=b"cipher",
+                    upload_url=f"http://127.0.0.1:{port}/upload",
+                )
+            )
+            await ready.wait()
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(session.connector._acquired) == 0

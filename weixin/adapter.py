@@ -66,7 +66,11 @@ MEDIA_DOWNLOAD_RETRY_COUNT = 2
 MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
 MEDIA_UPLOAD_RETRY_COUNT = 2
 MEDIA_UPLOAD_RETRY_DELAY_SECONDS = 2.0
+_CDN_UPLOAD_TIMEOUT_SECONDS = 120.0
 _CDN_ERROR_SNIPPET_TIMEOUT_SECONDS = 5.0
+_CDN_MAX_ERROR_CODE_HEADERS = 64
+_CDN_MAX_ERROR_CODE_HEADER_CHARS = 2048
+_CDN_MAX_ERROR_CODE_TOTAL_CHARS = 8192
 _CDN_NON_RETRYABLE_ERROR_CODES: frozenset[str] = frozenset({"-5102031"})  # invalid/corrupt payload or key mismatch
 MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4  # getuploadurl media_type
 ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5  # item_list entry types
@@ -356,10 +360,10 @@ async def _get_upload_url(
 
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"(?:\x1b\[|\x9b|\udc9b)[0-?]*[ -/]*[@-~]"
-    r"|(?:\x1b\]|\x9d|\udc9d)[^\x07\x1b\x9c\udc9c]*(?:\x07|\x1b\\|\x9c|\udc9c)"
-    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f\udc90\udc98\udc9e\udc9f])[^\x1b\x9c\udc9c]*(?:\x1b\\|\x9c|\udc9c)"
-    r"|\x1b[ -/]*[@-~]"
+    r"(?:\x1b\[|\x9b|\udc9b)[0-?]*+[ -/]*+[@-~]"
+    r"|(?:\x1b\]|\x9d|\udc9d)[^\x07\x1b\x90\x98\x9b\x9c\x9d\x9e\x9f\udc90\udc98\udc9b\udc9c\udc9d\udc9e\udc9f]*+(?:\x07|\x1b\\|\x9c|\udc9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f\udc90\udc98\udc9e\udc9f])[^\x1b\x90\x98\x9b\x9c\x9d\x9e\x9f\udc90\udc98\udc9b\udc9c\udc9d\udc9e\udc9f]*+(?:\x1b\\|\x9c|\udc9c)"
+    r"|\x1b[ -/]*+[@-~]"
 )
 _DISALLOWED_UNICODE_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 _COLLAPSE_WHITESPACE_CHARS: frozenset[str] = frozenset(" \t\r\n\v\f\x85")
@@ -380,40 +384,92 @@ def _sanitize_header_token(value: str, max_len: int | None = 64) -> str:
     if not value:
         return ""
     cleaned = _ANSI_ESCAPE_RE.sub("", value)
+    category = unicodedata.category
+    collapse_ws = _COLLAPSE_WHITESPACE_CHARS
+    space_cats = _SPACE_UNICODE_CATEGORIES
+    disallowed_cats = _DISALLOWED_UNICODE_CATEGORIES
     out: list[str] = []
     for ch in cleaned:
-        if ch in _COLLAPSE_WHITESPACE_CHARS:
+        if ch in collapse_ws:
             out.append(" ")
             continue
-        cat = unicodedata.category(ch)
-        if cat in _SPACE_UNICODE_CATEGORIES:
+        cat = category(ch)
+        if cat in space_cats:
             out.append(" ")
-        elif cat not in _DISALLOWED_UNICODE_CATEGORIES:
+        elif cat not in disallowed_cats:
             out.append(ch)
     result = " ".join("".join(out).split())
     return result if max_len is None else result[:max_len]
 
 
-def _extract_error_codes(headers: Any) -> list[str]:
-    """Extract all sanitized, non-empty ``x-error-code`` tokens from multi-dict or dict headers."""
+def _get_header(headers: Any, name: str) -> Any:
+    """Read the first value of HTTP header ``name`` (case-insensitive) from multi-dict or mapping headers."""
     if not headers:
-        return []
+        return None
+    get = getattr(headers, "get", None)
+    if callable(get):
+        value = get(name)
+        if value is not None:
+            return value
+    items = getattr(headers, "items", None)
+    if callable(items):
+        target = name.lower()
+        for k, v in items():
+            if str(k).lower() == target and v is not None:
+                return v
+    return None
+
+
+def _iter_header_values(headers: Any, name: str) -> Any:
+    """Return raw values for HTTP header ``name`` (case-insensitive) from multi-dict or mapping headers."""
+    if not headers:
+        return ()
     getall = getattr(headers, "getall", None)
     if callable(getall):
-        raw_values = getall("x-error-code", ())
-    elif isinstance(headers, dict):
-        raw_values = [
-            v for k, v in headers.items() if isinstance(k, str) and k.lower() == "x-error-code" and v is not None
-        ]
-    else:
-        single = headers.get("x-error-code") if callable(getattr(headers, "get", None)) else None
-        raw_values = [single] if single is not None else []
+        return getall(name, ())
+    items = getattr(headers, "items", None)
+    if callable(items):
+        target = name.lower()
+        return (v for k, v in items() if str(k).lower() == target and v is not None)
+    get = getattr(headers, "get", None)
+    if callable(get):
+        single = get(name)
+        return (single,) if single is not None else ()
+    return ()
+
+
+def _validate_encrypted_param(value: Any) -> str | None:
+    """Validate and normalize ``x-encrypted-param`` from a CDN HTTP 200 response."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip(" \t")
+    if not candidate:
+        return None
+    category = unicodedata.category
+    disallowed_cats = _DISALLOWED_UNICODE_CATEGORIES
+    for ch in candidate:
+        if ch.isspace() or not ch.isprintable() or category(ch) in disallowed_cats:
+            return None
+    return candidate
+
+
+def _extract_error_codes(headers: Any) -> list[str]:
+    """Extract bounded, sanitized, non-empty ``x-error-code`` tokens from multi-dict or mapping headers."""
+    raw_values = _iter_header_values(headers, "x-error-code")
     codes: list[str] = []
     seen: set[str] = set()
+    headers_seen = 0
+    remaining_chars = _CDN_MAX_ERROR_CODE_TOTAL_CHARS
     for raw_value in raw_values:
+        if headers_seen >= _CDN_MAX_ERROR_CODE_HEADERS or remaining_chars <= 0:
+            break
         if raw_value is None:
             continue
-        cleaned = _sanitize_header_token(str(raw_value), max_len=None)
+        headers_seen += 1
+        raw_str = raw_value if isinstance(raw_value, str) else str(raw_value)
+        bounded = raw_str[: min(_CDN_MAX_ERROR_CODE_HEADER_CHARS, remaining_chars)]
+        remaining_chars -= len(bounded)
+        cleaned = _sanitize_header_token(bounded, max_len=None)
         for part in cleaned.split(","):
             token = part.strip()[:64]
             if token and token not in seen:
@@ -489,7 +545,8 @@ async def _read_error_snippet(
 
 async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
     """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors."""
-    async def _do() -> str:
+
+    async def _do(attempt_state: dict[str, Any]) -> str:
         async with session.post(
             upload_url,
             data=ciphertext,
@@ -497,27 +554,60 @@ async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: byte
             allow_redirects=False,
         ) as response:
             status = response.status
-            encrypted_param = response.headers.get("x-encrypted-param") if status == 200 else None
-            if encrypted_param:
-                await response.read()
-                return encrypted_param
-            error_codes = _extract_error_codes(response.headers) if status != 200 else []
-            error_code = _format_error_codes(error_codes)
-            raw = await _read_error_snippet(response)
             if status == 200:
+                raw_encrypted_param = _get_header(response.headers, "x-encrypted-param")
+                if isinstance(raw_encrypted_param, str):
+                    encrypted_param = _validate_encrypted_param(raw_encrypted_param)
+                    if encrypted_param is not None:
+                        return encrypted_param
+                if raw_encrypted_param is not None and (
+                    not isinstance(raw_encrypted_param, str) or raw_encrypted_param.strip(" \t") != ""
+                ):
+                    raise RuntimeError("CDN upload invalid x-encrypted-param header")
+                attempt_state["non_retryable_msg"] = "CDN upload missing x-encrypted-param header: "
+                raw = await _read_error_snippet(response)
                 raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}")
+
+            error_codes = _extract_error_codes(response.headers)
+            error_code = _format_error_codes(error_codes)
             code_suffix = f" (x-error-code={error_code})" if error_code else ""
+            is_retryable = 500 <= status < 600 and not any(
+                code in _CDN_NON_RETRYABLE_ERROR_CODES for code in error_codes
+            )
+            if is_retryable:
+                attempt_state["retryable_info"] = (status, error_code)
+            else:
+                attempt_state["non_retryable_msg"] = f"CDN upload HTTP {status}{code_suffix}: "
+            raw = await _read_error_snippet(response)
             msg = f"CDN upload HTTP {status}{code_suffix}: {raw}"
-            if 500 <= status < 600 and not any(code in _CDN_NON_RETRYABLE_ERROR_CODES for code in error_codes):
+            if is_retryable:
                 raise _RetryableCDNUploadError(msg, status=status, error_code=error_code)
             raise RuntimeError(msg)
 
     retries = 0
     while True:
+        attempt_state: dict[str, Any] = {}
         try:
-            return await asyncio.wait_for(_do(), timeout=120)
+            return await asyncio.wait_for(_do(attempt_state), timeout=_CDN_UPLOAD_TIMEOUT_SECONDS)
         except (_RetryableCDNUploadError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError, OSError) as exc:
+            replaced = False
+            if isinstance(exc, TimeoutError):
+                non_retryable_msg = attempt_state.get("non_retryable_msg")
+                if non_retryable_msg is not None:
+                    raise RuntimeError(non_retryable_msg) from None
+                retryable_info = attempt_state.get("retryable_info")
+                if retryable_info is not None:
+                    status, error_code = retryable_info
+                    code_suffix = f" (x-error-code={error_code})" if error_code else ""
+                    exc = _RetryableCDNUploadError(
+                        f"CDN upload HTTP {status}{code_suffix}: ",
+                        status=status,
+                        error_code=error_code,
+                    )
+                    replaced = True
             if retries >= MEDIA_UPLOAD_RETRY_COUNT:
+                if replaced:
+                    raise exc from None
                 raise
             retries += 1
             delay = MEDIA_UPLOAD_RETRY_DELAY_SECONDS * retries

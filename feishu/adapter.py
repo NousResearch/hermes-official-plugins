@@ -1407,6 +1407,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     serial_receive_loop = True  # a chat's next message waits on its lock (_handle_message_with_guards)
     MAX_MESSAGE_LENGTH = 8000
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
+    # Class-level: bot name → open_id shared across adapter instances for outbound @mention
+    # conversion. Each adapter's _hydrate_bot_identity adds its own entry, so in multiplex mode
+    # every profile learns its siblings' bots.
+    _peer_bot_mentions: dict[str, str] = {}
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
 
     # --- Lifecycle — init / settings / connect / disconnect ---
@@ -3660,6 +3664,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                             "[Feishu] FEISHU_BOT_NAME differs from /bot/v3/info; using hydrated bot name for group @mention gating."
                         )
                     self._bot_name = bot_name
+                if open_id and bot_name:
+                    FeishuAdapter._peer_bot_mentions[bot_name] = open_id
         except Exception as exc:
             logger.debug("[Feishu] /bot/v3/info probe failed during hydration%s", f": {shown}" if (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) else "", exc_info=not shown)
 
@@ -3765,9 +3771,41 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # lets ``send`` treat the chunk as part of a larger markdown document: when a long markdown reply is
         # split at MAX_MESSAGE_LENGTH, the per-chunk regex would otherwise mis-classify a plain-prose chunk
         # as ``text``. See #26841.
+        if FeishuAdapter._peer_bot_mentions:
+            converted = self._try_mention_post(content)
+            if converted:
+                return converted
         if prefer_post or _MARKDOWN_HINT_RE.search(content):
             return "post", _build_markdown_post_payload(content)
         return "text", json.dumps({"text": content}, ensure_ascii=False)
+
+    _MENTION_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_\u4e00-\u9fff]+)")
+
+    def _try_mention_post(self, content: str) -> Optional[tuple[str, str]]:
+        """Rebuild the content as a post payload with <at> elements for known peer bot names.
+
+        ``@KnownBotName`` in outbound text is otherwise sent as literal text: Feishu never turns
+        it into a mention, so the named bot never receives the mention event and cannot react.
+        When an @name resolves to a bot this process knows — its own or, in multiplex mode, a
+        sibling profile's, via the shared ``_peer_bot_mentions`` registry — emit a post whose
+        ``at`` elements carry the bot's open_id instead, and Feishu delivers a real mention.
+        Content without a resolvable @name returns None and takes the normal path.
+        """
+        registry = FeishuAdapter._peer_bot_mentions
+        matches = list(self._MENTION_RE.finditer(content))
+        hits = [(m.start(), m.end(), m.group(1)) for m in matches if m.group(1) in registry]
+        if not hits:
+            return None
+        row: list[dict[str, Any]] = []
+        last = 0
+        for start, end, name in hits:
+            if start > last:
+                row.append({"tag": "text", "text": content[last:start]})
+            row.append({"tag": "at", "user_id": registry[name]})
+            last = end
+        if last < len(content):
+            row.append({"tag": "text", "text": content[last:]})
+        return "post", json.dumps({"zh_cn": {"content": [row]}}, ensure_ascii=False)
 
     @staticmethod
     def _get_audio_duration_ms(file_path: str) -> int:

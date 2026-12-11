@@ -97,6 +97,30 @@ def test_fresh_profile_without_state_db_returns_empty_overview(hermes_home, plug
     assert not (hermes_home / "state.db").exists(), "a read-only plugin must not create state.db"
 
 
+def test_open_db_uses_the_storage_interface_with_sessiondb_rows(hermes_home, plugin_api):
+    """``_open_db`` reads through ``persistence_assembly`` (``hermes_state`` is deprecated) and returns the
+    same rows the old read-only ``SessionDB`` did, for the listings memory_wiki_core makes."""
+    pytest.importorskip("persistence_assembly")
+    import hermes_state
+
+    _seed_state_db(hermes_home)
+    db = plugin_api._open_db()
+    old = hermes_state.SessionDB(db_path=hermes_home / "state.db", read_only=True)
+    try:
+        assert not isinstance(db, hermes_state.SessionDB)
+        for kwargs in (
+            dict(limit=10, include_children=False, order_by_last_active=True, exclude_sources=["cron"]),
+            dict(limit=200, include_children=False, order_by_last_active=True, exclude_sources=None,
+                 include_hidden=True),
+        ):
+            assert db.list_sessions_rich(**kwargs) == old.list_sessions_rich(**kwargs)
+        for session_id in ("s-memory", "s-fastapi"):
+            assert db.get_messages(session_id) == old.get_messages(session_id)
+    finally:
+        db.close()
+        old.close()
+
+
 def test_real_web_server_discovers_enables_and_mounts_the_plugin(hermes_home, monkeypatch):
     """The dashboard host's own discovery + enable gate + API mount, with this repo installed."""
     import importlib

@@ -1006,6 +1006,9 @@ def _on_session_end(*args, **kwargs):
     if not body:
         # The agent chose not to answer (a background process or subagent finished, say).
         return
+    if platform == _GROUP_ROOM_PLATFORM and _group_room_pass(body):
+        # A group-room member with nothing to add: the room publishes no message for its turn.
+        return
 
     surface = _surface_label(platform)
     # Read here, in the turn's own finalization, where its context still names the turn and its
@@ -1139,6 +1142,22 @@ def _deliverable_reply(body):
     except ImportError:  # Older Hermes delivers a closing marker as written; so does its notification.
         return "" if " ".join(body.strip().upper().split()) in _SILENCE_MARKERS else body
     return "" if is_intentional_silence_response(body) else strip_trailing_silence_marker(body).strip()
+
+
+# The platform a group room's member turns run on (Hermes' hosted rooms).
+_GROUP_ROOM_PLATFORM = "bot_room"
+
+
+def _group_room_pass(body):
+    """Whether a group-room member's reply is the room's ``(pass)``, which the room hides.
+
+    Hermes' own rule decides, so the push and the room cannot disagree; a release without
+    it gets the same pattern."""
+    try:
+        from gateway.hosted_room_discussion import is_pass_text
+    except ImportError:
+        return re.fullmatch(r"\(?\s*pass\s*\)?\.?", body.strip(), re.IGNORECASE) is not None
+    return is_pass_text(body)
 
 
 def _preview_excerpt(value, limit):

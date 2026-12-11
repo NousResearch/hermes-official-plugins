@@ -348,3 +348,92 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "hermes auth add google-ai-ultra" in out
     assert "legacy pilot" not in out.lower()
     assert "oauth" not in out.lower()
+
+
+def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypatch):
+    ac = load_plugin_module("account_client")
+    auth = load_plugin_module("account_auth")
+
+    # 1. Streaming 401 when store already has a rotated token: adopts it without force=True
+    seen_headers: list[str] = []
+    force_calls: list[bool] = []
+
+    def fake_ensure_adopt(*, force: bool = False, **_):
+        force_calls.append(force)
+        return {"access_token": "ya29.fresh-from-store"}
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers["authorization"])
+        if len(seen_headers) == 1:
+            return httpx.Response(401, json={"error": {"code": 401, "message": "expired"}})
+        sse = (
+            'data: {"event_type":"interaction.created","interaction":{"id":"i1"}}\n\n'
+            'data: {"event_type":"step.start","index":0,"step":{"type":"model_output"}}\n\n'
+            'data: {"event_type":"step.delta","index":0,"delta":{"type":"text","text":"ok"}}\n\n'
+            'data: {"event_type":"interaction.completed","interaction":{"id":"i1","status":"completed","usage":{}}}\n\n'
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure_adopt)
+    client = ac.GoogleAccountClient(
+        api_key="ya29.stale-client",
+        http_client=httpx.Client(transport=httpx.MockTransport(stream_handler)),
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    chunks = list(client.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert seen_headers == ["Bearer ya29.stale-client", "Bearer ya29.fresh-from-store"]
+    assert force_calls == [False]
+    assert client.api_key == "ya29.fresh-from-store"
+    assert any(getattr(c.choices[0].delta, "content", None) == "ok" for c in chunks if c.choices)
+
+    # 2. Unary 401 when store still holds stale token: falls back to force=True once, then succeeds
+    seen_unary: list[str] = []
+    force_calls.clear()
+
+    def fake_ensure_force(*, force: bool = False, **_):
+        force_calls.append(force)
+        return {"access_token": "ya29.rotated" if force else "ya29.stale-store"}
+
+    def unary_handler(request: httpx.Request) -> httpx.Response:
+        seen_unary.append(request.headers["authorization"])
+        if len(seen_unary) == 1:
+            return httpx.Response(401, json={"error": {"code": 401, "message": "expired"}})
+        return httpx.Response(200, json={
+            "id": "i2",
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": "pong"}]}],
+        })
+
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure_force)
+    client2 = ac.GoogleAccountClient(
+        api_key="ya29.stale-store",
+        http_client=httpx.Client(transport=httpx.MockTransport(unary_handler)),
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    resp = client2.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}], stream=False)
+    assert seen_unary == ["Bearer ya29.stale-store", "Bearer ya29.rotated"]
+    assert force_calls == [False, True]
+    assert resp.choices[0].message.content == "pong"
+
+    # 3. Persistent 401 after refresh (or unchanged token) surfaces gemini_unauthorized without looping
+    calls_fail = 0
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_fail
+        calls_fail += 1
+        return httpx.Response(401, json={"error": {"code": 401, "message": "revoked"}})
+
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", lambda **_: {"access_token": "ya29.still-dead"})
+    client3 = ac.GoogleAccountClient(
+        api_key="ya29.still-dead",
+        http_client=httpx.Client(transport=httpx.MockTransport(fail_handler)),
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    with pytest.raises(ac.GeminiAPIError) as exc_stream:
+        list(client3.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert exc_stream.value.status_code == 401
+    assert calls_fail == 1
+

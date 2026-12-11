@@ -160,8 +160,11 @@ class GoogleAccountClient(GeminiNativeClient):
     def _generate_for_model(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> dict[str, Any]:
         rpm_attempts = 0
         transient_attempts = 0
+        auth_retried = False
         while True:
-            response = self._http.post(url, json=request, headers=self._headers(), timeout=timeout)
+            headers = self._headers()
+            used_token = self.api_key
+            response = self._http.post(url, json=request, headers=headers, timeout=timeout)
             if response.status_code == 200:
                 try:
                     return response.json()
@@ -172,6 +175,10 @@ class GoogleAccountClient(GeminiNativeClient):
                         status_code=response.status_code,
                         response=response,
                     ) from exc
+            if response.status_code == 401 and not auth_retried:
+                auth_retried = True
+                if self._refresh_bearer(used_token=used_token) != used_token:
+                    continue
             delay, rpm_attempts, transient_attempts = self._retry_delay_or_raise(
                 response,
                 body_text=None,
@@ -184,24 +191,32 @@ class GoogleAccountClient(GeminiNativeClient):
     def _stream(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[Any]:
         rpm_attempts = 0
         transient_attempts = 0
-        headers = {**self._headers(), "Accept": "text/event-stream"}
+        auth_retried = False
         while True:
+            headers = {**self._headers(), "Accept": "text/event-stream"}
+            used_token = self.api_key
             state = wire.StreamState()
             retry_delay: Optional[float] = None
+            retry_auth = False
             try:
                 with self._http.stream("POST", url, json={**request, "stream": True}, headers=headers, timeout=timeout) as response:
-                    if response.status_code != 200:
-                        body_text = read_streaming_error_body(response)
-                        retry_delay, rpm_attempts, transient_attempts = self._retry_delay_or_raise(
-                            response,
-                            body_text=body_text,
-                            model=model,
-                            rpm_attempts=rpm_attempts,
-                            transient_attempts=transient_attempts,
-                        )
-                    else:
-                        for event in wire.iter_events(_iter_sse_events(response)):
-                            yield from wire.translate_stream_event(event, model, state)
+                    if response.status_code == 401 and not auth_retried:
+                        auth_retried = True
+                        if self._refresh_bearer(used_token=used_token) != used_token:
+                            retry_auth = True
+                    if not retry_auth:
+                        if response.status_code != 200:
+                            body_text = read_streaming_error_body(response)
+                            retry_delay, rpm_attempts, transient_attempts = self._retry_delay_or_raise(
+                                response,
+                                body_text=body_text,
+                                model=model,
+                                rpm_attempts=rpm_attempts,
+                                transient_attempts=transient_attempts,
+                            )
+                        else:
+                            for event in wire.iter_events(_iter_sse_events(response)):
+                                yield from wire.translate_stream_event(event, model, state)
             except GeminiAPIError as exc:
                 if exc.details and exc.details.get("kind"):
                     raise
@@ -221,6 +236,8 @@ class GoogleAccountClient(GeminiNativeClient):
                 raise
             except httpx.HTTPError as exc:  # nothing is stored to resume from: the turn is retried from the start
                 raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
+            if retry_auth:
+                continue
             if retry_delay is not None:
                 self._sleep(retry_delay)
                 continue
@@ -232,6 +249,29 @@ class GoogleAccountClient(GeminiNativeClient):
             if state.status == "requires_continuation":  # never continued here: the output was cut short
                 yield wire.finish_ceiling(model, state)
             return
+
+    def _refresh_bearer(self, *, used_token: str = "") -> str:
+        # Adopt an already-refreshed access token from the store first so we do not burn a
+        # single-use Google refresh token when disk already holds a newer grant; force-refresh
+        # only if the store still holds the rejected bearer.
+        token = str(getattr(self, "api_key", "") or "")
+        baseline = used_token or token
+        if not baseline.startswith("ya29."):
+            return token
+        try:
+            from .account_auth import ensure_fresh_access_token
+
+            fresh = ensure_fresh_access_token(force=False).get("access_token")
+            if fresh and fresh != baseline:
+                self.api_key = fresh
+                return fresh
+            fresh = ensure_fresh_access_token(force=True).get("access_token")
+            if fresh and fresh != baseline:
+                self.api_key = fresh
+                return fresh
+        except Exception:
+            pass
+        return token
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"}

@@ -28,6 +28,8 @@ const PLUGIN_ID = 'pen-canvas'
 const WORKSPACE_ID = 'pen-canvas'
 const EDITOR_URL = 'https://app.pen.dev/new?embed'
 const EDITOR_ORIGIN = 'https://app.pen.dev'
+// Under the tool's own 300 s wait: the editor converts a large page (images, fonts, many nodes) in seconds.
+const IMPORT_TIMEOUT_MS = 280_000
 
 interface LibraryItem extends PenDoc {
   created_at: number
@@ -330,6 +332,20 @@ function createCanvas(ctx: PluginContext) {
           next: "read_skill(), then read_skill({path: 'pen-schema.md'}) and read_skill({path: 'execute.md'}) before the first execute.",
           tools: await toolList(bridge)
         }
+      }
+      case 'import': {
+        // A web page the tool captured in the agent's browser (web_import.py), parked under a one-time key.
+        const current = await liveFor(sessionId, true)
+        const bridge = await ready(current)
+        const { payload } = await ctx.rest<{ payload: string }>(`/import?key=${encodeURIComponent(String(args.key ?? ''))}`)
+
+        if (request.signal?.aborted) {
+          throw new Error('The tool stopped waiting before the canvas was ready; nothing was imported.')
+        }
+
+        const answer = (await bridge.request('browser-import', payload, IMPORT_TIMEOUT_MS)) as { success?: boolean }
+
+        return { canvas: { name: current.doc.name, path: current.doc.path }, success: answer?.success === true }
       }
       case 'close':
         await saveAndClose()

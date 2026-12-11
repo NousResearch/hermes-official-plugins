@@ -18,6 +18,7 @@ Routes (all JSON):
     POST /previews {paths}                 thumbnails for the dashboard
     POST /rename   {path, name}
     POST /delete   {path}
+    GET  /import?key=                      a captured web page the tool parked for the canvas
     GET  /tie?session=                     the canvas a chat uses (or null)
     POST /tie      {session, path|null}
 """
@@ -155,6 +156,14 @@ def delete(body: dict = Body(...)) -> dict:
     except _lib.LibraryError as exc:
         raise _refuse(exc) from exc
     return {"ok": True}
+
+
+@router.get("/import")
+def web_import(key: str = Query(...)) -> dict:
+    try:
+        return {"payload": _lib.read_import(key)}
+    except _lib.LibraryError as exc:
+        raise _refuse(exc) from exc
 
 
 @router.get("/tie")

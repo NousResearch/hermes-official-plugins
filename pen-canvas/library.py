@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -30,6 +31,7 @@ MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_ASSET_BYTES = 32 * 1024 * 1024
 _TIES_NAME = ".ties.json"
 _NAME_RE = re.compile(r"[^A-Za-z0-9 _\-]+")
+_IMPORT_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _ties_lock = threading.Lock()
 
 
@@ -235,6 +237,36 @@ def set_tie(session_id: object, path: object) -> None:
         else:
             ties.pop(session_id, None)
         _write_ties(ties)
+
+
+def _imports_dir() -> Path:
+    return get_hermes_home() / "cache" / "pen-canvas" / "imports"
+
+
+def save_import(payload: str) -> str:
+    """Park a browser-import payload for the Desktop half to fetch once (``read_import``); its key."""
+    key = secrets.token_hex(16)
+    folder = _imports_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    _atomic_write(folder / f"{key}.json", payload.encode("utf-8"))
+    return key
+
+
+def _import_path(key: object) -> Path:
+    if not isinstance(key, str) or not _IMPORT_KEY_RE.match(key):
+        raise LibraryError("import not found")
+    return _imports_dir() / f"{key}.json"
+
+
+def read_import(key: object) -> str:
+    target = _import_path(key)
+    if not target.is_file():
+        raise LibraryError("import not found")
+    return target.read_text(encoding="utf-8")
+
+
+def drop_import(key: object) -> None:
+    _import_path(key).unlink(missing_ok=True)
 
 
 def _read_ties() -> dict[str, str]:

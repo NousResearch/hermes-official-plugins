@@ -7,7 +7,7 @@ import json
 
 from hermes_cli.plugin_rpc import PluginClientRequestError
 
-from pen_canvas_plugin import library, pen_canvas
+from pen_canvas_plugin import library, pen_canvas, web_import
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
@@ -61,3 +61,18 @@ def test_no_window_is_an_actionable_refusal_not_a_hang(hermes_home):
     out = json.loads(pen_canvas.handle(ctx, {"action": "selection"}, session_id="chat-1"))
     assert "Hermes Desktop" in out["error"]
     assert json.loads(pen_canvas.handle(ctx, {"action": "open"}, session_id=""))["error"] == out["error"]
+
+
+def test_import_with_no_browser_page_tells_the_agent_to_open_one_and_asks_no_window(hermes_home):
+    ctx = _Ctx(library.create_document("Landing"), None)
+    out = json.loads(pen_canvas.handle(ctx, {"action": "import"}, session_id="chat-1", task_id="task-without-a-browser"))
+    assert "browser_exec" in out["error"]
+    assert ctx.asked == []  # nothing reached the canvas
+    assert not (hermes_home / "cache" / "pen-canvas" / "imports").exists()
+
+
+def test_page_assets_from_private_addresses_are_never_downloaded():
+    for url in ("http://127.0.0.1/a.png", "http://10.0.0.5/a.png", "http://169.254.169.254/latest/meta-data",
+                "http://[::1]/a.png", "http://localhost:8080/a.png", "http://printer.local/a.png"):
+        assert web_import._private_url(url), url
+    assert not web_import._private_url("https://93.184.215.14/logo.png")

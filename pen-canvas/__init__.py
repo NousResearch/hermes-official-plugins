@@ -3,7 +3,8 @@
 Wiring goes only through the public plugin API: ``ctx.register_tool`` for ``pen_canvas``,
 ``ctx.request_client`` (from the tool) to reach the editor the Desktop half embeds,
 ``ctx.dispatch_tool("image_generate")`` so images come from the user's own image model, and
-``ctx.register_skill`` for the bundled design skill. The Desktop half (``src/`` → ``desktop/plugin.js``)
+``ctx.register_skill`` for the bundled design skill, and the published CDP handle on the agent's browser
+(``SUPERVISOR_REGISTRY.capture``) for web imports (``web_import.py``). The Desktop half (``src/`` → ``desktop/plugin.js``)
 embeds app.pen.dev and answers the tool; its files live on the Hermes machine through
 ``dashboard/plugin_api.py``.
 """
@@ -17,7 +18,7 @@ from . import pen_canvas as _pen
 TOOLSET = "pen_canvas"
 SKILL = "pen-canvas"
 # Shown in <available_skills>; the 60-character limit applies (same text as the SKILL.md frontmatter).
-SKILL_DESCRIPTION = "Use when designing on the pen.dev canvas; pages, images."
+SKILL_DESCRIPTION = "Use when designing on a pen.dev canvas or importing a site."
 
 
 def register(ctx) -> None:

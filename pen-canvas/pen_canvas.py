@@ -2,11 +2,13 @@
 
 Editor actions (``open``, ``close``, ``selection``, ``schema`` and the editor's own MCP tools such as
 ``execute``) run in the Desktop window that shows the chat: the handler asks the plugin's own desktop
-half with ``ctx.request_client`` and waits for its answer. Two actions run here, on the machine Hermes
-runs on: ``list`` (the canvas library) and ``generate_image``, which makes an image with the image
+half with ``ctx.request_client`` and waits for its answer. Three actions run here, on the machine Hermes
+runs on: ``list`` (the canvas library); ``generate_image``, which makes an image with the image
 model the user picked for Hermes (``image_generate``: the provider and model in ``hermes tools`` →
-Image Generation), saves it next to the canvas and, given a node, makes it that node's fill. pen's own
-``Generate("ai" | "stock")`` needs a pen.dev account the embedded editor is not signed in to.
+Image Generation), saves it next to the canvas and, given a node, makes it that node's fill (pen's own
+``Generate("ai" | "stock")`` needs a pen.dev account the embedded editor is not signed in to); and
+``import``, which captures the page the agent's browser shows (``web_import.py``) and hands it to the
+canvas as an editable design.
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ REQUEST = "canvas"
 # large page can take a while.
 _EDITOR_TIMEOUT_S = 150.0
 _INFO_TIMEOUT_S = 30.0
+# The editor converts a large page (images, fonts, thousands of nodes) in a few seconds; leave room.
+_IMPORT_TIMEOUT_S = 300.0
 # Pen results are design-document JSON (node trees, Print output): cap what reaches the model. pen's
 # own guides (read_skill) are read whole: execute.md alone is ~55k chars and the agent needs all of it.
 _MAX_RESULT_CHARS = 48_000
@@ -44,8 +48,9 @@ SCHEMA = {
     "name": TOOL,
     "description": (
         "Design on a live pen.dev canvas the user sees beside this chat in Hermes Desktop or the Hermes "
-        "Webapp (the Canvas tab). You and the user edit it together. Use it when the user asks to open a "
-        "canvas, or to design, mock up or wireframe a screen, page or UI, instead of writing HTML. "
+        "Webapp (the Canvas tab), or import a web page into it as an editable design. You and the user edit "
+        "it together. Use it when the user asks to open a canvas, to design, mock up or wireframe a screen, "
+        "page or UI (instead of writing HTML), or to bring a website onto the canvas. "
         "HOW THE CANVAS CHANGES: the editor has no create/add/draw tools; every change is a pen script "
         "run with action='execute', args={input: '<script>'} (Insert / Update / Get / Delete / Print …). "
         "The editor's tools are exactly the ones 'open' returns (today: execute, get_app_state, get_style, "
@@ -59,6 +64,10 @@ SCHEMA = {
         "name?}: it uses the user's own image model, saves the file next to the canvas and, with "
         "node_id, sets it as that node's image fill; without node_id it returns the url to use in "
         "{type: 'image', url, mode: 'cover'} fills. "
+        "WEB PAGES: to turn a website into an editable design, open it with browser_exec (dismiss cookie "
+        "banners, sign in if needed), then call action='import', args={selector?: CSS selector of one part, "
+        "width?: layout width in px (default 1440; 390 for a phone), name?}; it captures the page your browser shows and adds it to this chat's canvas (opening one "
+        "named after the page when none is open). Then look at it (execute with TakeScreenshot) before editing. "
         "Host actions: 'open' (args: {name?: a 2-4 word title from the brief, path?: an existing "
         ".pen}; ALWAYS pass name when creating) opens this chat's canvas tab and returns the live tool "
         "list; 'close' puts the tab away (the file stays in the library); 'selection' returns what the "
@@ -72,7 +81,7 @@ SCHEMA = {
             "action": {
                 "type": "string",
                 "description": (
-                    "'open' / 'close', 'selection', 'schema', 'list', 'generate_image', or an editor tool "
+                    "'open' / 'close', 'selection', 'schema', 'list', 'generate_image', 'import', or an editor tool "
                     "name from the list 'open' returned: 'execute' for every canvas change, 'read_skill', "
                     "'get_style', 'get_app_state'. Never a made-up name."
                 ),
@@ -82,6 +91,7 @@ SCHEMA = {
                 "description": (
                     "Arguments for the action. execute: {input: '<pen script>'}. read_skill: {path?}. "
                     "open: {name?, path?}. generate_image: {prompt, node_id?, aspect_ratio?, name?}. "
+                    "import: {selector?, width?, name?}. "
                     "Omit when the action needs none."
                 ),
             },
@@ -101,7 +111,7 @@ def _error(message: str, **extra: Any) -> str:
     return json.dumps({"error": message, **extra}, ensure_ascii=False)
 
 
-def handle(ctx: Any, args: dict, session_id: str = "", **_: Any) -> str:
+def handle(ctx: Any, args: dict, session_id: str = "", task_id: str = "", **_: Any) -> str:
     """The tool handler: ``args`` as the model sent them; returns a JSON string."""
     action = str(args.get("action") or "").strip()
     params = args.get("args")
@@ -117,6 +127,8 @@ def handle(ctx: Any, args: dict, session_id: str = "", **_: Any) -> str:
             return _error(_UNANSWERED)
         if action == "generate_image":
             return _generate_image(ctx, session_id, params)
+        if action == "import":
+            return _import_page(ctx, session_id, task_id or session_id, params)
         limit = _MAX_GUIDE_CHARS if action == "read_skill" else _MAX_RESULT_CHARS
         return _text(_shape(_ask(ctx, session_id, {"action": action, "args": params}, _EDITOR_TIMEOUT_S)), limit)
     except _Refused as exc:
@@ -241,6 +253,38 @@ def _generate_image(ctx: Any, session_id: str, params: dict) -> str:
     return _text(result)
 
 
+def _import_page(ctx: Any, session_id: str, task_id: str, params: dict) -> str:
+    """Capture the agent's browser page, save the payload, and have the desktop half import it."""
+    from . import web_import
+    selector = params.get("selector")
+    if selector is not None and (not isinstance(selector, str) or len(selector) > 500):
+        return _error("selector must be a CSS selector string.")
+    width = params.get("width", web_import.DESKTOP_WIDTH)
+    if isinstance(width, bool) or not isinstance(width, int) or not 320 <= width <= 3840:
+        return _error("width must be a whole number of pixels between 320 and 3840 (1440 is a desktop layout).")
+    try:
+        captured = web_import.capture(task_id, selector=(selector or "").strip() or None, width=width)
+    except web_import.CaptureError as exc:
+        return _error(str(exc))
+    canvas = _ask(ctx, session_id, {"action": "info", "args": {}}, _INFO_TIMEOUT_S)
+    if not isinstance(canvas, dict) or not canvas.get("path"):
+        name = str(params.get("name") or captured["title"] or "Web import")
+        _ask(ctx, session_id, {"action": "open", "args": {"name": name}}, _EDITOR_TIMEOUT_S)
+    key = _library().save_import(captured["payload"])
+    try:
+        answer = _ask(ctx, session_id, {"action": "import", "args": {"key": key}}, _IMPORT_TIMEOUT_S)
+    finally:
+        _library().drop_import(key)
+    if not isinstance(answer, dict) or answer.get("success") is not True:
+        return _error(f"The canvas refused the import: {(answer or {}).get('error') or 'no reason given'}.")
+    result: dict[str, Any] = {"imported": captured["url"], "title": captured["title"],
+                              "canvas": answer.get("canvas"),
+                              "next": "Look at it (execute with TakeScreenshot of the new frame) before editing it."}
+    if captured["warnings"]:
+        result["warnings"] = captured["warnings"][:20]
+    return _text(result)
+
+
 def _parse(raw: Any) -> dict:
     if isinstance(raw, dict):
         return raw
@@ -265,4 +309,5 @@ def _image_bytes(source: str) -> bytes:
 
 
 def tool_handler(ctx: Any) -> Callable[..., str]:
-    return lambda args, session_id="", **kw: handle(ctx, args, session_id=session_id or "", **kw)
+    return lambda args, session_id="", task_id="", **kw: handle(ctx, args, session_id=session_id or "",
+                                                                task_id=task_id or "", **kw)

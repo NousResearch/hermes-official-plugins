@@ -153,6 +153,44 @@ def test_monthly_allowance_429_classification_and_retry_after_threshold():
         assert d_q.kind == "allowance_limit"
 
 
+@pytest.mark.parametrize(("retry_after", "min_reset_s"), [("30", 300.0), ("183600", 183600.0)])
+def test_spent_allowance_falls_back_and_benches_the_plan_until_its_reset(retry_after, min_reset_s):
+    import time
+
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    ep = load_plugin_module("error_policy")
+    ac = load_plugin_module("account_client")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": retry_after},
+            json={"error": {"code": "too_many_requests", "message": "You've reached your monthly Google AI Ultra allowance in third-party apps."}},
+        )
+
+    client = ac.GoogleAccountClient(
+        api_key="ya29.test-token",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        cooldown_tracker=ep.QuotaCooldownTracker(),
+        account_scope="sub-acct-1",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    before = time.time()
+    with pytest.raises(Exception) as exc:
+        client.chat.completions.create(model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}])
+
+    verdict = ep.classify_profile_api_error(exc.value)
+    assert verdict["reason"] == "rate_limit"
+    assert verdict["should_fallback"] is True
+    assert verdict["retryable"] is False
+
+    # Core benches the primary until reset_at; the short Retry-After header must not win.
+    reset_at = extract_api_error_context(exc.value)["reset_at"]
+    assert reset_at >= before + min_reset_s
+
+
 def test_zero_limit_rpm_and_400_403_branches():
     ep = load_plugin_module("error_policy")
 

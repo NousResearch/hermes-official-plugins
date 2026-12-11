@@ -3,7 +3,8 @@
 Implements the production error matrix for ``/v1beta/interactions:createPerUserQuota``:
 - Separates HTTP 429 into monthly allowance exhaustion (no blind retry, single account-level
   cooldown across all supported release models when ``Retry-After >= 300s``, and
-  ``Use a Gemini API key``, never an upgrade link or Gemini model switcher), transient RPM burst
+  ``Use a Gemini API key``, never an upgrade link or Gemini model switcher; the configured
+  ``fallback_providers`` chain serves the turn instead), transient RPM burst
   (bounded retry with jitter), and zero-limit unsupported models or features.
 - Classifies HTTP 403/402 plan eligibility with ``https://ai.dev/ultra`` and ``Gemini API key``
   fallback, separate from missing scope and disabled API/client errors.
@@ -433,7 +434,7 @@ def _classify_429(
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -687,7 +688,7 @@ class QuotaCooldownTracker:
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code="too_many_requests",
         )
 
@@ -718,6 +719,13 @@ def error_from_decision(
     from .native_adapter import GeminiAPIError
 
     retry_after = decision.reset_after_s if decision.kind == "allowance_limit" else decision.retry_after_s
+    body = None
+    if decision.kind == "allowance_limit":
+        # Core reads a reset from the error body before the Retry-After header and benches the
+        # primary until then. Google's Retry-After on a spent allowance is a short request hint
+        # (~30 s), so without this the fallback re-probes the plan on almost every turn.
+        reset_s = decision.reset_after_s or ALLOWANCE_RESET_THRESHOLD_S
+        body = {"error": {"reset_at": time.time() + reset_s}}
     details: dict[str, Any] = {
         "kind": decision.kind,
         "status": decision.raw_code,
@@ -742,6 +750,7 @@ def error_from_decision(
         response=response,
         retry_after=retry_after,
         details=details,
+        body=body,
     )
 
 
@@ -776,7 +785,8 @@ def classify_profile_api_error(
     """``ProviderProfile.classify_api_error`` hook for Google AI Ultra plan failures.
 
     Ensures monthly allowance limits, plan eligibility rejections, region blocks, and unsupported
-    models pause cleanly without blind retries or silent provider failover.
+    models pause cleanly without blind retries. Only a spent monthly allowance falls back to the
+    configured ``fallback_providers``; the other rejections end the turn.
     """
     details = getattr(error, "details", None)
     if isinstance(details, dict) and details.get("kind") and details.get("failover_reason"):

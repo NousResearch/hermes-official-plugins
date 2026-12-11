@@ -189,10 +189,11 @@ class GeminiAPIError(Exception):
     """Error shape compatible with Hermes retry/error classification."""
 
     def __init__(self, message: str, *, code: str = "gemini_api_error", status_code: Optional[int] = None,
-                 response: Optional[httpx.Response] = None, retry_after: Optional[float] = None, details: Optional[dict[str, Any]] = None):
+                 response: Optional[httpx.Response] = None, retry_after: Optional[float] = None, details: Optional[dict[str, Any]] = None,
+                 body: Optional[dict[str, Any]] = None):
         super().__init__(message)
         self.code, self.status_code, self.response = code, status_code, response
-        self.retry_after, self.details = retry_after, details or {}
+        self.retry_after, self.details, self.body = retry_after, details or {}, body
 
 
 # ── OpenAI → Gemini request translation ──────────────────────────────────────

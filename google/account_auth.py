@@ -15,12 +15,13 @@ Security boundaries:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 from urllib.parse import urlparse
 
 from hermes_cli.auth_constants import AuthError
@@ -33,7 +34,12 @@ from hermes_cli.auth_oauth_pkce_plugin import (
     start_pkce_session,
 )
 
-from .account_store import GoogleAccountRecord, GoogleAccountStore, KEYCHAIN_REF_PREFIX
+from .account_store import (
+    GoogleAccountRecord,
+    GoogleAccountStore,
+    GoogleRefreshLockTimeout,
+    KEYCHAIN_REF_PREFIX,
+)
 from .dpop import (
     GOOGLE_TOKEN_URL,
     PER_USER_QUOTA_SCOPE,
@@ -519,13 +525,6 @@ def exchange_authorization_code(
 
     dpop_jwk_private = generate_dpop_keypair()
     current_time = time.time() if now is None else float(now)
-    proof = build_code_exchange_proof(
-        dpop_jwk_private,
-        code=code,
-        token_url=token_url,
-        iat=int(current_time),
-        nonce=dpop_nonce,
-    )
     form: dict[str, str] = {
         "grant_type": "authorization_code",
         "code": code,
@@ -536,21 +535,46 @@ def exchange_authorization_code(
     if csec:
         form["client_secret"] = csec
 
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "DPoP": proof,
-    }
-    failure = ""
-    try:
-        response = post(token_url, data=form, headers=headers, timeout=_TOKEN_HTTP_TIMEOUT_SECONDS)
-    except Exception as exc:  # health: allow BLE001 -- decouple httpx exception carrying request secrets
-        failure = type(exc).__name__
-    if failure:
-        # Raised outside except block so the httpx request carrying DPoP/code/secret is never chained.
-        raise _err(f"Google token exchange failed ({failure}).", "google_token_exchange_failed", retryable=True)
+    current_dpop_nonce = dpop_nonce
+    response: Any = None
+    body: dict[str, Any] = {}
+    for nonce_attempt in range(2):
+        proof = build_code_exchange_proof(
+            dpop_jwk_private,
+            code=code,
+            token_url=token_url,
+            iat=int(current_time),
+            nonce=current_dpop_nonce,
+        )
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "DPoP": proof,
+        }
+        failure = ""
+        try:
+            response = post(token_url, data=form, headers=headers, timeout=_TOKEN_HTTP_TIMEOUT_SECONDS)
+        except Exception as exc:  # health: allow BLE001 -- decouple httpx exception carrying request secrets
+            failure = type(exc).__name__
+        if failure:
+            # Raised outside except block so the httpx request carrying DPoP/code/secret is never chained.
+            raise _err(f"Google token exchange failed ({failure}).", "google_token_exchange_failed", retryable=True)
 
-    body = _json_body(response)
+        body = _json_body(response)
+        if response.status_code == 200:
+            break
+        challenge_nonce = _header(response, "DPoP-Nonce")
+        if (
+            nonce_attempt == 0
+            and _is_use_dpop_nonce_error(response.status_code, body, response)
+            and challenge_nonce
+            and challenge_nonce != current_dpop_nonce
+        ):
+            # RFC 9449 §8: authorization server must not consume the code on use_dpop_nonce.
+            current_dpop_nonce = challenge_nonce
+            continue
+        break
+
     if response.status_code != 200:
         err_code = str(body.get("error") or "").strip()
         if err_code in _TERMINAL_REFRESH_ERRORS or err_code in {"invalid_request", "invalid_client", "invalid_scope"}:
@@ -583,7 +607,7 @@ def exchange_authorization_code(
     refresh_token = str(body.get("refresh_token") or "").strip() or None
     rt_ttl = _coerce_positive_int(body.get("refresh_token_expires_in"), DEFAULT_REFRESH_TOKEN_TTL_SECONDS)
     refresh_token_expires_at = int(current_time) + rt_ttl if refresh_token else None
-    response_nonce = _header(response, "DPoP-Nonce") or dpop_nonce
+    response_nonce = _header(response, "DPoP-Nonce") or current_dpop_nonce
 
     existing = account_store.get_account(identity["sub"])
     if not refresh_token and existing is not None and existing.refresh_token and existing.dpop_jwk_private:
@@ -646,6 +670,28 @@ def _legacy_reauth_error() -> AuthError:
     )
 
 
+@contextlib.contextmanager
+def _rotation_lock(store: GoogleAccountStore) -> Iterator[None]:
+    """Take the cross-process rotation lock, mapping a wedged holder to a retryable auth error.
+
+    Never fall through without the lock: an unserialized refresh spends a single-use token and
+    Google answers ``invalid_grant``, which this module treats as terminal and which deletes the
+    stored account. Timing out is the safe outcome -- stored credentials are kept and the caller
+    retries once the peer that holds the lock finishes.
+    """
+    try:
+        with store.refresh_lock():
+            yield
+    except GoogleRefreshLockTimeout as exc:
+        raise _err(
+            "Google token refresh is waiting on another Hermes process that is still rotating this "
+            "account's single-use refresh token; stored credentials were kept. Retry shortly.",
+            "google_refresh_transient",
+            relogin=False,
+            retryable=True,
+        ) from exc
+
+
 def refresh_access_token(
     *,
     sub: Optional[str] = None,
@@ -675,8 +721,11 @@ def refresh_access_token(
     if record is None or not record.dpop_jwk_private:
         raise _legacy_reauth_error()
 
-    with _refresh_lock_for(record.sub):
+    with _refresh_lock_for(record.sub), _rotation_lock(owning_store):
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
+        # The cross-process lock is what makes this safe: the refresh token is single-use, so a
+        # second process refreshing concurrently would otherwise consume an already-spent token
+        # and Google would answer invalid_grant ("session expired or was rejected").
         latest = owning_store.get_account(record.sub)
         if latest is None or not latest.dpop_jwk_private:
             raise _legacy_reauth_error()
@@ -723,11 +772,11 @@ def refresh_access_token(
 
         current_nonce = latest.dpop_nonce
         clock_offset = 0
-        retried_nonce = False
+        nonce_retries = 0
         retried_skew = False
         retried_client = False
 
-        for _attempt in range(4):
+        for _attempt in range(5):
             local_now = float(now_fn())
             proof = build_refresh_proof(
                 latest.dpop_jwk_private,
@@ -779,6 +828,8 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
+                # Guard against a concurrent re-login that replaced the grant while this refresh ran
+                # (atomic compare-and-swap under owning_store._locked()).
                 saved = owning_store.update_tokens(
                     latest.sub,
                     access_token=access_token,
@@ -786,7 +837,22 @@ def refresh_access_token(
                     refresh_token=rotated_rt,
                     refresh_token_expires_at=rt_expires_at,
                     dpop_nonce=persisted_nonce,
+                    expected_refresh_token=real_refresh_token,
                 )
+                if saved is not None and saved.refresh_token and saved.refresh_token != rotated_rt:
+                    return {
+                        "access_token": saved.access_token or access_token,
+                        "refresh_token": saved.refresh_token,
+                        "pool_refresh_token": _pool_refresh_pointer(saved),
+                        "expires_in": max(1, int((saved.expires_at or expires_at) - now_fn())),
+                        "expires_at": saved.expires_at or expires_at,
+                        "refresh_token_expires_at": saved.refresh_token_expires_at,
+                        "token_type": str(body.get("token_type") or "Bearer"),
+                        "sub": saved.sub,
+                        "email": saved.email,
+                        "dpop_nonce": saved.dpop_nonce or persisted_nonce,
+                        "storage_backend": saved.storage_backend,
+                    }
                 return {
                     "access_token": access_token,
                     "refresh_token": rotated_rt,
@@ -801,8 +867,13 @@ def refresh_access_token(
                     "storage_backend": (saved or latest).storage_backend,
                 }
 
-            if _is_use_dpop_nonce_error(response.status_code, body, response) and response_nonce and not retried_nonce:
-                retried_nonce = True
+            if (
+                _is_use_dpop_nonce_error(response.status_code, body, response)
+                and response_nonce
+                and response_nonce != current_nonce
+                and nonce_retries < 2
+            ):
+                nonce_retries += 1
                 current_nonce = response_nonce
                 owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
                 continue
@@ -833,7 +904,31 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                owning_store.delete_account(latest.sub)
+                # Atomic compare-and-swap delete under _locked(): never delete a newer grant
+                # written by a concurrent re-login while this refresh was in flight.
+                deleted = owning_store.delete_account(
+                    latest.sub,
+                    expected_refresh_token=real_refresh_token,
+                )
+                if not deleted:
+                    current = owning_store.get_account(latest.sub)
+                    if current is not None and current.refresh_token and current.refresh_token != real_refresh_token:
+                        if current.access_token and not is_access_token_expiring(
+                            current.expires_at, margin_seconds=refresh_margin_seconds, now=now_fn()
+                        ):
+                            return {
+                                "access_token": current.access_token,
+                                "refresh_token": current.refresh_token,
+                                "pool_refresh_token": _pool_refresh_pointer(current),
+                                "expires_in": max(1, int((current.expires_at or 0) - now_fn())),
+                                "expires_at": current.expires_at,
+                                "refresh_token_expires_at": current.refresh_token_expires_at,
+                                "token_type": "Bearer",
+                                "sub": current.sub,
+                                "email": current.email,
+                                "dpop_nonce": current.dpop_nonce,
+                                "storage_backend": current.storage_backend,
+                            }
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",
@@ -867,6 +962,7 @@ def ensure_fresh_access_token(
     *,
     sub: Optional[str] = None,
     force: bool = False,
+    rejected_access_token: Optional[str] = None,
     client_secret: Optional[str] = None,
     store: Optional[GoogleAccountStore] = None,
     http_post: Optional[Callable[..., Any]] = None,
@@ -874,15 +970,27 @@ def ensure_fresh_access_token(
     now_fn: Callable[[], float] = time.time,
     margin_seconds: int = PROACTIVE_REFRESH_MARGIN_SECONDS,
 ) -> dict[str, Any]:
-    """Return a valid Google access token, proactively refreshing when < 300s remain (or if *force*)."""
+    """Return a valid Google access token, proactively refreshing when < 300s remain (or if *force*).
+
+    When *rejected_access_token* is passed with ``force=True`` (e.g. after HTTP 401), callers
+    coalesce under the cross-process rotation lock: if a peer already rotated away from the
+    rejected token, the waiter adopts the fresh bearer instead of burning another single-use
+    refresh token.
+    """
     account_store = store or GoogleAccountStore()
     effective_store, _ = account_store.resolve_effective_store()
     record = effective_store.get_account(sub)
     if record is None:
         raise _err("No signed-in Google AI Ultra account found. Sign in with Google first.",
                    "google_not_signed_in", relogin=True)
-    if not force and record.access_token and not is_access_token_expiring(
-        record.expires_at, margin_seconds=margin_seconds, now=now_fn()
+    rejected = str(rejected_access_token or "").strip() or None
+    if (
+        not force
+        and record.access_token
+        and record.access_token != rejected
+        and not is_access_token_expiring(
+            record.expires_at, margin_seconds=margin_seconds, now=now_fn()
+        )
     ):
         return {
             "access_token": record.access_token,
@@ -891,15 +999,16 @@ def ensure_fresh_access_token(
             "email": record.email,
             "dpop_nonce": record.dpop_nonce,
         }
+    caller_tok = rejected or (record.access_token if force else None)
     return refresh_access_token(
         sub=record.sub,
-        caller_access_token=record.access_token if force else None,
+        caller_access_token=caller_tok,
         client_secret=client_secret,
         store=effective_store,
         http_post=http_post,
         http_get=http_get,
         now_fn=now_fn,
-        adopt_fresh=not force,
+        adopt_fresh=(not force) or bool(rejected),
         refresh_margin_seconds=margin_seconds,
     )
 

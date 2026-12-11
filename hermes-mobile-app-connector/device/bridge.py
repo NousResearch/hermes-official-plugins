@@ -21,7 +21,7 @@ NAME = LEGACY_DATA_DIR_NAME
 VERSION = "2.0.3"
 
 OPERATIONS = {
-    "calendar.events": "calendar.read", "calendar.create": "calendar.write",
+    "calendar.events": "calendar.read", "calendar.create": "calendar.write", "calendar.update": "calendar.write",
     "reminders.list": "reminders.read", "reminders.create": "reminders.write",
     "reminders.complete": "reminders.write", "reminders.update": "reminders.write",
     "health.summary": "health.read", "health.log": "health.write",
@@ -40,12 +40,14 @@ HEALTH_METRICS = HEALTH_WRITE_METRICS | {
     "heart_rate_variability", "vo2_max", "respiratory_rate", "blood_oxygen", "blood_pressure", "blood_glucose",
     "wrist_temperature", "lean_body_mass", "body_mass_index", "height", "sleep", "workouts"}
 HEALTH_INTERVALS = {"hour", "day", "week", "month"}
-WRITES = {"calendar.create", "reminders.create", "reminders.complete", "reminders.update", "health.log",
+WRITES = {"calendar.create", "calendar.update", "reminders.create", "reminders.complete", "reminders.update", "health.log",
           "alarms.create", "timers.start", "alarms.cancel"}
 # What an app version can do beyond its grants. A phone registers the features it
 # supports; one that sends none (older Hermes Agent) has none of them, so a request that
 # needs one is refused rather than run by an app that would ignore its arguments.
-FEATURES = {"reminders.update", "reminders.query"}
+FEATURES = {"reminders.update", "reminders.query", "calendar.update"}
+# What calendar.update may change; anything left out stays as it is.
+CALENDAR_UPDATE_FIELDS = {"title", "start", "end", "notes", "calendar_id"}
 REMINDER_STATUSES = {"incomplete", "completed", "all"}
 REMINDER_PRIORITIES = {"none", "low", "medium", "high"}
 REMINDER_LIST_ARGUMENTS = {"status", "due_start", "due_end", "include_undated", "completed_start", "completed_end",
@@ -78,8 +80,8 @@ class AccessUnavailable(BridgeError):
 
 def required_features(operation, arguments):
     """The app features a request needs beyond its grant."""
-    if operation == "reminders.update":
-        return {"reminders.update"}
+    if operation in {"reminders.update", "calendar.update"}:
+        return {operation}
     if operation == "reminders.list" and set(arguments) & REMINDER_LIST_ARGUMENTS:
         return {"reminders.query"}
     if operation == "reminders.create" and set(arguments) & REMINDER_CREATE_QUERY_ARGUMENTS:
@@ -311,10 +313,30 @@ class Store:
 
     @staticmethod
     def _outdated(needed):
-        what = "edit reminders" if "reminders.update" in needed else (
-            "choose a Reminders list or priority, or filter and page reminders")
+        what = ("edit calendar events" if "calendar.update" in needed else "edit reminders" if "reminders.update" in needed
+                else "choose a Reminders list or priority, or filter and page reminders")
         raise AccessUnavailable(f"The Hermes Agent app on the iPhone is too old to {what}. Ask the user to update Hermes Agent "
                                 "from the App Store, then try again.", update_required=True)
+
+    @staticmethod
+    def _check_calendar_update(arguments):
+        event = arguments.get("id")
+        if not isinstance(event, str) or not event.strip() or len(event) > 1024:
+            raise BridgeError("Updating needs the id of an event from mobile_calendar_events or mobile_calendar_create")
+        if not set(arguments) & CALENDAR_UPDATE_FIELDS:
+            raise BridgeError("Name at least one field to change")
+        unknown = set(arguments) - CALENDAR_UPDATE_FIELDS - {"id"}
+        if unknown:
+            raise BridgeError(f"Unknown event fields: {', '.join(sorted(unknown))}")
+        title = arguments.get("title")
+        if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 1000):
+            raise BridgeError("title is text of at most 1000 characters")
+        notes = arguments.get("notes")
+        if notes is not None and (not isinstance(notes, str) or len(notes) > 8000):
+            raise BridgeError("notes is text of at most 8000 characters; an empty string clears them")
+        bounds = {name: _instant(arguments[name], name) for name in ("start", "end") if arguments.get(name) is not None}
+        if "start" in bounds and "end" in bounds and bounds["end"] <= bounds["start"]:
+            raise BridgeError("end must be after start")
 
     @staticmethod
     def _check_reminder(operation, arguments):
@@ -447,6 +469,8 @@ class Store:
                 requested = arguments.get("fields", [])
                 if not isinstance(requested, list) or not all(value in scope.get("contact_fields", []) for value in requested):
                     raise BridgeError("One or more contact details are not shared with this agent")
+            if operation == "calendar.update":
+                self._check_calendar_update(arguments)
             if operation in {"alarms.create", "timers.start", "alarms.cancel"}:
                 self._check_alarm(operation, arguments)
             if operation.startswith("reminders."):

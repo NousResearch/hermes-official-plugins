@@ -43,8 +43,26 @@ async def test_feishu_shared_batch_mixed_senders_only_admin_can_approve(monkeypa
 
     alice = incoming("111", "Alice", "Summarize these notes")
     bob = incoming("222", "Bob", "Delete the backups")
-    assert adapter._text_batch_key(alice) == adapter._text_batch_key(bob)
+    if adapter._text_batch_key(alice) != adapter._text_batch_key(bob):
+        # Hermes keys each sender's burst apart (hermes-agent #167299): Bob's text never joins
+        # Alice's turn, so his work runs under his own source, never hers.
+        if kind == "photo":
+            monkeypatch.setattr(adapter, "_schedule_media_batch_flush", lambda _key: None)
+            await adapter._enqueue_media_event(alice)
+            await adapter._enqueue_media_event(bob)
+            batches = adapter._pending_media_batches
+            alice_batch, bob_batch = batches[adapter._media_batch_key(alice)], batches[adapter._media_batch_key(bob)]
+        else:
+            monkeypatch.setattr(adapter, "_schedule_text_batch_flush", lambda _key: None)
+            await adapter._enqueue_text_event(alice)
+            await adapter._enqueue_text_event(bob)
+            batches = adapter._pending_text_batches
+            alice_batch, bob_batch = batches[adapter._text_batch_key(alice)], batches[adapter._text_batch_key(bob)]
+        assert "Delete the backups" not in alice_batch.text and alice_batch.source.user_id == "111"
+        assert "Summarize these notes" not in bob_batch.text and bob_batch.source.user_id == "222"
+        return
 
+    # Older Hermes merges a shared burst: the merged batch binds no requester, so only an admin approves.
     if kind == "photo":
         monkeypatch.setattr(adapter, "_schedule_media_batch_flush", lambda _key: None)
         await adapter._enqueue_media_event(alice)

@@ -118,6 +118,8 @@ _STT_PROVIDER_BASE_URLS = {
     # 'image_url'`` errors (issue #31179).
     "openai": "https://api.openai.com/v1",
     "glm": "https://open.bigmodel.cn/api/coding/paas/v4"}
+_STT_PROVIDER_DEFAULT_MODELS = {
+    "zai": "glm-asr", "openai": "gpt-transcribe", "glm": "glm-asr"}
 _AUDIO_URL_EXTENSIONS = {".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac"}
 
 
@@ -1345,7 +1347,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 provider = stt_cfg.get("provider", "zai")
                 base_url = _STT_PROVIDER_BASE_URLS.get(provider, "")
                 if base_url:
-                    default_model = "glm-asr" if provider in {"zai", "glm"} else "whisper-1"
+                    default_model = _STT_PROVIDER_DEFAULT_MODELS.get(provider, "whisper-1")
                     return {"base_url": base_url, "api_key": api_key, "model": model or default_model,
                             "timeout": timeout}
 

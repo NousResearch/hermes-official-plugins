@@ -65,3 +65,38 @@ def test_get_daily_log_filters_by_date_and_enforces_session_and_message_budgets(
     day2 = core.get_daily_log(object(), "2026-05-10", max_sessions=10, max_messages=15)
     assert day2 is not None
     assert loaded_ids == ["s1"]
+
+
+def test_invalid_date_returns_not_found_before_session_discovery(monkeypatch, memory_wiki_core):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("invalid dates must not query session history")
+
+    monkeypatch.setattr(memory_wiki_core, "_recent_sessions", unexpected)
+    assert memory_wiki_core.get_daily_log(object(), "2026-02-30") is None
+
+
+def test_local_day_bounds_own_local_calendar_and_dst(monkeypatch, memory_wiki_core):
+    import time
+
+    import pytest
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("setting process-local timezone needs tzset")
+
+    try:
+        with monkeypatch.context() as tz:
+            # Explicit POSIX rule also works when the IANA tzdata package is absent.
+            tz.setenv("TZ", "PST8PDT,M3.2.0,M11.1.0")
+            time.tzset()
+            for day, midnight_utc_hour, expected_hours in (
+                ("2026-03-08", 8, 23),
+                ("2026-11-01", 7, 25),
+            ):
+                start, end = memory_wiki_core._day_epoch_bounds(day)
+                assert datetime.fromtimestamp(start, timezone.utc).hour == midnight_utc_hour
+                assert end - start == expected_hours * 3600
+                assert memory_wiki_core._date_key(start) == day
+                assert memory_wiki_core._date_key(end - 1) == day
+                assert memory_wiki_core._date_key(end) != day
+    finally:
+        time.tzset()

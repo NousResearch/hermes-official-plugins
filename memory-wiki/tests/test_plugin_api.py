@@ -79,6 +79,49 @@ def test_days_and_day_detail(client):
     assert day.status_code == 200
     assert day.json()["daily_log"]["work_items"]
     assert client.get("/api/plugins/memory-wiki/days/1999-01-01").status_code == 404
+    assert client.get("/api/plugins/memory-wiki/days/2026-02-30").status_code == 404
+
+
+def test_local_day_at_midnight_is_listed_and_openable(hermes_home, plugin_api, monkeypatch):
+    import sqlite3
+    import time
+    from datetime import datetime, timezone
+
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    import hermes_state
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("setting process-local timezone needs tzset")
+
+    # UTC Dec 7 15:30 is Dec 8 00:30 in UTC+9.
+    timestamp = datetime(2026, 12, 7, 15, 30, tzinfo=timezone.utc).timestamp()
+    db_path = hermes_home / "state.db"
+    with hermes_state.SessionDB(db_path=db_path) as db:
+        db.create_session("s-early", "cli")
+        db.append_message("s-early", "user", "Fix Memory Wiki calendar", timestamp=timestamp)
+    # The public session creation API uses the real clock; make this fixture fixed.
+    with sqlite3.connect(db_path) as fixture_db:
+        fixture_db.execute(
+            "UPDATE sessions SET started_at = ?, last_activity_at = ? WHERE id = ?",
+            (timestamp, timestamp, "s-early"),
+        )
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/memory-wiki")
+    try:
+        with monkeypatch.context() as tz:
+            tz.setenv("TZ", "JST-9")
+            time.tzset()
+            with TestClient(app) as local_client:
+                base = "/api/plugins/memory-wiki/days"
+                assert local_client.get(base).json()["daily_logs"][0]["date"] == "2026-12-08"
+                detail = local_client.get(base + "/2026-12-08")
+                assert detail.status_code == 200
+                assert detail.json()["daily_log"]["date"] == "2026-12-08"
+    finally:
+        time.tzset()
 
 
 def test_fresh_profile_without_state_db_returns_empty_overview(hermes_home, plugin_api):

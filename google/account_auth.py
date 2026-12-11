@@ -16,10 +16,12 @@ Security boundaries:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -646,6 +648,40 @@ def _legacy_reauth_error() -> AuthError:
     )
 
 
+def _store_unreadable_error(stores: Iterable[GoogleAccountStore]) -> Optional[AuthError]:
+    """A non-terminal error when a store file exists but cannot be opened, else ``None``.
+
+    An unreadable store reads as empty, which must not be reported as a legacy credential: that
+    error asks for a new sign-in and the credential pool retires the grant, although the saved
+    sign-in is intact and only this process lacks access to it (e.g. a store written by an
+    elevated Windows process, read by a non-elevated one).
+    """
+    seen: set[Path] = set()
+    for candidate in stores:
+        path = Path(candidate.store_path)
+        if path in seen:
+            continue
+        seen.add(path)
+        exc = candidate.unreadable_error()
+        if exc is None:
+            continue
+        if os.name == "nt":
+            remedy = f'from an elevated prompt run: icacls "{path.parent}" /reset /t'
+        else:
+            remedy = f'run: sudo chown -R "$(id -un)" "{path.parent}"'
+        logger.warning("Google account store at %s is not readable by this process: %s", path, exc)
+        return _err(
+            f"The saved Google AI Ultra sign-in at {path} exists but this process cannot read it "
+            f"({exc.__class__.__name__}). The sign-in is kept; to restore access, {remedy}.",
+            "google_account_store_unreadable",
+            relogin=False,
+            # Not a login problem: the grant is intact and works once access is restored, so the
+            # turn surface must not tell the user to sign in again (agent/primary_auth_fallback.py).
+            retryable=True,
+        )
+    return None
+
+
 def refresh_access_token(
     *,
     sub: Optional[str] = None,
@@ -673,12 +709,20 @@ def refresh_access_token(
     account_store = store or GoogleAccountStore()
     record, owning_store = _locate_account_with_store(account_store, sub=sub, refresh_token=refresh_token)
     if record is None or not record.dpop_jwk_private:
+        unreadable = _store_unreadable_error(
+            [account_store, owning_store, *filter(None, [account_store.inherited_root_store()])]
+        )
+        if unreadable is not None:
+            raise unreadable
         raise _legacy_reauth_error()
 
     with _refresh_lock_for(record.sub):
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
         latest = owning_store.get_account(record.sub)
         if latest is None or not latest.dpop_jwk_private:
+            unreadable = _store_unreadable_error([owning_store])
+            if unreadable is not None:
+                raise unreadable
             raise _legacy_reauth_error()
         caller_tok = str(caller_access_token or "").strip()
         same_as_caller = bool(caller_tok and latest.access_token and latest.access_token == caller_tok)

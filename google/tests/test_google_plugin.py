@@ -348,3 +348,80 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "hermes auth add google-ai-ultra" in out
     assert "legacy pilot" not in out.lower()
     assert "oauth" not in out.lower()
+def _unreadable_store(tmp_path, monkeypatch):
+    """A store whose file exists but cannot be opened by this process.
+
+    The path is a directory, so opening it fails with an ``OSError`` on every platform
+    (``IsADirectoryError`` on POSIX, ``PermissionError`` on Windows), the same way a store written
+    by an elevated Windows process fails for the user's non-elevated gateway.
+    """
+    store = load_plugin_module("account_store")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "credentials" / "google_accounts.json"
+    path.mkdir(parents=True)
+    return store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
+
+
+def test_unreadable_store_is_not_reported_as_a_legacy_credential(tmp_path, monkeypatch):
+    from agent.credential_pool_plugin import is_terminal_plugin_refresh_error
+
+    auth = load_plugin_module("account_auth")
+    acct_store = _unreadable_store(tmp_path, monkeypatch)
+    assert isinstance(acct_store.unreadable_error(), OSError)
+
+    def no_network(*_args, **_kwargs):
+        raise AssertionError("an unreadable store must not reach Google")
+
+    with pytest.raises(Exception) as excinfo:
+        auth.refresh_access_token(
+            sub="100000000000000000003", store=acct_store, http_post=no_network, http_get=no_network
+        )
+    exc = excinfo.value
+    assert exc.code == "google_account_store_unreadable"
+    assert exc.relogin_required is False
+    assert "hermes auth add" not in str(exc)
+    # The credential pool keeps the grant (benched, not retired) for a non-terminal error.
+    assert is_terminal_plugin_refresh_error(exc) is False
+
+
+def test_missing_store_still_asks_for_a_new_sign_in(tmp_path, monkeypatch):
+    auth = load_plugin_module("account_auth")
+    store = load_plugin_module("account_store")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
+    assert acct_store.unreadable_error() is None
+
+    with pytest.raises(Exception) as excinfo:
+        auth.refresh_access_token(sub="100000000000000000004", store=acct_store)
+    assert excinfo.value.code == "google_legacy_credential_reauth_required"
+    assert excinfo.value.relogin_required is True
+
+
+def test_credentials_dir_is_created_through_core_make_user_dir(tmp_path, monkeypatch):
+    from hermes_dir_acl import make_user_dir
+
+    store = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+    assert store._make_user_dir is make_user_dir
+
+    calls = []
+
+    def recording_make_user_dir(path, mode=0o777, **kwargs):
+        calls.append((Path(path), mode, kwargs))
+        return make_user_dir(path, mode, **kwargs)
+
+    monkeypatch.setattr(store, "_make_user_dir", recording_make_user_dir)
+    path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
+    acct_store.save_account(
+        store.GoogleAccountRecord(
+            sub="100000000000000000005",
+            email="carol@example.com",
+            refresh_token="1//fake-refresh",
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=True,
+    )
+    assert calls and calls[0] == (path.parent, 0o700, {"parents": True, "exist_ok": True})
+    assert acct_store.get_account() is not None

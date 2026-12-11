@@ -25,6 +25,13 @@ from typing import Any, Iterator, Mapping, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
+try:
+    # Public plugin API (website/docs/developer-guide/plugins/public-api.md): ``Path.mkdir`` that keeps
+    # a directory created by an elevated Windows process usable by the same user unelevated.
+    from hermes_dir_acl import make_user_dir as _make_user_dir
+except ImportError:  # standalone use outside Hermes
+    _make_user_dir = None
+
 SCHEMA_VERSION = 1
 KEYCHAIN_SERVICE = "hermes-agent.google-ai-ultra"
 KEYCHAIN_REF_PREFIX = "keychain:"
@@ -214,7 +221,15 @@ def inherited_root_store_path(hermes_home: Optional[Path] = None) -> Optional[Pa
 
 
 def _ensure_private_dir(directory: Path) -> None:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # On Windows, CPython >= 3.13 gives ``mkdir(mode=0o700)`` a protected DACL of SYSTEM,
+    # Administrators and OWNER RIGHTS. Created from an elevated process (owner Administrators),
+    # that leaves the same user's non-elevated gateway unable to read the store, and every later
+    # refresh would report the sign-in as a legacy credential. ``make_user_dir`` adds the user's
+    # inheriting ACE when elevated and repairs a directory an earlier elevated run left behind.
+    if _make_user_dir is not None:
+        _make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
+    else:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         os.chmod(directory, 0o700)
 
@@ -395,6 +410,20 @@ class GoogleAccountStore:
                     os.close(fd)
             else:
                 yield
+
+    def unreadable_error(self) -> Optional[OSError]:
+        """The ``OSError`` that keeps this process from opening an existing store file, else ``None``.
+
+        A missing file is ``None`` (no sign-in yet). :meth:`_read_raw` treats an unreadable file as
+        empty, so callers that would otherwise conclude "no account" check this first.
+        """
+        try:
+            with self.store_path.open("rb"):
+                return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return exc
 
     def _read_raw(self) -> dict[str, Any]:
         if not self.store_path.exists():

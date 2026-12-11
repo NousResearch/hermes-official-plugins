@@ -82,6 +82,9 @@ called by name with their own arguments (`action='execute', args={input: '<pen s
 - An imported page keeps the DOM's stacking: a decorative background can sit above the content, and
   animated text can come in twice (both states). Screenshot after each change and move or disable the
   extra layer rather than covering it.
+- Image models draw any words in the prompt as text in the picture, even after "no text". Describe
+  only what is seen (subject, light, colour, framing); keep product names, slogans and phrases like
+  "for AI agents" out of image prompts, and screenshot the result for stray lettering.
 - A replacement hero image must stay visible: if text needs contrast, use a light wash over part of the
   image, not one that hides it.
 - The user edits too. Re-read with `Print` or `selection` before changing something they touched.

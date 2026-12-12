@@ -186,7 +186,17 @@ class SessionUnitCache:
             }
 
     def _serialize_locked(self) -> str:
-        return json.dumps({"units": self._units}, sort_keys=True)
+        prefix, suffix = '{"units": {', '}}'
+        used = len(prefix) + len(suffix)
+        entries = []
+        # Keep recent units first, and keep oversized units available only in memory.
+        for key in sorted(self._units, key=lambda key: (-self._actives[key], key)):
+            entry = f"{json.dumps(key)}: {json.dumps(self._units[key], sort_keys=True)}"
+            size = len(entry.encode("utf-8")) + (2 if entries else 0)
+            if used + size <= self._max_bytes:
+                entries.append(entry)
+                used += size
+        return prefix + ", ".join(entries) + suffix
 
     def _peek_oldest_locked(self) -> tuple[float, str] | None:
         while self._heap:
@@ -230,7 +240,14 @@ class SessionUnitCache:
         if self._path is None:
             return
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            # On disk the limit covers the JSON envelope and keys as well as the units.
+            # Reject on the opened descriptor, and bound the read even if the file grows.
+            with self._path.open("rb") as fh:
+                if os.fstat(fh.fileno()).st_size > self._max_bytes:
+                    return
+                raw = fh.read(self._max_bytes + 1)
+            if len(raw) > self._max_bytes:
+                return
             units = json.loads(raw).get("units", {})
         except (OSError, ValueError, AttributeError):
             return  # missing, corrupt, or future-format sidecar: rebuild from scratch

@@ -1389,12 +1389,15 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return last_message_id
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):
-        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        if mime.startswith("image/"):
+        if force_file_attachment:
+            return MEDIA_FILE, _file_item
+        # Only raster formats fit the image slot: .svg/.ico/.tiff there fail the CDN upload with HTTP 500 (#826).
+        if Path(path).suffix.lower() in _DIRECT_IMAGE_EXTS:
             return MEDIA_IMAGE, _image_item
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
         if mime.startswith("video/"):
             return MEDIA_VIDEO, _video_item
-        if path.endswith(".silk") and not force_file_attachment:
+        if path.endswith(".silk"):
             return MEDIA_VOICE, _voice_item
         return MEDIA_FILE, _file_item  # audio/* and everything else ship as file attachments
 

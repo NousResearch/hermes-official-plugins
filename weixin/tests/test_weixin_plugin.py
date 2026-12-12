@@ -485,6 +485,45 @@ class TestWeixinMediaBuilder:
         assert item["type"] == weixin.ITEM_FILE
         assert item["file_item"]["file_name"] == "note.mp3"
 
+    @pytest.mark.parametrize("name", ["chart.png", "photo.jpg", "photo.JPEG", "anim.gif", "pic.webp", "scan.bmp"])
+    def test_raster_images_use_image_media_type(self, name):
+        media_type, builder = _make_adapter()._outbound_media_builder(name)
+        assert (media_type, builder) == (weixin.MEDIA_IMAGE, weixin._image_item)
+
+    @pytest.mark.parametrize("name", ["diagram.svg", "favicon.ico", "scan.tiff", "scan.tif", "photo.heic"])
+    def test_non_raster_images_ship_as_file_attachments(self, name):
+        # #826: image/svg+xml & co. in the MEDIA_IMAGE slot make the CDN upload fail with HTTP 500.
+        media_type, builder = _make_adapter()._outbound_media_builder(name)
+        assert (media_type, builder) == (weixin.MEDIA_FILE, weixin._file_item)
+
+    def test_video_and_silk_keep_their_media_types(self):
+        adapter = _make_adapter()
+        assert adapter._outbound_media_builder("clip.mp4") == (weixin.MEDIA_VIDEO, weixin._video_item)
+        assert adapter._outbound_media_builder("voice.silk") == (weixin.MEDIA_VOICE, weixin._voice_item)
+
+    @pytest.mark.parametrize("name", ["chart.png", "clip.mp4", "voice.silk", "note.mp3"])
+    def test_force_file_attachment_always_ships_a_file(self, name):
+        media_type, builder = _make_adapter()._outbound_media_builder(name, force_file_attachment=True)
+        assert (media_type, builder) == (weixin.MEDIA_FILE, weixin._file_item)
+
+    @patch.object(weixin, "_api_post", new_callable=AsyncMock, return_value={"ret": 0})
+    @patch.object(weixin, "_upload_ciphertext", new_callable=AsyncMock, return_value="enc-q")
+    @patch.object(weixin, "_get_upload_url", new_callable=AsyncMock, return_value={"upload_full_url": "https://cdn.example.com/upload"})
+    def test_send_document_svg_requests_file_upload_slot(self, get_upload_url_mock, upload_ciphertext_mock, api_post_mock, tmp_path):
+        svg = tmp_path / "diagram.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        adapter = _make_adapter()
+        adapter._send_session = object()
+        adapter._token_store.get = lambda account_id, chat_id: None
+
+        result = asyncio.run(adapter.send_document("wxid_test123", str(svg)))
+
+        assert result.success is True
+        assert get_upload_url_mock.await_args.kwargs["media_type"] == weixin.MEDIA_FILE
+        item = api_post_mock.await_args.kwargs["payload"]["msg"]["item_list"][0]
+        assert item["type"] == weixin.ITEM_FILE
+        assert item["file_item"]["file_name"] == "diagram.svg"
+
 
 class TestWeixinSendImageFileParameterName:
     """Regression test for send_image_file parameter name mismatch.

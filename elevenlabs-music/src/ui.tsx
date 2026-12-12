@@ -13,8 +13,8 @@ import {
 } from '@hermes/plugin-sdk'
 import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 
-import { errorText, fetchAudio, loadTrack, player, saveDownload, SEND_FAILED, sendToChat } from './audio.ts'
-import { clockLabel, CONVERTED_CAP_MB, convertedTooBig, extLabel, type HostInfo, nextActions, type TrackDetail, type TrackRecord } from './music.ts'
+import { errorText, fetchAudio, loadTrack, player, saveDownload } from './audio.ts'
+import { clockLabel, CONVERTED_CAP_MB, convertedTooBig, extLabel, type HostInfo, type NextAction, nextActions, runNextAction, type TrackDetail, type TrackRecord } from './music.ts'
 
 // Desktop's documented theme variables for plugins (`--ui-*`), so the card reskins with every theme.
 // The `--color-*` names exist only inside Desktop's own Tailwind build, not as CSS variables.
@@ -310,13 +310,9 @@ export function NextMenu({ rec, detail, measured, cardSession }: { rec: TrackRec
   // `cardSession` is this render's prop: the chat that shows the card, fixed for the card's life.
   const actions = nextActions(rec, detail, measured)
   if (actions.length === 0) return null
-  const run = async (message: string, draft: boolean | undefined) => {
-    if (draft && typeof host.composer?.insertText === 'function') {
-      const address = cardSession === undefined ? null : (cardSession ?? 'new')
-      if (await host.composer.insertText(address, message)) return
-    }
-    const sent = sendToChat(cardSession, message)
-    if (sent !== 'sent') host.notify({ kind: 'warning', message: SEND_FAILED[sent] })
+  const run = async (action: NextAction) => {
+    const { notice } = await runNextAction(host.composer, cardSession, action)
+    if (notice) host.notify(notice)
   }
   return (
     <DropdownMenu>
@@ -328,7 +324,7 @@ export function NextMenu({ rec, detail, measured, cardSession }: { rec: TrackRec
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" style={{ maxWidth: 400 }}>
         {actions.map((a, i) => (
-          <DropdownMenuItem data-music-action={a.id} key={`${a.id}-${i}`} onSelect={() => void run(a.message, a.draft)}>
+          <DropdownMenuItem data-music-action={a.id} key={`${a.id}-${i}`} onSelect={() => void run(a)}>
             <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
               <span>{a.label}</span>
               <span style={S.muted}>{a.detail}</span>

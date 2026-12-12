@@ -2,7 +2,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { convertedTooBig, isMusicToolCall, lyricWindow, nextActions, sections, trackIdOf } from '../src/music.ts'
+import {
+  convertedTooBig,
+  DRAFT_FAILED,
+  isMusicToolCall,
+  lyricWindow,
+  nextActions,
+  runNextAction,
+  sections,
+  SEND_FAILED,
+  trackIdOf
+} from '../src/music.ts'
 
 const base = {
   id: 'a1b2c3d4e5f6', created_at: null, kind: 'song', tool: 'elevenlabs_music_compose', title: 'Morning Run',
@@ -59,4 +69,84 @@ test('lossless downloads of long songs are offered only while they fit the backe
   assert.equal(convertedTooBig('flac', 400), false)
   assert.equal(convertedTooBig('mp3', 600), false)
   assert.equal(convertedTooBig('wav', null), false)
+})
+
+test('Redo drafts insert into the composer and never auto-submit when draft insertion fails', async () => {
+  const redo = nextActions(base, { plan }, 40.1).find(a => a.id === 'edit-section')
+  assert.ok(redo && redo.draft === true)
+
+  let generationRequests = 0
+  const submit = () => {
+    generationRequests += 1
+    return true
+  }
+
+  // Composer not visible (insertText returns false): no submission, actionable error shown.
+  const notVisible = await runNextAction({ insertText: async () => false, submit }, 'sess-1', redo)
+  assert.deepEqual(notVisible, {
+    outcome: 'not-visible',
+    notice: { kind: 'error', message: DRAFT_FAILED['not-visible'] }
+  })
+  assert.equal(generationRequests, 0)
+
+  // Host without insertText support: still never auto-submits the incomplete draft.
+  const unsupported = await runNextAction({ submit }, 'sess-1', redo)
+  assert.deepEqual(unsupported, {
+    outcome: 'no-draft-composer',
+    notice: { kind: 'error', message: DRAFT_FAILED['no-draft-composer'] }
+  })
+  assert.equal(generationRequests, 0)
+
+  // Composer insertText throws/rejects: caught cleanly, no submission, actionable error shown.
+  const rejected = await runNextAction(
+    { insertText: async () => { throw new Error('composer unavailable') }, submit },
+    'sess-1',
+    redo
+  )
+  assert.deepEqual(rejected, {
+    outcome: 'insert-failed',
+    notice: { kind: 'error', message: DRAFT_FAILED['insert-failed'] }
+  })
+  assert.equal(generationRequests, 0)
+
+  // Successful draft insertion creates an editable draft without sending a generation request.
+  const inserted = []
+  const insertText = async (address, text) => {
+    inserted.push([address, text])
+    return true
+  }
+  assert.deepEqual(await runNextAction({ insertText, submit }, 'sess-1', redo), { outcome: 'drafted', notice: null })
+  assert.deepEqual(await runNextAction({ insertText, submit }, null, redo), { outcome: 'drafted', notice: null })
+  assert.deepEqual(await runNextAction({ insertText, submit }, undefined, redo), { outcome: 'drafted', notice: null })
+  assert.deepEqual(inserted, [
+    ['sess-1', redo.message],
+    ['new', redo.message],
+    [null, redo.message]
+  ])
+  assert.equal(generationRequests, 0)
+})
+
+test('non-draft Next actions still submit directly and warn when composer is unavailable', async () => {
+  const extend = nextActions(base, { plan }, 40.1).find(a => a.id === 'extend')
+  assert.ok(extend && !extend.draft)
+
+  const sent = []
+  const ok = await runNextAction(
+    {
+      submit: (address, text) => {
+        sent.push([address, text])
+        return true
+      }
+    },
+    'sess-1',
+    extend
+  )
+  assert.deepEqual(ok, { outcome: 'sent', notice: null })
+  assert.deepEqual(sent, [['sess-1', extend.message]])
+
+  const hidden = await runNextAction({ submit: () => false }, 'sess-1', extend)
+  assert.deepEqual(hidden, {
+    outcome: 'not-visible',
+    notice: { kind: 'warning', message: SEND_FAILED['not-visible'] }
+  })
 })

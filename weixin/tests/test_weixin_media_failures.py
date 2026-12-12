@@ -70,3 +70,75 @@ async def test_transcript_only_voice_is_not_reported_as_failed_media():
     assert len(captured) == 1
     assert captured[0].text == "[Voice transcription provided by Weixin]\nrecognized speech"
     adapter._download_media.assert_not_called()
+
+
+class _FakeUploadResponse:
+    def __init__(self, status: int, headers: dict | None = None, body: str = ""):
+        self.status = status
+        self.headers = headers or {}
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def read(self):
+        return self._body.encode("utf-8")
+
+    async def text(self):
+        return self._body
+
+
+class _FakeUploadSession:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.calls = 0
+
+    def post(self, url, *, data=None, headers=None):
+        self.calls += 1
+        return self._responses.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_retries_transient_500_and_succeeds(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    session = _FakeUploadSession([
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _FakeUploadResponse(200, headers={"x-encrypted-param": "enc-ok"}),
+    ])
+
+    result = await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload")
+
+    assert result == "enc-ok"
+    assert session.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_does_not_retry_4xx(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    session = _FakeUploadSession([
+        _FakeUploadResponse(400, headers={"x-error-code": "-5102031"}, body="bad payload"),
+    ])
+
+    with pytest.raises(RuntimeError, match=r"CDN upload HTTP 400 \(x-error-code=-5102031\)"):
+        await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload")
+
+    assert session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_raises_after_exhausting_5xx_retries(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    session = _FakeUploadSession([
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+    ])
+
+    with pytest.raises(RuntimeError, match=r"CDN upload HTTP 500 \(x-error-code=-5104001\)"):
+        await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload")
+
+    assert session.calls == 3

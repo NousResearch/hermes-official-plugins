@@ -186,7 +186,17 @@ class SessionUnitCache:
             }
 
     def _serialize_locked(self) -> str:
-        return json.dumps({"units": self._units}, sort_keys=True)
+        prefix, suffix = '{"units": {', '}}'
+        used = len(prefix) + len(suffix)
+        entries = []
+        # Keep recent units first, and keep oversized units available only in memory.
+        for key in sorted(self._units, key=lambda key: (-self._actives[key], key)):
+            entry = f"{json.dumps(key)}: {json.dumps(self._units[key], sort_keys=True)}"
+            size = len(entry.encode("utf-8")) + (2 if entries else 0)
+            if used + size <= self._max_bytes:
+                entries.append(entry)
+                used += size
+        return prefix + ", ".join(entries) + suffix
 
     def _peek_oldest_locked(self) -> tuple[float, str] | None:
         while self._heap:

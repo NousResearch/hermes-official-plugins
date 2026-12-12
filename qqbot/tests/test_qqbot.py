@@ -274,6 +274,42 @@ class TestResolveSTTConfig:
         with mock.patch.dict(os.environ, {}, clear=True):
             assert adapter._resolve_stt_config() is None
 
+    def test_openai_provider_defaults_to_gpt_transcribe(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "openai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://api.openai.com/v1"
+        assert resolved["model"] == "gpt-transcribe"
+
+    def test_openai_provider_keeps_explicit_model(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"apiKey": "k", "provider": "openai", "model": "whisper-1"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "whisper-1"
+
+    def test_zai_provider_still_defaults_to_glm_asr(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "zai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "glm-asr"
+
+    def test_custom_base_url_still_defaults_to_whisper_1(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"baseUrl": "https://stt.example/v1", "apiKey": "k"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://stt.example/v1"
+        assert resolved["model"] == "whisper-1"
+
     def test_call_stt_posts_with_configured_timeout(self, tmp_path):
         """The configured ``stt.timeout`` reaches the STT HTTP request; default 60s, not the
         old fixed 30s (#112939). Drives ``_call_stt`` so a regression at the call-site is caught."""

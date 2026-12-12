@@ -10,9 +10,8 @@ from conftest import load_plugin_module
 
 @pytest.fixture
 def signed_in(monkeypatch, tmp_path):
-    from agent.account_usage import AccountUsageSnapshot
-    if not hasattr(AccountUsageSnapshot, "model_shares"):
-        pytest.skip("core predates explicit picker usage reads")
+    if not load_plugin_module("usage")._core_reads_on_demand():
+        pytest.skip("core predates the declarative account-usage seam")
     auth = load_plugin_module("account_auth")
     active = SimpleNamespace(sub="one", store_path=tmp_path, dpop_jwk_private=None)
     active.resolve_effective_store = lambda: (active, False)
@@ -164,7 +163,37 @@ def test_401_refresh_once_for_same_subject(signed_in, monkeypatch, retry_sub, st
         assert opts["headers"] == {"Authorization": "Bearer new", "User-Agent": "Hermes-Agent"}
 
 
-def test_legacy_catalog_reads_do_not_trigger_usage(monkeypatch):
+@pytest.mark.parametrize("missing", ["snapshot", "policy"])
+def test_legacy_catalog_reads_do_not_trigger_usage(monkeypatch, missing):
+    from providers.base import ProviderProfile
+
     usage = load_plugin_module("usage")
-    monkeypatch.setattr(usage, "AccountUsageSnapshot", object)
+    if missing == "snapshot":
+        monkeypatch.setattr(usage, "AccountUsageSnapshot", object)
+    elif hasattr(ProviderProfile, "account_usage_policy"):
+        monkeypatch.delattr(ProviderProfile, "account_usage_policy")
+    calls = []
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: calls.append(a) or httpx.Response(500))
+    monkeypatch.setattr(load_plugin_module("account_auth"), "GoogleAccountStore",
+                        lambda: calls.append("store") or pytest.fail("touched the account store"))
     assert load_plugin_module("account").google_ai_ultra.fetch_account_usage() is None
+    assert calls == []
+
+
+def test_usage_policy_is_a_plain_declarative_dict():
+    policy = load_plugin_module("account").google_ai_ultra.account_usage_policy()
+    assert type(policy) is dict
+    assert policy == {
+        "fetch_mode": "on_demand", "display_mode": "persistent", "precision": 1,
+        "warn_used_percent": 80.0, "danger_used_percent": 95.0, "show_in_status": True,
+        "show_unavailable": True, "summary_label": "Google AI Ultra monthly allowance",
+    }
+
+
+def test_core_normalizes_the_policy_unchanged():
+    try:
+        from agent.account_usage import normalize_account_usage_policy
+    except ImportError:
+        pytest.skip("core predates the declarative account-usage seam")
+    policy = load_plugin_module("account").google_ai_ultra.account_usage_policy()
+    assert normalize_account_usage_policy(policy) == policy

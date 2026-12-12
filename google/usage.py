@@ -106,9 +106,16 @@ def _cached(store, key: tuple[str, str, str]) -> AccountUsageSnapshot:
     return future.result(timeout=8)
 
 
+def _core_reads_on_demand() -> bool:
+    """Only a core with the declarative usage seam honors ``fetch_mode: on_demand``."""
+    from providers.base import ProviderProfile
+
+    return hasattr(ProviderProfile, "account_usage_policy") and hasattr(AccountUsageSnapshot, "model_shares")
+
+
 def account_usage() -> AccountUsageSnapshot | None:
-    # Older pickers call every hook on automatic catalog queries. Do not opt into idle polling.
-    if not hasattr(AccountUsageSnapshot, "model_shares"):
+    # Older cores call every hook on automatic catalog queries. Do not opt into idle polling.
+    if not _core_reads_on_demand():
         return None
     try:
         store = account_auth.GoogleAccountStore()

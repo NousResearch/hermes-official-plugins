@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -137,6 +137,24 @@ _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
+# Generic parameter-validation code; use the structured code on API responses.
+_FEISHU_FIELD_VALIDATION_CODE = 99992402
+_FEISHU_INVALID_PARAMETER_CODE = 230001
+# Feishu's own "too many requests" codes (lark-oapi channel/errors.py, _RATE_LIMIT_CODES); the
+# message is localized, so the code is the only stable signal.
+_FEISHU_RATE_LIMIT_CODES = frozenset({99991402, 11020, 11021})
+# Same buckets the SDK marks retryable besides the rate limits: expired credentials and server errors.
+_FEISHU_TRANSIENT_AUTH_CODES = frozenset({99991663, 99991664, 99991665, 99991666, 99991668})
+_FEISHU_SERVER_ERROR_CODE_RANGES = ((500, 600), (50000, 60000))
+# Non-retryable permission, revoked target, length and format errors in the same SDK table.
+_FEISHU_REFUSAL_CODES = frozenset({
+    99991400, 99991401, 99991672, 99991679, 99991680, 99991681, 230003, 230010,
+    230002, 230005, 230020, 230017, 230021, 230022, 230099,
+})
+# An edit failure of these kinds cannot say whether the update was applied.
+_EDIT_UNCERTAIN_KINDS = frozenset({"timeout", "uncertain", "other"})
+# Nested codes also occur in SDK setup errors. Only match a leading message error code.
+_MESSAGE_CODE_RE = re.compile(r"^\s*(?:\[([0-9]{1,8})\]|(?:code\s*[:=]\s*)?([0-9]{1,8})\b)", re.IGNORECASE)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -210,7 +228,7 @@ def _is_feishu_message_id(value: Any) -> bool:
 # msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
 # already lives in the thread.
-_FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+_FEISHU_THREAD_ROUTE_INVALID_CODE = _FEISHU_FIELD_VALIDATION_CODE
 # thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
 # does not accumulate one entry per topic forever.
 _FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
@@ -462,7 +480,8 @@ def _strip_markdown_to_plain_text(text: str) -> str:
     plain = re.sub(r"^\s*---+\s*$", "---", plain, flags=re.MULTILINE)
     plain = re.sub(r"~~([^~\n]+)~~", r"\1", plain)
     plain = re.sub(r"<u>([\s\S]*?)</u>", r"\1", plain)
-    return strip_markdown(plain)
+    # A streaming edit can be just an opening fence. Never replace it with empty text.
+    return strip_markdown(plain) or text
 
 
 def _coerce_int(value: Any, default: Optional[int] = None, min_value: int = 0) -> Optional[int]:
@@ -1564,6 +1583,168 @@ def _sdk_build(request_cls: Any, **fields: Any) -> Any:
     return builder.build()
 
 
+def _is_sdk_setup_error(exc: Exception) -> bool:
+    # The optional SDK can raise these before executing the IM request. A code
+    # from the token endpoint is not evidence about the message payload.
+    return type(exc).__module__ == "lark_oapi.core.exception" and type(exc).__name__ in (
+        "AccessTokenException", "ObtainAccessTokenException", "ClientAssertionException", "NoAuthorizationException",
+    )
+
+
+def _is_message_validation_error(exc: Exception, *, include_parameter: bool = False) -> bool:
+    if _is_sdk_setup_error(exc):
+        return False
+    error = str(exc)
+    if _POST_CONTENT_INVALID_RE.search(error):
+        return True
+    match = _MESSAGE_CODE_RE.match(error)
+    if not match:
+        return False
+    code = match[1] or match[2]
+    return code == str(_FEISHU_FIELD_VALIDATION_CODE) or (include_parameter and code == str(_FEISHU_INVALID_PARAMETER_CODE))
+
+
+# Ignore host-like tokens only when classifying diagnostic text. Keep qualified
+# exception names such as requests.exceptions.ReadTimeout. This is NOT redaction.
+# A labelled host or URL can be a single word, even an exception name.
+_ENDPOINT_RE = re.compile(r"\b(?:host\s*=\s*['\"]?[\w.-]+|[a-z][\w+.-]*://[^\s'\")]+)", re.I)
+_HOST_TOKEN_RE = re.compile(r"\b\w+(?:[.-]\w+)+\b")
+# Remove the identifier in a field diagnostic, not a separate transport
+# diagnostic in the same message. A field name may precede or follow the error.
+_FIELD_TOKEN = r"\b(?:network|rate|flood|\w*timeout(?:error)?)\b"
+_FIELD_NAME_RE = re.compile(
+    rf"\b(?:field validation failed|field|parameter|invalid|missing|unknown)\b[\s:='\"`]+{_FIELD_TOKEN}"
+    rf"|{_FIELD_TOKEN}[\s:='\"`]+"
+    r"(?:field|parameter|must|is invalid|invalid|required)\b", re.I,
+)
+# Same substrings core's stream finalizer treats as a flood penalty.
+_FLOOD_MARKER_RE = re.compile(r"flood|retry after|rate", re.I)
+
+
+def _send_diagnostic(text: str) -> str:
+    def diagnostic_token(match: re.Match) -> str:
+        token = match[0]
+        if token.lower() in ("rate-limit", "rate-limited", "rate-exceeded"):
+            return token.replace("-", " ")
+        if "-" not in token and token.lower().endswith(("timeout", "error")):
+            return token.rsplit(".", 1)[-1]
+        return ""
+
+    return _FIELD_NAME_RE.sub("", _HOST_TOKEN_RE.sub(diagnostic_token, _ENDPOINT_RE.sub(" ", text)))
+
+
+def _is_send_rate_limit(error: str) -> bool:
+    return BasePlatformAdapter._is_rate_limited_error(error) or bool(
+        re.search(r"\brate[ _-](?:exceeded|limit(?:ed)?)\b", error, re.I)
+    )
+
+
+def _timeout_kind(error: str) -> Optional[str]:
+    """Distinguish possible delivery from a failure to connect, even in SDK messages."""
+    if re.search(r"\b(?:read|write)\s*(?:timeout(?:error)?|timed out)\b", error, re.I):
+        return "timeout"
+    if re.search(r"\bconnect(?:ion)?\s*(?:timeout(?:error)?|timed out)\b", error, re.I):
+        return "retryable"
+    if re.search(r"\b(?:request)?timeout(?:error)?\b|\btimed out\b", error, re.I):
+        return "timeout"
+    return None
+
+
+def _send_exception_kind(exc: Exception) -> str:
+    original = str(exc)
+    if _is_message_validation_error(exc, include_parameter=True):
+        return "validation"
+    if _is_sdk_setup_error(exc):
+        code = getattr(exc, "code", None)
+        error = _send_diagnostic(original)
+        if (getattr(exc, "status_code", None) == 429 or code == 429
+                or code in _FEISHU_RATE_LIMIT_CODES or _is_send_rate_limit(error)):
+            return "rate_limited"
+        if _timeout_kind(error) or BasePlatformAdapter._is_retryable_error(error):
+            return "retryable"  # Only the setup request could have timed out.
+        return "other"
+    name = type(exc).__name__
+    if name in ("ConnectTimeout", "ProxyError", "ConnectError"):
+        return "retryable"
+    # requests wraps response read failures in ConnectionError, too. Inspect
+    # the typed cause before treating a connection fault as pre-dispatch.
+    if name == "ConnectionError":
+        for cause in exc.args:
+            if isinstance(cause, BaseException) and _lost_response(cause):
+                return "uncertain"
+            if BasePlatformAdapter._is_timeout_error(type(cause).__name__):
+                return "timeout"
+    if _lost_response(exc):
+        return "uncertain"
+    if isinstance(exc, TimeoutError) or name == "Timeout" or BasePlatformAdapter._is_timeout_error(name):
+        return "timeout"
+    error = _send_diagnostic(original)
+    if kind := _timeout_kind(error):
+        return kind
+    if name == "ConnectionError":
+        return "retryable"
+    if _is_send_rate_limit(error):
+        return "rate_limited"
+    if BasePlatformAdapter._is_retryable_error(f"{name}: {error}"):
+        return "retryable"
+    return "other"
+
+
+def _lost_response(exc: BaseException) -> bool:
+    # The SDK reads and decodes the response after issuing the IM request.
+    return isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, EOFError,
+                            json.JSONDecodeError, UnicodeDecodeError)) or type(exc).__name__ in (
+        "ProtocolError", "ChunkedEncodingError", "ContentDecodingError", "IncompleteRead", "UnmarshalException",
+    )
+
+
+def _send_error_text(error: str, kind: str, *, redacted: bool = False) -> str:
+    # Streaming and restart acknowledgements read error independently of the retry hook.
+    # Don't let a hostname, field name or the proxy display override a known failure.
+    reason = {
+        "rate_limited": "rate limited", "timeout": "timed out", "retryable": "connection failure",
+        "validation": "validation failed", "other": "send failed",
+        "uncertain": "delivery unconfirmed",
+    }[kind]
+    if redacted:
+        return f"Feishu {reason} via proxy"
+    if kind == "uncertain":
+        return f"Feishu {reason}"
+    flood = _FLOOD_MARKER_RE.search(error)
+    if kind == "rate_limited":
+        # Only some rate-limit descriptions are understood by both consumers.
+        if not flood or not BasePlatformAdapter._is_rate_limited_error(error):
+            error = f"{error} (rate limited)"
+        return error if BasePlatformAdapter._is_rate_limited_error(error) else "Feishu rate limited"
+    conflict = flood or BasePlatformAdapter._is_rate_limited_error(error)
+    if kind == "timeout":
+        if conflict or BasePlatformAdapter._is_retryable_error(error):
+            return "Feishu timed out"
+        return error if BasePlatformAdapter._is_timeout_error(error) else f"Feishu send timed out: {error}"
+    if conflict or "timeout" in error.lower() or "timed out" in error.lower():
+        code = _MESSAGE_CODE_RE.match(error) if kind == "validation" else None
+        return f"[{code[1] or code[2]}] Feishu {reason}" if code else f"Feishu {reason}"
+    return error
+
+
+@dataclass
+class _SendFailure(SendResult):
+    """Keep the retry decision independent of the proxy-safe error shown to callers."""
+    failure_kind: Optional[str] = None
+
+    @classmethod
+    def from_exception(cls, exc: Exception, *, redacted: bool) -> "_SendFailure":
+        kind = _send_exception_kind(exc)
+        error = _send_error_text(str(exc) or type(exc).__name__, kind, redacted=redacted)
+        return cls(success=False, error=error, retryable=kind in ("rate_limited", "retryable"), failure_kind=kind,
+                   raw_response={"delivery_uncertain": True} if kind == "uncertain" else None)
+
+
+@dataclass
+class _RejectedTextFallback(_SendFailure):
+    """A refused downgrade, distinguishable without replacing the SDK response or parsing its message."""
+
+
 class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
     """Feishu/Lark bot adapter."""
     # Answers /p/<profile>/... on the default listener for a served secondary (shared_ingress).
@@ -1992,40 +2173,55 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # See #26841.
         prefer_post = bool(_MARKDOWN_HINT_RE.search(formatted))
 
-        async def _send_plain(chunk: str) -> Any:
-            return await self._feishu_send_with_retry(
-                chat_id=chat_id,
-                msg_type="text",
-                payload=json.dumps({"text": _strip_markdown_to_plain_text(chunk)}, ensure_ascii=False),
-                reply_to=reply_to,
-                metadata=metadata,
-            )
-
         async def _send_one(chunk: str) -> SendResult:
-            msg_type, payload = self._build_outbound_payload(chunk, prefer_post=prefer_post)
+            # Keep the failed leg on exceptions too, so core cannot restart a refused downgrade.
+            result_type: type[_SendFailure] = _SendFailure
             try:
+                msg_type, payload = self._build_outbound_payload(chunk, prefer_post=prefer_post)
+                try:
+                    response = await self._feishu_send_with_retry(
+                        chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
+                    )
+                except Exception as exc:
+                    if msg_type != "post" or not _is_message_validation_error(exc):
+                        raise
+                else:
+                    if msg_type != "post" or not self._is_post_rejection(response):
+                        return self._finalize_send_result(response, "send failed")
+                logger.warning("[Feishu] Post rejected; falling back to plain text")
+                result_type = _RejectedTextFallback
                 response = await self._feishu_send_with_retry(
-                    chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
+                    chat_id=chat_id, msg_type="text", reply_to=reply_to, metadata=metadata,
+                    payload=json.dumps({"text": _strip_markdown_to_plain_text(chunk)}, ensure_ascii=False),
                 )
+                if not self._response_succeeded(response):
+                    return self._response_error_result(response, default_message="send failed", result_type=result_type)
+                return self._finalize_send_result(response, "send failed")
             except Exception as exc:
-                if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
-                    raise
-                logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
-                response = await _send_plain(chunk)
-            if (
-                msg_type == "post"
-                and not self._response_succeeded(response)
-                and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
-            ):
-                logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
-                response = await _send_plain(chunk)
-            return self._finalize_send_result(response, "send failed")
+                # send_chunks needs a result to mark a partial delivery.
+                domain = _onboard_open_base_url(getattr(self, "_domain_name", "feishu"))
+                shown = describe_proxy_error(exc, env_proxy_for_redaction(domain))
+                logger.error("[Feishu] Send error: %s", shown or exc, exc_info=not shown)
+                return result_type.from_exception(exc, redacted=bool(shown))
 
-        try:  # stops at the first refused chunk and marks a partial delivery: a later success never masks it
-            return await send_chunks(chunks, _send_one)
-        except Exception as exc:
-            logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(exc))
+        result = await send_chunks(chunks, _send_one)
+        if self._is_partial_delivery(result):
+            # Feishu cannot resume a split send; the visible head must not be replayed.
+            result.retryable = False
+        return result
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        # Core's generic fallback calls send() with the original Markdown, restarting the
+        # post/text cycle. Keep ordinary transient retries, not a second downgrade.
+        if self._is_partial_delivery(result):
+            return True
+        if not isinstance(result, _SendFailure):
+            return False
+        # Preserve core's ordinary fallback for unrelated API errors, but never
+        # replay a timeout, including one returned on a later core attempt.
+        return not result.retryable and (
+            isinstance(result, _RejectedTextFallback) or result.failure_kind in ("validation", "timeout", "uncertain", "other")
+        )
 
     async def _send_plain_fallback(
         self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any,
@@ -2072,28 +2268,77 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
+        requested = content
         content = self.format_message(content)
 
-        async def _update(msg_type: str, payload: str) -> SendResult:
+        def _failure(exc: Exception) -> _SendFailure:
+            domain = _onboard_open_base_url(getattr(self, "_domain_name", "feishu"))
+            shown = describe_proxy_error(exc, env_proxy_for_redaction(domain))
+            logger.error("[Feishu] Failed to edit message %s: %s", message_id, shown or exc, exc_info=not shown)
+            return _SendFailure.from_exception(exc, redacted=bool(shown))
+
+        async def _update_once(msg_type: str, payload: str) -> Optional[SendResult]:
             body = self._build_update_message_body(msg_type=msg_type, content=payload)
             request = self._build_update_message_request(message_id=message_id, request_body=body)
-            response = await self._run_blocking(self._client.im.v1.message.update, request)
-            return self._finalize_send_result(response, "update failed")
+            try:
+                response = await self._run_blocking(update, request)
+                result = self._finalize_send_result(response, "update failed")
+            except Exception as exc:
+                if _is_sdk_setup_error(exc):
+                    raise  # No update was dispatched.
+                if msg_type == "post" and _is_message_validation_error(exc):
+                    return None
+                result = _failure(exc)
+            return result
+
+        # A failed reissue says nothing about the original attempt. Keep the
+        # uncertainty across setup failures and representation changes as well.
+        pending: Optional[SendResult] = None
+
+        async def _update(msg_type: str, payload: str) -> Optional[SendResult]:
+            nonlocal pending
+            result = await _update_once(msg_type, payload)
+            if isinstance(result, _SendFailure) and result.failure_kind in _EDIT_UNCERTAIN_KINDS:
+                pending = result
+                logger.warning("[Feishu] Update of message %s was not acknowledged; re-issuing it once", message_id)
+                return await _update_once(msg_type, payload)
+            return result
 
         try:
+            update = self._client.im.v1.message.update
             msg_type, payload = self._build_outbound_payload(content)
             result = await _update(msg_type, payload)
-            if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+            if result is None or (msg_type == "post" and self._is_post_rejection(result.raw_response)):
                 logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
                 result = await _update(
                     "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
                 )
-            if result.success:
-                result.message_id = message_id
-            return result
+            assert result is not None
         except Exception as exc:
-            logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(exc))
+            result = _failure(exc)
+        if result.success:
+            result.message_id = message_id
+        elif pending is not None:
+            return self._uncertain_edit_result(pending, message_id=message_id, requested=requested, interim=not finalize)
+        return result
+
+    @staticmethod
+    def _uncertain_edit_result(result: SendResult, *, message_id: str, requested: str, interim: bool) -> SendResult:
+        """An update whose acknowledgement is missing may already be on screen.
+        An interim edit reports the existing ``skipped`` contract: the stream consumer keeps its
+        state and the next tick edits again, so no fallback continuation is started. A final edit
+        reports the existing partial-overflow and ``delivery_uncertain`` fields with the requested
+        text as delivered prefix, so the stream finalizer settles the turn instead of posting the
+        same text as a new message; the delivery ledger owns any redelivery."""
+        if interim:
+            return SendResult(success=True, message_id=message_id, raw_response={"skipped": True, "delivery_uncertain": True})
+        result.retryable = False
+        result.message_id = message_id
+        result.raw_response = {
+            "partial_overflow": True, "delivery_uncertain": True, "delivered_prefix": requested,
+            "last_message_id": message_id,
+        }
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (used by stream-consumer preview cleanup)."""
@@ -2357,15 +2602,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     upload_response, default_message="image upload failed",
                     override_error="Feishu image upload missing image_key",
                 )
-            message_response = await self._send_uploaded_key(
+            return await self._send_uploaded_key(
                 chat_id=chat_id, reply_to=reply_to, metadata=metadata, caption=caption,
                 key_msg_type="image", key_payload={"image_key": image_key},
                 media_tag={"tag": "img", "image_key": image_key},
             )
-            return self._finalize_send_result(message_response, "image send failed")
         except Exception as exc:
             logger.error("[Feishu] Failed to send image %s: %s", image_path, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(exc))
+            return _SendFailure.from_exception(exc, redacted=bool(shown))
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Feishu bot API does not expose a typing indicator."""
@@ -4188,32 +4432,57 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 )
 
             key_payload = {"file_key": file_key}
-            message_response = await self._send_uploaded_key(
+            return await self._send_uploaded_key(
                 chat_id=chat_id, reply_to=reply_to, metadata=metadata, caption=caption,
                 key_msg_type=resolved_message_type, key_payload=key_payload,
                 media_tag={"tag": "media", "file_key": file_key, "file_name": display_name},
             )
-            # 99992402 recovery for topic sends lives in _feishu_send_with_retry and covers every
-            # msg_type; it never degrades to a parent-chat send (that would escape the topic).
-            return self._finalize_send_result(message_response, "file send failed")
         except Exception as exc:
             logger.error("[Feishu] Failed to send file %s: %s", file_path, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-            return SendResult(success=False, error=shown or str(exc))
+            return _SendFailure.from_exception(exc, redacted=bool(shown))
 
     async def _send_uploaded_key(
         self, *, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]], caption: Optional[str],
         key_msg_type: str, key_payload: dict[str, str], media_tag: dict[str, str],
-    ) -> Any:
-        """Send an uploaded image/file key: as a captioned ``post`` or as a bare key message."""
-        if caption:
-            msg_type = "post"
-            payload = self._build_media_post_payload(caption=caption, media_tag=media_tag)
+    ) -> SendResult:
+        """Keep both parts if Feishu refuses the combined post. Never re-upload the file."""
+        failure = "image send failed" if key_msg_type == "image" else "file send failed"
+
+        async def _send(kind: str, payload: str) -> SendResult:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type=kind, payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+            return self._finalize_send_result(response, "caption send failed" if kind == "text" else failure)
+
+        native = json.dumps(key_payload, ensure_ascii=False)
+        if not caption:
+            return await _send(key_msg_type, native)
+        try:
+            post = await _send("post", self._build_media_post_payload(caption=caption, media_tag=media_tag))
+        except Exception as exc:
+            if not _is_message_validation_error(exc):
+                raise
         else:
-            msg_type = key_msg_type
-            payload = json.dumps(key_payload, ensure_ascii=False)
-        return await self._feishu_send_with_retry(
-            chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
-        )
+            if not self._is_post_rejection(post.raw_response):
+                return post
+
+        attachment = await _send(key_msg_type, native)
+        if not attachment.success:
+            return attachment
+        try:
+            result = await _send("text", json.dumps({"text": caption}, ensure_ascii=False))
+        except Exception as exc:
+            domain = _onboard_open_base_url(getattr(self, "_domain_name", "feishu"))
+            shown = describe_proxy_error(exc, env_proxy_for_redaction(domain))
+            result = _SendFailure.from_exception(exc, redacted=bool(shown))
+        if not result.success:
+            # The attachment is already visible. Don't let a caller replay the whole payload.
+            result.retryable = False
+            result.raw_response = {"partial_overflow": True, "delivered_chunks": 1, "total_chunks": 2}
+            result.message_id = attachment.message_id
+        elif attachment.message_id:
+            result.continuation_message_ids = (attachment.message_id,)
+        return result
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
         """Fetch the newest message_id in a thread, for reply-based routing."""
@@ -4263,13 +4532,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
-        uuid_value: Optional[str] = None,
+        uuid_value: str | Callable[[Optional[str]], str] | None = None,
     ) -> Any:
         # Feishu drops a second request carrying the same ``uuid`` for an hour. One logical send
         # keeps one uuid across its retries (``_feishu_send_with_retry`` passes it), so a retry
         # after a slow-but-delivered attempt is deduplicated; a new send always gets a new one.
         # Never derive it from the payload: a second identical reply ("Done.") would be dropped.
-        uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
         # Only a real Feishu message id can be a reply target. A turn admitted from a local surface
@@ -4293,6 +4561,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 "top-level chat message so the content is not silently lost", thread_id, msg_type,
             )
             thread_id = None
+        uuid_value = uuid_value(effective_reply_to) if callable(uuid_value) else uuid_value or str(uuid.uuid4())
         if effective_reply_to:
             # ``reply_in_thread`` setting: thread every reply even when the trigger was a
             # top-level group message (root message creates a fresh thread on reply).
@@ -4316,6 +4585,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     def _response_succeeded(response: Any) -> bool:
         return bool(response and getattr(response, "success", lambda: False)())
 
+    def _is_post_rejection(self, response: Any) -> bool:
+        return not self._response_succeeded(response) and (
+            getattr(response, "code", None) == _FEISHU_FIELD_VALIDATION_CODE
+            or bool(_POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or "")))
+        )
+
     @staticmethod
     def _extract_response_field(response: Any, field_name: str) -> Any:
         data = getattr(response, "data", None) if FeishuAdapter._response_succeeded(response) else None
@@ -4323,12 +4598,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     def _response_error_result(
         self, response: Any, *, default_message: str, override_error: Optional[str] = None,
+        result_type: type[_SendFailure] = _SendFailure,
     ) -> SendResult:
-        if override_error:
+        if override_error and self._response_succeeded(response):
             return SendResult(success=False, error=override_error, raw_response=response)
         code = getattr(response, "code", "unknown")
         msg = getattr(response, "msg", default_message)
-        return SendResult(success=False, error=f"[{code}] {msg}", raw_response=response)
+        error = f"[{code}] {msg}"
+        kind = self._response_failure_kind(response)
+        # Gateway consumers read 'timeout', 'rate' and 'flood' as plain substrings of this text.
+        # A refusal or validation answer that merely carries such a word (a host or field name)
+        # is shown as the plain refusal it is; a timeout answer always says 'timed out'.
+        if kind == "timeout":
+            error = f"[{code}] Feishu request timed out"
+        elif kind in ("validation", "rate_limited", "retryable"):
+            error = _send_error_text(error, kind)
+        elif (_FLOOD_MARKER_RE.search(error) or re.search(r"timeout|timed out", error, re.I)
+              or self._is_retryable_error(error) or self._is_rate_limited_error(error)):
+            error = f"[{code}] Feishu {default_message}"
+        raw = {"delivery_uncertain": True} if kind == "uncertain" else response
+        return result_type(success=False, error=error, raw_response=raw, failure_kind=kind,
+                           retryable=kind in ("rate_limited", "retryable"))
 
     def _finalize_send_result(self, response: Any, default_message: str) -> SendResult:
         if not self._response_succeeded(response):
@@ -4499,10 +4789,49 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     def _build_lark_client(self, domain: Any) -> Any:
         return _build_lark_client(self._app_id, self._app_secret, domain)
 
+    def _response_failure_kind(self, response: Any) -> str:
+        """Use the same evidence for transport uncertainty and the gateway retry signal."""
+        code = getattr(response, "code", None)
+        if self._is_post_rejection(response) or code == _FEISHU_INVALID_PARAMETER_CODE:
+            return "validation"
+        msg = _send_diagnostic(str(getattr(response, "msg", "") or ""))
+        raw = getattr(response, "raw", None)
+        try:
+            status = int(getattr(raw, "status_code", None) or getattr(response, "http_status", None) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        if status == 429 or code == 429 or code in _FEISHU_RATE_LIMIT_CODES:
+            return "rate_limited"
+        if status == 408 or code == 408:
+            return "timeout"
+        # A token failure says nothing about an earlier send. Conversely, a known
+        # denial is not a transport error just because its wording mentions one.
+        if code in _FEISHU_TRANSIENT_AUTH_CODES and status < 500:
+            return "auth"
+        if code in _FEISHU_REFUSAL_CODES or code in _FEISHU_REPLY_FALLBACK_CODES:
+            return "uncertain" if status >= 500 else "refusal"
+        server_error = isinstance(code, int) and any(lo <= code < hi for lo, hi in _FEISHU_SERVER_ERROR_CODE_RANGES)
+        # Upstream diagnostics describe the server, not our connection. They
+        # cannot prove that an edit was never applied or authorize a fresh send.
+        if status >= 500 or server_error:
+            return "timeout" if _timeout_kind(msg) == "timeout" else "uncertain"
+        if status == 403 or code == 403:
+            return "refusal"
+        if _is_send_rate_limit(msg):
+            return "rate_limited"
+        if 400 <= status < 500:
+            return "refusal"
+        if kind := _timeout_kind(msg):
+            return kind
+        if self._is_retryable_error(msg):
+            return "retryable"
+        return "uncertain" if code is None else "refusal"
+
     async def _feishu_send_with_retry(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         last_error: Optional[Exception] = None
+        unacknowledged: Optional[Exception] = None
         # A local-surface admission id (32 hex, not om_…) is never a reply target: drop it here so
         # a topic send re-anchors on a real message in the thread instead of spending a 99992354.
         active_reply_to = reply_to if _is_feishu_message_id(reply_to) else None
@@ -4525,20 +4854,36 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # after a withdrawn reply target is a different request and gets its own.
         send_uuids: dict[Optional[str], str] = {}
 
+        def _uuid_for_target(target: Optional[str]) -> str:
+            # A topic reply may have resolved its anchor from metadata or the cache. Remember
+            # the actual target before I/O so 99992402 cannot retry it as a new route.
+            nonlocal active_reply_to
+            active_reply_to = target
+            return send_uuids.setdefault(target, str(uuid.uuid4()))
+
         async def _raw(reply_target: Optional[str]) -> Any:
             return await self._send_raw_message(
                 chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_target, metadata=metadata,
-                uuid_value=send_uuids.setdefault(reply_target, str(uuid.uuid4())),
+                uuid_value=_uuid_for_target,
             )
 
         for attempt in range(_FEISHU_SEND_ATTEMPTS):
             try:
                 response = await _raw(active_reply_to)
+                # A transient response cannot rule out delivery on this UUID. A definitive
+                # refusal still goes through normal validation and may change the target.
+                if unacknowledged is not None and not self._response_succeeded(response):
+                    if self._response_failure_kind(response) not in ("validation", "refusal"):
+                        break
+                    unacknowledged = None
                 # receive_id_type='thread_id' is not valid (99992402): a topic send whose create
                 # path was still attempted has to be re-sent as a reply anchored in the thread.
                 if (not self._response_succeeded(response)
                         and getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE):
                     if thread_id:
+                        # Don't discard the final API refusal by continuing past the retry budget.
+                        if attempt == _FEISHU_SEND_ATTEMPTS - 1:
+                            return response
                         anchor = await self._thread_anchor_for(thread_id)
                         if anchor and anchor != active_reply_to:
                             logger.info(
@@ -4548,7 +4893,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                             active_reply_to = anchor
                             continue
                         logger.warning(
-                            "[Feishu] Thread %s send rejected (99992402) with no reply anchor available; "
+                            "[Feishu] Thread %s send rejected (99992402) with no different reply anchor available; "
                             "not falling back to the parent chat so the reply cannot escape its topic",
                             thread_id,
                         )
@@ -4595,10 +4940,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     self._remember_thread_anchor(thread_id, self._extract_response_field(response, "message_id"))
                 return response
             except Exception as exc:
+                kind = _send_exception_kind(exc)
                 last_error = exc
-                if msg_type == "post" and _POST_CONTENT_INVALID_RE.search(str(exc)):
+                if kind == "validation" and msg_type in ("post", "text") and (
+                    msg_type == "text" or _is_message_validation_error(exc)
+                    or bool(_POST_CONTENT_INVALID_RE.search(str(exc)))
+                ):
                     raise
+                if kind == "timeout" or (kind == "uncertain" and unacknowledged is None):
+                    # Holds for the native attachment leg too: its first attempt may have landed.
+                    unacknowledged = exc
                 if attempt >= _FEISHU_SEND_ATTEMPTS - 1:
+                    if unacknowledged is not None:
+                        break
                     raise
                 wait_seconds = 2 ** attempt
                 logger.warning(
@@ -4606,7 +4960,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     attempt + 1, _FEISHU_SEND_ATTEMPTS, chat_id, wait_seconds, describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or exc,
                 )
                 await asyncio.sleep(wait_seconds)
-        raise last_error or RuntimeError("Feishu send failed")
+        raise unacknowledged or last_error or RuntimeError("Feishu send failed")
 
     async def _release_app_lock(self) -> None:
         if not self._app_lock_identity:

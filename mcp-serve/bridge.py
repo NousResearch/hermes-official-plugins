@@ -414,14 +414,48 @@ class EventBridge:
             return sorted(self._pending_approvals.values(), key=lambda a: a.get("created_at", ""))
 
     def respond_to_approval(self, approval_id: str, decision: str) -> dict:
-        """Resolve a pending approval (best-effort without gateway IPC)."""
+        """Resolve a pending approval through the gateway approval lifecycle (#726)."""
         with self._lock:
-            approval = self._pending_approvals.pop(approval_id, None)
+            approval = self._pending_approvals.get(approval_id)
         if not approval:
-            return {"error": f"Approval not found: {approval_id}"}
-        self._enqueue(QueueEvent(0, "approval_resolved", approval.get("session_key", ""),  # cursor set by _enqueue
+            return {"resolved": False, "error": f"Approval not found: {approval_id}"}
+
+        try:
+            from tools.approval import resolve_gateway_approval
+        except ImportError:
+            return {
+                "resolved": False,
+                "supported": False,
+                "approval_id": approval_id,
+                "error": (
+                    "Gateway approval lifecycle is unavailable in this process; "
+                    "approve or deny the request from the active gateway session."
+                ),
+            }
+
+        session_key = approval.get("session_key", "")
+        request_id = approval.get("request_id") or approval_id
+        try:
+            matched = resolve_gateway_approval(session_key, decision, request_id=request_id)
+        except Exception as exc:
+            return {
+                "resolved": False,
+                "approval_id": approval_id,
+                "error": f"Failed to deliver approval decision to gateway lifecycle: {exc}",
+            }
+
+        if not matched:
+            return {
+                "resolved": False,
+                "approval_id": approval_id,
+                "error": f"No active gateway approval matched request {request_id}",
+            }
+
+        with self._lock:
+            self._pending_approvals.pop(approval_id, None)
+        self._enqueue(QueueEvent(0, "approval_resolved", session_key,  # cursor set by _enqueue
                                  {"approval_id": approval_id, "decision": decision}))
-        return {"resolved": True, "approval_id": approval_id, "decision": decision}
+        return {"resolved": True, "approval_id": approval_id, "decision": decision, "matched": matched}
 
     def _enqueue(self, event: QueueEvent) -> None:
         """Add an event to the queue (trimmed to QUEUE_LIMIT) and wake any waiters."""

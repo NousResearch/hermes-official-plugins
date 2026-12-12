@@ -469,15 +469,43 @@ def _build_markdown_post_payload(content: str) -> str:
     return json.dumps({"zh_cn": {"content": rows}}, ensure_ascii=False)
 
 
+_OUTBOUND_AT_TAG_RE = re.compile(r'<at\s+user_id="([^"]+)">([^<]*)</at>')
+_LEADING_AT_TAGS_RE = re.compile(r'^(?:\s*<at\s+user_id="[^"]+">[^<]*</at>\s*[，,、]?\s*)+')
+
+
+def _split_at_elements(line: str, *, strip_md: bool) -> list[dict[str, str]]:
+    """One post row for a line with ``<at user_id="...">name</at>`` tags: text runs and native ``at`` elements."""
+    elements: list[dict[str, str]] = []
+    pos = 0
+    for match in _OUTBOUND_AT_TAG_RE.finditer(line):
+        prefix = line[pos:match.start()]
+        if strip_md and prefix:
+            prefix = _strip_markdown_to_plain_text(prefix)
+        if prefix:
+            elements.append({"tag": "text", "text": prefix})
+        uid = match.group(1)
+        elements.append({"tag": "at", "user_id": uid, "user_name": match.group(2) or uid})
+        pos = match.end()
+    tail = line[pos:]
+    if strip_md and tail:
+        tail = _strip_markdown_to_plain_text(tail)
+    if tail:
+        elements.append({"tag": "text", "text": tail})
+    return elements
+
+
 def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
     """Build Feishu post rows, giving each fenced code block its own row.
 
     Feishu's `md` renderer can swallow trailing content when a fence sits inside one
     large element; splitting at real fence lines keeps surrounding prose visible.
+    Lines outside code blocks that contain `<at user_id="...">` are split into
+    native Feishu `at` elements, because `md` elements do not parse `<at>` tags
+    (the mention would arrive as literal text and notify nobody).
     """
     if not content:
         return [[{"tag": "md", "text": ""}]]
-    if "```" not in content:
+    if "```" not in content and "<at " not in content:
         return [[{"tag": "md", "text": content}]]
 
     rows: list[list[dict[str, str]]] = []
@@ -494,6 +522,27 @@ def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
     for raw_line in content.splitlines():
         fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
         is_fence = bool(fence_re.match(raw_line.strip()))
+        if not in_code_block and not is_fence and "<at " in raw_line and _OUTBOUND_AT_TAG_RE.search(raw_line):
+            _flush_current()
+            leading = _LEADING_AT_TAGS_RE.match(raw_line)
+            rest = raw_line[leading.end():] if leading else ""
+            if leading and rest and _MARKDOWN_HINT_RE.search(rest):
+                # "@a @b **markdown**": the mentions get their own row, the markdown stays markdown.
+                at_row: list[dict[str, str]] = []
+                for idx, m in enumerate(_OUTBOUND_AT_TAG_RE.finditer(raw_line[:leading.end()])):
+                    if idx:
+                        at_row.append({"tag": "text", "text": " "})
+                    uid = m.group(1)
+                    at_row.append({"tag": "at", "user_id": uid, "user_name": m.group(2) or uid})
+                if at_row:
+                    rows.append(at_row)
+                current.append(rest)
+                continue
+            without_at = _OUTBOUND_AT_TAG_RE.sub("", raw_line)
+            row = _split_at_elements(raw_line, strip_md=bool(_MARKDOWN_HINT_RE.search(without_at)))
+            if row:
+                rows.append(row)
+            continue
         if is_fence and not in_code_block:  # opening fence: prose before it becomes its own row
             _flush_current()
         current.append(raw_line)

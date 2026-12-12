@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+import importlib
+import importlib.util
+import sys
+import threading
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from conftest import load_plugin_module
+from conftest import PLUGIN_ROOT, load_plugin_module
 
 
 @pytest.fixture
@@ -119,6 +123,59 @@ def test_inherited_concurrent_failure_is_cached_until_new_grant(signed_in, monke
     assert fetch() is first and len(calls) == 1
     signed_in.dpop_jwk_private = auth.generate_dpop_keypair()
     assert fetch().available and len(calls) == 2
+
+
+def _load_profile_copy(monkeypatch, name):
+    """Import the plugin again under its own package name, like profile-scoped provider discovery."""
+    spec = importlib.util.spec_from_file_location(
+        name, PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    package = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, package)
+    spec.loader.exec_module(package)
+    for sub in ("account_auth", "usage"):
+        monkeypatch.setitem(sys.modules, f"{name}.{sub}", importlib.import_module(f"{name}.{sub}"))
+    return importlib.import_module(f"{name}.usage")
+
+
+def test_profile_scoped_imports_share_cache_and_singleflight(signed_in, monkeypatch):
+    default = load_plugin_module("usage")
+    named = _load_profile_copy(monkeypatch, "hermes_google_plugin_testpkg_named_profile")
+    assert named is not default and named.account_auth is not default.account_auth
+    assert named._cache is default._cache and named._lock is default._lock
+    assert isinstance(sys.modules["_hermes_google_ultra_usage_cache_v1"], type(sys))
+    inherited = SimpleNamespace(store_path=signed_in.store_path / "named")
+    inherited.resolve_effective_store = lambda: (signed_in, True)
+    monkeypatch.setattr(named.account_auth, "GoogleAccountStore", lambda: inherited)
+    monkeypatch.setattr(named.account_auth, "ensure_fresh_access_token", lambda **kw: {
+        "access_token": "fixture", "sub": kw["sub"],
+    })
+    calls, gate = [], threading.Barrier(2, timeout=5)
+
+    def get(*args, **kwargs):
+        calls.append(1)
+        return httpx.Response(200, json={"remainingPercentage": 40})
+
+    monkeypatch.setattr(httpx, "get", get)
+    assert default.account_usage().available and named.account_usage().available
+    assert len(calls) == 1  # Sequential: the named profile reuses the inherited login's result.
+
+    default._cache.clear()
+
+    def concurrent(module):
+        gate.wait()
+        return module.account_usage()
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = pool.map(concurrent, (default, named))
+    assert first is second and first.available and len(calls) == 2  # One more GET, shared.
+
+    local = SimpleNamespace(store_path=inherited.store_path, sub=signed_in.sub, dpop_jwk_private=None)
+    local.resolve_effective_store = lambda: (local, False)
+    local.get_account = lambda: local
+    monkeypatch.setattr(named.account_auth, "GoogleAccountStore", lambda: local)
+    assert named.account_usage().available and len(calls) == 3  # A local login is its own key.
+    assert default.account_usage() is first and len(calls) == 3
 
 
 def test_deleted_grant_does_not_cache_failure(signed_in, monkeypatch):

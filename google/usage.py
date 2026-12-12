@@ -5,8 +5,10 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 import math
 import re
+import sys
 import threading
 import time
+import types
 
 import httpx
 
@@ -17,8 +19,19 @@ from .dpop import jwk_thumbprint
 
 _URL = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota"
 _TTL = 120.0
-_lock = threading.Lock()
-_cache: dict[tuple[str, str, str], tuple[float, Future[AccountUsageSnapshot]]] = {}
+
+
+def _shared_state() -> types.ModuleType:
+    # Profile-scoped discovery imports this file under a distinct package name per profile.
+    # One process-wide holder keeps inherited logins on one cache and one singleflight lock.
+    holder = types.ModuleType("_hermes_google_ultra_usage_cache_v1")
+    vars(holder).update(lock=threading.Lock(), cache={})
+    return sys.modules.setdefault(holder.__name__, holder)
+
+
+_shared = vars(_shared_state())
+_lock: threading.Lock = _shared["lock"]
+_cache: dict[tuple[str, str, str], tuple[float, Future[AccountUsageSnapshot]]] = _shared["cache"]
 
 
 def _unavailable() -> AccountUsageSnapshot:

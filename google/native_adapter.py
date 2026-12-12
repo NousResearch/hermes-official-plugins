@@ -86,6 +86,9 @@ _STUDIO_KEY_ON_EXPRESS_GUIDANCE = (
 # the request alternation-valid while the user's message stays a turn of its own
 # (mirrors gemini-cli's placeholder repair).
 _INTERRUPTED_RESPONSE_PLACEHOLDER = "[The previous response was interrupted before it completed.]"
+# Opens the request when history trimming or compaction left a model function call first; Gemini
+# rejects a function call that does not follow a user turn or a function response (HTTP 400).
+_TRIMMED_HISTORY_PLACEHOLDER = "[Earlier turns of this conversation are not shown.]"
 # Cross-provider tool_calls (e.g. fallback from xAI/Anthropic) carry no Gemini thoughtSignature;
 # without this sentinel Gemini 3 thinking models reject replayed history with 400 INVALID_ARGUMENT.
 _SKIP_SIGNATURE = "skip_thought_signature_validator"
@@ -303,13 +306,24 @@ def _has_function_response(content: dict[str, Any]) -> bool:
     return any(isinstance(part, dict) and "functionResponse" in part for part in content.get("parts", []))
 
 
+def _has_function_call(content: dict[str, Any]) -> bool:
+    return any(isinstance(part, dict) and "functionCall" in part for part in content.get("parts", []))
+
+
 def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Alternation contract for generateContent: 1) adjacent same-role contents merge (else HTTP 400
     "multiturn requests [must] alternate"); 2) EXCEPT never fuse a human user text turn into a preceding
     user content that only carries functionResponse parts (or vice versa) — Gemini 3 accepts the fold but
     reads the text as a continuation of the tool result and returns an empty candidate (parallel
     functionResponse + functionResponse still merge); 3) the split pair stays API-valid via an interposed
-    placeholder model turn."""
+    placeholder model turn; 4) leading orphan functionResponse turns are dropped and a leading model
+    functionCall gets a placeholder user turn."""
+    # Drop leading orphan functionResponse turns before merging so a trimmed history starting with
+    # tool results neither trips HTTP 400 ("function response turn comes immediately after a function
+    # call turn") nor inserts a spurious interrupted-response turn before the first human message.
+    start = 0
+    while start < len(contents) and contents[start]["role"] == "user" and _has_function_response(contents[start]):
+        start += 1
     merged: list[dict[str, Any]] = []
     # Compatibility contract for native Gemini generateContent: 1) Same-role adjacent contents still merge
     # in general (strict user/model alternation for ordinary text turns and parallel tool-result grouping;
@@ -322,7 +336,7 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # unsafe to emit (#55125 — the reason this merge exists), the split pair is kept API-valid by
     # interposing a placeholder model turn between the functionResponse content and the human text content,
     # mirroring gemini-cli's INTERRUPTED_RESPONSE_PLACEHOLDER repair.
-    for content in contents:
+    for content in contents[start:]:
         prev = merged[-1] if merged else None
         same_role = prev is not None and prev["role"] == content["role"]
         if same_role and content["role"] == "user" and _has_function_response(prev) != _has_function_response(content):
@@ -332,6 +346,11 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
             merged[-1]["parts"].extend(content["parts"])
         else:
             merged.append(content)
+    # 4) A function call must follow a user turn or a function response (HTTP 400 "function call turn comes
+    # immediately after a user turn or after a function response turn"). History trimming or compaction can
+    # leave a model functionCall first, so open with a placeholder user turn.
+    if merged and merged[0]["role"] == "model" and _has_function_call(merged[0]):
+        merged.insert(0, {"role": "user", "parts": [{"text": _TRIMMED_HISTORY_PLACEHOLDER}]})
     return merged
 
 

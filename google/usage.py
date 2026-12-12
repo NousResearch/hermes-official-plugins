@@ -13,11 +13,12 @@ import httpx
 from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
 
 from . import account_auth
+from .dpop import jwk_thumbprint
 
 _URL = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota"
 _TTL = 120.0
 _lock = threading.Lock()
-_cache: dict[tuple[str, str], tuple[float, Future[AccountUsageSnapshot]]] = {}
+_cache: dict[tuple[str, str, str], tuple[float, Future[AccountUsageSnapshot]]] = {}
 
 
 def _unavailable() -> AccountUsageSnapshot:
@@ -56,13 +57,16 @@ def _shares(items) -> tuple[tuple[str, float], ...]:
 
 
 def _request(store, sub: str) -> AccountUsageSnapshot:
-    grant = account_auth.ensure_fresh_access_token(store=store, sub=sub)
-    if grant.get("sub") != sub or not grant.get("access_token"):
-        return _unavailable()
-    response = httpx.get(
-        _URL, headers={"Authorization": f"Bearer {grant['access_token']}", "User-Agent": "Hermes-Agent"},
-        timeout=5.0, follow_redirects=False,
-    )
+    for force in (False, True):
+        grant = account_auth.ensure_fresh_access_token(store=store, sub=sub, force=force)
+        if grant.get("sub") != sub or not grant.get("access_token"):
+            return _unavailable()
+        response = httpx.get(
+            _URL, headers={"Authorization": f"Bearer {grant['access_token']}", "User-Agent": "Hermes-Agent"},
+            timeout=5.0, follow_redirects=False,
+        )
+        if response.status_code != 401:
+            break
     data = response.json() if response.status_code == 200 else None
     remaining = _percent(data.get("remainingPercentage")) if isinstance(data, dict) else None
     if remaining is None:
@@ -75,8 +79,13 @@ def _request(store, sub: str) -> AccountUsageSnapshot:
     )
 
 
-def _cached(store, sub: str) -> AccountUsageSnapshot:
-    key = (str(store.store_path), sub)
+def _login_key(store, account) -> tuple[str, str, str]:
+    # The grant's public key stays stable across token refreshes, unlike either token.
+    jwk = account.dpop_jwk_private
+    return str(store.store_path), account.sub, jwk_thumbprint(jwk) if jwk else ""
+
+
+def _cached(store, key: tuple[str, str, str]) -> AccountUsageSnapshot:
     with _lock:
         now = time.monotonic()
         for old, (expires, result) in list(_cache.items()):
@@ -88,7 +97,7 @@ def _cached(store, sub: str) -> AccountUsageSnapshot:
         _, future = _cache[key]
     if owner:
         try:
-            snapshot = _request(store, sub)
+            snapshot = _request(store, key[1])
         except Exception:  # OAuth, transport, or decoding failure; never log the response or credentials.
             snapshot = _unavailable()
         with _lock:
@@ -107,10 +116,18 @@ def account_usage() -> AccountUsageSnapshot | None:
         active = effective.get_account()
         if not active:
             return _unavailable()
-        snapshot = _cached(store, active.sub)
+        key = _login_key(effective, active)
+        snapshot = _cached(effective, key)
         effective, _ = store.resolve_effective_store()
-        if getattr(effective.get_account(), "sub", None) == active.sub:
+        current = effective.get_account()
+        if current and _login_key(effective, current) == key:
             return snapshot
+        # A terminal refresh failure can delete the grant. Don't poison a new login.
+        if not snapshot.available:
+            with _lock:
+                entry = _cache.get(key)
+                if entry and entry[1].done() and entry[1].result() is snapshot:
+                    del _cache[key]
     except Exception:  # A locked or missing account store is not an inference failure.
         return _unavailable()
     return _unavailable()

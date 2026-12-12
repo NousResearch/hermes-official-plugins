@@ -14,7 +14,7 @@ def signed_in(monkeypatch, tmp_path):
     if not hasattr(AccountUsageSnapshot, "model_shares"):
         pytest.skip("core predates explicit picker usage reads")
     auth = load_plugin_module("account_auth")
-    active = SimpleNamespace(sub="one", store_path=tmp_path)
+    active = SimpleNamespace(sub="one", store_path=tmp_path, dpop_jwk_private=None)
     active.resolve_effective_store = lambda: (active, False)
     active.get_account = lambda: active
     monkeypatch.setattr(auth, "GoogleAccountStore", lambda: active)
@@ -70,6 +70,98 @@ def test_empty_failure_and_unused(signed_in, monkeypatch, data):
         assert snapshot.windows[0].used_percent == 0 and not snapshot.model_shares
     else:
         assert not snapshot.windows and snapshot.unavailable_reason == "Usage temporarily unavailable"
+
+
+def test_inherited_usage_tracks_effective_store(signed_in, monkeypatch):
+    auth = load_plugin_module("account_auth")
+    local = SimpleNamespace(store_path=signed_in.store_path / "local", sub=signed_in.sub, dpop_jwk_private=None)
+    local.get_account = lambda: local
+    local.resolve_effective_store = lambda: (signed_in, True)
+    owners = []
+
+    def fresh(*, store, sub, force=False):
+        owners.append(store.store_path)
+        return {"access_token": "fixture", "sub": sub}
+
+    def get(*args, **kwargs):
+        local.resolve_effective_store = lambda: (local, False)
+        return httpx.Response(200, json={"remainingPercentage": 50})
+
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", fresh)
+    monkeypatch.setattr(httpx, "get", get)
+    fetch = load_plugin_module("usage").account_usage
+    monkeypatch.setattr(auth, "GoogleAccountStore", lambda: local)
+    assert not fetch().available  # Local override appeared during the inherited GET.
+    assert fetch().available
+    monkeypatch.setattr(auth, "GoogleAccountStore", lambda: signed_in)
+    assert fetch().available
+    assert owners == [signed_in.store_path, local.store_path]
+
+
+def test_inherited_concurrent_failure_is_cached_until_new_grant(signed_in, monkeypatch):
+    auth = load_plugin_module("account_auth")
+    named = SimpleNamespace(store_path=signed_in.store_path / "work")
+    named.resolve_effective_store = lambda: (signed_in, True)
+    stores = iter((signed_in, named, named, named))
+    monkeypatch.setattr(auth, "GoogleAccountStore", lambda: next(stores))
+    signed_in.dpop_jwk_private = auth.generate_dpop_keypair()
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(503 if len(calls) == 1 else 200, json={"remainingPercentage": 50})
+
+    monkeypatch.setattr(httpx, "get", get)
+    fetch = load_plugin_module("usage").account_usage
+    with ThreadPoolExecutor(2) as pool:
+        first, second = pool.map(lambda _: fetch(), range(2))
+    assert not first.available and first is second
+    signed_in.access_token = "rotated"
+    assert fetch() is first and len(calls) == 1
+    signed_in.dpop_jwk_private = auth.generate_dpop_keypair()
+    assert fetch().available and len(calls) == 2
+
+
+def test_deleted_grant_does_not_cache_failure(signed_in, monkeypatch):
+    auth = load_plugin_module("account_auth")
+    fresh = auth.ensure_fresh_access_token
+
+    def expired(**kwargs):
+        signed_in.get_account = lambda: None
+        raise RuntimeError("invalid_grant")
+
+    fetch = load_plugin_module("usage").account_usage
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", expired)
+    assert not fetch().available
+    signed_in.get_account = lambda: signed_in
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", fresh)
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(200, json={"remainingPercentage": 50}))
+    assert fetch().available
+
+
+@pytest.mark.parametrize("retry_sub,status", [("one", 200), ("one", 401), ("other", 200)])
+def test_401_refresh_once_for_same_subject(signed_in, monkeypatch, retry_sub, status):
+    attempts, calls = [], []
+
+    def fresh(*, store, sub, force=False):
+        attempts.append(force)
+        return {"access_token": "new" if force else "old", "sub": retry_sub if force else sub}
+
+    def get(url, **opts):
+        calls.append((url, opts))
+        return httpx.Response(401 if len(calls) == 1 else status, json={"remainingPercentage": 50})
+
+    monkeypatch.setattr(load_plugin_module("account_auth"), "ensure_fresh_access_token", fresh)
+    monkeypatch.setattr(httpx, "get", get)
+    fetch = load_plugin_module("usage").account_usage
+    snapshot = fetch()
+    assert fetch() == snapshot and attempts == [False, True]
+    assert snapshot.available == (retry_sub == "one" and status == 200)
+    assert len(calls) == (2 if retry_sub == "one" else 1)
+    if len(calls) == 2:
+        url, opts = calls[1]
+        assert url == calls[0][0] and opts["follow_redirects"] is False
+        assert opts["headers"] == {"Authorization": "Bearer new", "User-Agent": "Hermes-Agent"}
 
 
 def test_legacy_catalog_reads_do_not_trigger_usage(monkeypatch):

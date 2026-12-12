@@ -222,10 +222,37 @@ def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
 
 
+_GEMINI_AUDIO_MIMES = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "m4a": "audio/m4a",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+}
+
+
+def _audio_inline_data_part(item: dict[str, Any]) -> dict[str, Any]:
+    """``inlineData`` part for an ``input_audio`` item; raises ValueError on invalid input."""
+    audio = item.get("input_audio")
+    if not isinstance(audio, dict):
+        raise ValueError("input_audio must contain data and format")
+    fmt = audio.get("format")
+    mime = _GEMINI_AUDIO_MIMES.get(fmt) if isinstance(fmt, str) else None
+    data = audio.get("data")
+    if not mime or not isinstance(data, str) or not data:
+        raise ValueError("input_audio requires nonempty base64 data and a supported audio format")
+    # Refuse malformed audio rather than silently sending only the accompanying question.
+    base64.b64decode(data, validate=True)
+    return {"inlineData": {"mimeType": mime, "data": data}}
+
+
 def _multimodal_part(item: Any) -> Optional[dict[str, Any]]:
     text = _text_of(item)
     if text or isinstance(item, str):
         return {"text": text}
+    if isinstance(item, dict) and item.get("type") == "input_audio":
+        return _audio_inline_data_part(item)
     return _inline_data_part(item) if isinstance(item, dict) else None
 
 

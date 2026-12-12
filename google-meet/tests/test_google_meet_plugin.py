@@ -1196,3 +1196,110 @@ def test_cmd_setup_distinguishes_auth_file_presence_from_validity(monkeypatch, c
     assert "google auth    : ok" not in out_present
     assert "validity not verified" in out_present
     assert sentinel not in out_present
+
+
+def test_enable_captions_wakes_hidden_toolbar_and_detects_aria_pressed():
+    from google_meet_plugin import meet_bot
+
+    class _Locator:
+        def __init__(self, visible_fn, on_click=None):
+            self._visible_fn = visible_fn
+            self._on_click = on_click
+            self.first = self
+
+        def count(self):
+            return 1 if self._visible_fn() else 0
+
+        def is_visible(self):
+            return bool(self._visible_fn())
+
+        def click(self, timeout=None):
+            if self._on_click:
+                self._on_click()
+
+    class _Mouse:
+        def __init__(self, page):
+            self._page = page
+
+        def move(self, x, y):
+            self._page.toolbar_awake = True
+
+    class _FakePage:
+        def __init__(self):
+            self.toolbar_awake = False
+            self.captions_on = False
+            self.clicked = 0
+            self.mouse = _Mouse(self)
+
+        def get_by_role(self, role, name=None, exact=False):
+            if name == meet_bot._CAPTIONS_OFF_RE:
+                return _Locator(lambda: False)
+            if name == meet_bot._CAPTIONS_ON_RE:
+                return _Locator(
+                    lambda: self.toolbar_awake and not self.captions_on,
+                    on_click=self._click_on,
+                )
+            return _Locator(lambda: False)
+
+        def locator(self, selector):
+            if 'aria-pressed="true"' in selector:
+                return _Locator(lambda: self.toolbar_awake and self.captions_on)
+            return _Locator(lambda: False)
+
+        def _click_on(self):
+            self.clicked += 1
+            self.captions_on = True
+
+    page = _FakePage()
+    # First call wakes the auto-hidden toolbar and clicks the toggle -> False (confirm next poll)
+    assert meet_bot._enable_captions(page) is False
+    assert page.toolbar_awake is True
+    assert page.clicked == 1
+    # Second call detects aria-pressed="true" -> True without clicking again
+    assert meet_bot._enable_captions(page) is True
+    assert page.clicked == 1
+
+
+def test_call_loop_records_caption_error_when_toggle_never_visible(tmp_path, monkeypatch):
+    from google_meet_plugin import meet_bot
+
+    clock = [10.0]
+    stop = {"stop": False}
+
+    def fake_time():
+        return clock[0]
+
+    def fake_sleep(_dt):
+        clock[0] += 6.0
+        if clock[0] > 35.0:
+            stop["stop"] = True
+
+    monkeypatch.setattr(meet_bot.time, "time", fake_time)
+    monkeypatch.setattr(meet_bot.time, "sleep", fake_sleep)
+
+    class _EmptyLocator:
+        first = None
+        def __init__(self):
+            self.first = self
+        def count(self): return 0
+        def is_visible(self): return False
+
+    class _EmptyPage:
+        def __init__(self):
+            self.mouse = type("_M", (), {"move": lambda self, x, y: None})()
+        def get_by_role(self, *a, **kw): return _EmptyLocator()
+        def get_by_text(self, *a, **kw): return _EmptyLocator()
+        def locator(self, *a, **kw): return _EmptyLocator()
+        def evaluate(self, _js): return []
+        def is_closed(self): return False
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    state.set(in_call=True, captioning=True)
+    cfg = meet_bot._BotConfig(url="https://meet.google.com/abc-defg-hij", mode="transcribe",
+                              duration_s=None, lobby_timeout=180.0, guest_name="Hermes")
+    meet_bot._drain_loop(_EmptyPage(), cfg, state, {"enabled": False, "session": None}, stop)
+
+    status = json.loads(state.status_path.read_text(encoding="utf-8"))
+    assert status["captionsEnabledAttempted"] is True
+    assert status["captionsOn"] is False
+    assert status["captionError"] and "not visible" in status["captionError"]

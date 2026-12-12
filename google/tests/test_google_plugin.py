@@ -348,3 +348,23 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "hermes auth add google-ai-ultra" in out
     assert "legacy pilot" not in out.lower()
     assert "oauth" not in out.lower()
+
+
+def test_inline_data_part_supports_video_url_data_urls():
+    na = load_plugin_module("native_adapter")
+    video_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode("ascii")
+    image_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+
+    parts = na._extract_multimodal_parts([
+        {"type": "text", "text": "describe this clip"},
+        {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{video_b64}"}},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+        {"type": "video_url", "video_url": None},
+    ])
+
+    assert parts == [
+        {"text": "describe this clip"},
+        {"inlineData": {"mimeType": "video/mp4", "data": video_b64}},
+        {"inlineData": {"mimeType": "image/png", "data": image_b64}},
+    ]

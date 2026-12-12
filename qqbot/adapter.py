@@ -127,6 +127,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # QQ Bot API does not support editing sent messages.
     SUPPORTS_MESSAGE_EDITING = False
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
+    # send() chunks long messages natively via truncate_message(); declaring this keeps
+    # the delivery layer from truncating at MAX_PLATFORM_OUTPUT (4000) first, so long
+    # agent/cron output arrives as several QQ messages instead of one cut-off message.
+    splits_long_messages = True
     ALLOW_ALL_ENV_PREFIX = "QQ"
     _TYPING_INPUT_SECONDS = 60  # input_notify duration reported to QQ
     _TYPING_DEBOUNCE_SECONDS = 50  # refresh before it expires

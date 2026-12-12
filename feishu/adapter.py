@@ -195,6 +195,16 @@ async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> byt
 
 
 _FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003})  # reply target withdrawn/missing → create fallback
+
+
+def _is_feishu_message_id(value: Any) -> bool:
+    """True when *value* can be a Feishu reply target (``om_…``).
+
+    A turn admitted from a local surface (Desktop / CLI) into a Feishu-keyed session carries its
+    admission id as ``message_id``; quoting it makes the send API reject with 99992354 and the
+    prompt never reaches the chat, so callers must not use it as a reply target.
+    """
+    return isinstance(value, str) and value.startswith("om_")
 # Feishu's create-message API rejects ``receive_id_type='thread_id'`` with 99992402 for *every*
 # msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
@@ -3904,6 +3914,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
+        # Only a real Feishu message id can be a reply target. A turn admitted from a local surface
+        # (Desktop / CLI) into a Feishu-keyed session carries its admission id (32 hex chars) as
+        # ``message_id``; quoting it makes the send API reject with 99992354 and the prompt never
+        # reaches the chat. Drop the anchor instead of failing the whole send: a topic send then
+        # falls through to its thread anchor / thread_id create path and stays in the topic.
+        if effective_reply_to and not _is_feishu_message_id(effective_reply_to):
+            logger.warning(
+                "[Feishu] Reply target %s is not a Feishu message id; sending without quoting (thread=%s)",
+                effective_reply_to, thread_id,
+            )
+            effective_reply_to = None
         if thread_id and not effective_reply_to:
             # receive_id_type='thread_id' is rejected with 99992402 by the create API, so a topic
             # send must be a reply anchored on a message already inside the thread.

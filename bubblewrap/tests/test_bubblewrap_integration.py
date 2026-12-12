@@ -79,6 +79,18 @@ def isolated_tool(tmp_path, work_dir, monkeypatch, bwrap_provider):
     _clear()
 
 
+def _patch_bundled_rg(monkeypatch, fn):
+    """Patch ``_bundled_rg`` across both the post-#167492 ``tools.builtin.files`` layout and older cores."""
+    try:
+        from tools.builtin.files import operations as file_operations
+        from tools.builtin.files import search as file_operations_search
+    except ImportError:
+        from tools import file_operations, file_operations_search
+    monkeypatch.setattr(file_operations_search, "_bundled_rg", fn)
+    if hasattr(file_operations, "_bundled_rg"):
+        monkeypatch.setattr(file_operations, "_bundled_rg", fn)
+
+
 def _no_spawn(monkeypatch):
     monkeypatch.setattr(bubblewrap, "_probed_bwrap_path", shutil.which("bwrap") or "/usr/bin/bwrap")
     monkeypatch.setattr(bubblewrap, "_process_limit_scoped", True)
@@ -87,14 +99,13 @@ def _no_spawn(monkeypatch):
 
 class TestFactory:
     def test_file_tools_resolve_ripgrep_in_the_command_namespace(self, work_dir, monkeypatch):
-        from tools import file_operations_search
         from tools.file_operations import ShellFileOperations
         from tools.file_operations_common import ExecuteResult
 
         def host_ripgrep():
             raise AssertionError("the bundled host ripgrep may be hidden inside bwrap")
 
-        monkeypatch.setattr(file_operations_search, "_bundled_rg", host_ripgrep)
+        _patch_bundled_rg(monkeypatch, host_ripgrep)
         monkeypatch.delenv("HERMES_NATIVE_FILE_READ", raising=False)
         with _no_spawn(monkeypatch):
             env = BubblewrapEnvironment(cwd=str(work_dir), timeout=10)
@@ -106,8 +117,13 @@ class TestFactory:
                 commands.append(command)
                 return ExecuteResult(stdout="/usr/bin/rg\n", exit_code=0)
 
-            monkeypatch.setattr(ops, "_exec", probe)
-            assert ops._resolve_command("rg") == "/usr/bin/rg"
+            if hasattr(ops, "shell"):
+                monkeypatch.setattr(ops.shell, "run", probe)
+                resolved = ops.shell.resolve_command("rg")
+            else:
+                monkeypatch.setattr(ops, "_exec", probe)
+                resolved = ops._resolve_command("rg")
+            assert resolved == "/usr/bin/rg"
             assert commands == ["command -v rg 2>/dev/null"]
             assert ops._native_read_enabled() is False
         finally:
@@ -241,7 +257,6 @@ class TestToolIntegration:
     @pytest.mark.parametrize("has_rg", [True, False], ids=["ripgrep", "find-grep-fallback"])
     def test_search_ignores_the_hidden_host_ripgrep(self, isolated_tool, work_dir, tmp_path, monkeypatch,
                                                  native, target, pattern, has_rg):
-        from tools import file_operations_search
         from tools.file_tools import search_tool
 
         monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
@@ -250,7 +265,7 @@ class TestToolIntegration:
         pinned.parent.mkdir(parents=True)
         pinned.write_text("#!/bin/sh\necho wrong-host-ripgrep >&2\nexit 126\n")
         pinned.chmod(0o755)
-        monkeypatch.setattr(file_operations_search, "_bundled_rg", lambda: str(pinned))
+        _patch_bundled_rg(monkeypatch, lambda: str(pinned))
         task_id = f"search-{native}-{target}-{has_rg}"
         r = json.loads(isolated_tool.terminal_tool("true", task_id=task_id))
         assert r["exit_code"] == 0, r

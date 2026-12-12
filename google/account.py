@@ -149,6 +149,11 @@ ACCOUNT_CARD: dict[str, Any] = {
 
 
 class GoogleAccountProfile(ProviderProfile):
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+        from .usage import account_usage
+
+        return account_usage()
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .account_client import GoogleAccountClient
 

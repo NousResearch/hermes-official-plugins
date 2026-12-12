@@ -444,6 +444,8 @@ class XChatAdapter(BasePlatformAdapter):
         self._message_claims: Dict[str, bool] = {}
         self._running = False
         self._lock_acquired = False
+        self._lock_scope: Optional[str] = None
+        self._lock_key: Optional[str] = None
 
         # Per-conversation cursors + dedup. Cursors persist across restarts
         # (~/.hermes/xchat/cursors.json) — they are the primary duplicate /
@@ -523,11 +525,15 @@ class XChatAdapter(BasePlatformAdapter):
         try:
             from gateway.status import acquire_scoped_lock
 
-            ok, holder = acquire_scoped_lock("xchat", self._access_token[:16])
+            lock_scope = "xchat"
+            lock_key = self._access_token[:16]
+            ok, holder = acquire_scoped_lock(lock_scope, lock_key)
             if not ok:
                 logger.error("[xchat] credential already in use by another gateway: %s", holder)
                 return False
             self._lock_acquired = True
+            self._lock_scope = lock_scope
+            self._lock_key = lock_key
         except Exception:
             logger.debug("[xchat] scoped lock unavailable; continuing", exc_info=True)
 
@@ -601,12 +607,18 @@ class XChatAdapter(BasePlatformAdapter):
             self._api = None
         if self._lock_acquired:
             try:
-                from gateway.status import release_scoped_lock
+                from gateway.status_scoped_locks import release_scoped_lock
 
-                release_scoped_lock("xchat", self._access_token[:16])
+                release_scoped_lock(
+                    self._lock_scope or "xchat",
+                    self._lock_key if self._lock_key is not None else self._access_token[:16],
+                )
             except Exception:
-                pass
-            self._lock_acquired = False
+                logger.warning("[xchat] failed to release scoped lock", exc_info=True)
+            finally:
+                self._lock_acquired = False
+                self._lock_scope = None
+                self._lock_key = None
 
     async def _persist_rotated_tokens(self, access_token: str, refresh_token: str) -> None:
         """X rotates the refresh token on every renewal — persist both to .env."""

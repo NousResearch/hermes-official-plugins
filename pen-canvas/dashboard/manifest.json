@@ -1,0 +1,13 @@
+{
+  "name": "pen-canvas",
+  "label": "Pen Canvas",
+  "description": "Backend for the Pen Canvas Desktop half: the canvas library, its files and images, on the Hermes machine.",
+  "icon": "Puzzle",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/pen-canvas",
+    "hidden": true
+  },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

@@ -9,6 +9,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from hermes_security.tools import encode_result
+
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = '/api/plugins/hermes-security'
 
@@ -160,6 +162,67 @@ def test_all_reads_triage_and_exports(populated):
         assert response.headers['content-type'].startswith(expected['contentType'])
         assert response.headers['content-disposition'] == 'attachment; filename="' + expected['filename'] + '"'
         assert secret not in response.text
+
+
+def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatch):
+    module, client = api
+    root = tmp_path / 'repo'; (root / 'vendor_out_of_scope').mkdir(parents=True); (root / 'node_modules').mkdir()
+    (root / 'app.py').write_text('def get_invoice(invoice_id):\n    return invoices.get(invoice_id)\n')
+    (root / 'node_modules/left_pad.js').write_text('x = 1\n')
+    outside = [f'vendor_out_of_scope/module_with_a_rather_long_descriptive_name_{i:04d}.py' for i in range(1000)]
+    for path in outside:
+        (root / path).write_text('x = 1\n')
+    spec = importlib.util.spec_from_file_location('security_acceptance_helpers', ROOT / 'tests/integration/test_end_to_end_static.py')
+    helpers = importlib.util.module_from_spec(spec); spec.loader.exec_module(helpers)
+    service = module.get_service()
+    plan = service.start_scan(path=str(root), scope=['app.py'])
+    sid = plan['scanId']
+    candidate = helpers.candidate_for(root)
+    candidate['evidenceState'] = 'source_supported'
+    service.submit_worker_result(helpers.worker(plan, [candidate]))
+    service.finalize(sid)
+    fid = service.list_findings()['items'][0]['finding_id']
+    stored = service.store.get_scan(sid)['options']['excluded']
+    reasons = {}
+    for item in stored:
+        reasons[item['reason']] = reasons.get(item['reason'], 0) + 1
+    assert reasons.get('out_of_scope') == len(outside)
+    listed = [i for i in stored if i['reason'] != 'out_of_scope']
+    assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in listed
+    cap = 50000
+    assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
+    # List rows carry counts only; a single scan or finding also lists the non-out-of-scope paths.
+    reads = {'/scans': (lambda body: {r['scan_id']: r for r in body['items']}[sid], []),
+             '/scans/' + sid: (lambda body: body, listed), '/findings/' + fid: (lambda body: body['scan'], listed)}
+    for path, (scan_of, items) in reads.items():
+        response = client.get(PREFIX + path)
+        assert response.status_code == 200, (path, response.text[:200])
+        assert scan_of(response.json())['options']['excluded'] == {
+            'total': len(stored), 'byReason': reasons, 'items': items, 'itemsTruncated': path == '/scans'}
+        assert not any(p in response.text for p in outside)
+    full = service.coverage(sid)['files']['excluded']
+    by_reason = {}
+    for item in full:
+        by_reason[item['reason']] = by_reason.get(item['reason'], 0) + 1
+    for path in ['/scans/' + sid + '/coverage', '/scans/' + sid + '?section=coverage']:
+        response = client.get(PREFIX + path)
+        assert response.status_code == 200, (path, response.text[:200])
+        files = response.json()['files']
+        assert files['excludedTotal'] == len(full) and files['excludedByReason'] == by_reason
+        assert not any(i['reason'] == 'out_of_scope' for i in files['excluded'])
+        assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in files['excluded']
+        assert not any(p in response.text for p in outside)
+    # Agent tools and /security status read through the tool result cap.
+    for result in [service.list_scans(limit=10, offset=0), service.coverage_view(sid)]:
+        assert 'result_omitted' not in json.loads(encode_result(result))
+    assert service.store.get_scan(sid)['options']['excluded'] == stored
+
+
+def test_summarized_leaves_rows_without_an_exclusion_list_alone(api):
+    module, _ = api
+    for row in [{'scan_id': 'x'}, {'options': None}, {'options': []}, {'options': {}}, {'options': {'excluded': 'n/a'}}]:
+        assert module.get_service()._summarized(row) is row
 
 
 def test_scan_actions_policy_and_events(api, tmp_path, monkeypatch):

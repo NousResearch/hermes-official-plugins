@@ -779,13 +779,34 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
-                saved = owning_store.update_tokens(
-                    latest.sub,
-                    access_token=access_token,
-                    expires_at=expires_at,
-                    refresh_token=rotated_rt,
-                    refresh_token_expires_at=rt_expires_at,
-                    dpop_nonce=persisted_nonce,
+                # Guard write-back against concurrent reauthorization (#719): only overwrite if
+                # the stored account still holds the refresh grant we actually refreshed.
+                current = owning_store.get_account(latest.sub)
+                if current is not None and current.refresh_token != real_refresh_token:
+                    return {
+                        "access_token": current.access_token or access_token,
+                        "refresh_token": current.refresh_token,
+                        "pool_refresh_token": _pool_refresh_pointer(current),
+                        "expires_in": max(0, int((current.expires_at or expires_at) - int(now_fn()))),
+                        "expires_at": current.expires_at or expires_at,
+                        "refresh_token_expires_at": current.refresh_token_expires_at,
+                        "token_type": str(body.get("token_type") or "Bearer"),
+                        "sub": current.sub,
+                        "email": current.email,
+                        "dpop_nonce": current.dpop_nonce or persisted_nonce,
+                        "storage_backend": current.storage_backend,
+                    }
+                saved = (
+                    owning_store.update_tokens(
+                        latest.sub,
+                        access_token=access_token,
+                        expires_at=expires_at,
+                        refresh_token=rotated_rt,
+                        refresh_token_expires_at=rt_expires_at,
+                        dpop_nonce=persisted_nonce,
+                    )
+                    if current is not None
+                    else None
                 )
                 return {
                     "access_token": access_token,
@@ -833,7 +854,10 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                owning_store.delete_account(latest.sub)
+                # Only delete if the account still holds the revoked grant; preserve concurrent reauth (#719).
+                current = owning_store.get_account(latest.sub)
+                if current is not None and current.refresh_token == real_refresh_token:
+                    owning_store.delete_account(latest.sub)
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",

@@ -91,3 +91,47 @@ def test_bad_arguments(args):
     service = FakeService()
     assert invoke(service, "get", args)["error"]["code"] == "invalid_input"
     assert not service.calls
+
+
+def _coverage(count):
+    return {"files": {"total": 1, "reviewed": 1,
+                      "excluded": [{"path": f"node_modules/@acme/package-name-{i:04d}/dist/esm/internal/index.js",
+                                    "reason": "vendored"} for i in range(count)],
+                      "excludedTotal": 600, "excludedByReason": {"vendored": 600}, "excludedTruncated": True},
+            "units": [], "gaps": [], "standards": {"pad": "x" * 20000}}
+
+
+def _coverage_calls(coverage):
+    return [("get", {"scan_id": "s", "section": "coverage"}, coverage, lambda r: r),
+            ("checkpoint", {"scan_id": "s", "coverage": []}, {"scanId": "s", "recorded": 0, "coverage": coverage},
+             lambda r: r["coverage"])]
+
+
+def test_oversized_coverage_drops_listed_exclusions():
+    from hermes_security.tools import MAX_RESULT_CHARS
+    coverage = _coverage(500)
+    assert len(json.dumps({"ok": True, "result": coverage})) > MAX_RESULT_CHARS
+    for suffix, args, fake_result, pick in _coverage_calls(coverage):
+        service = FakeService()
+        service.result = fake_result
+        before = json.dumps(fake_result)
+        result = invoke(service, suffix, args)
+        assert result["ok"] and "result_omitted" not in result
+        files = pick(result["result"])["files"]
+        assert files["excluded"] == [] and files["excludedTruncated"] is True
+        assert files["excludedTotal"] == 600 and files["excludedByReason"] == {"vendored": 600}
+        assert json.dumps(fake_result) == before
+
+
+def test_small_coverage_keeps_listed_exclusions():
+    coverage = _coverage(3)
+    for suffix, args, fake_result, pick in _coverage_calls(coverage):
+        service = FakeService()
+        service.result = fake_result
+        assert pick(invoke(service, suffix, args)["result"])["files"]["excluded"] == coverage["files"]["excluded"]
+
+
+def test_oversized_other_section_is_still_omitted():
+    service = FakeService()
+    service.result = _coverage(500)
+    assert invoke(service, "get", {"scan_id": "s", "section": "activity"})["result_omitted"]

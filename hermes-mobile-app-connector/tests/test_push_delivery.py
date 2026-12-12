@@ -344,6 +344,21 @@ class RelayTransportTests(unittest.TestCase):
                 self.assertFalse(accepts("http://relay.example"))
                 self.assertIn("https://", detail)
 
+    def test_the_install_key_is_declared_shareable_only_where_hermes_knows_it(self):
+        # One install key serves every profile of a multiplexed gateway, unlike a bot token.
+        registered = {}
+        context = types.SimpleNamespace(register_platform=lambda **kwargs: registered.update(kwargs))
+        entry = types.ModuleType("gateway.platform_registry")
+        for fields in [{"name": str}, {"name": str, "credential_exclusive": bool}]:
+            registered.clear()
+            entry.PlatformEntry = dataclasses.make_dataclass("PlatformEntry", list(fields.items()))
+            with self.subTest(fields=list(fields)), patch.dict(sys.modules, {"gateway.platform_registry": entry}):
+                self.adapter.register(context)
+                if "credential_exclusive" not in fields:
+                    self.assertNotIn("credential_exclusive", registered)
+                    continue
+                self.assertIs(registered["credential_exclusive"], False)
+
 
 def _gateway_stubs():
     base = types.ModuleType("gateway.platforms.base")

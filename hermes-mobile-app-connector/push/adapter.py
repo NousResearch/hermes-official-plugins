@@ -1710,6 +1710,9 @@ def _registration_extras():
     if "env_value_rules" in known:
         # The dashboard refuses a plain-HTTP relay URL when it is entered.
         extras["env_value_rules"] = {"HERMES_MOBILE_PUSH_RELAY_URL": (_relay_url_allowed, RELAY_URL_RULE)}
+    if "credential_exclusive" in known:
+        # The install key is not a single-owner bot identity: every profile may hold the same one.
+        extras["credential_exclusive"] = False
     return extras
 
 

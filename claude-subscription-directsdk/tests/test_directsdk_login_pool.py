@@ -91,8 +91,11 @@ def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
     add = lambda value: profile.auth_handler("add", SimpleNamespace(api_key=value, label=None, priority=None))
     with pytest.raises(SystemExit, match="Console API key"):
         add("sk-ant-api03-" + "x" * 40)
-    with pytest.raises(SystemExit, match="Check the path"):
-        add(str(tmp_path / "claude-wrok"))
+    missing = tmp_path / "claude-wrok"
+    with pytest.raises(SystemExit) as typo:
+        add(str(missing))
+    # Plainly a path, so the reply names it and the sign-in that creates it, runnable as shown.
+    assert f"{missing} doesn't exist" in str(typo.value) and f"CLAUDE_CONFIG_DIR={missing} " in str(typo.value)
     assert load_pool(PLUGIN_NAME).entries() == []
 
 
@@ -102,7 +105,8 @@ def test_an_invalid_login_is_refused_without_echoing_it(profile, tmp_path, value
     if not login_pool.pool_supported():
         pytest.skip("core without the external-process pool seam refuses every add")
     from agent.credential_pool import load_pool
-    raw = value if value.startswith("session-") else str(tmp_path / value)
+    # A bare word is not echoed either: it may be a mistyped paste, so only a value shaped like a path is named.
+    raw = value
     with pytest.raises(SystemExit, match="Check the path") as excinfo:
         login_pool.parse_login(raw)
     message = str(excinfo.value)

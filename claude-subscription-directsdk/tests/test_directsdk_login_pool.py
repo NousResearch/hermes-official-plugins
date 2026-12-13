@@ -75,7 +75,7 @@ def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, 
     rows = {row.label: row for row in load_pool(PLUGIN_NAME).entries()}
     assert rows["home"].access_token == "claude-config-dir:" + str(home) and rows["home"].last_status != STATUS_DEAD
     assert rows["work"].last_status == STATUS_DEAD  # signed out at add time: never selected
-    assert "signed out: CLAUDE_CONFIG_DIR=" in capsys.readouterr().out
+    assert "signed out: sign in with `CLAUDE_CONFIG_DIR=" in capsys.readouterr().out
     (work / "signed-in").write_text("")
     assert profile.auth_handler("status", SimpleNamespace())
     assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
@@ -356,3 +356,33 @@ def test_pooled_config_dir_turn_does_not_spawn_extra_auth_status(profile, tmp_pa
     calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert ["auth", "status"] not in calls
     assert len(calls) == 1
+
+
+def test_auth_add_refuses_a_folder_that_adds_no_usable_login(profile, tmp_path, monkeypatch):
+    # A signed-out folder as the pool's only login would take over from the profile's own login and fail every
+    # request; a second folder signed in to an account already pooled shares that plan limit. Both are refused with
+    # the one sign-in command that fixes them, and the pool is unchanged.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    add = lambda path: profile.auth_handler("add", SimpleNamespace(api_key=str(path), label=None, priority=None))
+    work, twin, empty = (tmp_path / name for name in ("work", "twin", "empty"))
+    for folder in (work, twin, empty):
+        folder.mkdir()
+    for folder in (work, twin):
+        (folder / "signed-in").write_text("")
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "acct-1", "emailAddress": "me@example.invalid"}}), encoding="utf-8")
+    with pytest.raises(SystemExit) as signed_out:
+        add(empty)
+    assert f"no Claude account is signed in to {empty}" in str(signed_out.value)
+    assert f"CLAUDE_CONFIG_DIR={empty}" in str(signed_out.value) and "<dir>" not in str(signed_out.value)
+    assert add(work)
+    with pytest.raises(SystemExit) as same:
+        add(twin)
+    assert "same Claude account (me@example.invalid) as login #1" in str(same.value)
+    assert [row.label for row in load_pool(PLUGIN_NAME).entries()] == ["work"]

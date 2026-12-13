@@ -219,6 +219,42 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     assert service.store.get_scan(sid)['options']['excluded'] == stored
 
 
+def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):
+    module, _ = api
+    service = module.get_service()
+    root = tmp_path / 'repo'; (root / 'node_modules').mkdir(parents=True)
+    (root / 'app.py').write_text('x = 1\n')
+    clean = service.coverage_view(service.start_scan(path=str(root))['scanId'])['files']
+    assert 'excludedTotal' not in clean
+    for name in ['a.js', 'b.js']:
+        (root / 'node_modules' / name).write_text('x = 1\n')
+    files = service.coverage_view(service.start_scan(path=str(root))['scanId'])['files']
+    assert sorted(i['path'] for i in files['excluded']) == ['node_modules/a.js', 'node_modules/b.js']
+    assert files['excludedTotal'] == 2 and files['excludedByReason'] == {'vendored': 2}
+    assert files['excludedTruncated'] is False and 'excludedByDesign' not in files
+
+
+def test_coverage_tools_keep_counts_when_a_full_preview_overflows(api, tmp_path):
+    from hermes_security.tools import MAX_RESULT_CHARS, make_handler
+    module, _ = api
+    service = module.get_service()
+    root = tmp_path / 'repo'; root.mkdir()
+    (root / 'app.py').write_text('x = 1\n')
+    count = 400
+    for i in range(count):
+        path = root / f'node_modules/@acme/package-name-{i:04d}/dist/esm/internal/index.js'
+        path.parent.mkdir(parents=True); path.write_text('x = 1\n')
+    sid = service.start_scan(path=str(root))['scanId']
+    assert len(json.dumps({'ok': True, 'result': service.coverage_view(sid)})) > MAX_RESULT_CHARS
+    get = json.loads(make_handler('security_scan_get', lambda: service)({'scan_id': sid, 'section': 'coverage'}))
+    checkpoint = json.loads(make_handler('security_scan_checkpoint', lambda: service)({'scan_id': sid, 'coverage': []}))
+    for body, coverage in [(get, get.get('result')), (checkpoint, (checkpoint.get('result') or {}).get('coverage'))]:
+        assert 'result_omitted' not in body, body
+        files = coverage['files']
+        assert files['excluded'] == [] and files['excludedTruncated'] is True
+        assert files['excludedTotal'] == count and files['excludedByReason'] == {'vendored': count}
+
+
 def test_summarized_leaves_rows_without_an_exclusion_list_alone(api):
     module, _ = api
     for row in [{'scan_id': 'x'}, {'options': None}, {'options': []}, {'options': {}}, {'options': {'excluded': 'n/a'}}]:

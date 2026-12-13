@@ -26,9 +26,13 @@ def test_a_stale_pin_falls_back_to_claude_like_core_and_is_named_when_nothing_re
 
 def test_windows_lines_run_in_powershell_and_keep_spaced_paths_one_word():
     exe = r"C:\Users\Jane Doe\.local\bin\claude.exe"
-    assert directsdk_setup.shell_line([exe, "auth", "login"], windows=True) == f'& "{exe}" auth login'
+    assert directsdk_setup.shell_line([exe, "auth", "login"], windows=True) == f"& '{exe}' auth login"
     assert directsdk_setup.shell_line([exe, "auth", "login"], {"CLAUDE_CONFIG_DIR": r"C:\cfg"}, windows=True) == (
-        rf'$env:CLAUDE_CONFIG_DIR="C:\cfg"; & "{exe}" auth login')
+        rf"$env:CLAUDE_CONFIG_DIR='C:\cfg'; & '{exe}' auth login")
+    # Literal: PowerShell expands `$` and backticks inside double quotes, and doubles a quote in single ones.
+    odd = r"C:\Users\$env:USERNAME`n O'Brien\.claude"
+    assert directsdk_setup.shell_line(["claude", "auth", "login"], {"CLAUDE_CONFIG_DIR": odd}, windows=True) == (
+        "$env:CLAUDE_CONFIG_DIR='" + odd.replace("'", "''") + "'; claude auth login")
     assert directsdk_setup.shell_line(["claude", "auth", "login"], windows=True) == "claude auth login"
     assert login_pool._quoted(r"C:\Users\Jane Doe\.claude-work", windows=True) == r'"C:\Users\Jane Doe\.claude-work"'
     assert login_pool._quoted("/home/jane/claude work", windows=False) == "'/home/jane/claude work'"

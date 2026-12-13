@@ -207,7 +207,8 @@ def admit(key, setting, probe):
     using, resets_at = known["using_overage"], known["resets_at"]
     if not using:
         return
-    when = f" The plan limit resets at {_iso(resets_at)}." if resets_at else ""
+    # The reset leads: core's fallback notice quotes this message cut to 200 characters.
+    when = f" (resets at {_iso(resets_at)})" if resets_at else ""
     base = f"plugins.entries.{PLUGIN_ID}.settings"
     if current == "ask":
         until = _iso(resets_at) if resets_at else _iso(now + 3600)
@@ -219,8 +220,8 @@ def admit(key, setting, probe):
     reserve = reserve_percent(setting)
     what = (f"a plan window has reached the {reserve:g}% extra_usage_reserve_percent, so the next request may be "
             "billed as extra usage" if reserve < 100 else "this account is now drawing paid extra usage")
-    raise ClaudeExtraUsageBlocked(f"Claude plan limit reached: {what}, and the extra_usage setting is '{current}', so "
-                                  f"the request was not sent.{when}{how}", resets_at, known["window"])
+    raise ClaudeExtraUsageBlocked(f"Claude plan limit reached{when}: {what}, and the extra_usage setting is '{current}', "
+                                  f"so the request was not sent.{how}", resets_at, known["window"])
 
 
 def reset():

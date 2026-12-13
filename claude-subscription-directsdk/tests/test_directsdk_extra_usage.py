@@ -62,6 +62,15 @@ def native(profile, tmp_path, monkeypatch):
     extra_usage.reset()
 
 
+def _switch_notice(error, verdict):
+    """The detail core's "Provider fallback" line shows for this error (its handler stashes it, the switch quotes it)."""
+    from agent.api_error_summary import ApiErrorSummaryMixin
+    from agent.fallback_notice import fallback_trigger_text, record_fallback_trigger
+    agent = SimpleNamespace(api_key=None, _anthropic_api_key=None)
+    record_fallback_trigger(agent, verdict.reason, ApiErrorSummaryMixin._summarize_api_error(error))
+    return fallback_trigger_text(agent, verdict.reason)
+
+
 @pytest.mark.parametrize("mode", ["notify", "stop", "ask", "stpo"])
 def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog):
     """notify (the default) warns once per window; stop and ask refuse the next request before it is billed; an
@@ -84,8 +93,13 @@ def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog)
     message = str(raised.value)
     assert time.strftime("%Y-%m-%dT%H:%M", time.gmtime(RESETS)) in message
     verdict = classify_api_error(raised.value, provider=PLUGIN_NAME, model="sonnet")
-    assert verdict.reason == FailoverReason.billing and not verdict.retryable and not verdict.should_fallback
+    # Teknium's ruling: a plan limit moves to the next pooled login, then the user's fallback_providers, with a notice.
+    assert (verdict.reason, verdict.retryable, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.billing, False, True, True)
+    assert not verdict.error_context.get("usage_window")  # core's "never switch providers" mark
     assert verdict.error_context["display_message"] == message
+    assert _switch_notice(raised.value, verdict).startswith(
+        f"billing or quota exhausted: HTTP 429: Claude plan limit reached (resets at {time.strftime('%Y-%m-%dT%H:%M', time.gmtime(RESETS))}")
     if mode == "ask":
         assert "extra_usage_allowed_until" in message
         _settings(extra_usage="ask", extra_usage_allowed_until=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(RESETS)))

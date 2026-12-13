@@ -398,3 +398,37 @@ def test_auth_add_refuses_a_folder_that_adds_no_usable_login(profile, tmp_path, 
         add(twin)
     assert "same Claude account (me@example.invalid) as login #1" in str(same.value)
     assert [row.label for row in load_pool(PLUGIN_NAME).entries()] == ["work"]
+
+
+APP_STATUS = r"""
+import json, os, sys
+if sys.argv[1:3] == ['auth', 'status']:
+    login = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.environ['HOME'], '.claude')
+    signed = os.path.exists(os.path.join(login, 'signed-in'))
+    print(json.dumps({'loggedIn': signed, 'subscriptionType': 'max',
+                      'email': os.path.basename(login) + '@example.com' if signed else None}))
+"""
+
+
+def test_an_account_added_from_the_app_keeps_the_profile_login_in_use(profile, tmp_path, monkeypatch):
+    # Hermes' app adds ANOTHER account (keep_profile_login): the first pooled row would otherwise replace the
+    # profile's own signed-in login, so that login joins first. Rows carry their folder (login_dir) and the
+    # account `auth status` names, so the app can list and sign each one in again.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(APP_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv(NATIVE_DIR, raising=False)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    own, added = tmp_path / ".claude", tmp_path / "account-1"
+    for login in (own, added):
+        login.mkdir()
+        (login / "signed-in").write_text("")
+    assert profile.auth_handler("add", SimpleNamespace(api_key=str(added), label=None, priority=None,
+                                                      keep_profile_login=True))
+    rows = [(row.label, row.extra.get("login_dir")) for row in load_pool(PLUGIN_NAME).entries()]
+    assert rows == [(".claude@example.com", str(own)), ("account-1@example.com", str(added))]

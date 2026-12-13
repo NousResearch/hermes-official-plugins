@@ -48,6 +48,8 @@ Native Claude Code **2.1.263** is qualified. Replay acknowledgments and extra-bo
 
 ## Login and select
 
+In Hermes Desktop: **Sign in with Claude** on the provider's card runs `claude auth login` for you (it opens the sign-in page in your browser and takes a pasted code if the page shows one), and **Settings → Providers → Add another Claude Code account** signs another account in to a folder of its own under the profile's Hermes home and adds it to the pool below. The Accounts list there shows each pooled login as in use, ready, at its plan limit (until when) or signed out, with **Sign in again** and **Remove**. From a terminal:
+
 ```sh
 claude auth login
 hermes --provider claude-subscription-directsdk-experimental -m sonnet
@@ -84,7 +86,7 @@ Auxiliary/fallback routing remains owned by Hermes. Configure those routes expli
 
 ### Several Claude logins in one profile
 
-Hermes' [credential pool](https://hermes-agent.nousresearch.com/docs/user-guide/features/credential-pools) can hold several of your own Claude logins for one profile. Each login is either a Claude config directory or a `claude setup-token` token:
+Hermes' [credential pool](https://hermes-agent.nousresearch.com/docs/user-guide/features/credential-pools) can hold several of your own Claude logins for one profile. Each login is either a Claude config directory or a `claude setup-token` token :
 
 ```sh
 # a second account, in a config directory of its own

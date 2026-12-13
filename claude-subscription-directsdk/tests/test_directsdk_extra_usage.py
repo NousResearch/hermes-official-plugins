@@ -134,6 +134,24 @@ def test_a_fresh_process_under_stop_asks_claude_code_before_the_first_turn(nativ
     assert native.spawns() == (0 if refused else 2) and len(probes) == 1
 
 
+@pytest.mark.parametrize("logged_in", [False, None], ids=["signed-out", "status-unknown"])
+def test_a_missing_login_under_stop_is_a_sign_in_not_used_up_usage(native, monkeypatch, logged_in):
+    # #835: Claude Code answers get_usage without plan limits when it has no login. That is no extra-usage
+    # verdict: refuse as signed out (Hermes offers the sign-in), not as a plan limit (it offered billing).
+    # Only an explicit loggedIn false says so; an unreadable status keeps the fail-closed usage refusal.
+    import directsdk_setup
+    from extra_usage import ClaudeExtraUsageBlocked
+    _settings(extra_usage="stop")
+    _usage_probe(monkeypatch, json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "hermes-usage", "response": {"rate_limits_available": False}}}) + "\n")
+    monkeypatch.setattr(directsdk_setup, "read_auth_status",
+                        lambda *_: None if logged_in is None else {"loggedIn": logged_in})
+    expected = directsdk_setup.ClaudeCodeLoggedOut if logged_in is False else ClaudeExtraUsageBlocked
+    with pytest.raises(expected) as raised:
+        native()
+    assert type(raised.value) is expected and native.spawns() == 0
+
+
 def _usage_probe(monkeypatch, answer):
     """Fake only the get_usage probe child; the turn spawns the real fake native. Returns the probe envs."""
     import directsdk_setup

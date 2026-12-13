@@ -18,13 +18,15 @@ import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
+                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                   scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
     from .extra_usage import usage_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
+                                 apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                  scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
     from extra_usage import usage_percent
@@ -112,7 +114,31 @@ def login_status(login, command=None, timeout=20):
                 "detail": "`claude auth status` gave no answer"}
     logged_in, plan, metered = subscription_verdict(auth)
     return {"known": True, "logged_in": logged_in, "plan": plan, "metered": metered,
-            "detail": METERED_HINT.format(metered) if metered else ""}
+            "detail": METERED_HINT.format(metered) if metered else "",
+            # The account, as `auth status` names it: the default label of a row Hermes' app adds.
+            "email": str(auth.get("email") or "") if logged_in else ""}
+
+
+def _keep_profile_login(pool):
+    """Hermes' app adds "another" account: the first pooled row would replace the profile's own login, so a
+    signed-in profile login joins the pool first (row #1), and both stay in use."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential
+    env = dict(os.environ)
+    try:
+        # Under isolate_profile_logins a profile without a login of its own is refused here: never pool the
+        # shared default login into it.
+        apply_profile_credential(apply_config_dir(env))
+    except Exception:  # noqa: BLE001 -- ClaudeCodeLoggedOut/UnscopedSecretError: no login of this profile's own
+        return
+    path = str(_config_dir(env))
+    login = ("config_dir", path)
+    status = login_status(login)
+    if not (status["logged_in"] and os.path.isdir(path)):
+        return
+    pool.add_entry(PooledCredential(
+        provider=PLUGIN_ID, id=uuid.uuid4().hex[:6], label=status.get("email") or "main", auth_type=AUTH_TYPE_OAUTH, priority=0,
+        source=SOURCES["config_dir"], access_token=CONFIG_DIR_KEY_PREFIX + path, base_url=BASE_URL,
+        extra={"login_dir": path}))
 
 
 def _describe(login):
@@ -176,12 +202,17 @@ def add_login(args):
     twin = _same_account(pool, login)
     if twin:
         raise SystemExit(twin)
+    if getattr(args, "keep_profile_login", False) and not pool.entries():
+        _keep_profile_login(pool)
     count = len(pool.entries())
-    default = os.path.basename(login[1].rstrip(os.sep)) if login[0] == "config_dir" else f"setup-token-{count + 1}"
+    default = status.get("email") or (os.path.basename(login[1].rstrip(os.sep)) if login[0] == "config_dir"
+                                      else f"setup-token-{count + 1}")
     label = (getattr(args, "label", None) or "").strip() or default
+    # ``login_dir`` lets Hermes' app sign this directory in again (`claude auth login` against it).
+    extra = {"login_dir": login[1]} if login[0] == "config_dir" else {}
     entry = pool.add_entry(PooledCredential(
         provider=PLUGIN_ID, id=uuid.uuid4().hex[:6], label=label, auth_type=AUTH_TYPE_OAUTH, priority=count,
-        source=SOURCES[login[0]], access_token=key, base_url=BASE_URL))
+        source=SOURCES[login[0]], access_token=key, base_url=BASE_URL, extra=extra))
     if getattr(args, "priority", None) is not None:
         pool.move_entry(entry.id, int(args.priority))
     _record(pool, entry, status)

@@ -13,12 +13,16 @@ Implements the production error matrix for ``/v1beta/interactions:createPerUserQ
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import json
+import math
+import os
+from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from agent.reasoning_effort import bare_gemini_model_id
 from agent.retry_utils import parse_retry_after_seconds
@@ -52,6 +56,8 @@ MODEL_DISPLAY_NAMES: dict[str, str] = {
 
 DEFAULT_RPM_RETRY_AFTER_S = 15.0
 ALLOWANCE_RESET_THRESHOLD_S = 300.0
+UNKNOWN_ALLOWANCE_COOLDOWN_S = 1800.0
+COOLDOWN_SCHEMA_VERSION = 1
 MAX_RPM_RETRIES = 2
 MAX_TRANSIENT_RETRIES = 2
 TRANSIENT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 4.0)
@@ -602,22 +608,135 @@ def _classify_403(
     )
 
 
+def _default_cooldown_store_path() -> Optional[Path]:
+    try:
+        from .account_store import GoogleAccountStore
+
+        return GoogleAccountStore(auto_detect_keychain=False).cooldown_store_path()
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def _locked_cooldown_path(path: Path, *, exclusive: bool) -> Iterator[None]:
+    from .account_store import _ensure_private_dir, _path_lock
+
+    resolved = path.expanduser().resolve(strict=False)
+    with _path_lock(resolved):
+        if exclusive:
+            _ensure_private_dir(resolved.parent)
+        elif not resolved.parent.exists():
+            yield
+            return
+        if os.name != "posix":
+            yield
+            return
+        import fcntl
+
+        lock_path = resolved.parent / f".{resolved.name}.lock"
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            if exclusive:
+                raise
+            yield
+            return
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _parse_cooldown_file(path: Path, *, now: float) -> tuple[dict[str, tuple[float, Optional[str], bool]], bool]:
+    """Return ``(active_entries, valid_file)``; missing or corrupt files return ``({}, False)``."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}, False
+    if not isinstance(data, dict):
+        return {}, False
+    raw_accounts = data.get("accounts")
+    if not isinstance(raw_accounts, dict):
+        return {}, False
+    entries: dict[str, tuple[float, Optional[str], bool]] = {}
+    for key, item in raw_accounts.items():
+        if not isinstance(key, str) or not isinstance(item, Mapping):
+            continue
+        exp = item.get("expires_at")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+            continue
+        exp_f = float(exp)
+        if exp_f <= now:
+            continue
+        model_val = item.get("model")
+        model_str = model_val if isinstance(model_val, str) and model_val else None
+        exact_val = item.get("exact") is True
+        entries[key] = (exp_f, model_str, exact_val)
+    return entries, True
+
+
+def _write_cooldown_file(
+    path: Path,
+    entries: Mapping[str, tuple[float, Optional[str], bool]],
+) -> None:
+    from .account_store import _atomic_write_private_json
+
+    serialized = {
+        key: {"expires_at": exp, "model": mdl, "exact": exact}
+        for key, (exp, mdl, exact) in entries.items()
+    }
+    _atomic_write_private_json(
+        path,
+        {"schema_version": COOLDOWN_SCHEMA_VERSION, "accounts": serialized},
+    )
+
+
 class QuotaCooldownTracker:
-    """Thread-safe account-level cooldown tracker for pooled Google AI Ultra monthly allowances.
+    """Thread- and process-safe account-level cooldown tracker for pooled Google AI Ultra allowances.
 
     All supported Gemini release models share one monthly allowance pool per account, so a single
-    cooldown key per account pauses every supported model until the reset window elapses. Reset
-    timestamps are stored only when the server supplies ``Retry-After >= 300s``.
+    cooldown key per account pauses every supported model until the cooldown window elapses. When
+    the server supplies ``Retry-After >= 300s`` the exact reset countdown is shown; otherwise a
+    conservative ``UNKNOWN_ALLOWANCE_COOLDOWN_S`` cooldown is recorded without displaying an exact
+    countdown. When *store_path* is configured, cooldowns are persisted with ``0600`` permissions,
+    ``fcntl`` locking, and wall-clock expiry so separate processes share them.
     """
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        store_path: Optional[Path | str | Callable[[], Optional[Path]]] = None,
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._store_path = store_path
         self._clock = clock
         self._lock = threading.Lock()
-        self._accounts: dict[str, tuple[float, Optional[str]]] = {}
+        self._accounts: dict[tuple[str, str], tuple[float, Optional[str], bool]] = {}
 
     @staticmethod
     def _scope_key(account_scope: Optional[str]) -> str:
         return str(account_scope or "").strip()
+
+    def _resolve_path(self) -> Optional[Path]:
+        target = self._store_path
+        if target is None:
+            return None
+        if callable(target):
+            try:
+                resolved = target()
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+                return None
+            return Path(resolved).expanduser().resolve(strict=False) if resolved is not None else None
+        try:
+            return Path(target).expanduser().resolve(strict=False)
+        except (OSError, TypeError, ValueError):
+            return None
 
     def record_allowance_limit(
         self,
@@ -626,21 +745,73 @@ class QuotaCooldownTracker:
         *,
         account_scope: Optional[str] = None,
     ) -> tuple[str, Optional[float]]:
-        """Record an account-level cooldown when ``reset_after_s >= 300s``.
-
-        Returns ``(SHARED_ALLOWANCE_POOL, duration)`` when a cooldown timestamp was recorded, or
-        ``(SHARED_ALLOWANCE_POOL, None)`` when reset timing was unavailable/too short.
-        """
-        if reset_after_s is None or float(reset_after_s) < ALLOWANCE_RESET_THRESHOLD_S:
-            return SHARED_ALLOWANCE_POOL, None
-        duration = float(reset_after_s)
+        """Record an account-level cooldown (exact when ``reset_after_s >= 300s``, else conservative fallback)."""
+        raw_reset: Optional[float] = None
+        if reset_after_s is not None:
+            try:
+                candidate = float(reset_after_s)
+                if math.isfinite(candidate):
+                    raw_reset = candidate
+            except (TypeError, ValueError):
+                raw_reset = None
+        if raw_reset is not None and raw_reset >= ALLOWANCE_RESET_THRESHOLD_S:
+            duration = raw_reset
+            exact = True
+        else:
+            duration = UNKNOWN_ALLOWANCE_COOLDOWN_S
+            exact = False
         key = self._scope_key(account_scope)
+        now = float(self._clock())
+        expires_at = now + duration
+        path = self._resolve_path()
+        if path is not None:
+            try:
+                with _locked_cooldown_path(path, exclusive=True):
+                    entries, _ = _parse_cooldown_file(path, now=now) if path.exists() else ({}, True)
+                    entries[key] = (expires_at, model, exact)
+                    _write_cooldown_file(path, entries)
+                with self._lock:
+                    self._accounts.pop((str(path), key), None)
+                return SHARED_ALLOWANCE_POOL, duration
+            except OSError:
+                pass
+        bucket = "" if path is None else str(path)
         with self._lock:
-            self._accounts[key] = (self._clock() + duration, model)
+            self._accounts[(bucket, key)] = (expires_at, model, exact)
         return SHARED_ALLOWANCE_POOL, duration
 
     # Compatibility alias for callers written before the monthly pool change.
     record_daily_limit = record_allowance_limit
+
+    def _active_entry(self, account_scope: Optional[str]) -> Optional[tuple[float, Optional[str], bool]]:
+        key = self._scope_key(account_scope)
+        now = float(self._clock())
+        path = self._resolve_path()
+        if path is not None:
+            try:
+                if path.exists():
+                    with _locked_cooldown_path(path, exclusive=False):
+                        entries, valid = _parse_cooldown_file(path, now=now)
+                    if valid:
+                        entry = entries.get(key)
+                        if entry is None:
+                            return None
+                        expires_at, recorded_model, exact = entry
+                        remaining = expires_at - now
+                        return (remaining, recorded_model, exact) if remaining > 0 else None
+            except OSError:
+                pass
+        bucket = "" if path is None else str(path)
+        with self._lock:
+            entry = self._accounts.get((bucket, key))
+            if entry is None:
+                return None
+            expires_at, recorded_model, exact = entry
+            remaining = expires_at - now
+            if remaining <= 0:
+                self._accounts.pop((bucket, key), None)
+                return None
+            return remaining, recorded_model, exact
 
     def remaining_seconds(
         self,
@@ -650,18 +821,8 @@ class QuotaCooldownTracker:
     ) -> Optional[float]:
         """Remaining account-level cooldown seconds, or None if not cooled down."""
         _ = model
-        key = self._scope_key(account_scope)
-        now = self._clock()
-        with self._lock:
-            entry = self._accounts.get(key)
-            if entry is None:
-                return None
-            expires_at, _ = entry
-            remaining = expires_at - now
-            if remaining <= 0:
-                self._accounts.pop(key, None)
-                return None
-            return remaining
+        active = self._active_entry(account_scope)
+        return active[0] if active is not None else None
 
     def active_decision(
         self,
@@ -670,10 +831,11 @@ class QuotaCooldownTracker:
         account_scope: Optional[str] = None,
     ) -> Optional[GoogleErrorDecision]:
         """Return an allowance-limit decision if *account_scope* is currently cooled down."""
-        remaining = self.remaining_seconds(model, account_scope=account_scope)
-        if remaining is None:
+        active = self._active_entry(account_scope)
+        if active is None:
             return None
-        display_reset = remaining if remaining >= ALLOWANCE_RESET_THRESHOLD_S else None
+        remaining, _, exact = active
+        display_reset = remaining if (exact and remaining >= ALLOWANCE_RESET_THRESHOLD_S) else None
         return GoogleErrorDecision(
             kind="allowance_limit",
             status_code=429,
@@ -693,14 +855,40 @@ class QuotaCooldownTracker:
 
     def clear(self, model: Optional[str] = None, *, account_scope: Optional[str] = None) -> None:
         _ = model
+        path = self._resolve_path()
+        bucket = "" if path is None else str(path)
+        key = None if account_scope is None else self._scope_key(account_scope)
         with self._lock:
-            if account_scope is None:
-                self._accounts.clear()
-                return
-            self._accounts.pop(self._scope_key(account_scope), None)
+            if key is None:
+                if path is None:
+                    self._accounts.clear()
+                else:
+                    for b_key in [k for k in self._accounts if k[0] == bucket]:
+                        self._accounts.pop(b_key, None)
+            else:
+                self._accounts.pop((bucket, key), None)
+        if path is not None:
+            try:
+                if not path.exists():
+                    return
+                now = float(self._clock())
+                with _locked_cooldown_path(path, exclusive=True):
+                    if not path.exists():
+                        return
+                    entries, valid = _parse_cooldown_file(path, now=now)
+                    if not valid:
+                        return
+                    if key is None:
+                        if entries:
+                            _write_cooldown_file(path, {})
+                    elif key in entries:
+                        entries.pop(key, None)
+                        _write_cooldown_file(path, entries)
+            except OSError:
+                pass
 
 
-DEFAULT_COOLDOWN_TRACKER = QuotaCooldownTracker()
+DEFAULT_COOLDOWN_TRACKER = QuotaCooldownTracker(store_path=_default_cooldown_store_path)
 
 
 def reset_cooldowns(model: Optional[str] = None, *, account_scope: Optional[str] = None) -> None:

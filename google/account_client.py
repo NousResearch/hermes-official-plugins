@@ -176,7 +176,9 @@ class GoogleAccountClient(GeminiNativeClient):
         if stream:
             return self._stream(model, url, request, timeout)
         # The unary call: the method takes both modes, so the flag is always named.
-        return wire.translate_interaction([self._generate_for_model(model, url, {**request, "stream": False}, timeout)], model)
+        result = wire.translate_interaction([self._generate_for_model(model, url, {**request, "stream": False}, timeout)], model)
+        self._cooldowns.clear(model, account_scope=self._account_scope())
+        return result
 
     def _generate_for_model(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> dict[str, Any]:
         rpm_attempts = 0
@@ -237,7 +239,10 @@ class GoogleAccountClient(GeminiNativeClient):
                             )
                         else:
                             for event in wire.iter_events(_iter_sse_events(response)):
-                                yield from wire.translate_stream_event(event, model, state)
+                                chunks = wire.translate_stream_event(event, model, state)
+                                if state.hop_done:
+                                    self._cooldowns.clear(model, account_scope=self._account_scope())
+                                yield from chunks
             except GeminiAPIError as exc:
                 if exc.details and exc.details.get("kind"):
                     raise

@@ -148,6 +148,16 @@ ACCOUNT_CARD: dict[str, Any] = {
 }
 
 
+def _resolve_account_scope(api_key: Any) -> str | None:
+    """Return the stored Google account ``sub`` for *api_key* (or sole account), else None."""
+    try:
+        from .account_store import GoogleAccountStore
+
+        return GoogleAccountStore(auto_detect_keychain=False).resolve_account_sub(api_key)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 class GoogleAccountProfile(ProviderProfile):
     def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
         from .usage import account_usage
@@ -170,8 +180,12 @@ class GoogleAccountProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         from .account_client import GoogleAccountClient
 
-        allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client"}
-        return GoogleAccountClient(**{k: v for k, v in client_kwargs.items() if k in allowed})
+        allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client", "cooldown_tracker"}
+        kwargs = {k: v for k, v in client_kwargs.items() if k in allowed}
+        scope = str(client_kwargs.get("account_scope") or "").strip() or _resolve_account_scope(kwargs.get("api_key"))
+        if scope:
+            kwargs["account_scope"] = scope
+        return GoogleAccountClient(**kwargs)
 
     def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
         """Native ``thinking_config`` (the client reads only that key): the per-model table for a listed

@@ -217,8 +217,9 @@ class NotifyOutcomeTests(unittest.TestCase):
         return asyncio.run(both())
 
     def test_a_send_no_device_received_fails(self):
-        with self.assertLogs(self.adapter.logger, "WARNING"):
-            sent, standalone = self.deliver({"status": "failed", "sent": 0, "failed": 2, "pruned": 0, "filtered": 0})
+        with self.assertLogs(self.adapter.logger, "WARNING") as logs:
+            sent, standalone = self.deliver({"status": "failed", "sent": 0, "failed": 2, "preview": "private"})
+        self.assertNotIn("private", logs.output[0])
         self.assertFalse(sent["success"])
         self.assertIn("delivery failed", sent["error"])
         self.assertIn("delivery failed", standalone["error"])
@@ -226,10 +227,20 @@ class NotifyOutcomeTests(unittest.TestCase):
     def test_a_muted_filtered_or_duplicate_send_succeeds(self):
         for status in ["sent", "muted", "filtered", "skipped"]:
             with self.subTest(status=status):
-                sent, standalone = self.deliver({"status": status, "sent": int(status == "sent"),
-                                                 "failed": 0, "pruned": 0, "filtered": 0})
+                count = int(status == "sent")
+                with self.assertLogs(self.adapter.logger, "INFO") as logs:
+                    sent, standalone = self.deliver({"status": status, "sent": count, "failed": 0,
+                                                     "pruned": 1, "filtered": 2, "preview": "private"})
                 self.assertTrue(sent["success"])
                 self.assertTrue(standalone["success"])
+                expected = f"Push relay: status={status} sent={count} failed=0 pruned=1 filtered=2"
+                self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("INFO", expected)] * 2)
+
+    def test_unrecognized_answers_log_only_http_status(self):
+        for answer in ["private", {"status": "https://example.org", "sent": "private", "failed": True}]:
+            with self.assertLogs(self.adapter.logger, "INFO") as logs:
+                self.deliver(answer)
+            self.assertEqual([r.getMessage() for r in logs.records], ["Push relay: HTTP 200"] * 2)
 
 
 class BackgroundDeliveryTests(unittest.TestCase):

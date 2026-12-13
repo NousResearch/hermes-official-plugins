@@ -151,7 +151,19 @@ def _post_notify(relay_url, install_key, payload):
         return resp.status, resp.read().decode("utf-8", "replace")[:500]
 
 
-def _notify_failure(status, response):
+def _log_relay_outcome(http_status, result):
+    fields = []
+    if isinstance(result, dict):
+        status = result.get("status")
+        if status in ("sent", "muted", "filtered", "skipped"):
+            fields.append(f"status={status}")
+        for name in ("sent", "failed", "pruned", "filtered"):
+            if type(result.get(name)) in (int, float):
+                fields.append(f"{name}={result[name]}")
+    logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
+
+
+def _notify_failure(status, response, *, log_outcome=False):
     """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
     purpose (a muted conversation, the devices' preferences, a duplicate)."""
     if status != 200:
@@ -159,9 +171,11 @@ def _notify_failure(status, response):
     try:
         result = json.loads(response)
     except ValueError:
-        return ""
+        result = None
     if isinstance(result, dict) and result.get("status") == "failed":
         return f"delivery failed: {response}"
+    if log_outcome:
+        _log_relay_outcome(status, result)
     return ""
 
 
@@ -728,15 +742,15 @@ class PushAdapter(BasePlatformAdapter):
                 detail = exc.read().decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
-            logger.warning("push relay rejected notification: %s %s", exc.code, detail)
+            logger.warning("push relay rejected notification: HTTP %s", exc.code)
             return SendResult(success=False, error=f"HTTP {exc.code}: {detail}")
         except Exception as exc:
-            logger.warning("push relay unreachable: %s", exc)
+            logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response)
+        failure = _notify_failure(status, response, log_outcome=True)
         if failure:
-            logger.warning("push relay did not deliver the notification: %s", failure)
+            logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
         return SendResult(success=True, message_id=None)
 
@@ -807,7 +821,7 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response)
+    failure = _notify_failure(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
     return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}

@@ -104,6 +104,9 @@ _LANGFUSE_KEY_PREFIXES: dict[str, str] = {
 _PLACEHOLDER_REMAINDERS = frozenset({"", "...", "***"})
 _PLACEHOLDER_FRAGMENTS = ("placeholder", "your-", "your_", "changeme", "change-me", "test-key",
                           "example", "unset", "dummy", "xxx")
+# Langfuse Cloud onboarding also hands out the project id (a Prisma cuid) as the public key;
+# the server takes a non-``pk-lf-`` Basic-auth username as the target project id.
+_PROJECT_ID_PUBLIC_KEY = re.compile(r"c[a-z0-9]{24}")
 
 # (langfuse usage key, CanonicalUsage attribute / summary-dict key, PricingEntry attribute)
 _USAGE_FIELDS = (
@@ -291,6 +294,8 @@ def _validate_langfuse_key(env_name: str, value: str, *, require_prefix: bool = 
     if not expected:
         return None
     preview = "<empty>" if not value else repr(value) if len(value) <= 12 else repr(value[:6] + "...")
+    if env_name == "HERMES_LANGFUSE_PUBLIC_KEY" and _PROJECT_ID_PUBLIC_KEY.fullmatch(value):
+        return None
     if require_prefix and not value.startswith(expected):
         return f"{env_name}={preview} (expected {expected!r} prefix)"
     remainder = value.removeprefix(expected).lower()

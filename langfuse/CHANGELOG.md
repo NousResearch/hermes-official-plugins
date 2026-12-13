@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.1] - 2026-12-13
+
+### Fixed
+
+- Accept a Langfuse Cloud project ID (Prisma cuid) in `HERMES_LANGFUSE_PUBLIC_KEY`, matching
+  Langfuse's current onboarding snippets, while keeping `sk-lf-` secret-key and template checks
+  intact (#850, fixes #846; thanks @TU-thanakrit and @xxxigm).
+
 ## [2.1.0] - 2026-11-28
 
 ### Added

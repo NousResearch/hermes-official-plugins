@@ -32,15 +32,16 @@ Install asks for your project keys and saves them to the profile's `.env`. For a
 also set the server URL:
 
 ```bash
-HERMES_LANGFUSE_PUBLIC_KEY=pk-lf-...
+HERMES_LANGFUSE_PUBLIC_KEY=pk-lf-...                  # or your Langfuse project ID
 HERMES_LANGFUSE_SECRET_KEY=sk-lf-...
 HERMES_LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted URL
 ```
 
-Keys pasted straight from a template (`pk-lf-...`, `your-key`, ...) are refused with a warning. The
-`pk-lf-` / `sk-lf-` prefix is enforced only for Langfuse Cloud (`*.langfuse.com`); on any other
-host a key without it logs a one-time warning and is still used, since a custom
-Langfuse-compatible endpoint may issue its own keys and authenticates them itself.
+Keys pasted straight from a template (`pk-lf-...`, `<your-project-id>`, `your-key`, ...) are refused
+with a warning. On Langfuse Cloud (`*.langfuse.com`), the public key must be a `pk-lf-` key or a
+project ID and the secret key must start with `sk-lf-`; on any other host a key without those
+formats logs a one-time warning and is still used, since a custom Langfuse-compatible endpoint may
+issue its own keys and authenticates them itself.
 
 Restart Hermes and the next turn ships a trace. Plugins are installed per profile: use
 `hermes -p <profile> plugins install langfuse` for another profile. The only Python dependency is the

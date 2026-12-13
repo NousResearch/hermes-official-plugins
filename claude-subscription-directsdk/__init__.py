@@ -173,6 +173,18 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     def setup_status(self, **kwargs):
         return _directsdk_setup.setup_status(**kwargs)
 
+    # Read by cores that have these seams; older ones never call them. All three stay subprocess-free: sign-in hints
+    # and picker rows are built on the gateway's event loop.
+    def missing_command_hint(self):
+        return _directsdk_setup.INSTALL_STEP
+
+    def login_env(self):
+        config_dir = _directsdk_setup.profile_login_dir()
+        return {'CLAUDE_CONFIG_DIR': config_dir} if config_dir else {}
+
+    def external_auth_evidence(self):
+        return _directsdk_setup.login_evidence()
+
     def discover_models(self, **kwargs):
         return _directsdk_setup.discover_models(**kwargs)
 
@@ -240,9 +252,17 @@ def classify_api_error(error, **_):
         return {'reason': 'format_error', 'retryable': False, 'should_fallback': True}
     # No Claude Code or no login where native runs: a retry cannot fix it and a fallback provider would bill a
     # different account, so fail closed with the install/login hint (hermes-agent#132337). Matched by name: the
-    # Hermes loader and the flat test path import directsdk as two different modules.
-    if type(error).__name__ in ('ClaudeCodeMissing', 'ClaudeCodeLoggedOut'):
-        return {'reason': 'auth_permanent', 'retryable': False, 'should_fallback': False}
+    # Hermes loader and the flat test path import directsdk as two different modules. `display_message` is the
+    # chat's whole reply on a core that shows a provider's own sentence: the exact command for this profile's login.
+    if type(error).__name__ == 'ClaudeCodeLoggedOut':
+        # reason=auth + rotation: a pooled login that is signed out (or a Console key, #658) leaves rotation and the
+        # next healthy login serves the turn (#441/#37); only with none left does the turn fail closed.
+        return {'reason': 'auth', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': False,
+                'error_context': {'display_message': getattr(error, 'user_message', None) or str(error)}}
+    if type(error).__name__ == 'ClaudeCodeMissing':
+        # Host-wide: no retry, no pooled login's health touched, no provider switch.
+        return {'reason': 'auth_permanent', 'retryable': False, 'should_rotate_credential': False,
+                'should_fallback': False, 'error_context': {'display_message': str(error)}}
     return None
 
 
@@ -275,6 +295,8 @@ profile = ClaudeOAuthDirectSDKProfile(
 profile.supports_streaming = True
 # Schema-less json_object is refused (only json_schema maps to native structured output); Hermes drops it up front.
 profile.unsupported_response_formats = ('json_object',)
+# Sign-in hints (chat replies, cron notices, Desktop's sign-in card) name `<claude> auth login` instead of `hermes auth add`.
+profile.login_args = ('auth', 'login')
 # `hermes auth add/status` for several Claude logins in this profile's credential pool (#441). A plain attribute
 # like the two above; on a core without the external-process pool seam, `add` refuses with what to update.
 profile.auth_handler = _login_pool.auth_handler

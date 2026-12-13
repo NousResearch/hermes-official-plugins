@@ -46,7 +46,7 @@ def test_missing_claude_is_reported_on_every_path(profile, tmp_path, caplog, no_
     the install hint instead of a Popen traceback, and plugin load logged a warning."""
     env = {"PATH": str(tmp_path / "empty-bin"), "HOME": str(tmp_path)}
     status = profile.setup_status(env=env)
-    assert status["available"] is False and "npm install -g @anthropic-ai/claude-code" in status["detail"]
+    assert status["available"] is False and "https://claude.ai/install" in status["detail"]
     assert profile.discover_models(env=env) is None
     assert profile.fetch_models(env=env) is None
 

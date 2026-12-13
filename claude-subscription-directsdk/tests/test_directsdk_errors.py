@@ -219,8 +219,35 @@ def test_missing_or_logged_out_claude_code_fails_closed_without_fallback(profile
     finally:
         logged_out.close()
     assert type(raised.value).__name__ == 'ClaudeCodeLoggedOut'
+    logged_out_verdict = classify_api_error(raised.value, provider=profile.name, model='sonnet')
+    # A signed-out login still rotates within the profile's own credential pool (#441/#37/#658), then fails closed.
+    assert (logged_out_verdict.reason, logged_out_verdict.retryable, logged_out_verdict.should_rotate_credential,
+            logged_out_verdict.should_fallback) == (FailoverReason.auth, False, True, False)
     missing = directsdk.ClaudeCodeMissing(directsdk.INSTALL_HINT)
-    for error in (raised.value, missing):
-        verdict = classify_api_error(error, provider=profile.name, model='sonnet')
-        # Without the hook a 401 reads as rotate-and-fall-back and a 503 as a server error that falls back.
-        assert (verdict.reason, verdict.retryable, verdict.should_fallback) == (FailoverReason.auth_permanent, False, False)
+    missing_verdict = classify_api_error(missing, provider=profile.name, model='sonnet')
+    # A missing binary is host-wide: no retry, no pool rotation, no provider fallback.
+    assert (missing_verdict.reason, missing_verdict.retryable, missing_verdict.should_rotate_credential,
+            missing_verdict.should_fallback) == (FailoverReason.auth_permanent, False, False, False)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the POSIX one-line form; Windows renders a PowerShell $env: prefix')
+def test_a_signed_out_reply_names_the_sign_in_for_the_login_that_failed(profile, tmp_path):
+    # The chat's whole reply (core shows display_message as is): one sign-in, for the config directory native used,
+    # with no `<dir>` placeholder and none of the diagnostics the log keeps.
+    from agent.error_classifier import classify_api_error
+
+    seat = tmp_path / 'claude-work seat'
+    native = tmp_path / 'native.py'
+    native.write_text(FAKE)
+    client = directsdk.Client(command=[sys.executable, str(native)], env={
+        'PATH': os.defpath, 'HOME': str(tmp_path), 'CLAUDE_CONFIG_DIR': str(seat),
+        'NATIVE_ERROR': 'authentication_failed:Not logged in · Please run /login'})
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            client.create(**REQUEST)
+    finally:
+        client.close()
+    shown = classify_api_error(raised.value, provider=profile.name, model='sonnet').error_context['display_message']
+    assert shown.startswith("Claude Code isn't signed in where Hermes runs it. Sign in with `CLAUDE_CONFIG_DIR='%s' " % seat)
+    assert " auth login`, then send your message again." in shown
+    assert 'native:' not in shown and '<' not in shown and 'native:' in str(raised.value)

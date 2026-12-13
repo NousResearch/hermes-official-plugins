@@ -111,7 +111,8 @@ def test_an_isolated_install_never_runs_a_served_profile_on_the_gateways_login(a
     finally:
         client.close()
     assert not (tmp_path / "tokens.jsonl").exists()
-    for named in ("claude_config_dir", TOKEN, "isolate_profile_logins", "CLAUDE_CONFIG_DIR=<dir> claude auth login"):
+    # The sign-in names a real folder for this profile, never a `<dir>` placeholder.
+    for named in ("claude_config_dir", TOKEN, "isolate_profile_logins", "CLAUDE_CONFIG_DIR=", "auth login`"):
         assert named in str(raised.value)
     assert AMBIENT not in str(raised.value)
     setting = str(tmp_path / "login")

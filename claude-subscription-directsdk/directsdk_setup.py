@@ -85,13 +85,21 @@ def cli_word(path):
     return "claude" if found and os.path.realpath(found) == os.path.realpath(path) else path
 
 
+_PS_BARE = re.compile(r"[\w.:\\/-]+")
+
+
+def _ps_literal(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def shell_line(argv, env=None, *, windows=None):
     """``argv`` after ``env`` assignments as one line the user can paste: POSIX shells, PowerShell on Windows
     (``windows`` defaults to this host). PowerShell runs a quoted path only behind ``&``."""
     if os.name == "nt" if windows is None else windows:
-        prefix = "".join(f'$env:{name}="{value}"; ' for name, value in (env or {}).items())
-        line = subprocess.list2cmdline(argv)
-        return prefix + ("& " if line.startswith('"') else "") + line
+        # Single-quoted literals: PowerShell expands `$` and backticks inside double quotes.
+        prefix = "".join(f"$env:{name}={_ps_literal(value)}; " for name, value in (env or {}).items())
+        words = [word if _PS_BARE.fullmatch(word) else _ps_literal(word) for word in map(str, argv)]
+        return prefix + ("& " if words[0].startswith("'") else "") + " ".join(words)
     import shlex
     return "".join(f"{name}={shlex.quote(str(value))} " for name, value in (env or {}).items()) + shlex.join(argv)
 
@@ -105,8 +113,24 @@ def sign_in_command(cli=None, config_dir=None):
 
 
 def profile_login_dir(env=None):
-    """The config directory this profile's own (unpooled) Claude login lives in, or None for Claude Code's default."""
-    return apply_config_dir(dict(os.environ if env is None else env)).get("CLAUDE_CONFIG_DIR")
+    """The config directory this profile's own (unpooled) Claude login lives in, or None for Claude Code's default.
+    Read through the profile's scope (``apply_profile_credential``): a served profile never names the launch
+    profile's folder. One that must have a login of its own but has none gets the folder its sign-in hint names."""
+    child = apply_config_dir(dict(os.environ if env is None else env))
+    try:
+        apply_profile_credential(child)
+    except (ClaudeCodeLoggedOut, UnscopedSecretError):
+        return str(_own_login_dir(child))
+    return child.get("CLAUDE_CONFIG_DIR")
+
+
+def _auth_command(verb):
+    try:
+        from hermes_constants import profile_cli_selector
+        selector = profile_cli_selector()
+    except ImportError:
+        selector = ""
+    return f"hermes {selector}auth {verb} {PLUGIN_ID}"
 
 
 def _hermes_env_file():
@@ -124,9 +148,11 @@ _MAC_KEYCHAIN_NOTE = (" If `claude auth status` already says you are signed in, 
                       "CLAUDE_CODE_OAUTH_TOKEN in {0}, and restart the gateway with `hermes gateway restart`.")
 
 
-def logged_out_message(cli=None, config_dir=None):
-    """The user's next step when native found no login: one sign-in command, plus the macOS keychain case."""
-    message = f"{LOGGED_OUT_HINT} Sign in with `{sign_in_command(cli, config_dir)}`, then send your message again."
+def logged_out_message(cli=None, config_dir=None, pooled=False):
+    """The user's next step when native found no login: one sign-in command, plus the macOS keychain case. A pooled
+    login has left rotation, so its step also puts it back (`hermes auth reset`)."""
+    back = f"run `{_auth_command('reset')}`, " if pooled else ""
+    message = f"{LOGGED_OUT_HINT} Sign in with `{sign_in_command(cli, config_dir)}`, then {back}send your message again."
     return message + (_MAC_KEYCHAIN_NOTE.format(_hermes_env_file()) if sys.platform == "darwin" else "")
 
 
@@ -591,15 +617,20 @@ SHARED_LOGIN_DIR_HINT = (f"This profile's Claude config directory points to the 
                          f"for (and update any managed setting).")
 
 
-def _own_login_command(env):
-    """The sign-in for a profile that needs a login of its own, into a folder named after it (``~/.claude-<profile>``)."""
+def _own_login_dir(env):
+    """The folder a profile that needs a login of its own signs in to, named after it (``~/.claude-<profile>``)."""
     try:
         from hermes_constants import get_hermes_home
         home = get_hermes_home()
         name = home.name if home.parent.name == "profiles" else "hermes"
     except ImportError:
         name = "hermes"
-    return sign_in_command(config_dir=str(_env_home(env) / f".claude-{name}"))
+    return _env_home(env) / f".claude-{name}"
+
+
+def _own_login_command(env):
+    """The sign-in for a profile that needs a login of its own, into the folder named after it."""
+    return sign_in_command(config_dir=str(_own_login_dir(env)))
 
 
 def apply_profile_credential(env):
@@ -1306,7 +1337,7 @@ def check_extra_usage(resolved, env, upstream, timeout=8):
         limits, reason = _ask_usage(resolved, apply_traffic_policy(dict(env)), env, upstream, timeout)
         if limits is None and reason == NO_LOGIN_USAGE and _signed_out(resolved, env):
             # Not unknown usage: there is no login (#835). Say so, so Hermes offers the sign-in, not billing.
-            raise ClaudeCodeLoggedOut(LOGGED_OUT_HINT)
+            raise ClaudeCodeLoggedOut(logged_out_message(resolved[0], env.get("CLAUDE_CONFIG_DIR"), pooled=bool(current_pool_login())))
         return limits, reason
     extra_usage.admit(extra_usage.account_key(env), _setting, probe)
 

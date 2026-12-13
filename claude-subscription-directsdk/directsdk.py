@@ -1430,7 +1430,7 @@ class Client:
                             raise ClaudeAPIError(
                                 f'Native authentication error (login verified signed in; native: {native_error}; '
                                 f'cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', 401)
-                        hint = logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'))
+                        hint = logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'), pooled=bool(self._login))
                         raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', hint)
                     native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
                     if native_error_code == 'rate_limit' and rejected_reset is not None:

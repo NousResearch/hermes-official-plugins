@@ -265,3 +265,12 @@ def test_a_signed_out_reply_names_the_sign_in_for_the_login_that_failed(profile,
     assert shown.startswith("Claude Code isn't signed in where Hermes runs it. Sign in with `CLAUDE_CONFIG_DIR='%s' " % seat)
     assert " auth login`, then send your message again." in shown
     assert 'native:' not in shown and '<' not in shown and 'native:' in str(raised.value)
+
+
+@pytest.mark.parametrize('pooled', [True, False], ids=['pooled', 'single-login'])
+def test_a_signed_out_login_names_every_step_back(profile, tmp_path, pooled):
+    # A pooled login stays out of rotation after its sign-in until `hermes auth reset`; a single login does not.
+    err = _auth_failed(tmp_path, '{"loggedIn": false}', pooled=pooled)
+    said = str(err)
+    assert 'auth login`' in said and 'send your message again' in said
+    assert ('auth reset claude-subscription-directsdk' in said) is pooled

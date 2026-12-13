@@ -749,3 +749,20 @@ def test_isolated_served_profile_with_own_token_is_not_rejected_for_default_conf
         assert _apply(dict(home)) == {**home, TOKEN: PROFILE, "CLAUDE_CONFIG_DIR": work_dir}
 
 
+
+
+def test_a_served_profile_names_its_own_login_folder_never_the_launch_profiles(ambient, tmp_path, monkeypatch):
+    """One multiplexed gateway serves two profiles. Under isolate_profile_logins the served one without a folder of
+    its own names the ``~/.claude-<profile>`` folder its sign-in hint names (hints, pickers and Desktop's sign-in
+    read this), never the folder the launch profile exported; the launch profile keeps its own."""
+    import directsdk_setup
+    _isolate()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    launch = str(tmp_path / "launch-login")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", launch)
+    with multiplexed({}, home=None):  # the launch profile's own turn
+        assert directsdk_setup.profile_login_dir() == launch
+    with multiplexed({}):
+        named = directsdk_setup.profile_login_dir()
+    assert named != launch and os.path.dirname(named) == str(tmp_path)
+    assert os.path.basename(named).startswith(".claude-")

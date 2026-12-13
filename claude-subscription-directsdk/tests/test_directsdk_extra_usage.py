@@ -150,6 +150,8 @@ def test_a_missing_login_under_stop_is_a_sign_in_not_used_up_usage(native, monke
     with pytest.raises(expected) as raised:
         native()
     assert type(raised.value) is expected and native.spawns() == 0
+    if logged_in is False:  # with no fallback this is the whole reply: it names the sign-in, not just the problem
+        assert "auth login`" in str(raised.value)
 
 
 def _usage_probe(monkeypatch, answer):

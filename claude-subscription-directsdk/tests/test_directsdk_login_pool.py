@@ -183,11 +183,17 @@ def test_hermes_auth_status_lifts_a_bench_whose_plan_limit_reopened_early(profil
 
 
 def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
-    # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body.
+    # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body
+    # and only enters pool rotation when classify_api_error keeps reason=auth and should_rotate_credential=True.
     import directsdk_setup
     from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.error_classifier import FailoverReason, classify_api_error
     error = directsdk_setup.ClaudeCodeLoggedOut("no login")
     assert error.status_code == 401 and extract_api_error_context(error)["reason"] == "invalid_token"
+    verdict = classify_api_error(error, provider=profile.name, model="sonnet")
+    assert (verdict.reason, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.auth, True, False
+    )
 
 
 def _status_cli(tmp_path, monkeypatch, login_pool, answer):

@@ -56,8 +56,9 @@ def parse_login(value):
     if value.startswith(TOKEN_KEY_PREFIX):
         return value
     path = os.path.abspath(os.path.expanduser(value))
-    if not os.path.isdir(path) and value.startswith(("/", "~", ".")) and " " not in value:
-        # Plainly a path (no token starts like one): the sign-in that creates it is runnable as shown.
+    if not os.path.isdir(path) and (os.path.isabs(value) or value.startswith(("~", "."))) and " " not in value:
+        # Plainly a path (no token starts like one; isabs covers C:\\ and UNC paths on Windows): the sign-in
+        # that creates it is runnable as shown.
         raise SystemExit(f"Not added: {path} doesn't exist. To sign a Claude account in there, run "
                          f"`{sign_in_command(config_dir=path)}`, then run `{_add_command()} --api-key {_quoted(path)}` again.")
     if not os.path.isdir(path):

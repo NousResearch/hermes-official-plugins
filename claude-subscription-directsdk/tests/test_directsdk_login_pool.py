@@ -75,7 +75,8 @@ def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, 
     rows = {row.label: row for row in load_pool(PLUGIN_NAME).entries()}
     assert rows["home"].access_token == "claude-config-dir:" + str(home) and rows["home"].last_status != STATUS_DEAD
     assert rows["work"].last_status == STATUS_DEAD  # signed out at add time: never selected
-    assert "signed out: sign in with `CLAUDE_CONFIG_DIR=" in capsys.readouterr().out
+    # The runnable sign-in as this OS's shell writes it (PowerShell sets $env: on Windows).
+    assert f"signed out: sign in with `{login_pool.sign_in_command(config_dir=str(work))}`" in capsys.readouterr().out
     (work / "signed-in").write_text("")
     assert profile.auth_handler("status", SimpleNamespace())
     assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
@@ -95,7 +96,8 @@ def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
     with pytest.raises(SystemExit) as typo:
         add(str(missing))
     # Plainly a path, so the reply names it and the sign-in that creates it, runnable as shown.
-    assert f"{missing} doesn't exist" in str(typo.value) and f"CLAUDE_CONFIG_DIR={missing} " in str(typo.value)
+    assert f"{missing} doesn't exist" in str(typo.value)
+    assert login_pool.sign_in_command(config_dir=str(missing)) in str(typo.value)
     assert load_pool(PLUGIN_NAME).entries() == []
 
 
@@ -390,7 +392,7 @@ def test_auth_add_refuses_a_folder_that_adds_no_usable_login(profile, tmp_path, 
     with pytest.raises(SystemExit) as signed_out:
         add(empty)
     assert f"no Claude account is signed in to {empty}" in str(signed_out.value)
-    assert f"CLAUDE_CONFIG_DIR={empty}" in str(signed_out.value) and "<dir>" not in str(signed_out.value)
+    assert login_pool.sign_in_command(config_dir=str(empty)) in str(signed_out.value) and "<dir>" not in str(signed_out.value)
     assert add(work)
     with pytest.raises(SystemExit) as same:
         add(twin)

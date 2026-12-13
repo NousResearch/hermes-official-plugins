@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.
+
 ## [0.5.5] - 2026-12-13
 
 ### Added

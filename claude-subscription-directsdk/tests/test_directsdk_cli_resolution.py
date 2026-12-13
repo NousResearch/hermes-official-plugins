@@ -34,7 +34,10 @@ def test_windows_lines_run_in_powershell_and_keep_spaced_paths_one_word():
     assert directsdk_setup.shell_line(["claude", "auth", "login"], {"CLAUDE_CONFIG_DIR": odd}, windows=True) == (
         "$env:CLAUDE_CONFIG_DIR='" + odd.replace("'", "''") + "'; claude auth login")
     assert directsdk_setup.shell_line(["claude", "auth", "login"], windows=True) == "claude auth login"
-    assert login_pool._quoted(r"C:\Users\Jane Doe\.claude-work", windows=True) == r'"C:\Users\Jane Doe\.claude-work"'
+    assert login_pool._quoted(r"C:\Users\Jane Doe\.claude-work", windows=True) == r"'C:\Users\Jane Doe\.claude-work'"
+    # PowerShell expands $ and backticks and ends a literal on ' (typographic ones too): all stay literal.
+    assert login_pool._quoted(r"C:\a$b`c\O'Brien", windows=True) == r"'C:\a$b`c\O''Brien'"
+    assert login_pool._quoted("C:\\O\u2019Neil", windows=True) == "'C:\\O\u2019\u2019Neil'"
     assert login_pool._quoted("/home/jane/claude work", windows=False) == "'/home/jane/claude work'"
 
 

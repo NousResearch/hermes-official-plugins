@@ -89,7 +89,14 @@ _PS_BARE = re.compile(r"[\w.:\\/-]+")
 
 
 def _ps_literal(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    # PowerShell also closes a literal on the typographic single quotes, so double those too.
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(value)) + "'"
+
+
+def powershell_word(word):
+    """One PowerShell argument: bare when nothing in it is special, else a single-quoted literal."""
+    word = str(word)
+    return word if _PS_BARE.fullmatch(word) else _ps_literal(word)
 
 
 def shell_line(argv, env=None, *, windows=None):
@@ -98,7 +105,7 @@ def shell_line(argv, env=None, *, windows=None):
     if os.name == "nt" if windows is None else windows:
         # Single-quoted literals: PowerShell expands `$` and backticks inside double quotes.
         prefix = "".join(f"$env:{name}={_ps_literal(value)}; " for name, value in (env or {}).items())
-        words = [word if _PS_BARE.fullmatch(word) else _ps_literal(word) for word in map(str, argv)]
+        words = [powershell_word(word) for word in argv]
         return prefix + ("& " if words[0].startswith("'") else "") + " ".join(words)
     import shlex
     return "".join(f"{name}={shlex.quote(str(value))} " for name, value in (env or {}).items()) + shlex.join(argv)

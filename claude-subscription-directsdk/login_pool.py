@@ -11,7 +11,6 @@ token: a directory row only points at a login Claude Code keeps.
 import getpass
 import os
 import shlex
-import subprocess
 import sys
 import time
 import uuid
@@ -21,14 +20,14 @@ try:
                                   PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
                                   apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                  scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
     from .extra_usage import usage_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                 scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+                                 powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
     from extra_usage import usage_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
@@ -73,8 +72,8 @@ def parse_login(value):
 
 
 def _quoted(path, *, windows=None):
-    """``path`` as one shell word (``windows`` defaults to this host): POSIX quoting, or Windows' double quotes."""
-    return subprocess.list2cmdline([path]) if (os.name == "nt" if windows is None else windows) else shlex.quote(path)
+    """``path`` as one shell word (``windows`` defaults to this host): POSIX quoting, or a PowerShell literal."""
+    return powershell_word(path) if (os.name == "nt" if windows is None else windows) else shlex.quote(path)
 
 
 def _add_command():

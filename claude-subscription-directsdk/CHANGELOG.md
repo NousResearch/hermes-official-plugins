@@ -12,6 +12,7 @@
 - `hermes auth add` refuses a Claude folder that adds no usable login: a signed-out folder when it would be the pool's only login (every request would fail), and a folder signed in to the same Claude account as a pooled one (it shares that plan limit). Each refusal names the one sign-in command that fixes it; sign-in hints in `hermes auth add/status` name the binary as your shell runs it and never a `<dir>` placeholder.
 - `hermes auth status claude-subscription-directsdk-experimental` with no pooled logins reports what Claude Code says about the profile's own login (signed in with its plan, or the sign-in command), instead of "logged in" whenever the `claude` binary exists.
 - Model pickers (Desktop, `/api/model/options`) can tell a signed-out Claude Code from a signed-in one: the plugin reports sign-in evidence without starting Claude Code (a setup-token, or the account Claude Code records at sign-in), for cores that read it (C#166755).
+- The `hermes model` provider list calls it "Claude Code (subscription)", the name every sign-in and error message uses, instead of "Claude Subscription DirectSDK, experimental".
 - `hermes model` signs in the profile's `claude_config_dir` login instead of Claude Code's default one, and sign-in hints (chat replies, cron notices, Desktop's sign-in card) name `claude auth login` for cores that read the plugin's declared login.
 
 ## [0.5.3] - 2026-12-12

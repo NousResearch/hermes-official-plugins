@@ -270,7 +270,8 @@ profile = ClaudeOAuthDirectSDKProfile(
     name='claude-subscription-directsdk-experimental',
     # Short on purpose (#699): pickers render "<label> · <model>" and a narrow one cuts the model id off.
     display_name='Claude Code (subscription)',
-    description='Claude Subscription DirectSDK, experimental (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
+    # Picker line: leads with display_name so it matches every sign-in and error message.
+    description='Claude Code (subscription), experimental — your Claude Pro/Max plan through your Claude Code login',
     api_mode='chat_completions',
     auth_type='external_process',
     supports_health_check=False,

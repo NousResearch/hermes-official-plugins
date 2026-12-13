@@ -902,7 +902,7 @@ class SecurityService:
                 by_design[reason] = by_design.get(reason, 0) + 1
             elif reason != 'out_of_scope':
                 kept.append(item)
-        if by_design or len(kept) != len(raw) or len(kept) > limit:
+        if raw:
             updated = {**files, 'excluded': kept[:limit], 'excludedTotal': len(raw),
                        'excludedByReason': dict(sorted(by_reason.items())), 'excludedTruncated': len(kept) > limit}
             if by_design:

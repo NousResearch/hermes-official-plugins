@@ -515,8 +515,8 @@ def _origin_metadata(fields, *, use_context=False):
     session_id = str(fields.get("session_id") or fields.get("session_key") or "")
     if use_context and not source and not session_id:
         # An addressed message (send(), no hook): the session that sent it.
-        source = _session_env("HERMES_SESSION_PLATFORM").strip().lower()
-        session_id = _session_env("HERMES_SESSION_ID")
+        source = _turn_session_env("HERMES_SESSION_PLATFORM").strip().lower()
+        session_id = _turn_session_env("HERMES_SESSION_ID")
         # A child can inherit the parent's messaging platform in its tool
         # context. Hermes' task-local/subprocess marker identifies the actual
         # caller without mutating the parent's environment.
@@ -631,7 +631,8 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         if k not in ("title", "thread_id", "desktop_active") and not str(k).startswith("_")
         and isinstance(v, (str, int, float, bool))
     }
-    hermes.update(_origin_metadata(meta, use_context=True))
+    # A manually triggered job doesn't belong to the turn that requested it.
+    hermes.update(_origin_metadata(meta, use_context=not (cron_result or meta.get("job_id"))))
     # The apps file a notification by its sealed kind (the relay sees only the public one).
     hermes.setdefault("kind", payload["kind"])
     if payload["kind"] == "delivery" and not hermes.get("session_id"):
@@ -1316,6 +1317,24 @@ def _session_env(name):
         from gateway.session_context import get_session_env
         return str(get_session_env(name, "") or "")
     except Exception:
+        return ""
+
+
+def _turn_session_env(name):
+    """Once turns bind sessions, the process environment may name an unrelated turn."""
+    try:
+        from gateway import session_context
+        bound = getattr(session_context, "bound_session_env", None)
+        engaged = getattr(session_context, "session_context_engaged", None)
+        if not (callable(bound) and callable(engaged) and engaged()):
+            return _session_env(name)
+    except Exception:
+        logger.debug("Could not check session context", exc_info=True)
+        return _session_env(name)
+    try:
+        return str(bound(name) or "")
+    except Exception:
+        logger.debug("Could not read the sending turn's session", exc_info=True)
         return ""
 
 

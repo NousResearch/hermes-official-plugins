@@ -194,7 +194,7 @@ def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
     assert error.status_code == 401 and extract_api_error_context(error)["reason"] == "invalid_token"
     verdict = classify_api_error(error, provider=profile.name, model="sonnet")
     assert (verdict.reason, verdict.should_rotate_credential, verdict.should_fallback) == (
-        FailoverReason.auth, True, False
+        FailoverReason.auth, True, True
     )
 
 

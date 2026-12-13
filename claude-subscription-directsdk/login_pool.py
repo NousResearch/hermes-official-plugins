@@ -11,6 +11,7 @@ token: a directory row only points at a login Claude Code keeps.
 import getpass
 import os
 import shlex
+import subprocess
 import sys
 import time
 import uuid
@@ -69,8 +70,9 @@ def parse_login(value):
     return CONFIG_DIR_KEY_PREFIX + path
 
 
-def _quoted(path):
-    return path if os.name == "nt" else shlex.quote(path)
+def _quoted(path, *, windows=None):
+    """``path`` as one shell word (``windows`` defaults to this host): POSIX quoting, or Windows' double quotes."""
+    return subprocess.list2cmdline([path]) if (os.name == "nt" if windows is None else windows) else shlex.quote(path)
 
 
 def _add_command():

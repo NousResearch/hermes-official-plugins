@@ -102,8 +102,9 @@ def test_system_install_prefix_remains_a_fallback_not_an_explicit_command_overri
         assert module._resolve(None, env) == [str(binary)]
         assert module._resolve(["claude", "--verbose"], env) == [str(binary), "--verbose"]
         assert module._resolve([str(tmp_path / "missing-claude")], env) is None
+        # A pin that points nowhere falls back to `claude` like core's launch does (C#164760).
         assert module._resolve(None, {**env, "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND":
-                                      str(tmp_path / "missing-override")}) is None
+                                      str(tmp_path / "missing-override")}) == [str(binary)]
 
 
 def test_native_alias_metadata_is_bounded_and_never_claims_subscription_invoice(profile):

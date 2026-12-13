@@ -422,6 +422,7 @@ def test_an_account_added_from_the_app_keeps_the_profile_login_in_use(profile, t
     script.write_text(APP_STATUS, encoding="utf-8")
     monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Claude Code's home on Windows (Node os.homedir())
     monkeypatch.delenv(NATIVE_DIR, raising=False)
     monkeypatch.delenv(TOKEN_ENV, raising=False)
     own, added = tmp_path / ".claude", tmp_path / "account-1"

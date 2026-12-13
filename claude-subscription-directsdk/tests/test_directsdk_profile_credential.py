@@ -758,6 +758,7 @@ def test_a_served_profile_names_its_own_login_folder_never_the_launch_profiles(a
     import directsdk_setup
     _isolate()
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the home Windows' os.homedir() reads
     launch = str(tmp_path / "launch-login")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", launch)
     with multiplexed({}, home=None):  # the launch profile's own turn

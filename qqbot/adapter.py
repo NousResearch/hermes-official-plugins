@@ -52,7 +52,7 @@ from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
-    CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY,
+    CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
@@ -348,7 +348,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         token; 4006/4007/49xx → clear session and re-identify; 4008 → rate limited,
         back off; _FATAL_CLOSE_CODES → stop. A wall-clock jump larger than
         SLEEP_RESUME_THRESHOLD_SECONDS resets backoff state so suspend/wake cycles
-        do not exhaust MAX_RECONNECT_ATTEMPTS."""
+        do not exhaust MAX_RECONNECT_ATTEMPTS. Exhausting the budget is not fatal:
+        reconnects degrade to a slow probe every SLOW_PROBE_INTERVAL seconds and
+        continue indefinitely — a bot outlives arbitrary network hiccups."""
         backoff_idx = 0
         connect_time = 0.0
         quick_disconnect_count = 0
@@ -360,6 +362,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 backoff_idx = quick_disconnect_count = 0
             else:
                 backoff_idx += 1
+                if backoff_idx == MAX_RECONNECT_ATTEMPTS:
+                    logger.warning(
+                        "[%s] Reconnect budget exhausted; keeping the channel alive by probing "
+                        "every %ss indefinitely", self._log_tag, SLOW_PROBE_INTERVAL)
 
         while self._running:
             now_wall = time.time()
@@ -414,9 +420,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
                 if code == 4008:
                     logger.info("[%s] Rate limited (4008), waiting %ds", self._log_tag, RATE_LIMIT_DELAY)
-                    if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                        self._mark_disconnected()
-                        return
                     await asyncio.sleep(RATE_LIMIT_DELAY)
                     await reconnect()
                     continue
@@ -432,10 +435,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._last_seq = None
 
                 await reconnect()
-                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                    logger.error("[%s] Max reconnect attempts reached (QQCloseError)", self._log_tag)
-                    self._mark_disconnected()
-                    return
 
             except Exception as exc:
                 if not self._running:
@@ -444,15 +443,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")
 
-                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                    logger.error("[%s] Max reconnect attempts reached", self._log_tag)
-                    self._mark_disconnected()
-                    return
                 await reconnect()
 
     async def _reconnect(self, backoff_idx: int) -> bool:
-        delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
-        logger.info("[%s] Reconnecting in %ds (attempt %d)...", self._log_tag, delay, backoff_idx + 1)
+        # Active budget: the normal backoff curve. Exhausted: a slow probe forever, so a
+        # persistent outage degrades the retry cadence instead of killing the channel.
+        if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+            delay = SLOW_PROBE_INTERVAL
+        else:
+            delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
+        logger.info("[%s] Reconnecting in %ds (attempt %d)%s", self._log_tag, delay, backoff_idx + 1,
+                    ", slow-probe mode" if backoff_idx >= MAX_RECONNECT_ATTEMPTS else "")
         await asyncio.sleep(delay)
 
         self._heartbeat_interval = 30.0  # reset until Hello

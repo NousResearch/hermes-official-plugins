@@ -168,16 +168,17 @@ def _parse_body(body: Any) -> dict[str, Any]:
 
 
 def _parse_retry_after(value: Any) -> Optional[float]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value) if value >= 0 else None
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0 else None
     text = str(value).strip()
     if not text:
         return None
     try:
         num = float(text)
-        return num if num >= 0 else None
+        return num if math.isfinite(num) and num >= 0 else None
     except ValueError:
         return parse_retry_after_seconds(text)
 
@@ -483,7 +484,7 @@ def _classify_400(
             ),
             model=model,
             retryable=False,
-            failover_reason="format_error",
+            failover_reason="region_blocked",
             should_rotate_credential=False,
             should_fallback=False,
             raw_code=raw_code,
@@ -931,6 +932,51 @@ def error_from_decision(
     )
 
 
+def _header_retry_after(response: Any) -> Any:
+    """Read ``Retry-After`` from an HTTP response's headers, if present."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        for key in ("retry-after", "Retry-After"):
+            value = headers.get(key)
+            if value is not None:
+                return value
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after" and value is not None:
+                return value
+    return None
+
+
+def _allowance_error_context(
+    context: dict[str, Any],
+    *,
+    kind: str,
+    reset_after_s: Any,
+) -> None:
+    """Stamp ``quota_exhausted`` and ``reset_at`` on monthly-allowance verdicts.
+
+    Exports numeric Unix epoch seconds when ``reset_after_s >= ALLOWANCE_RESET_THRESHOLD_S``
+    so cached local cooldowns and ``google.rpc.RetryInfo`` delays surface in core reset
+    notices, and sets explicit ``reset_at: None`` when reset timing is unavailable or below
+    the threshold so core does not scrape a short HTTP ``Retry-After`` header into a
+    misleading countdown.
+    """
+    if kind != "allowance_limit":
+        return
+    context["quota_exhausted"] = True
+    if (
+        isinstance(reset_after_s, (int, float))
+        and not isinstance(reset_after_s, bool)
+        and math.isfinite(reset_after_s)
+        and reset_after_s >= ALLOWANCE_RESET_THRESHOLD_S
+    ):
+        context["reset_at"] = time.time() + float(reset_after_s)
+    else:
+        context["reset_at"] = None
+
+
 def build_per_user_quota_error(
     response: Any,
     *,
@@ -941,10 +987,7 @@ def build_per_user_quota_error(
     from .native_adapter import _response_text
 
     status = getattr(response, "status_code", None)
-    headers = getattr(response, "headers", None) or {}
-    retry_after = None
-    if isinstance(headers, Mapping) or hasattr(headers, "get"):
-        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    retry_after = _header_retry_after(response)
     text = (_response_text(response) if body_text is None else body_text) or ""
     decision = classify_google_error(status, text, retry_after, model=model)
     return decision, error_from_decision(decision, response=response)
@@ -970,6 +1013,11 @@ def classify_profile_api_error(
         for key in ("pool", "reset_after_s", "retry_after_s", "upgrade_url", "alternates", "from_cooldown"):
             if details.get(key) is not None:
                 context[key] = details[key]
+        _allowance_error_context(
+            context,
+            kind=str(details["kind"]),
+            reset_after_s=details.get("reset_after_s"),
+        )
         return {
             "reason": details["failover_reason"],
             "retryable": bool(details.get("retryable", False)),
@@ -982,7 +1030,13 @@ def classify_profile_api_error(
     if status is None:
         return None
     retry_after = getattr(error, "retry_after", None)
-    payload = body if body is not None else ({"error": {"code": error_code or "", "message": message or str(error)}})
+    if retry_after is None:
+        retry_after = _header_retry_after(getattr(error, "response", None))
+    parsed_body = _parse_body(body) if body is not None else {}
+    if isinstance(parsed_body.get("error"), dict):
+        payload: Any = parsed_body
+    else:
+        payload = {"error": {"code": error_code or "", "message": message or str(error)}}
     decision = classify_google_error(status, payload, retry_after, model=model)
     if not decision.failover_reason:
         return None
@@ -997,6 +1051,11 @@ def classify_profile_api_error(
         context["upgrade_url"] = decision.upgrade_url
     if decision.alternates:
         context["alternates"] = list(decision.alternates)
+    _allowance_error_context(
+        context,
+        kind=decision.kind,
+        reset_after_s=decision.reset_after_s,
+    )
     return {
         "reason": decision.failover_reason,
         "retryable": decision.retryable,

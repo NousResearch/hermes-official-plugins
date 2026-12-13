@@ -231,6 +231,19 @@ def test_missing_or_logged_out_claude_code_leaves_the_fallback_chain_open(profil
             missing_verdict.should_fallback) == (FailoverReason.auth_permanent, False, False, True)
 
 
+
+def test_a_third_party_extra_usage_400_falls_back_with_the_plan_settings_sentence(profile):
+    # P#296's 400 is a plan limit for this login: next pooled login, then fallback_providers; never core's
+    # usage_window mark, which would end the turn while a configured fallback is open.
+    from agent.error_classifier import FailoverReason, classify_api_error
+    err = directsdk.ClaudeAPIError('Third-party apps now draw from your extra usage. Add more at claude.ai/settings/usage',
+                                   status_code=400)
+    verdict = classify_api_error(err, provider=profile.name, model='sonnet')
+    assert (verdict.reason, verdict.retryable, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.billing, False, True, True)
+    assert not verdict.error_context.get('usage_window')
+    assert 'https://claude.ai/settings/usage' in verdict.error_context['display_message']
+
 @pytest.mark.skipif(os.name == 'nt', reason='the POSIX one-line form; Windows renders a PowerShell $env: prefix')
 def test_a_signed_out_reply_names_the_sign_in_for_the_login_that_failed(profile, tmp_path):
     # The chat's whole reply (core shows display_message as is): one sign-in, for the config directory native used,

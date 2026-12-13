@@ -219,10 +219,12 @@ THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
 
 
 def _plan_limit(message):
-    # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
-    # no fallback: the next provider in the chain may be paid API usage.
-    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
-            'error_context': {'usage_window': True, 'display_message': message}}
+    # A plan limit is per login: core rotates to the next pooled login first (billing benches this one until the
+    # error's reset), then the user's fallback_providers serve the turn with core's "Provider fallback" notice, whose
+    # detail is this message (reset time first, so the notice's cut keeps it). No usage_window flag: core reads it as
+    # "never switch providers". With no fallback configured the reply is this message.
+    return {'reason': 'billing', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': True,
+            'error_context': {'display_message': message}}
 
 
 def classify_api_error(error, **_):

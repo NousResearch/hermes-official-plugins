@@ -305,6 +305,9 @@ profile.login_args = ('auth', 'login')
 # `hermes auth add/status` for several Claude logins in this profile's credential pool (#441). A plain attribute
 # like the two above; on a core without the external-process pool seam, `add` refuses with what to update.
 profile.auth_handler = _login_pool.auth_handler
+# Hermes' app runs `claude auth login` (login_args, above) for the user, and adds more accounts by running it with
+# this variable set to a fresh folder; `auth_handler("add")` then pools that folder (the `hermes auth add` row).
+profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

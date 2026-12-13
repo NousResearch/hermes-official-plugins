@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-13
+
+### Added
+
+- Sign in to Claude from Hermes Desktop with clicks: the provider declares Claude Code's own sign-in (`claude auth login`) and its login folder (`CLAUDE_CONFIG_DIR`), so Desktop runs the sign-in for you, opens the page in your browser, takes a pasted code when the page shows one, and continues. **Add another Claude account** in Settings → Providers signs a second account in to its own folder and adds it to this profile's pool (the row `hermes auth add` makes); the profile's own signed-in login joins the pool first, so adding an account never drops the one in use. Pooled rows are named by the account `claude auth status` reports and remember their folder, so Desktop can list them with their state and sign a signed-out one in again.
+
+### Fixed
+
+- Under `extra_usage: stop` or `ask`, a missing Claude login is refused as signed out (Hermes offers the sign-in) instead of as used-up included usage (it offered billing settings). Only an explicit `loggedIn: false` from `claude auth status` says so; a usage check that cannot answer still refuses as before (#835).
+
 ## [0.5.4] - 2026-12-13
 
 ### Fixed

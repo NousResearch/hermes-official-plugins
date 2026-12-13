@@ -929,6 +929,15 @@ def subscription_verdict(auth):
     return logged_in and not metered, str(auth.get("subscriptionType") or ""), metered
 
 
+def _signed_out(resolved, env, timeout=10):
+    """True only when Claude Code's offline ``auth status`` explicitly reports no login (a token login is never
+    read as signed out: the CLI cannot check it offline)."""
+    if env.get(OAUTH_TOKEN_ENV):
+        return False
+    auth = read_auth_status(resolved, env, timeout)
+    return isinstance(auth, dict) and auth.get("loggedIn") is False
+
+
 def login_confirmed_signed_in(resolved, env, timeout=10):
     """True only when a config-dir login's offline ``auth status`` explicitly reports a non-metered login.
 
@@ -1126,7 +1135,7 @@ def _ask_usage(resolved, child, exported, upstream, timeout):
     if isinstance(limits, dict):
         return limits, None
     if not body.get("rate_limits_available"):
-        return None, "no Claude subscription login found (run `claude` and log in)"
+        return None, NO_LOGIN_USAGE
     if child.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         # Measured on 2.1.302: with nonessential traffic off the CLI answers rate_limits: null.
         return None, "Claude Code skips the usage fetch with nonessential traffic off (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is exported)"
@@ -1284,13 +1293,21 @@ def relay(upstream, timeout, **kwargs):
     return Admission(upstream.url, timeout, proxy=upstream.proxy, context=upstream.context, **kwargs)
 
 
+# What the usage probe says when Claude Code reports no plan limits for the login; a token login answers the same.
+NO_LOGIN_USAGE = "no Claude subscription login found (run `claude` and log in)"
+
+
 def check_extra_usage(resolved, env, upstream, timeout=8):
     """Refuse before spawning when the account draws paid extra usage and the profile's ``extra_usage``
     setting is ``ask`` or ``stop`` (``extra_usage.ClaudeExtraUsageBlocked``). ``env`` is the turn's child env
     with its login applied and before the quiet-traffic flags; the probe runs on a copy of it, so it asks about
     the account the turn would bill, and it goes to the turn's ``upstream``."""
     def probe():
-        return _ask_usage(resolved, apply_traffic_policy(dict(env)), env, upstream, timeout)
+        limits, reason = _ask_usage(resolved, apply_traffic_policy(dict(env)), env, upstream, timeout)
+        if limits is None and reason == NO_LOGIN_USAGE and _signed_out(resolved, env):
+            # Not unknown usage: there is no login (#835). Say so, so Hermes offers the sign-in, not billing.
+            raise ClaudeCodeLoggedOut(LOGGED_OUT_HINT)
+        return limits, reason
     extra_usage.admit(extra_usage.account_key(env), _setting, probe)
 
 

@@ -345,6 +345,24 @@ def test_health_logging_needs_its_own_selection_and_an_idempotency_key(tmp_path)
     assert store.result(logged["id"])["status"] == "cancelled"
 
 
+def test_health_log_meal_type_validation_and_forwarding(tmp_path):
+    store = bridge.Store(tmp_path / "bridge.db")
+    store.register("phone", "Phone", ["health.write"], "a" * 32, {"health_write_metrics": ["dietary_energy"]})
+    entry = [{"metric": "dietary_energy", "value": 470}]
+    for bad in ("brunch", "", 1, None, []):
+        with pytest.raises(bridge.BridgeError, match="meal_type"):
+            store.request("health.log", {"entries": entry, "meal_type": bad}, idempotency_key=f"bad-{bad}")
+    for meal_type in sorted(bridge.HEALTH_MEAL_TYPES):
+        req = store.request(
+            "health.log",
+            {"entries": entry, "food": "Oats", "meal_type": meal_type},
+            idempotency_key=f"meal-{meal_type}",
+        )
+        assert req["status"] == "pending"
+    claimed = store.claim("phone", "a" * 32)
+    assert [item["arguments"]["meal_type"] for item in claimed] == sorted(bridge.HEALTH_MEAL_TYPES)
+
+
 def test_health_scope_rejects_unknown_categories_and_read_only_logging(tmp_path):
     store = bridge.Store(tmp_path / "bridge.db")
     for scope in [{"health_metrics": ["blood_alcohol"]}, {"health_write_metrics": ["heart_rate"]},

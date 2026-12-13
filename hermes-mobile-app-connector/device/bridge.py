@@ -40,6 +40,7 @@ HEALTH_METRICS = HEALTH_WRITE_METRICS | {
     "heart_rate_variability", "vo2_max", "respiratory_rate", "blood_oxygen", "blood_pressure", "blood_glucose",
     "wrist_temperature", "lean_body_mass", "body_mass_index", "height", "sleep", "workouts"}
 HEALTH_INTERVALS = {"hour", "day", "week", "month"}
+HEALTH_MEAL_TYPES = {"breakfast", "lunch", "dinner", "snack"}
 WRITES = {"calendar.create", "reminders.create", "reminders.complete", "reminders.update", "health.log",
           "alarms.create", "timers.start", "alarms.cancel"}
 # What an app version can do beyond its grants. A phone registers the features it
@@ -440,6 +441,9 @@ class Store:
                     raise BridgeError("A Health log needs 1 to 20 entries, each with a metric and a numeric value")
                 if not all(entry.get("metric") in scope.get("health_write_metrics", []) for entry in entries):
                     raise BridgeError("Logging one or more of these Health categories is not shared with this agent")
+                if "meal_type" in arguments and (
+                        not isinstance(arguments["meal_type"], str) or arguments["meal_type"] not in HEALTH_MEAL_TYPES):
+                    raise BridgeError("Health meal_type must be breakfast, lunch, dinner or snack")
             if operation == "contacts.search":
                 query = arguments.get("query")
                 if not isinstance(query, str) or not query.strip() or len(query) > 200:

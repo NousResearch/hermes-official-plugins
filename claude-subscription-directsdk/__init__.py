@@ -308,6 +308,9 @@ profile.auth_handler = _login_pool.auth_handler
 # Hermes' app runs `claude auth login` (login_args, above) for the user, and adds more accounts by running it with
 # this variable set to a fresh folder; `auth_handler("add")` then pools that folder (the `hermes auth add` row).
 profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
+# This provider serves Claude Code's login, so Hermes' built-in `anthropic` provider stops borrowing it while the
+# plugin is enabled: no second "Claude" entry signed in through it, no requests billed to its extra usage.
+profile.serves_cli_logins = ("claude_code",)
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

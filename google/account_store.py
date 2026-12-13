@@ -29,6 +29,7 @@ SCHEMA_VERSION = 1
 KEYCHAIN_SERVICE = "hermes-agent.google-ai-ultra"
 KEYCHAIN_REF_PREFIX = "keychain:"
 _STORE_FILENAME = "google_accounts.json"
+_COOLDOWN_FILENAME = "google_cooldowns.json"
 _NOT_A_KEYCHAIN = ("keyring.backends.fail", "keyring.backends.null", "keyrings.alt")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
@@ -315,6 +316,50 @@ class GoogleAccountStore:
         if root is not None and root.list_accounts():
             return root, True
         return self, False
+
+    def _effective_raw_state(self) -> tuple[Path, dict[str, Any]]:
+        state = self._read_raw()
+        if state.get("accounts"):
+            return self.store_path, state
+        root = self.inherited_root_store()
+        if root is not None:
+            root_state = root._read_raw()
+            if root_state.get("accounts"):
+                return root.store_path, root_state
+        return self.store_path, _empty_state()
+
+    def cooldown_store_path(self) -> Path:
+        """Cooldown file path in the same private directory as the effective account store."""
+        effective_path, _ = self._effective_raw_state()
+        return effective_path.parent / _COOLDOWN_FILENAME
+
+    def resolve_account_sub(self, access_token: Optional[str] = None) -> Optional[str]:
+        """Return the stored Google ``sub`` matching *access_token* (or the active/sole account)."""
+        _, state = self._effective_raw_state()
+        accounts = state.get("accounts") or {}
+        if not accounts:
+            return None
+        token = str(access_token or "").strip()
+        if token:
+            for sub_key, entry in accounts.items():
+                if isinstance(entry, Mapping) and str(entry.get("access_token") or "").strip() == token:
+                    resolved = str(entry.get("sub") or entry.get("subject") or sub_key).strip()
+                    if resolved:
+                        return resolved
+            if len(accounts) != 1:
+                return None
+        active = state.get("active_sub")
+        if active and isinstance(accounts.get(active), Mapping):
+            entry = accounts[active]
+            resolved = str(entry.get("sub") or entry.get("subject") or active).strip()
+            if resolved:
+                return resolved
+        for sub_key, entry in accounts.items():
+            if isinstance(entry, Mapping):
+                resolved = str(entry.get("sub") or entry.get("subject") or sub_key).strip()
+                if resolved:
+                    return resolved
+        return None
 
     def _resolve_keychain(self) -> Optional[KeychainBackend]:
         if self.keychain is not None:

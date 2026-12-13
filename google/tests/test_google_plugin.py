@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 
 import httpx
@@ -232,6 +235,463 @@ def test_account_level_monthly_cooldown_pauses_all_models_for_account():
     # Expires after cooldown elapses
     now[0] += 1201.0
     assert tracker.active_decision("gemini-4-neon", account_scope="sub-acct-1") is None
+
+
+def test_short_retry_after_records_non_exact_cooldown_without_countdown():
+    ep = load_plugin_module("error_policy")
+    ac = load_plugin_module("account_client")
+
+    assert ep.UNKNOWN_ALLOWANCE_COOLDOWN_S == 1800.0
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "30"},
+            json={
+                "error": {
+                    "code": "too_many_requests",
+                    "message": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+                }
+            },
+        )
+
+    now = [5000.0]
+    tracker = ep.QuotaCooldownTracker(clock=lambda: now[0])
+    client = ac.GoogleAccountClient(
+        api_key="ya29.short-retry-token",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        cooldown_tracker=tracker,
+        account_scope="sub-short-1",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+
+    with pytest.raises(Exception) as exc1:
+        client.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert exc1.value.details["kind"] == "allowance_limit"
+    assert exc1.value.details["from_cooldown"] is False
+    assert exc1.value.details["reset_after_s"] is None
+    assert "refreshes in" not in str(exc1.value)
+    assert len(calls) == 1
+    assert tracker.remaining_seconds(account_scope="sub-short-1") == pytest.approx(1800.0)
+
+    # Second call on another model short-circuits with no HTTP request and no exact countdown
+    with pytest.raises(Exception) as exc2:
+        client.chat.completions.create(model="gemini-flash-lite-latest", messages=[{"role": "user", "content": "hi"}])
+    assert exc2.value.details["kind"] == "allowance_limit"
+    assert exc2.value.details["from_cooldown"] is True
+    assert exc2.value.details["reset_after_s"] is None
+    assert exc2.value.retry_after is None
+    assert "refreshes in" not in str(exc2.value)
+    assert "30 minutes" not in str(exc2.value)
+    assert "30 seconds" not in str(exc2.value)
+    assert len(calls) == 1
+
+    now[0] += 1801.0
+    assert tracker.active_decision("gemini-4-hydrogen", account_scope="sub-short-1") is None
+
+
+def test_create_client_shares_cooldown_across_rotated_tokens_for_same_sub(tmp_path, monkeypatch):
+    acct = load_plugin_module("account")
+    ep = load_plugin_module("error_policy")
+    store_mod = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ep.reset_cooldowns()
+
+    # Without a stored account sub, create_client preserves the token-hash fallback
+    c_no_sub_1 = acct.google_ai_ultra.create_client(api_key="ya29.anon-1")
+    c_no_sub_2 = acct.google_ai_ultra.create_client(api_key="ya29.anon-2")
+    assert c_no_sub_1._account_scope() == hashlib.sha256(b"ya29.anon-1").hexdigest()[:16]
+    assert c_no_sub_1._account_scope() != c_no_sub_2._account_scope()
+
+    # With a stored account, create_client keys cooldowns on sub across access-token refreshes
+    store_path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store_mod.GoogleAccountStore(store_path=store_path, auto_detect_keychain=False)
+    acct_store.save_account(
+        store_mod.GoogleAccountRecord(
+            sub="100000000000000000842",
+            email="ultra@example.com",
+            access_token="ya29.token-before-refresh",
+            refresh_token="1//refresh-token",
+            expires_at=4_000_000_000,
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=True,
+    )
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "30"},
+            json={
+                "error": {
+                    "code": "too_many_requests",
+                    "message": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    client1 = acct.google_ai_ultra.create_client(
+        api_key="ya29.token-before-refresh",
+        http_client=httpx.Client(transport=transport),
+    )
+    acct_store.update_tokens("100000000000000000842", access_token="ya29.token-after-refresh")
+    client2 = acct.google_ai_ultra.create_client(
+        api_key="ya29.token-after-refresh",
+        http_client=httpx.Client(transport=transport),
+    )
+    client3 = acct.google_ai_ultra.create_client(
+        api_key="ya29.unpersisted-fresh-token",
+        http_client=httpx.Client(transport=transport),
+    )
+    assert client1._account_scope() == "100000000000000000842"
+    assert client2._account_scope() == "100000000000000000842"
+    assert client3._account_scope() == "100000000000000000842"
+
+    with pytest.raises(Exception) as exc1:
+        client1.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert exc1.value.details["from_cooldown"] is False
+    assert len(calls) == 1
+
+    cooldown_file = store_path.parent / "google_cooldowns.json"
+    assert cooldown_file.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(cooldown_file.stat().st_mode) == 0o600
+
+    for rotated_client in (client2, client3):
+        with pytest.raises(Exception) as exc_cached:
+            rotated_client.chat.completions.create(model="gemini-4-neon", messages=[{"role": "user", "content": "hi"}])
+        assert exc_cached.value.details["from_cooldown"] is True
+        assert "refreshes in" not in str(exc_cached.value)
+    assert len(calls) == 1
+
+
+def test_two_accounts_unmatched_token_returns_none_without_cross_account_cooldown(tmp_path, monkeypatch):
+    acct = load_plugin_module("account")
+    ep = load_plugin_module("error_policy")
+    store_mod = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ep.reset_cooldowns()
+
+    store_path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store_mod.GoogleAccountStore(store_path=store_path, auto_detect_keychain=False)
+    acct_store.save_account(
+        store_mod.GoogleAccountRecord(
+            sub="sub-acct-a",
+            email="a@example.com",
+            access_token="ya29.acct-a",
+            refresh_token="1//refresh-a",
+            expires_at=4_000_000_000,
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=False,
+    )
+    acct_store.save_account(
+        store_mod.GoogleAccountRecord(
+            sub="sub-acct-b",
+            email="b@example.com",
+            access_token="ya29.acct-b",
+            refresh_token="1//refresh-b",
+            expires_at=4_000_000_000,
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=True,
+    )
+
+    assert acct_store.resolve_account_sub("ya29.acct-a") == "sub-acct-a"
+    assert acct_store.resolve_account_sub("ya29.acct-b") == "sub-acct-b"
+    assert acct_store.resolve_account_sub("ya29.unmatched-prior") is None
+
+    def ok_response() -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "inter-ok",
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "ok"}]}],
+                "usage": {"total_tokens": 2},
+            },
+        )
+
+    def quota_429() -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "30"},
+            json={
+                "error": {
+                    "code": "too_many_requests",
+                    "message": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+                }
+            },
+        )
+
+    client_a = acct.google_ai_ultra.create_client(
+        api_key="ya29.acct-a",
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda req: ok_response())),
+    )
+    client_b = acct.google_ai_ultra.create_client(
+        api_key="ya29.acct-b",
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda req: quota_429())),
+    )
+    unmatched_calls: list[httpx.Request] = []
+    client_unmatched = acct.google_ai_ultra.create_client(
+        api_key="ya29.unmatched-prior",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: unmatched_calls.append(req) or (ok_response() if len(unmatched_calls) == 1 else quota_429())
+            )
+        ),
+    )
+
+    assert client_a._account_scope() == "sub-acct-a"
+    assert client_b._account_scope() == "sub-acct-b"
+    assert client_unmatched._account_scope() == hashlib.sha256(b"ya29.unmatched-prior").hexdigest()[:16]
+
+    # Active account B hits 429 cooldown; unmatched token does NOT inherit B's cooldown.
+    with pytest.raises(Exception) as exc_b:
+        client_b.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert exc_b.value.details["from_cooldown"] is False
+
+    resp_unmatched = client_unmatched.chat.completions.create(
+        model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}]
+    )
+    assert resp_unmatched.choices[0].message.content == "ok"
+
+    # Unmatched token hitting 429 cools down only its token-hash scope, leaving Account A unaffected.
+    with pytest.raises(Exception) as exc_u:
+        client_unmatched.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert exc_u.value.details["from_cooldown"] is False
+
+    resp_a = client_a.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert resp_a.choices[0].message.content == "ok"
+
+
+def test_cooldown_check_and_clear_do_not_block_while_account_store_lock_is_held(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    acct = load_plugin_module("account")
+    ep = load_plugin_module("error_policy")
+    store_mod = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store_path = tmp_path / "credentials" / "google_accounts.json"
+    acct_store = store_mod.GoogleAccountStore(store_path=store_path, auto_detect_keychain=False)
+    acct_store.save_account(
+        store_mod.GoogleAccountRecord(
+            sub="sub-lock-check",
+            email="lock@example.com",
+            access_token="ya29.lock-token",
+            refresh_token="1//lock-refresh",
+            expires_at=4_000_000_000,
+            dpop_jwk_private=dpop.generate_dpop_keypair(),
+        ),
+        set_active=True,
+    )
+    ep.DEFAULT_COOLDOWN_TRACKER.record_allowance_limit(
+        "gemini-4-hydrogen", 30.0, account_scope="sub-lock-check"
+    )
+
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_store_lock() -> None:
+        with acct_store._locked():
+            acquired.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_store_lock, daemon=True)
+    holder.start()
+    try:
+        assert acquired.wait(timeout=2.0)
+
+        def check_while_locked() -> None:
+            assert acct_store.cooldown_store_path() == store_path.parent / "google_cooldowns.json"
+            assert acct_store.resolve_account_sub("ya29.lock-token") == "sub-lock-check"
+            client = acct.google_ai_ultra.create_client(api_key="ya29.lock-token")
+            assert client._account_scope() == "sub-lock-check"
+            decision = ep.DEFAULT_COOLDOWN_TRACKER.active_decision(
+                "gemini-4-hydrogen", account_scope="sub-lock-check"
+            )
+            assert decision is not None and decision.kind == "allowance_limit"
+            ep.DEFAULT_COOLDOWN_TRACKER.clear("gemini-4-hydrogen", account_scope="sub-lock-check")
+            assert (
+                ep.DEFAULT_COOLDOWN_TRACKER.active_decision(
+                    "gemini-4-hydrogen", account_scope="sub-lock-check"
+                )
+                is None
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(check_while_locked).result(timeout=2.0)
+
+        if os.name == "posix":
+            assert (store_path.parent / ".google_cooldowns.json.lock").exists()
+    finally:
+        release.set()
+        holder.join(timeout=2.0)
+
+
+def test_persisted_cooldown_shared_across_trackers_cleared_by_200_and_ignores_corrupt_file(tmp_path):
+    ep = load_plugin_module("error_policy")
+    ac = load_plugin_module("account_client")
+
+    cooldown_file = tmp_path / "private" / "google_cooldowns.json"
+    cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+    now = [10_000.0]
+    tracker_a = ep.QuotaCooldownTracker(cooldown_file, clock=lambda: now[0])
+    tracker_b = ep.QuotaCooldownTracker(cooldown_file, clock=lambda: now[0])
+
+    # Corrupt or malformed files are ignored cleanly without raising
+    for bad_payload in ("{corrupt-json", "[1, 2, 3]", '{"accounts": "not-a-dict"}', '{"accounts": {"sub-1": {"expires_at": "bad"}}}'):
+        cooldown_file.write_text(bad_payload, encoding="utf-8")
+        assert tracker_a.active_decision("gemini-4-hydrogen", account_scope="sub-1") is None
+        assert tracker_b.remaining_seconds(account_scope="sub-1") is None
+        tracker_a.clear(account_scope="sub-1")
+
+    # Leave corrupt file in place; recording a cooldown overwrites it and shares across both trackers
+    cooldown_file.write_text("{corrupt-before-write", encoding="utf-8")
+    calls_a: list[httpx.Request] = []
+    calls_b: list[httpx.Request] = []
+
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        calls_a.append(request)
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "25"},
+            json={
+                "error": {
+                    "code": "too_many_requests",
+                    "message": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
+                }
+            },
+        )
+
+    client_a = ac.GoogleAccountClient(
+        api_key="ya29.proc-a",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_429)),
+        cooldown_tracker=tracker_a,
+        account_scope="sub-shared",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    client_b = ac.GoogleAccountClient(
+        api_key="ya29.proc-b",
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda req: calls_b.append(req) or httpx.Response(500))),
+        cooldown_tracker=tracker_b,
+        account_scope="sub-shared",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+
+    with pytest.raises(Exception) as exc_a:
+        client_a.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert exc_a.value.details["from_cooldown"] is False
+    assert len(calls_a) == 1
+    if os.name == "posix":
+        assert stat.S_IMODE(cooldown_file.stat().st_mode) == 0o600
+
+    # Separate tracker instance on the same file shares the cooldown without making an HTTP call
+    with pytest.raises(Exception) as exc_b:
+        client_b.chat.completions.create(model="gemini-4-carbon", messages=[{"role": "user", "content": "hi"}])
+    assert exc_b.value.details["from_cooldown"] is True
+    assert "refreshes in" not in str(exc_b.value)
+    assert len(calls_b) == 0
+
+    # A unary HTTP 200 carrying status="failed" must NOT clear an active cooldown
+    tracker_b.clear(account_scope="sub-shared")
+    assert tracker_a.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is None
+
+    def handler_200_failed_keeps_cooldown(request: httpx.Request) -> httpx.Response:
+        tracker_a.record_allowance_limit("gemini-4-hydrogen", 30.0, account_scope="sub-shared")
+        return httpx.Response(
+            200,
+            json={
+                "id": "inter-fail",
+                "status": "failed",
+                "errors": [{"code": "internal", "message": "backend error"}],
+            },
+        )
+
+    client_failed_200 = ac.GoogleAccountClient(
+        api_key="ya29.proc-b",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_200_failed_keeps_cooldown)),
+        cooldown_tracker=tracker_b,
+        account_scope="sub-shared",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    with pytest.raises(Exception):
+        client_failed_200.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert tracker_a.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is not None
+    tracker_b.clear(account_scope="sub-shared")
+
+    def handler_200_clears_inflight_cooldown(request: httpx.Request) -> httpx.Response:
+        # Simulate a peer process recording a cooldown while this request was already in flight.
+        tracker_a.record_allowance_limit("gemini-4-hydrogen", 30.0, account_scope="sub-shared")
+        assert tracker_b.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is not None
+        return httpx.Response(
+            200,
+            json={
+                "id": "inter-ok",
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "hello"}]}],
+                "usage": {"total_tokens": 4},
+            },
+        )
+
+    client_ok = ac.GoogleAccountClient(
+        api_key="ya29.proc-b",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_200_clears_inflight_cooldown)),
+        cooldown_tracker=tracker_b,
+        account_scope="sub-shared",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    resp = client_ok.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+    assert resp.choices[0].message.content == "hello"
+    assert tracker_a.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is None
+    assert tracker_b.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is None
+
+    # A streaming HTTP 200 response also clears the persisted cooldown
+    def handler_stream_200(request: httpx.Request) -> httpx.Response:
+        tracker_a.record_allowance_limit("gemini-4-hydrogen", 30.0, account_scope="sub-shared")
+        assert tracker_b.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is not None
+        sse = (
+            'data: {"event_type": "interaction.completed", '
+            '"interaction": {"id": "inter-s1", "status": "completed", "usage": {"total_tokens": 3}}}\n\n'
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=sse)
+
+    client_stream_ok = ac.GoogleAccountClient(
+        api_key="ya29.proc-b",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_stream_200)),
+        cooldown_tracker=tracker_b,
+        account_scope="sub-shared",
+        sleep=lambda _: None,
+        jitter=lambda: 0.0,
+    )
+    chunks = list(
+        client_stream_ok.chat.completions.create(
+            model="gemini-4-hydrogen",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+        )
+    )
+    assert chunks and chunks[-1].choices[0].finish_reason == "stop"
+    assert tracker_a.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is None
+    assert tracker_b.active_decision("gemini-4-hydrogen", account_scope="sub-shared") is None
 
 
 def test_dpop_es256_proof_structure():

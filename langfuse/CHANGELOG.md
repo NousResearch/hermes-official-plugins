@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Generations are named `LLM call` instead of `LLM call 1`, `LLM call 2`, and so on. Evaluators,
+  dashboards and saved views target observations by name, so a name that changed with every step of
+  the agent loop made a filter on "the model call" match only one step. The step index is now the
+  `api_call_count` metadata key. **Saved filters and evaluators that match the old `LLM call N` names
+  stop matching new data; point them at `LLM call`.**
+
 ## [2.1.0] - 2026-11-28
 
 ### Added

@@ -209,7 +209,7 @@ def test_authentication_failed_last_pooled_login_stays_logged_out_even_when_sign
     assert extract_api_error_context(err).get('reason') == 'invalid_token'
 
 
-def test_missing_or_logged_out_claude_code_fails_closed_without_fallback(profile, tmp_path):
+def test_missing_or_logged_out_claude_code_leaves_the_fallback_chain_open(profile, tmp_path):
     from agent.error_classifier import FailoverReason, classify_api_error
 
     logged_out = _native(tmp_path, 'authentication_failed:Not logged in · Please run /login', profile.create_client)
@@ -220,14 +220,15 @@ def test_missing_or_logged_out_claude_code_fails_closed_without_fallback(profile
         logged_out.close()
     assert type(raised.value).__name__ == 'ClaudeCodeLoggedOut'
     logged_out_verdict = classify_api_error(raised.value, provider=profile.name, model='sonnet')
-    # A signed-out login still rotates within the profile's own credential pool (#441/#37/#658), then fails closed.
+    # A signed-out login rotates within the profile's own credential pool first (#441/#37/#658), then the user's
+    # fallback_providers serve the turn (core announces the switch).
     assert (logged_out_verdict.reason, logged_out_verdict.retryable, logged_out_verdict.should_rotate_credential,
-            logged_out_verdict.should_fallback) == (FailoverReason.auth, False, True, False)
+            logged_out_verdict.should_fallback) == (FailoverReason.auth, False, True, True)
     missing = directsdk.ClaudeCodeMissing(directsdk.INSTALL_HINT)
     missing_verdict = classify_api_error(missing, provider=profile.name, model='sonnet')
-    # A missing binary is host-wide: no retry, no pool rotation, no provider fallback.
+    # A missing binary is host-wide: no retry and no pool rotation; a configured fallback may serve the turn.
     assert (missing_verdict.reason, missing_verdict.retryable, missing_verdict.should_rotate_credential,
-            missing_verdict.should_fallback) == (FailoverReason.auth_permanent, False, False, False)
+            missing_verdict.should_fallback) == (FailoverReason.auth_permanent, False, False, True)
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='the POSIX one-line form; Windows renders a PowerShell $env: prefix')

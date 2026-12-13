@@ -68,11 +68,13 @@ OVERRIDE_ENV = "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND"
 
 def missing_hint(command, env):
     """Why no Claude Code resolves: a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere is named (the CLI
-    moved between installs, #164760; the pin is never second-guessed while it resolves), else the install step."""
+    moved between installs, #164760; the pin is never second-guessed while it resolves), with the install step."""
     pinned = (env.get(OVERRIDE_ENV) or "").strip() if not command else ""
     if pinned:
-        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Remove it from {_hermes_env_file()} (or point it "
-                f"at the new path), then try again.")
+        # Only reached when `claude` does not resolve either (``_resolve`` falls back to it past a dead pin).
+        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Claude Code is not installed where Hermes "
+                f"runs either: remove it from {_hermes_env_file()} (or point it at the new path), or "
+                f"{INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
     return INSTALL_HINT
 
 
@@ -83,11 +85,13 @@ def cli_word(path):
     return "claude" if found and os.path.realpath(found) == os.path.realpath(path) else path
 
 
-def shell_line(argv, env=None):
-    """``argv`` after ``env`` assignments as one line the user can paste: POSIX shells, PowerShell on Windows."""
-    if os.name == "nt":
+def shell_line(argv, env=None, *, windows=None):
+    """``argv`` after ``env`` assignments as one line the user can paste: POSIX shells, PowerShell on Windows
+    (``windows`` defaults to this host). PowerShell runs a quoted path only behind ``&``."""
+    if os.name == "nt" if windows is None else windows:
         prefix = "".join(f'$env:{name}="{value}"; ' for name, value in (env or {}).items())
-        return prefix + subprocess.list2cmdline(argv)
+        line = subprocess.list2cmdline(argv)
+        return prefix + ("& " if line.startswith('"') else "") + line
     import shlex
     return "".join(f"{name}={shlex.quote(str(value))} " for name, value in (env or {}).items()) + shlex.join(argv)
 
@@ -170,7 +174,12 @@ def _cli_version(exe, env):
 
 
 def _resolve(command, env):
-    command = list(command) if command else [env.get(OVERRIDE_ENV) or "claude"]
+    pinned = "" if command else (env.get(OVERRIDE_ENV) or "").strip()
+    if pinned:
+        # A pin that resolves is the user's choice; one that points nowhere (the CLI moved between installs)
+        # falls back to `claude`, as core's launch does (#164760), so setup and the turn agree on the binary.
+        return _resolve([pinned], env) or _resolve(["claude"], env)
+    command = list(command) if command else ["claude"]
     head = command[0]
     exe = head if os.path.isabs(head) and os.access(head, os.X_OK) else shutil.which(head, path=env.get("PATH") or os.defpath)
     # Only the default bare name is second-guessed: an explicit command or override is the user's
@@ -195,7 +204,7 @@ def _resolve(command, env):
 # config.yaml (plugin.yaml `config_schema`; Desktop → Capabilities → Plugins, or `hermes config set`).
 PLUGIN_ID = "claude-subscription-directsdk-experimental"
 POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or signed out (`hermes auth list "
-                 f"{PLUGIN_ID}`), and Hermes does not fall back to another account.")
+                 f"{PLUGIN_ID}`).")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
 # The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
@@ -653,7 +662,14 @@ def login_evidence(env=None):
     """``(True, source)`` when this profile has a Claude subscription login, read without starting Claude Code, else
     ``(False, None)``: a setup-token in the child's env, or the ``oauthAccount`` Claude Code writes to its
     ``.claude.json`` at sign-in and removes at sign-out (on every OS: the macOS Keychain holds only the token).
-    Account metadata only; no token is read."""
+    Account metadata only; no token is read. A profile running on pooled logins answers for the pool: core serves
+    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says."""
+    try:
+        from agent.credential_pool_plugin import external_process_pool_key
+    except ImportError:  # a core without the external-process pool seam
+        external_process_pool_key = None
+    if external_process_pool_key is not None and external_process_pool_key(PLUGIN_ID):
+        return True, "pooled Claude login"
     try:
         child = apply_login(apply_config_dir(dict(os.environ if env is None else env)))
     except (ClaudeCodeLoggedOut, UnscopedSecretError):

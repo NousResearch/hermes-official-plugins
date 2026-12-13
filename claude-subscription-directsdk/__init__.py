@@ -10,7 +10,7 @@ from providers.base import ProviderProfile
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
     from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
-    from .directsdk_setup import INSTALL_HINT, _resolve
+    from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
     # and a lazy relative import inside a method then fails as "No module named 'directsdk'".
@@ -19,7 +19,7 @@ try:
     from . import login_pool as _login_pool
 except ImportError:
     from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
-    from directsdk_setup import INSTALL_HINT, _resolve
+    from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent
     import directsdk as _directsdk
     import directsdk_setup as _directsdk_setup
@@ -250,19 +250,21 @@ def classify_api_error(error, **_):
         return {'reason': 'model_not_found', 'retryable': False, 'should_fallback': True}
     if type(error).__name__ == 'RequestRejected':
         return {'reason': 'format_error', 'retryable': False, 'should_fallback': True}
-    # No Claude Code or no login where native runs: a retry cannot fix it and a fallback provider would bill a
-    # different account, so fail closed with the install/login hint (hermes-agent#132337). Matched by name: the
-    # Hermes loader and the flat test path import directsdk as two different modules. `display_message` is the
-    # chat's whole reply on a core that shows a provider's own sentence: the exact command for this profile's login.
+    # No Claude Code or no login where native runs: a retry cannot fix it. The user's configured fallback_providers
+    # (and first the next pooled login) stay available: core switches with a visible "Provider fallback" notice, and
+    # with no fallback configured the turn ends on the install/sign-in sentence. Matched by name: the Hermes loader
+    # and the flat test path import directsdk as two different modules. `display_message` is the chat's whole reply
+    # on a core that shows a provider's own sentence: the exact command for this profile's login.
     if type(error).__name__ == 'ClaudeCodeLoggedOut':
         # reason=auth + rotation: a pooled login that is signed out (or a Console key, #658) leaves rotation and the
-        # next healthy login serves the turn (#441/#37); only with none left does the turn fail closed.
-        return {'reason': 'auth', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': False,
+        # next healthy login serves the turn (#441/#37); with none left, the fallback chain does.
+        return {'reason': 'auth', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': True,
                 'error_context': {'display_message': getattr(error, 'user_message', None) or str(error)}}
     if type(error).__name__ == 'ClaudeCodeMissing':
-        # Host-wide: no retry, no pooled login's health touched, no provider switch.
+        # Host-wide: no retry and no pooled login's health touched; the fallback chain may serve the turn.
         return {'reason': 'auth_permanent', 'retryable': False, 'should_rotate_credential': False,
-                'should_fallback': False, 'error_context': {'display_message': str(error)}}
+                'should_fallback': True, 'error_context': {'display_message': str(error)}}
+
     return None
 
 
@@ -306,4 +308,5 @@ register_provider(profile)
 # The provider stays registered when Claude Code is missing so `hermes model` can show the
 # install hint; the request path (`directsdk.Client`) refuses with the same message.
 if _found is None:
-    logger.warning("%s: %s", profile.display_name, INSTALL_HINT)
+    # Names a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere, like setup and the refusal do.
+    logger.warning("%s: %s", profile.display_name, missing_hint(None, os.environ))

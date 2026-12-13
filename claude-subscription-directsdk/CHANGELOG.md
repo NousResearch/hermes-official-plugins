@@ -2,10 +2,13 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-12
+
 ### Fixed
 
-- Under `isolate_profile_logins`, a served profile without its own `CLAUDE_CODE_OAUTH_TOKEN` whose `claude_config_dir` (or profile-scoped `CLAUDE_CONFIG_DIR` / `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`) is relative or resolves — through `~`, `..`, symlinks, or case-insensitive paths — to the shared native login is now refused with `ClaudeCodeLoggedOut` instead of falling back to the launch process's login (#729, building on #770 by @SHANNWD).
-- The `hermes auth add` prompt says that typing is hidden, so an empty-looking prompt is not mistaken for a hang.
+- With several pooled logins, a config-directory login that Claude Code refuses once (`authentication_failed` before any request, e.g. a refresh that lost a race) while its own `claude auth status` still reads signed in to a subscription is benched for five minutes and the next login takes the request, instead of being marked signed out for good until `hermes auth status` or `hermes auth reset`. A login that really is signed out, a `claude setup-token` login, a single login and the last login still in rotation keep today's signed-out answer with the sign-in hint (#689, #695, thanks @kvnloo and @willbohn).
+- Under `isolate_profile_logins`, a served profile without its own `CLAUDE_CODE_OAUTH_TOKEN` whose `claude_config_dir` (or profile-scoped `CLAUDE_CONFIG_DIR` / `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`) is relative or resolves (through `~`, `..`, symlinks or case-insensitive paths) to the shared native login is now refused with the sign-in hint instead of running on the login of the profile Hermes was started for (#729, #802, thanks @willbohn, building on #770 by @SHANNWD).
+- The `hermes auth add` prompt says that typing is hidden, so an empty-looking prompt is not mistaken for a hang (#686, thanks @MK-Henry).
 
 ## [0.5.2] - 2026-12-08
 

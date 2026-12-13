@@ -10,6 +10,7 @@ token: a directory row only points at a login Claude Code keeps.
 """
 import getpass
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -55,12 +56,20 @@ def parse_login(value):
     if value.startswith(TOKEN_KEY_PREFIX):
         return value
     path = os.path.abspath(os.path.expanduser(value))
+    if not os.path.isdir(path) and value.startswith(("/", "~", ".")) and " " not in value:
+        # Plainly a path (no token starts like one): the sign-in that creates it is runnable as shown.
+        raise SystemExit(f"Not added: {path} doesn't exist. To sign a Claude account in there, run "
+                         f"`{sign_in_command(config_dir=path)}`, then run `{_add_command()} --api-key {_quoted(path)}` again.")
     if not os.path.isdir(path):
         # Never echoed: a mistyped paste may be a secret.
         raise SystemExit("Not added: that is neither a `claude setup-token` token (those start with sk-ant-oat) nor an "
                          "existing folder. Check the path and try again. For a new login, sign in first: run `claude auth "
                          "login` with CLAUDE_CONFIG_DIR set to the folder you want, then add that folder.")
     return CONFIG_DIR_KEY_PREFIX + path
+
+
+def _quoted(path):
+    return path if os.name == "nt" else shlex.quote(path)
 
 
 def _add_command():
@@ -160,7 +169,7 @@ def add_login(args):
     if login[0] == "config_dir" and not status["logged_in"] and not _has_live_login(pool):
         # As the pool's only login it would take over from the profile's own and fail every request until signed in.
         raise SystemExit(f"Not added: no Claude account is signed in to {login[1]}. Sign in with "
-                         f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()}` again.")
+                         f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()} --api-key {_quoted(login[1])}` again.")
     twin = _same_account(pool, login)
     if twin:
         raise SystemExit(twin)
@@ -198,7 +207,7 @@ def _same_account(pool, login):
             who = f" ({mine[1]})" if mine[1] else ""
             return (f"Not added: {login[1]} is signed in to the same Claude account{who} as login #{index} "
                     f"\"{entry.label}\", so it shares that plan limit. To add another account, sign it in with "
-                    f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()}` again.")
+                    f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()} --api-key {_quoted(login[1])}` again.")
     return None
 
 

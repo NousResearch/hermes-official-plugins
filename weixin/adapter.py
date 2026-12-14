@@ -1259,7 +1259,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=True, message_id=last_message_id)
         except Exception as exc:
             logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), shown := describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc))
-            return SendResult(success=False, error=shown)  # the text may echo the proxy URL
+            # A later chunk failed after earlier ones landed: mark it with core's ``partial_overflow`` contract (the
+            # shape ``send_chunks`` sets) so the send retry and the plain-text fallback do not re-send the head the
+            # peer already has. ``last_message_id`` is set only once a chunk landed, so ``idx`` is the failing one.
+            partial = None if last_message_id is None else {
+                "partial_overflow": True, "delivered_chunks": idx, "total_chunks": len(chunks)}
+            return SendResult(success=False, error=shown, raw_response=partial)  # the text may echo the proxy URL
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """Return a valid typing ticket, refreshing via getConfig once the 600s TTL evicts it —

@@ -164,7 +164,7 @@ CA_BUNDLE_VARS: tuple[str, ...] = (
 # lists the same directories for its container backends
 # (tools/credential_files.py _CACHE_DIRS). Read-only, so a command cannot
 # plant a file there that a later turn would take for an upload.
-STAGED_INPUT_DIRS: tuple[str, ...] = ("attachments", "images", "composer-pastes")
+STAGED_INPUT_DIRS: tuple[str, ...] = ("attachments", "images", "composer-pastes", "skills")
 
 DEFAULT_PROFILE = "network"
 DEFAULT_HOME_MODE = "auto"

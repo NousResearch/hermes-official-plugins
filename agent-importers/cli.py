@@ -34,6 +34,8 @@ GROK_BOT = "grok-bot"
 OPENBOT = "openbot"
 # Flags only the routine-carrying importers (grok-bot, openbot) understand, as (dest, "not passed").
 _ROUTINE_FLAGS = (("activate_routines", False), ("bot", None))
+# Flags only `import-agent grok-bot` understands.
+_GROK_BOT_ONLY_FLAGS = (("status", False), ("export_prompt", False))
 # Flags only `import-agent openclaw` understands, as (dest, value meaning "not passed").
 _OPENCLAW_ONLY_FLAGS = (("preset", None), ("migrate_secrets", False), ("no_backup", False),
                         ("workspace_target", None), ("skill_conflict", None))
@@ -251,7 +253,16 @@ def setup_cli(parser) -> None:
              "don't run alongside the originals until you turn those off)")
     parser.add_argument(
         "--bot", action="append", metavar="NAME",
-        help="Grok Bot / OpenBot: import only this Bot or agent, by name (repeatable)")
+        help="Grok Bot / OpenBot: import only this Bot or agent, by name (repeatable). Grok Bot: an "
+             "export from a different Bot is refused unless you confirm it")
+    parser.add_argument(
+        "--status", action="store_true",
+        help="Grok Bot: list every Bot as imported (and into which profile), exported but not "
+             "imported, or still needing an export; changes nothing")
+    parser.add_argument(
+        "--export-prompt", action="store_true",
+        help="Grok Bot: print the message that makes a Bot export itself, labelled for the Bot(s) "
+             "named with --bot, and stop")
 
 
 def handle_cli(args) -> None:
@@ -317,6 +328,54 @@ def _flags_passed(args, flags) -> list[str]:
             if getattr(args, dest, unset) != unset]
 
 
+def _grok_bot_read_only(args) -> None:
+    """``--status`` (where the migration stands) or ``--export-prompt`` (one Bot's export steps):
+    both only print."""
+    from hermes_cli.cli_output import print_error
+
+    from .grok_bot import print_export_instructions
+    from .grok_bot_status import print_progress
+    if args.status:
+        if args.source == "-":
+            print()
+            print_error("--status reads export files; --source - is for importing a pasted reply.")
+            raise SystemExit(1)
+        print_progress(Path(args.source).expanduser().resolve() if args.source else None)
+        return
+    _print_banner()
+    print_export_instructions(None, args.bot or ())
+
+
+def _confirm_picked_bots(make_importer, args) -> None:
+    """``--bot`` picked a Bot the export does not hold (a reply copied from another Bot's chat, or a
+    near-identical name): say so plainly. With none of the picked Bots in it, nothing is imported
+    unless the user confirms importing the export's own Bot(s) instead; ``-y`` does not confirm it."""
+    from hermes_cli.cli_output import print_error, print_info, prompt_yes_no
+
+    if not args.bot:
+        return
+    found = [str(bot["name"]).strip() for _, bot in make_importer(False).load_bots()]
+    have = {name.lower() for name in found}
+    missing = [name for name in args.bot if name.strip().lower() not in have]
+    if not found or not missing:  # an unreadable export is reported by the import itself
+        return
+    print()
+    if len(missing) < len(args.bot):
+        print_info(f"Not in this export, so not imported: {', '.join(repr(n) for n in missing)}.")
+        return
+    print_error(f"This export is from a different Bot. You picked {', '.join(repr(n) for n in missing)}; "
+                f"the export is from {', '.join(repr(n) for n in found)}.")
+    print_info("Pasted into the wrong chat? Get the picked Bot's own export: "
+               f"hermes import-agent grok-bot --export-prompt --bot {shlex.quote(missing[0])}")
+    if args.yes or args.dry_run or not sys.stdin.isatty():
+        print_info("Nothing was imported.")
+        raise SystemExit(1)
+    if not prompt_yes_no(f"Import {', '.join(repr(n) for n in found)} instead?", default=False):
+        print_info("Nothing was imported.")
+        raise SystemExit(1)
+    args.bot = found
+
+
 def import_agent_command(args) -> None:
     """Handle ``hermes import-agent``."""
     from hermes_cli.cli_output import (print_error, print_header, print_info, print_success,
@@ -332,17 +391,22 @@ def import_agent_command(args) -> None:
     agent = _resolve_agent(args)
     if agent is None:
         return
-    if agent == OPENCLAW:
-        from .openclaw import migrate_command
-        migrate_command(args)
-        return
+    # Before the OpenClaw hand-off too: a read-only `--status` must never run a migration.
     for owners, label, flags in (((OPENCLAW,), "OpenClaw", _OPENCLAW_ONLY_FLAGS),
-                                 ((GROK_BOT, OPENBOT), "Grok Bot and OpenBot", _ROUTINE_FLAGS)):
+                                 ((GROK_BOT, OPENBOT), "Grok Bot and OpenBot", _ROUTINE_FLAGS),
+                                 ((GROK_BOT,), "Grok Bot", _GROK_BOT_ONLY_FLAGS)):
         if agent not in owners and (passed := _flags_passed(args, flags)):
             print()
             print_error(f"{', '.join(passed)} only apply to {label} imports; nothing was imported.")
             print_info(f"Use them with: hermes import-agent {owners[0]} {' '.join(passed)} ...")
             return
+    if agent == OPENCLAW:
+        from .openclaw import migrate_command
+        migrate_command(args)
+        return
+    if agent == GROK_BOT and (args.status or args.export_prompt):
+        _grok_bot_read_only(args)
+        return
     explicit_source, overwrite = args.source, args.overwrite
     from_setup = getattr(args, "from_setup", False)
     hermes_home = get_hermes_home()
@@ -362,6 +426,8 @@ def import_agent_command(args) -> None:
                                    execute=execute, overwrite=overwrite,
                                    activate_routines=args.activate_routines,
                                    bot_names=([target.bot] if target else args.bot) or (), pasted=pasted)
+
+        _confirm_picked_bots(make_importer, args)
     elif agent == OPENBOT:
         from .openbot import OpenBotImporter, find_user_data
         _print_banner()

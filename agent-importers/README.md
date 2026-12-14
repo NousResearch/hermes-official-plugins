@@ -129,13 +129,38 @@ explicitly and always imports into the current profile.
 | Flag | Meaning |
 |---|---|
 | `--source <path>` | An export file, a pasted reply, a folder of them, or `-` for stdin |
-| `--bot <name>` | Only this Bot from an export holding several (repeatable) |
+| `--bot <name>` | Only this Bot from an export holding several (repeatable). An export from a different Bot is refused |
 | `--activate-routines` | Create the cron jobs running instead of paused |
+| `--status` | Where the migration stands, per Bot; changes nothing |
+| `--export-prompt` | Print the export message and stop; with `--bot <name>`, labelled for that Bot |
 
 Run it once per Bot into the profile that should own that Bot's work: `hermes -p <profile> import-agent
 grok-bot --source <file>`. An export carrying credential-looking keys is refused whole, and
 token-shaped strings inside text are replaced with `[redacted]`. Re-running skips routines whose cron
 job already exists. Grok exports are one-off files, so they are not part of `--sync`.
+
+### Many Bots, over several days
+
+`hermes import-agent grok-bot --status` lists every Bot the Grok Bot app on this computer knows, every
+Bot an export holds and every Bot a profile has imported, each as one of:
+
+- **imported**, with the profile(s) it went into and the date;
+- **exported, not imported**: an export was found (in `~/Downloads`, or `--source <folder>`), but
+  no profile has applied it yet; the line shows the command that imports it;
+- **needs an export**: the line shows the command that prints that Bot's export steps.
+
+An export that cannot be read (cut off, or refused for carrying credentials) is listed as a problem
+and does not move its Bot forward. A profile records each Bot when an import is applied to it, in
+`grok-bot-import/imported.json`; imports from before this version are recognised by the import note
+they left in `memories/MEMORY.md` (written for Bots with routines). `--status` reads the current
+profile, the default one and every other profile, and writes nothing.
+
+`hermes import-agent grok-bot --export-prompt --bot "<name>"` prints the export message with the Bot it
+is meant for named above it (and its place in the app's Bot list); the message itself is the same for
+every Bot. Importing with `--bot "<name>"` then checks the export: one written by another Bot (pasted
+into the wrong chat, or a near-identical name) is named as a mismatch and nothing is imported. At an
+interactive prompt you can choose to import the export's own Bot instead; `-y` and non-interactive
+runs never take that choice for you and exit 1.
 
 ## OpenBot
 

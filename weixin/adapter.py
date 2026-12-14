@@ -1067,6 +1067,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
             await self._token_store.set(self._account_id, sender_id, context_token)
+        await self._flush_held_outbound(sender_id)
         if self._poll_session and self._token and not self._typing_cache.get(sender_id):
             asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
         media_paths: list[str] = []
@@ -1258,8 +1259,53 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     await asyncio.sleep(self._send_chunk_delay_seconds)
             return SendResult(success=True, message_id=last_message_id)
         except Exception as exc:
+            if "session not ready" in str(exc).lower() and chunks:
+                remaining = "\n".join(chunks[idx:])
+                self._hold_outbound_text(chat_id, remaining, context_token=context_token)
+                logger.warning("[%s] session not ready for %s; held %d chunk(s) for next inbound message", self.name, _safe_id(chat_id), len(chunks) - idx)
             logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), shown := describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc))
             return SendResult(success=False, error=shown)  # the text may echo the proxy URL
+
+    def _hold_outbound_text(self, chat_id: str, text: str, *, context_token: Optional[str] = None) -> None:
+        """Buffer outbound text when iLink reports the peer session is not ready (#855)."""
+        if not text or not text.strip():
+            return
+        held = getattr(self, "_held_outbound", None)
+        if held is None:
+            held = {}
+            self._held_outbound = held
+        queue = held.setdefault(chat_id, [])
+        if len(queue) >= 20:
+            queue.pop(0)
+        queue.append({"text": text, "context_token": context_token})
+
+    async def _flush_held_outbound(self, chat_id: str) -> int:
+        """Deliver any buffered outbound text once the peer sends a fresh inbound message."""
+        held = getattr(self, "_held_outbound", None)
+        if not held or not self._send_session or not self._token:
+            return 0
+        queue = held.pop(chat_id, [])
+        if not queue:
+            return 0
+        sent = 0
+        context_token = self._token_store.get(self._account_id, chat_id)
+        for idx, item in enumerate(queue):
+            try:
+                for chunk in self._split_text(item["text"]):
+                    if chunk and chunk.strip():
+                        await self._send_text_chunk(
+                            chat_id=chat_id,
+                            chunk=chunk,
+                            context_token=context_token,
+                            client_id=f"hermes-weixin-{uuid.uuid4().hex}",
+                        )
+                sent += 1
+            except Exception as exc:
+                logger.warning("[%s] failed flushing held outbound for %s: %s", self.name, _safe_id(chat_id), exc)
+                if "session not ready" in str(exc).lower():
+                    held[chat_id] = queue[idx:] + held.get(chat_id, [])
+                break
+        return sent
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """Return a valid typing ticket, refreshing via getConfig once the 600s TTL evicts it —

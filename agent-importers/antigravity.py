@@ -46,8 +46,8 @@ _ON_DEMAND = {
     "manual": "loads only when @-mentioned",
 }
 _UNSUPPORTED = (
-    ("hooks.json", "hooks", "Antigravity hooks run its own lifecycle events; recreate them as Hermes "
-                            "shell hooks if you need them"),
+    ("hooks.json", "hooks", "Antigravity hooks are not imported; recreate the ones you need as Hermes "
+                            "shell hooks"),
     ("plugins", "plugins", "Antigravity plugins are not Hermes plugins; look for a Hermes plugin or "
                            "MCP server that does the same"),
     ("agents", "custom-agents", "custom agents have no direct Hermes equivalent; a profile or a "

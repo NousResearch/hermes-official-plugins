@@ -627,9 +627,6 @@ def _antigravity_source(args, hermes_home: Path):
     plans = plan_project_profiles(folders, _profile_home, get_default_hermes_root() / "profiles")
     targets: list[Optional[_BotTarget]] = [None] if personal.is_dir() else []
     targets += [_BotTarget(bot=str(p.folder), profile=p.profile, home=p.home) for p in plans]
-    for plan in plans:
-        print_info(f"Project:     {plan.folder} → profile '{plan.profile}'"
-                   + ("" if plan.exists else " (created when you confirm)"))
 
     def make_importer(execute: bool, target: Optional[_BotTarget] = None):
         if target is None:
@@ -638,7 +635,9 @@ def _antigravity_source(args, hermes_home: Path):
         return AntigravityImporter(Path(target.bot), target.home, project=True, execute=execute,
                                    overwrite=args.overwrite)
 
-    label = ", ".join(([str(personal)] if personal.is_dir() else []) + [str(f) for f in folders])
+    label = str(personal) if personal.is_dir() else "(no ~/.gemini; project folders only)"
+    label += "".join(f"\n  Project:     {p.folder} → profile '{p.profile}'"
+                     + ("" if p.exists else " (created when you confirm)") for p in plans)
     return make_importer, label, targets, {p.profile for p in plans if not p.exists}
 
 

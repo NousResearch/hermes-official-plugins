@@ -122,7 +122,8 @@ def test_status_refuses_wrong_shaped_exports_and_keeps_every_part_of_a_split_one
     assert "agenda-1.json + agenda-2.json" in rows["Agenda"]
     step = rows["Agenda"].split("next: ", 1)[1].strip()
     assert step == "hermes import-agent grok-bot --source ~/exports --bot Agenda"
-    monkeypatch.setenv("HOME", str(tmp_path))  # the shell's ~ is the faked home
+    monkeypatch.setenv("HOME", str(tmp_path))  # the shell's ~ is the faked home ...
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # ... and on Windows
     with pytest.raises(SystemExit):  # the unreadable Pesquisa file is still reported
         _run([*shlex.split(step)[2:], "-y"])
     memory = (home / "memories" / "MEMORY.md").read_text(encoding="utf-8")

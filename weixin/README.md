@@ -70,6 +70,12 @@ marker names the quote instead of restating it. Only the first `ITEM_TEXT` item'
 inspected. The degraded path never logs the quoted title or body — one debug line records the shape
 (`item_type`, whether an id and a title exist) and nothing else.
 
+## Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| Scheduled/cron message never arrived, but the gateway is running | The iLink peer session went stale — the peer's `context_token` only refreshes when they send a message, so proactive sends (cron, notifications) fail with `ret=-2 errmsg=prepare failed`. Send the bot any message (or re-pair) to re-establish the session. |
+
 ## Tests
 
 ```bash

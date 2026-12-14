@@ -24,6 +24,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -288,7 +289,29 @@ def _validated_bots(data: dict[str, Any]) -> list[dict[str, Any]]:
     for i, bot in enumerate(bots):
         if not isinstance(bot, dict) or not str(bot.get("name") or "").strip():
             raise ExportFormatError(f"bots[{i}] needs a name")
+        # A field of the wrong shape would otherwise be dropped without a word and the Bot counted
+        # as exported; refuse the file instead so the Bot is asked again.
+        for field, kind in _FIELD_SHAPES.items():
+            value = bot.get(field)
+            if value is not None and not _has_shape(value, kind):
+                raise ExportFormatError(f"{str(bot['name']).strip()!r}: \"{field}\" is not {_SHAPE_WORDS[kind]}; "
+                                        "ask the Bot to export again")
     return bots
+
+
+# The export prompt's shape per field: list of objects, list of text, text, or an object.
+_FIELD_SHAPES = {"routines": "objects", "skills": "objects", "apps": "objects", "memories": "texts",
+                 "user_facts": "texts", "instructions": "text", "mcp_servers": "object"}
+_SHAPE_WORDS = {"objects": "a list of objects", "texts": "a list of text", "text": "text", "object": "an object"}
+
+
+def _has_shape(value: Any, kind: str) -> bool:
+    if kind == "text":
+        return isinstance(value, str)
+    if kind == "object":
+        return isinstance(value, dict)
+    item = dict if kind == "objects" else str
+    return isinstance(value, list) and all(isinstance(v, item) for v in value)
 
 
 def _strings(value: Any) -> list[str]:
@@ -348,6 +371,7 @@ class GrokBotImporter(AgentImporter):
         self.stripped_secrets: list[str] = []
         self._claimed_slugs: dict[str, str] = {}  # skill folder name → which skill took it this run
         self._exported: dict[str, set[str]] = {}  # bot name (lowercase) → slugs of its exported routines
+        self.origins: dict[str, list[Path]] = {}  # bot name (lowercase) → every export file it is in
 
     def run(self) -> dict[str, Any]:
         bots = self.load_bots()
@@ -409,9 +433,14 @@ class GrokBotImporter(AgentImporter):
             if redacted:
                 self.stripped_secrets.append(f"{path.name}: {redacted} token-like value(s) redacted")
             found.extend((path, bot) for bot in parsed)
-        # The same Bot across files (a split export, or one exported twice) imports once.
-        origin = {str(b["name"]).strip().lower(): p for p, b in found}
-        return [(origin[str(b["name"]).strip().lower()], b) for b in merge_bots([b for _, b in found])]
+        # The same Bot across files (a split export, or one exported twice) imports once; every file
+        # it came from is kept in ``origins`` so a status can point at all of them.
+        self.origins = {}
+        for p, b in found:
+            files = self.origins.setdefault(str(b["name"]).strip().lower(), [])
+            if p not in files:
+                files.append(p)
+        return [(self.origins[str(b["name"]).strip().lower()][-1], b) for b in merge_bots([b for _, b in found])]
 
     def _import_bot(self, path: Path, bot: dict[str, Any], single: bool) -> None:
         name = str(bot["name"]).strip()
@@ -756,10 +785,13 @@ def _zone_note(routine: dict[str, Any], kwargs: dict[str, Any]) -> str:
     return f"this Hermes cannot pin a zone per job, so it runs in the profile's time zone, not {tz}"
 
 
-def print_export_instructions(prompt_file: Optional[Path], picked: Sequence[str] = ()) -> None:
+def print_export_instructions(prompt_file: Optional[Path], picked: Sequence[str] = (),
+                              standalone: bool = False) -> None:
     """The export steps. With ``picked`` Bot names, the steps say which Bot's chat the message goes
     into; the names stay outside the message, which is the same for every Bot (the Bot writes its own
-    name into the export, and the import checks it against the pick)."""
+    name into the export, and the import checks it against the pick). Every import command printed
+    keeps the pick. ``standalone``: printed by ``--export-prompt``, which waits for nothing, so step 2
+    names the commands that import the reply instead of "press Enter"."""
     from hermes_cli.cli_output import print_header, print_info
 
     from .grok_bot_cache import read_cache
@@ -790,10 +822,17 @@ def print_export_instructions(prompt_file: Optional[Path], picked: Sequence[str]
     print()
     print(EXPORT_PROMPT)
     print_header("Step 2 — bring the export back")
-    print_info("Copy the Bot's whole reply and press Enter when asked, or save the file it attaches")
-    print_info("to ~/Downloads (grok-bot-export-<bot>.json, one per Bot) and run this command again.")
-    print_info("Exports in ~/Downloads named grok-bot-export*.json are found without --source; a file")
-    print_info("elsewhere: hermes import-agent grok-bot --source <file>")
+    command = "hermes import-agent grok-bot" + "".join(f" --bot {shlex.quote(name)}" for name in picked)
+    if standalone:  # this command only prints: name the import commands themselves
+        print_info("Copy the Bot's whole reply, run this and paste it (end with Ctrl-D; Ctrl-Z then Enter")
+        print_info(f"on Windows):  {command} --source -")
+        print_info("Or save the file it attaches to ~/Downloads (grok-bot-export-<bot>.json) and run:")
+        print_info(f"  {command}")
+    else:
+        print_info("Copy the Bot's whole reply and press Enter when asked, or save the file it attaches")
+        print_info("to ~/Downloads (grok-bot-export-<bot>.json, one per Bot) and run this command again.")
+        print_info("Exports in ~/Downloads named grok-bot-export*.json are found without --source.")
+    print_info(f"A file elsewhere: {command} --source <file>")
 
 
 # Stands for the export read from stdin (``--source -``); the text rides on the importer.

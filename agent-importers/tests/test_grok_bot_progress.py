@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -96,25 +99,67 @@ def test_status_lists_the_bots_still_to_export_across_profiles_and_restarts(tmp_
     assert "needs an export" in rows["Gamma"] and "--export-prompt --bot Gamma" in rows["Gamma"]
 
 
+def test_status_refuses_wrong_shaped_exports_and_keeps_every_part_of_a_split_one(tmp_path, monkeypatch, capsys):
+    """An export whose ``routines`` is text, not a list, is a problem, never progress (the import
+    refuses it too). A Bot split across two files points at both, and following its next step
+    imports what each part holds."""
+    home = tmp_path / ".hermes"
+    exports = tmp_path / "exports"
+    _roster(tmp_path, ["Pesquisa", "Agenda"])
+    bad = exports / "pesquisa.json"
+    bad.parent.mkdir(parents=True)
+    bad.write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
+        {"name": "Pesquisa", "routines": "every morning, search the news"}]}), encoding="utf-8")
+    for part, memory in (("1", "Dentist on Fridays"), ("2", "Gym at 7")):
+        (exports / f"agenda-{part}.json").write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
+            {"name": "Agenda", "memories": [memory]}]}), encoding="utf-8")
+
+    _run(["grok-bot", "--status", "--source", str(exports)])
+    out = capsys.readouterr().out
+    rows = _status_rows(out)
+    assert "needs an export" in rows["Pesquisa"]
+    assert "pesquisa.json" in out and '"routines" is not a list of objects' in out
+    assert "agenda-1.json + agenda-2.json" in rows["Agenda"]
+    step = rows["Agenda"].split("next: ", 1)[1].strip()
+    assert step == "hermes import-agent grok-bot --source ~/exports --bot Agenda"
+    monkeypatch.setenv("HOME", str(tmp_path))  # the shell's ~ is the faked home
+    with pytest.raises(SystemExit):  # the unreadable Pesquisa file is still reported
+        _run([*shlex.split(step)[2:], "-y"])
+    memory = (home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "Dentist on Fridays" in memory and "Gym at 7" in memory
+
+    before = _tree(tmp_path)
+    with pytest.raises(SystemExit):
+        _run(["grok-bot", "--source", str(bad), "-y"])
+    assert _tree(tmp_path) == before
+
+
 def test_export_steps_are_labelled_per_bot_and_a_mismatched_export_writes_nothing(tmp_path, monkeypatch, capsys):
     """Two Bots with near-identical names: the export steps for one name it outside the prompt, whose
     text stays the generic one; an export written by the other Bot is named as a mismatch and, with
     nobody to confirm (or a "no"), nothing is written anywhere."""
-    import sys
     _roster(tmp_path, ["Revisor de PRs", "Revisor de PR"])
 
     _run(["grok-bot", "--export-prompt", "--bot", "Revisor de PRs"])
     out = capsys.readouterr().out
     assert "Revisor de PRs (Bot 1 of 2" in out and EXPORT_PROMPT in out
     assert "Revisor de PRs" not in EXPORT_PROMPT
+    assert "press Enter" not in out  # this command only prints: step 2 names the import commands
+    paste = "hermes import-agent grok-bot --bot 'Revisor de PRs' --source -"
+    assert paste in out and "hermes import-agent grok-bot --bot 'Revisor de PRs' --source <file>" in out
 
+    # Follow step 2 exactly, with the other Bot's reply pasted in.
     other = _export(tmp_path / "reply.json", "Revisor de PR")
     before = _tree(tmp_path)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(other.read_text(encoding="utf-8")))
     with pytest.raises(SystemExit) as refused:
-        _run(["grok-bot", "--source", str(other), "--bot", "Revisor de PRs", "-y"])
+        _run(shlex.split(paste)[2:])
     out = capsys.readouterr().out
     assert refused.value.code == 1
     assert "You picked 'Revisor de PRs'" in out and "'Revisor de PR'" in out
+    assert _tree(tmp_path) == before
+    with pytest.raises(SystemExit):
+        _run(["grok-bot", "--source", str(other), "--bot", "Revisor de PRs", "-y"])
     assert _tree(tmp_path) == before
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)

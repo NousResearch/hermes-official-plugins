@@ -343,7 +343,7 @@ def _grok_bot_read_only(args) -> None:
         print_progress(Path(args.source).expanduser().resolve() if args.source else None)
         return
     _print_banner()
-    print_export_instructions(None, args.bot or ())
+    print_export_instructions(None, args.bot or (), standalone=True)
 
 
 def _confirm_picked_bots(make_importer, args) -> None:
@@ -538,7 +538,8 @@ def import_agent_command(args) -> None:
     if not args.yes:
         if not sys.stdin.isatty():
             print_info("Non-interactive session — preview only.")
-            again = f" --source {shlex.quote(explicit_source)}" if explicit_source else ""
+            again = (f" --source {shlex.quote(explicit_source)}" if explicit_source else "") + "".join(
+                f" --bot {shlex.quote(name)}" for name in (args.bot or ()))
             print_info(f"To execute, re-run with: hermes import-agent {agent}{again} --yes"
                        + (" (piping the reply in again)" if explicit_source == "-" else ""))
             return

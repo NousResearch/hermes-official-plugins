@@ -149,15 +149,19 @@ Bot an export holds and every Bot a profile has imported, each as one of:
   no profile has applied it yet; the line shows the command that imports it;
 - **needs an export**: the line shows the command that prints that Bot's export steps.
 
-An export that cannot be read (cut off, or refused for carrying credentials) is listed as a problem
-and does not move its Bot forward. A profile records each Bot when an import is applied to it, in
+An export that cannot be read (cut off, a field of the wrong shape such as `routines` given as text,
+or refused for carrying credentials) is listed as a problem and does not move its Bot forward; the
+import refuses the same file. A Bot whose export came in several files lists them all, and its next
+step imports from the folder they are in, so no part is left out. A profile records each Bot when an import is applied to it, in
 `grok-bot-import/imported.json`; imports from before this version are recognised by the import note
 they left in `memories/MEMORY.md` (written for Bots with routines). `--status` reads the current
 profile, the default one and every other profile, and writes nothing.
 
 `hermes import-agent grok-bot --export-prompt --bot "<name>"` prints the export message with the Bot it
 is meant for named above it (and its place in the app's Bot list); the message itself is the same for
-every Bot. Importing with `--bot "<name>"` then checks the export: one written by another Bot (pasted
+every Bot. Its step 2 prints the commands that import the reply, with the same `--bot` selection:
+paste it into `hermes import-agent grok-bot --bot "<name>" --source -`, or save the file to
+`~/Downloads` and run `hermes import-agent grok-bot --bot "<name>"`. Importing with `--bot "<name>"` checks the export: one written by another Bot (pasted
 into the wrong chat, or a near-identical name) is named as a mismatch and nothing is imported. At an
 interactive prompt you can choose to import the export's own Bot instead; `-y` and non-interactive
 runs never take that choice for you and exit 1.

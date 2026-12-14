@@ -102,10 +102,14 @@ def collect_progress(source: Optional[Path]) -> tuple[list[BotProgress], list[st
             where = ", ".join(f"profile '{a.profile}'" + (f" ({a.when})" if a.when else "") for a in applied[key][1])
             rows.append(BotProgress(name, Stage.IMPORTED, where, ""))
         elif key in exported:
-            # Its own file: a folder scan would also re-read every other (perhaps broken) export.
-            rows.append(BotProgress(name, Stage.EXPORTED, exported[key][1].name,
-                                    f"hermes import-agent grok-bot --source {_shell_path(exported[key][1])} "
-                                    f"--bot {quoted}"))
+            files = reader.origins[key]
+            # Its own file, so the import does not re-read every other (perhaps broken) export; a
+            # Bot split across files imports from the place this status read, so no part is left out.
+            where = (_shell_path(files[0]) if len(files) == 1 else
+                     _shell_path(source) if source is not None else "")
+            rows.append(BotProgress(name, Stage.EXPORTED, " + ".join(f.name for f in files),
+                                    "hermes import-agent grok-bot" + (f" --source {where}" if where else "")
+                                    + f" --bot {quoted}"))
         else:
             rows.append(BotProgress(name, Stage.NEEDS_EXPORT, "",
                                     f"hermes import-agent grok-bot --export-prompt --bot {quoted}"))

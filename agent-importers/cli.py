@@ -17,11 +17,12 @@ from .importer import AGENT_DEFAULT_DIRS, SUPPORTED_AGENTS, AgentImporter, detec
 
 logger = logging.getLogger(__name__)
 
-HELP = "Import an OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot or OpenBot setup into Hermes"
+HELP = "Import an OpenClaw, Claude Code, Codex CLI, Cursor, Antigravity, Grok Bot or OpenBot setup into Hermes"
 DESCRIPTION = (
     "One-command import of another agent's setup into Hermes. Maps CLAUDE.md/AGENTS.md "
-    "instructions, Cursor rules, permission allowlists, MCP servers, skills, and memories into their Hermes "
-    "equivalents; Grok Bot and OpenBot routines become cron jobs. Always shows a preview before making changes. "
+    "instructions, Cursor and Antigravity rules, permission allowlists, MCP servers, skills, and memories into "
+    "their Hermes equivalents; Grok Bot and OpenBot routines become cron jobs, and each Antigravity --project "
+    "folder gets its own profile. Always shows a preview before making changes. "
     "API keys and credentials are "
     "never imported — run 'hermes setup' for those. OpenClaw (the former 'hermes claw migrate') "
     "imports allowlisted secrets only with --migrate-secrets.")
@@ -32,6 +33,7 @@ CLAW_DESCRIPTION = ("Migrate settings, memories, skills, and API keys from OpenC
 OPENCLAW = "openclaw"
 GROK_BOT = "grok-bot"
 OPENBOT = "openbot"
+ANTIGRAVITY = "antigravity"
 # Flags only the routine-carrying importers (grok-bot, openbot) understand, as (dest, "not passed").
 _ROUTINE_FLAGS = (("activate_routines", False), ("bot", None))
 # Flags only `import-agent grok-bot` understands.
@@ -107,7 +109,7 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else "no output"
 
 
-def _create_bot_profile(profile: str) -> Optional[tuple[str, Path]]:
+def _create_bot_profile(profile: str, keep_soul: bool = False) -> Optional[tuple[str, Path]]:
     """Create the Bot's profile with ``hermes profile create <name> --clone``; ``(name, home)`` back.
 
     Cloning is what lets the Bot answer a chat without more setup: this profile's ``config.yaml`` and
@@ -130,7 +132,7 @@ def _create_bot_profile(profile: str) -> Optional[tuple[str, Path]]:
             # still holds Hermes' default. Keeping the clone would send the role to memory instead —
             # the merge #265 reports — so the profile is left without one, for the Bot to own.
             soul = home / "SOUL.md"
-            if soul.is_file():
+            if soul.is_file() and not keep_soul:
                 soul.unlink()
             return name, home
         if "already exists" in output:  # imported before: merge into it, never clobber it
@@ -225,13 +227,13 @@ def add_openclaw_migrate_flags(parser, *, defaults: bool) -> None:
 def setup_cli(parser) -> None:
     """Attach the ``import-agent`` arguments (same spelling core shipped)."""
     parser.add_argument(
-        "agent", nargs="?", choices=[OPENCLAW, *SUPPORTED_AGENTS, GROK_BOT, OPENBOT],
+        "agent", nargs="?", choices=[OPENCLAW, *SUPPORTED_AGENTS, ANTIGRAVITY, GROK_BOT, OPENBOT],
         help=f"Which agent to import from (default: auto-detect {_dirs_hint()})")
     parser.add_argument(
         "--source", help=f"Path to the agent's config directory (default: {_dirs_hint()}); for "
                          "grok-bot, the export file the Bot wrote (or a folder of them, or - to read a pasted reply "
                          "from stdin); for openbot, its user "
-                         "data folder (the one holding openbot.db)")
+                         "data folder (the one holding openbot.db); for antigravity, its ~/.gemini folder")
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Preview only — stop after showing what would be imported")
@@ -263,6 +265,10 @@ def setup_cli(parser) -> None:
         "--export-prompt", action="store_true",
         help="Grok Bot: print the message that makes a Bot export itself, labelled for the Bot(s) "
              "named with --bot, and stop")
+    parser.add_argument(
+        "--project", action="append", metavar="FOLDER",
+        help="Antigravity: also import this project folder's .agents/ rules, skills and MCP servers "
+             "into a profile of its own (repeatable)")
 
 
 def handle_cli(args) -> None:
@@ -305,10 +311,12 @@ def _resolve_agent(args) -> Optional[str]:
 
     if args.agent:
         return args.agent
+    from .antigravity import detect_antigravity
     from .grok_bot import detect_grok_bot
     from .openbot import find_user_data
     from .openclaw import _find_openclaw_dirs
     detected = (([OPENCLAW] if _find_openclaw_dirs() else []) + detect_agents()
+                + ([ANTIGRAVITY] if detect_antigravity() else [])
                 + ([GROK_BOT] if detect_grok_bot() else []) + ([OPENBOT] if find_user_data() else []))
     if not detected:
         print()
@@ -394,7 +402,8 @@ def import_agent_command(args) -> None:
     # Before the OpenClaw hand-off too: a read-only `--status` must never run a migration.
     for owners, label, flags in (((OPENCLAW,), "OpenClaw", _OPENCLAW_ONLY_FLAGS),
                                  ((GROK_BOT, OPENBOT), "Grok Bot and OpenBot", _ROUTINE_FLAGS),
-                                 ((GROK_BOT,), "Grok Bot", _GROK_BOT_ONLY_FLAGS)):
+                                 ((GROK_BOT,), "Grok Bot", _GROK_BOT_ONLY_FLAGS),
+                                 ((ANTIGRAVITY,), "Antigravity", (("project", None),))):
         if agent not in owners and (passed := _flags_passed(args, flags)):
             print()
             print_error(f"{', '.join(passed)} only apply to {label} imports; nothing was imported.")
@@ -443,6 +452,9 @@ def import_agent_command(args) -> None:
         def make_importer(execute: bool, target: Optional[_BotTarget] = None):
             return OpenBotImporter(user_data, hermes_home.resolve(), execute=execute, overwrite=overwrite,
                                    activate_routines=args.activate_routines, bot_names=args.bot or ())
+    elif agent == ANTIGRAVITY:
+        _print_banner()
+        make_importer, source_label, project_targets, new_profiles = _antigravity_source(args, hermes_home)
     else:
         source_dir = Path(explicit_source or Path.home() / AGENT_DEFAULT_DIRS[agent])
         _print_banner()
@@ -466,7 +478,9 @@ def import_agent_command(args) -> None:
     print_info("Secrets:     never imported" + ("" if from_setup else " — run 'hermes setup' for credentials"))
 
     targets: list[Optional[_BotTarget]] = [None]
-    if agent == GROK_BOT and not from_setup and not args.bot:
+    if agent == ANTIGRAVITY:
+        targets = project_targets
+    elif agent == GROK_BOT and not from_setup and not args.bot:
         # Several Bots in one export have no single identity to be: offer each its own profile (#265).
         per_bot = _plan_per_bot_profiles(make_importer, args)
         if per_bot:
@@ -495,7 +509,7 @@ def import_agent_command(args) -> None:
 
     def retry_on_sync() -> None:
         # Dry runs and non-interactive previews without --yes are read-only.
-        if agent in (GROK_BOT, OPENBOT) or args.dry_run or not (args.yes or sys.stdin.isatty()):
+        if agent in (GROK_BOT, OPENBOT, ANTIGRAVITY) or args.dry_run or not (args.yes or sys.stdin.isatty()):
             return
         from .sync import load_sync_manifest, save_sync_manifest
 
@@ -540,6 +554,7 @@ def import_agent_command(args) -> None:
             print_info("Non-interactive session — preview only.")
             again = (f" --source {shlex.quote(explicit_source)}" if explicit_source else "") + "".join(
                 f" --bot {shlex.quote(name)}" for name in (args.bot or ()))
+            again += "".join(f" --project {shlex.quote(p)}" for p in getattr(args, "project", None) or [])
             print_info(f"To execute, re-run with: hermes import-agent {agent}{again} --yes"
                        + (" (piping the reply in again)" if explicit_source == "-" else ""))
             return
@@ -549,7 +564,7 @@ def import_agent_command(args) -> None:
                 print_info("The profiles created above stay; nothing was imported into them.")
             return
     source_digest = None
-    if agent not in (GROK_BOT, OPENBOT):
+    if agent not in (GROK_BOT, OPENBOT, ANTIGRAVITY):
         from .sync import compute_source_digest
 
         # An edit during the copy must still be visible to the next sync.
@@ -557,6 +572,8 @@ def import_agent_command(args) -> None:
             source_digest = compute_source_digest(agent, source_dir.resolve())
         except OSError as exc:
             logger.warning("Could not update import sync manifest: %s", exc)
+    if agent == ANTIGRAVITY and new_profiles:
+        targets = _create_project_profiles(targets, new_profiles)
     if not get_config_path().exists():
         save_config(load_config())
     applied = run_imports(True, "")
@@ -577,7 +594,8 @@ def import_agent_command(args) -> None:
     else:
         print_success("Import complete.")
     if any(target is not None for target, _ in applied):
-        print_info("Each Bot has its own profile now: 'hermes -p <profile> chat' talks to it.")
+        print_info(f"Each {'project' if agent == ANTIGRAVITY else 'Bot'} has its own profile now: "
+                   "'hermes -p <profile> chat' talks to it.")
     if from_setup:
         print_info("API keys and credentials were NOT imported.")
     else:
@@ -585,6 +603,62 @@ def import_agent_command(args) -> None:
                    f"to configure providers, or add them to {display_hermes_home()}/.env.")
     if combined(applied).get("error"):
         raise SystemExit(1)
+
+
+def _antigravity_source(args, hermes_home: Path):
+    """The Antigravity import plan: ``~/.gemini`` into this profile, each ``--project`` folder into a
+    profile of its own. Nothing is created here: a new profile's home is where it WILL be, so the
+    preview shows each destination; :func:`_create_project_profiles` makes them after the yes.
+    Returns ``(make_importer, source label, targets, names of profiles still to create)``."""
+    from hermes_cli.cli_output import print_error, print_info
+    from hermes_constants import get_default_hermes_root
+
+    from .antigravity import DEFAULT_DIR, AntigravityImporter, plan_project_profiles
+
+    personal = Path(args.source or Path.home() / DEFAULT_DIR).expanduser().resolve()
+    folders = [Path(p).expanduser().resolve() for p in (args.project or [])]
+    missing = [f for f in folders if not f.is_dir()]
+    if missing or not (personal.is_dir() or folders):
+        print()
+        print_error(f"Project folder not found: {missing[0]}" if missing
+                    else f"Antigravity folder not found: {personal}")
+        print_info("Point at it: hermes import-agent antigravity --source ~/.gemini --project <folder>")
+        raise SystemExit(1)
+    plans = plan_project_profiles(folders, _profile_home, get_default_hermes_root() / "profiles")
+    targets: list[Optional[_BotTarget]] = [None] if personal.is_dir() else []
+    targets += [_BotTarget(bot=str(p.folder), profile=p.profile, home=p.home) for p in plans]
+    for plan in plans:
+        print_info(f"Project:     {plan.folder} → profile '{plan.profile}'"
+                   + ("" if plan.exists else " (created when you confirm)"))
+
+    def make_importer(execute: bool, target: Optional[_BotTarget] = None):
+        if target is None:
+            return AntigravityImporter(personal, hermes_home.resolve(), execute=execute,
+                                       overwrite=args.overwrite)
+        return AntigravityImporter(Path(target.bot), target.home, project=True, execute=execute,
+                                   overwrite=args.overwrite)
+
+    label = ", ".join(([str(personal)] if personal.is_dir() else []) + [str(f) for f in folders])
+    return make_importer, label, targets, {p.profile for p in plans if not p.exists}
+
+
+def _create_project_profiles(targets: list[Optional[_BotTarget]],
+                             new: set[str]) -> list[Optional[_BotTarget]]:
+    """Create the planned project profiles (a clone of this one, SOUL.md kept); exits 1 on failure so
+    a project never lands in the profile running the import."""
+    from hermes_cli.cli_output import print_info
+
+    created: list[Optional[_BotTarget]] = []
+    for target in targets:
+        if target is None or target.profile not in new:
+            created.append(target)
+            continue
+        made = _create_bot_profile(target.profile, keep_soul=True)
+        if made is None:
+            print_info("Nothing more was imported; re-run once the profile above can be created.")
+            raise SystemExit(1)
+        created.append(target._replace(profile=made[0], home=made[1]))
+    return created
 
 
 def _print_banner() -> None:

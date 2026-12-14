@@ -44,7 +44,7 @@ def memory_char_limit(target_root: Path, store: str) -> int:
 SUPPORTED_AGENTS = ("claude-code", "codex", "cursor")
 AGENT_DEFAULT_DIRS = {"claude-code": ".claude", "codex": ".codex", "cursor": ".cursor"}
 _SKILL_CATEGORY = {"claude-code": "claude-code-imports", "codex": "codex-imports",
-                   "cursor": "cursor-imports"}
+                   "cursor": "cursor-imports", "antigravity": "antigravity-imports"}
 # Leading YAML frontmatter block (Cursor .mdc rules carry one).
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
@@ -299,7 +299,7 @@ class AgentImporter:
     def __init__(self, agent: str, source_root: Path, target_root: Path,
                  execute: bool = False, overwrite: bool = False,
                  sync_skills: Mapping[str, Optional[str]] | Sequence[str] = ()) -> None:
-        if agent not in SUPPORTED_AGENTS:
+        if agent not in _SKILL_CATEGORY:  # SUPPORTED_AGENTS plus subclassed sources (antigravity)
             raise ValueError(f"Unsupported agent: {agent!r}")
         self.agent = agent
         self.source_root = Path(source_root)

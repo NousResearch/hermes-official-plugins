@@ -635,8 +635,8 @@ def _antigravity_source(args, hermes_home: Path):
         return AntigravityImporter(Path(target.bot), target.home, project=True, execute=execute,
                                    overwrite=args.overwrite)
 
-    label = str(personal) if personal.is_dir() else "(no ~/.gemini; project folders only)"
-    label += "".join(f"\n  Project:     {p.folder} → profile '{p.profile}'"
+    label = _tilde(personal) if personal.is_dir() else "(no ~/.gemini; project folders only)"
+    label += "".join(f"\n  Project:     {_tilde(p.folder)} → profile '{p.profile}'"
                      + ("" if p.exists else " (created when you confirm)") for p in plans)
     return make_importer, label, targets, {p.profile for p in plans if not p.exists}
 
@@ -660,6 +660,12 @@ def _create_project_profiles(targets: list[Optional[_BotTarget]],
     return created
 
 
+def _tilde(path) -> str:
+    """``/home/me/work/api`` → ``~/work/api`` for display, as the report already shows destinations."""
+    text, home = str(path), str(Path.home())
+    return "~" + text[len(home):] if text == home or text.startswith(home + os.sep) else text
+
+
 def _print_banner() -> None:
     print()
     print(_color("┌─────────────────────────────────────────────────────────┐", "magenta"))
@@ -672,7 +678,7 @@ def _print_target_heading(target: Optional[_BotTarget]) -> None:
     if target is not None:
         from hermes_cli.cli_output import print_header
         print()
-        print_header(f"{target.bot} → profile '{target.profile}'")
+        print_header(f"{_tilde(target.bot)} → profile '{target.profile}'")
 
 
 def _print_routine_next_steps(report: dict[str, Any], product: str,

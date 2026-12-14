@@ -76,7 +76,8 @@ def test_status_lists_the_bots_still_to_export_across_profiles_and_restarts(tmp_
     assert _tree(tmp_path) == before  # read-only
     rows = _status_rows(out)
     assert "imported" in rows["Alpha"] and "profile 'default'" in rows["Alpha"]
-    assert "exported, not imported" in rows["Beta"] and "grok-bot-export-beta.json" in rows["Beta"]
+    assert "exported, not imported" in rows["Beta"]
+    assert "--source ~/Downloads/grok-bot-export-beta.json --bot Beta" in rows["Beta"]
     assert "needs an export" in rows["Gamma"]
     assert "grok-bot-export-gamma.json" in out and "cut off" in out  # malformed: a problem, not progress
     assert "1 of 3 imported" in out

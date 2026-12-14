@@ -95,7 +95,6 @@ def collect_progress(source: Optional[Path]) -> tuple[list[BotProgress], list[st
     names: dict[str, str] = {}
     for name in [*read_cache().bots, *(n for n, _ in exported.values()), *(n for n, _ in applied.values())]:
         names.setdefault(name.lower(), name)
-    again = f" --source {shlex.quote(str(source))}" if source is not None else ""
     rows: list[BotProgress] = []
     for key, name in names.items():
         quoted = shlex.quote(name)
@@ -103,12 +102,22 @@ def collect_progress(source: Optional[Path]) -> tuple[list[BotProgress], list[st
             where = ", ".join(f"profile '{a.profile}'" + (f" ({a.when})" if a.when else "") for a in applied[key][1])
             rows.append(BotProgress(name, Stage.IMPORTED, where, ""))
         elif key in exported:
+            # Its own file: a folder scan would also re-read every other (perhaps broken) export.
             rows.append(BotProgress(name, Stage.EXPORTED, exported[key][1].name,
-                                    f"hermes import-agent grok-bot{again} --bot {quoted}"))
+                                    f"hermes import-agent grok-bot --source {_shell_path(exported[key][1])} "
+                                    f"--bot {quoted}"))
         else:
             rows.append(BotProgress(name, Stage.NEEDS_EXPORT, "",
                                     f"hermes import-agent grok-bot --export-prompt --bot {quoted}"))
     return rows, problems
+
+
+def _shell_path(path: Path) -> str:
+    """``path`` as a pasteable argument, ``~/``-relative when under the home directory."""
+    try:
+        return "~/" + shlex.quote(path.relative_to(Path.home()).as_posix())
+    except ValueError:
+        return shlex.quote(str(path))
 
 
 def print_progress(source: Optional[Path]) -> None:

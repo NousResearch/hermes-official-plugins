@@ -1206,6 +1206,17 @@ class Client:
                 env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1', CLAUDE_CODE_DISABLE_CLAUDE_MDS='1',
                            CLAUDE_CODE_DISABLE_FILE_MENTIONS='1')
                 # The queried frame lets the relay keep the cache breakpoint off native's per-request context.
+                # Neutralize @ inside Hermes-injected <memory-context> blocks so Claude Code does not
+                # emit synthetic "The user @-mentioned <token>" notes (#852).
+                for _blk in frames[-1]['message']['content']:
+                    if isinstance(_blk, dict) and _blk.get('type') == 'text' and isinstance(_blk.get('text'), str):
+                        if '@' in _blk['text'] and '<memory-context' in _blk['text'].lower():
+                            _blk['text'] = re.sub(
+                                r'(<memory-context\b[^>]*>.*?</memory-context>)',
+                                lambda _m: _m.group(1).replace('@', '@\u200b'),
+                                _blk['text'],
+                                flags=re.DOTALL | re.IGNORECASE,
+                            )
                 request.admission = relay(upstream, timeout, queried=frames[-1]['message']['content'])
                 # A Hermes auxiliary one-shot (summary, title: marked by the profile hook, one turn, no tools) is
                 # never replayed, so the relay drops its message cache marks instead of moving them.

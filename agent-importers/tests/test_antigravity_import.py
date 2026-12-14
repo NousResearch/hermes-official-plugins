@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from agent_importers_plugin.antigravity import AntigravityImporter, plan_project_profiles
+from agent_importers_plugin.importer import load_config_file
 
 SECRET = "FAKE-SECRET-1111"
 
@@ -57,12 +58,11 @@ def test_two_projects_with_one_name_land_in_two_profiles_and_nothing_secret_is_w
     assert by_kind["automation"]["schedule"] == "CRON_TZ=UTC 0 9 * * 1"
     assert by_kind["mcp-server"]["status"] == "skipped"  # the Google-credentials server
     assert "Use British spelling." in (home / "memories" / "MEMORY.md").read_text()
-    assert "url: https://mcp.example.test/mcp" in (home / "config.yaml").read_text()
+    assert load_config_file(home / "config.yaml")["mcp_servers"]["docs"]["url"] == "https://mcp.example.test/mcp"
     for plan, org in zip(plans, ("acme", "globex")):
         assert f"deploy-{org}.sh" in (plan.home / "skills" / "antigravity-imports" / "deploy" / "SKILL.md").read_text()
         assert f"{org} api uses tabs." in (plan.home / "memories" / "MEMORY.md").read_text()
-        config = (plan.home / "config.yaml").read_text()
-        assert f"cwd: {plan.folder}" in config
+        assert load_config_file(plan.home / "config.yaml")["terminal"]["cwd"] == str(plan.folder)
     assert not [p for p in home.rglob("*") if p.is_file() and SECRET in p.read_text(errors="replace")]
     assert not list(home.rglob("cron/jobs.json"))  # no schedule was turned into a job
 

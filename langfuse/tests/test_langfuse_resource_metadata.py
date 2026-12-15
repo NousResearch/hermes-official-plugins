@@ -11,6 +11,7 @@ import contextlib
 import importlib
 import socket
 import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -19,9 +20,10 @@ import pytest
 class _Span:
     def __init__(self, children=None):
         self._children = children
+        self.updates = []
 
     def update(self, **kw):
-        pass
+        self.updates.append(kw)
 
     def set_trace_io(self, **kw):
         pass
@@ -114,3 +116,34 @@ def test_host_label_follows_the_served_profiles_opt_in(traced):
     _open_turn(mod, session="s3")
     assert [r["metadata"].get("host") for r in roots] == [socket.gethostname(), None, socket.gethostname()]
     assert [c["metadata"].get("host") for c in children] == [socket.gethostname(), None, socket.gethostname()]
+
+
+@pytest.mark.parametrize(
+    ("platform", "channel", "expected"),
+    [("slack", "CCHANNEL1", "CCHANNEL1"), ("slack", "DDIRECT1", None), ("cli", "CCHANNEL1", None)],
+)
+def test_dedicated_slack_channel_stamps_root_and_generation(traced, platform, channel, expected):
+    mod, roots, _, children, home = traced
+    (home / "config.yaml").write_text(
+        f"plugins: {{entries: {{langfuse: {{settings: {{slack_channel_id: {channel}}}}}}}}}\n",
+        encoding="utf-8",
+    )
+    _open_turn(mod, platform=platform)
+    assert [span["metadata"].get("slack_channel_id") for span in [*roots, *children]] == [expected, expected]
+
+
+@pytest.mark.parametrize("first_chunk_at", [1_760_000_000.25, None, 1_760_000_002.0])
+def test_model_call_exports_only_a_first_chunk_inside_the_request(traced, first_chunk_at):
+    mod, _, _, _, _ = traced
+    _open_turn(mod)
+    key = mod._trace_key("s1", "s1", turn_id="s1:t1", api_request_id="s1:t1:api:1")
+    generation = mod._TRACE_STATE[key].generations[mod._request_key(1)]
+    mod.on_post_llm_call(
+        task_id="s1", session_id="s1", turn_id="s1:t1", api_request_id="s1:t1:api:1", api_call_count=1,
+        started_at=1_760_000_000.0, ended_at=1_760_000_001.0, first_chunk_at=first_chunk_at,
+    )
+    mod.on_post_llm_call(task_id="s1", session_id="s1", turn_id="s1:t1")
+    assert len(generation.updates) == 1
+    expected = (datetime.fromtimestamp(first_chunk_at, tz=timezone.utc)
+                if first_chunk_at == 1_760_000_000.25 else None)
+    assert generation.updates[0].get("completion_start_time") == expected

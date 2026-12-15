@@ -23,6 +23,7 @@ import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
@@ -174,8 +175,8 @@ def _failsafe(label: str):
 _HOST_LABEL_SETTING = "host_label"
 
 
-def _deployment_labels() -> dict[str, str]:
-    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true``.
+def _deployment_labels(platform: str) -> dict[str, str]:
+    """Flat service and optional deployment metadata read from the served profile.
 
     Langfuse keeps ``metadata`` as a flat ``Map(String,String)``, and only those keys can be filtered
     or grouped on in the UI and the Metrics API; the OTel resource's ``service.name`` stays inside
@@ -185,6 +186,10 @@ def _deployment_labels() -> dict[str, str]:
     labels = {"service": _env("OTEL_SERVICE_NAME") or "hermes-agent"}
     if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_HOST_LABEL_SETTING, False) is True:
         labels["host"] = socket.gethostname()
+    if _PLUGIN_CTX is not None and platform == "slack":
+        channel = _PLUGIN_CTX.get_config("slack_channel_id", "")
+        if isinstance(channel, str) and re.fullmatch(r"C[A-Z0-9]{6,31}", channel):
+            labels["slack_channel_id"] = channel
     return labels
 
 
@@ -831,7 +836,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     # be joined back to the card without guessing from session names. Omitted outside kanban.
     kanban = {k: v for k, v in (("kanban_task_id", _env("HERMES_KANBAN_TASK")),
                                 ("kanban_run_id", _env("HERMES_KANBAN_RUN_ID"))) if v}
-    labels = _deployment_labels()
+    labels = _deployment_labels(platform)
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,
@@ -892,14 +897,15 @@ def _start_child_observation(state: TraceState, *, name: str, as_type: str, inpu
 def _end_observation(observation: Any, *, output: Any = None, metadata: Optional[dict] = None,
                      usage_details: Optional[dict] = None, cost_details: Optional[dict] = None,
                      level: Optional[str] = None, status_message: Optional[str] = None,
-                     model: Optional[str] = None) -> None:
+                     model: Optional[str] = None, completion_start_time: Optional[datetime] = None) -> None:
     if observation is None:
         return
     with _failsafe("end observation"):
         update_kwargs = {**({} if output is None else {"output": output}),
                          **{k: v for k, v in (("metadata", metadata), ("usage_details", usage_details),
                                               ("cost_details", cost_details), ("level", level),
-                                              ("status_message", status_message), ("model", model)) if v}}
+                                              ("status_message", status_message), ("model", model),
+                                              ("completion_start_time", completion_start_time)) if v}}
         if update_kwargs:
             observation.update(**update_kwargs)
         observation.end()
@@ -1140,7 +1146,9 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      response: Any = None, api_duration: float = 0.0, finish_reason: str = "", usage: Any = None,
                      assistant_content_chars: int = 0, assistant_tool_call_count: int = 0,
                      assistant_response: Any = None, turn_id: str = "", api_request_id: str = "",
-                     response_model: Any = None, moa_references: Any = None, **_: Any) -> None:
+                     response_model: Any = None, moa_references: Any = None,
+                     first_chunk_at: Optional[float] = None, started_at: Optional[float] = None,
+                     ended_at: Optional[float] = None, **_: Any) -> None:
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
         return
@@ -1189,8 +1197,14 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     # when the two differ (routers, aliases, fallbacks).
     if served_model and requested_model and served_model != requested_model:
         gen_metadata["requested_model"] = requested_model
+    completion_start_time = (
+        datetime.fromtimestamp(first_chunk_at, tz=timezone.utc)
+        if first_chunk_at is not None and started_at is not None and ended_at is not None
+        and 0 < started_at <= first_chunk_at <= ended_at
+        else None
+    )
     _end_observation(generation, output=output, usage_details=usage_details, cost_details=cost_details,
-                     metadata=gen_metadata, model=served_model)
+                     metadata=gen_metadata, model=served_model, completion_start_time=completion_start_time)
 
     has_tools = bool(getattr(assistant_message, "tool_calls", None)) if assistant_message else assistant_tool_call_count > 0
     if not has_tools and output.get("content"):

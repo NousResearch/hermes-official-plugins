@@ -85,6 +85,12 @@ hermes config set plugins.entries.langfuse.settings.host_label true
 In the Desktop app it is a switch on the plugin's page under **Settings → Plugins**. It is read every
 turn for the profile the turn runs for, so no restart is needed.
 
+### Slack channel label (opt-in)
+
+For a profile dedicated to one Slack channel, set
+`plugins.entries.langfuse.settings.slack_channel_id` to its C-prefixed Slack ID. It appears as
+`slack_channel_id` in Slack turn and child metadata. Leave it unset for shared profiles.
+
 ### End-user attribution (opt-in)
 
 Langfuse can group traces by the person who sent the message (its **Users** view). That needs a
@@ -102,6 +108,9 @@ turn, so no restart is needed. The ID goes to your Langfuse project unhashed, ev
 `privacy.redact_pii` is on.
 
 ## How it works
+
+Langfuse's **Time To First Token** uses the first provider stream chunk reported by Hermes.
+Some providers send an initial chunk before visible text. Non-streamed requests leave this field unset.
 
 | Hook | Behaviour |
 |---|---|

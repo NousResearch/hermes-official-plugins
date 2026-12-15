@@ -54,3 +54,10 @@ config_schema:
     description: >-
       Add this machine's hostname to every trace's metadata as `host`, so several machines sharing
       one Langfuse project can be filtered apart. The hostname is exported to your Langfuse project.
+  slack_channel_id:
+    type: string
+    default: ""
+    label: Slack channel ID
+    description: >-
+      Add this ID to the metadata of Slack turns and their observations. Use only on a profile
+      dedicated to one Slack channel with a C-prefixed ID. Leave blank on shared profiles.

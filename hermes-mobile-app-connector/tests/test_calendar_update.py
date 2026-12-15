@@ -86,6 +86,14 @@ def test_calendar_updates_are_checked_writes(tmp_path):
         assert store.request("calendar.update", arguments, idempotency_key=f"ok-{index}")["status"] == "pending"
 
 
+def test_an_edit_whose_fields_are_all_null_changes_nothing_and_is_refused(tmp_path):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="at least one field"):
+        store.request("calendar.update", {"id": "e1", "title": None, "notes": None}, idempotency_key="nulls")
+    assert store.request("calendar.update", {"id": "e1", "title": None, "notes": ""},
+                         idempotency_key="clear")["status"] == "pending"
+
+
 def test_a_retried_edit_is_not_run_twice(tmp_path):
     store = paired(tmp_path)
     first = store.request("calendar.update", {"id": "e1", "notes": "Done"}, idempotency_key="same")

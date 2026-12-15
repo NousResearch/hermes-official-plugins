@@ -323,7 +323,7 @@ class Store:
         event = arguments.get("id")
         if not isinstance(event, str) or not event.strip() or len(event) > 1024:
             raise BridgeError("Updating needs the id of an event from mobile_calendar_events or mobile_calendar_create")
-        if not set(arguments) & CALENDAR_UPDATE_FIELDS:
+        if all(arguments.get(name) is None for name in CALENDAR_UPDATE_FIELDS):
             raise BridgeError("Name at least one field to change")
         unknown = set(arguments) - CALENDAR_UPDATE_FIELDS - {"id"}
         if unknown:

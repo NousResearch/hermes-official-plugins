@@ -219,6 +219,11 @@ class ModelMapDelegationProvider(DelegationProvider):
         settings = self.settings(config)
         options = configured_options(settings)
         chosen = task.get(PARAMETER)
+        if chosen and chosen not in options:
+            # The enum is pinned when the session is built but settings are live: a config edit can
+            # remove an option a task still names. Treat it as no option, so a valid default still applies.
+            _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
+            chosen = ""
         if not chosen:
             default = settings.get("default")
             chosen = default.strip() if isinstance(default, str) else ""
@@ -228,11 +233,6 @@ class ModelMapDelegationProvider(DelegationProvider):
                 chosen = ""
         if not chosen:
             return {}  # the parent's route: delegation.model / delegation.provider are inactive in this mode
-        if chosen not in options:
-            # The enum is pinned when the session is built but settings are live: a config edit can
-            # remove an option a task still names. Fall back to the default route instead of raising.
-            _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
-            return {}
         route = options[chosen]["route"]
         if options[chosen]["daybreak"]:
             route = _daybreak_route(chosen, route)

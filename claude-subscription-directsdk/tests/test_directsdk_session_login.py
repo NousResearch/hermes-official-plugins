@@ -9,17 +9,19 @@ credentials main scrubs never reach it either. Each test reads what the loopback
 the environment of the kept process itself.
 """
 import gc
+import json
 import os
 import sys
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 import directsdk
 import directsdk_setup
-from test_directsdk_session import CLAUDE, Upstream, converse, ended, home, learned, session_pids  # noqa: F401
+from test_directsdk_session import CLAUDE, MODEL, TOOLS, Upstream, converse, ended, home, learned, session_pids  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not CLAUDE, reason='needs the Claude Code CLI')
 
@@ -155,3 +157,58 @@ def test_a_console_api_key_row_starts_no_kept_process(home, upstream, monkeypatc
         assert c._session is None and upstream.bodies == []
     finally:
         c.close()
+
+
+def file_login(home):
+    """A claude.ai login kept in the config folder's credentials file, as `claude auth login` leaves it."""
+    Path(home, '.credentials.json').write_text(json.dumps({'claudeAiOauth': {
+        'accessToken': 'sk-ant-oat01-fixture-file', 'refreshToken': 'sk-ant-ort01-fixture-file',
+        'expiresAt': int(time.time() * 1000) + 86_400_000, 'scopes': ['user:inference', 'user:profile'],
+        'subscriptionType': 'max'}}), encoding='utf-8')
+
+
+def folder_client(home, upstream, monkeypatch, session):
+    """A client whose login is the config folder's own (no token in the environment)."""
+    monkeypatch.setattr(directsdk, 'session_settings', lambda: (session, 4))
+    monkeypatch.setattr(directsdk, 'session_min_rounds', lambda: 0)
+    learned()
+    return directsdk.Client(command=CLAUDE, timeout=60, env={
+        'PATH': os.defpath, 'HOME': home, 'CLAUDE_CONFIG_DIR': home, 'NO_PROXY': '127.0.0.1',
+        'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{upstream.server_port}', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'})
+
+
+def signed_out_on(home, upstream, monkeypatch, session, after_steps):
+    """Sign the folder's login out after ``after_steps`` model steps; the error of the next step, the requests that
+    step sent upstream, and the kept process it found."""
+    file_login(home)
+    c = folder_client(home, upstream, monkeypatch, session)
+    messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
+    kept = set()
+    try:
+        for _ in range(after_steps):
+            message = c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000).choices[0].message.model_dump()
+            messages.append({k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls') and v is not None})
+            messages += [{'role': 'tool', 'tool_call_id': call['id'], 'content': 'r'} for call in message['tool_calls']]
+        kept = session_pids(c)
+        Path(home, '.credentials.json').unlink()
+        sent = len(upstream.bodies)
+        with pytest.raises(directsdk.ClaudeCodeLoggedOut) as raised:
+            c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000)
+        return raised.value, upstream.bodies[sent:], kept, c._session
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize('after_steps', [0, 2])
+def test_a_login_signed_out_under_a_kept_process_fails_closed_as_per_call_does(home, upstream, monkeypatch, after_steps):
+    """Main's fail-closed sign-in rules (#439 salvage, 0.5.4): a folder login that is signed out answers with the
+    sign-in sentence for that folder and leaves core's rotation and fallback open, without an upstream request. A kept
+    process holds its login from launch, so it must not serve the next step on a login the folder no longer has: on
+    the first step (nothing kept yet) and on a later one, it fails the same way per-call does and is not kept."""
+    per_call, per_call_sent, _, _ = signed_out_on(home, upstream, monkeypatch, False, after_steps)
+    kept_error, kept_sent, kept, left = signed_out_on(home, upstream, monkeypatch, True, after_steps)
+    assert per_call_sent == kept_sent == []
+    assert kept_error.user_message == per_call.user_message
+    assert 'auth login' in kept_error.user_message and home in kept_error.user_message
+    assert bool(kept) == bool(after_steps) and left is None
+    assert all(wait_ended(pid) for pid in kept)

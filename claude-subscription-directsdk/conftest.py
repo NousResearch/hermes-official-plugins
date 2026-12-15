@@ -6,9 +6,11 @@ The standalone plugin imports Hermes core (`providers`, `agent`) from a checkout
 ``profile`` loads this repo exactly as `hermes plugins install` leaves it —
 ``$HERMES_HOME/plugins/<name>/`` with ``kind: model-provider`` — through core's provider discovery.
 """
+import atexit
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +25,58 @@ for path in (str(HERMES_AGENT_REPO), str(REPO_ROOT)):
 
 collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py",
                   "inert_mcp.py", "process_tree.py", "concurrency.py", "login_pool.py", "evals"]
+
+
+def _folder(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _is_claude(path):
+    return os.path.splitext(os.path.basename(path))[0].lower() == "claude"
+
+
+def _run_as_on_a_machine_without_claude_code():
+    """The suite runs in a home of its own, without the developer's Claude Code or its settings; a test that needs a
+    CLI writes a stand-in.
+
+    On a developer's machine the plugin found theirs: every plugin load ran their `claude --version`, a usage probe
+    started their Claude Code, a test read their ~/.claude.json, and the tests that expect no CLI or no login failed.
+    An exported pin, CLAUDE_CONFIG_DIR, token or Anthropic key reached the tests too. The suite also ran in their
+    Hermes home (~/.hermes with HERMES_HOME unset): core creates the home it is given, and its bootstrap switches the
+    process to the dependency environment installed there. This runs when pytest loads the conftest, not in a
+    fixture: to set up the package, pytest imports the plugin's __init__.py, which resolves `claude`, before any
+    fixture runs."""
+    # The plugin's pin, Claude Code's login folder and token, Anthropic keys and endpoints, and what Claude Code sets
+    # for a pytest run from inside it. A test that needs one sets it.
+    for name in [name for name in os.environ if name.startswith(("CLAUDE", "ANTHROPIC_"))]:
+        del os.environ[name]
+    homes = {name: os.environ.get(name, "") for name in ("HOME", "USERPROFILE")}
+    scratch = tempfile.mkdtemp(prefix="directsdk-tests-")
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)  # before core is imported, so after its exit handlers
+    os.environ["HOME"] = os.path.join(scratch, "home")
+    if os.name == "nt":
+        os.environ["USERPROFILE"] = os.environ["HOME"]
+    os.environ["HERMES_HOME"] = os.path.join(scratch, "hermes-home")
+    os.mkdir(os.environ["HOME"])
+    os.mkdir(os.environ["HERMES_HOME"])
+
+    import directsdk_setup
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    theirs = {_folder(folder) for folder in entries + directsdk_setup._install_prefixes(homes)
+              if folder and shutil.which("claude", path=folder)}
+    if not theirs:
+        return
+    os.environ["PATH"] = os.pathsep.join(folder for folder in entries if not folder or _folder(folder) not in theirs)
+    which = shutil.which
+
+    def which_but_not_theirs(cmd, mode=os.F_OK | os.X_OK, path=None):
+        found = which(cmd, mode, path)
+        return None if found and _is_claude(found) and _folder(os.path.dirname(found)) in theirs else found
+    # Off PATH, theirs is still in the plugin's install prefixes, /opt/homebrew/bin and /usr/local/bin among them.
+    shutil.which = which_but_not_theirs
+
+
+_run_as_on_a_machine_without_claude_code()
 
 
 @pytest.fixture

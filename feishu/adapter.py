@@ -840,10 +840,19 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     next_in_rich_block = in_rich_block or tag in _RICH_BLOCK_TAGS
     segments: list[str] = []
     if next_in_rich_block:
+        direct_text = False
         for key in _SUPPORTED_CARD_TEXT_KEYS:
             item = value.get(key)
             if isinstance(item, str) and _normalize_feishu_text(item):
                 segments.append(_normalize_feishu_text(item))
+                direct_text = True
+        if not direct_text:
+            i18n = value.get("i18n_content")
+            if isinstance(i18n, dict):
+                localized = next((i18n[loc] for loc in _PREFERRED_LOCALES if i18n.get(loc)), None)
+                if localized is None:
+                    localized = next((item for item in i18n.values() if item), None)
+                segments.extend(_collect_text_segments(localized, in_rich_block=True))
     for key, item in value.items():
         if key not in _SKIP_TEXT_KEYS:
             segments.extend(_collect_text_segments(item, in_rich_block=next_in_rich_block))

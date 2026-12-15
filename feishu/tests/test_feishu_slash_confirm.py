@@ -307,3 +307,40 @@ class TestSlashConfirmCardCallback:
         assert response.card is None
         mock_submit.assert_not_called()
         assert "4" in adapter._slash_confirm_state
+
+
+class TestSlashConfirmRequesterAndThread:
+    def test_non_requester_gets_toast_and_card_stays_open(self, _patch_callback_card_types):
+        adapter = _make_adapter()
+        adapter._loop = MagicMock()
+        adapter._loop.is_closed = MagicMock(return_value=False)
+        adapter._allowed_group_users = {"ou_bob"}
+        adapter._slash_confirm_state["8"] = {
+            "session_key": "sess-8", "message_id": "msg-8", "chat_id": "oc_12345",
+        }
+        data = _make_card_action_data({"hermes_slash_confirm": "once", "confirm_id": "8"}, open_id="ou_bob")
+
+        with (
+            patch.object(feishu_module, "slash_confirm_refusal", return_value="ou_requester") as refusal,
+            patch("asyncio.run_coroutine_threadsafe") as mock_submit,
+        ):
+            adapter._on_card_action_trigger(data)
+
+        refusal.assert_called_once()
+        mock_submit.assert_not_called()
+        assert "8" in adapter._slash_confirm_state
+
+    @pytest.mark.asyncio
+    async def test_result_banner_stays_in_the_topic(self):
+        adapter = _make_adapter()
+        adapter.set_authorization_check(lambda *_a, **_kw: True)
+        with patch.object(adapter, "_feishu_send_with_retry", new_callable=AsyncMock,
+                          return_value=_success_response("om_card")):
+            await adapter.send_slash_confirm("oc_12345", "t", "m", "sess-10", "10", metadata={"thread_id": "omt_1"})
+        with (
+            patch("approval.slash_confirm.resolve", new_callable=AsyncMock, return_value="done"),
+            patch.object(adapter, "_feishu_send_with_retry", new_callable=AsyncMock) as mock_send,
+        ):
+            await adapter._resolve_slash_confirm("10", "once", "Norbert", open_id="ou_user1", chat_id="oc_12345")
+
+        assert mock_send.call_args[1]["metadata"] == {"thread_id": "omt_1"}

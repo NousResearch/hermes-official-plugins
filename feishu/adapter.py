@@ -83,7 +83,7 @@ _lark_import_lock = threading.Lock()
 FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
 FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
 
-from gateway.approval_actor import approval_refusal, refusal_text, update_prompt_refusal
+from gateway.approval_actor import approval_refusal, refusal_text, slash_confirm_refusal, update_prompt_refusal
 from gateway.config import Platform, PlatformConfig
 from ._i18n import t
 from gateway.platforms.base import (
@@ -2238,6 +2238,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return await self._send_interactive_card(
                 chat_id, card, metadata, "send_slash_confirm failed",
                 state_map=self._slash_confirm_state, state_id=confirm_id, session_key=session_key,
+                extra_state={"thread_id": str((metadata or {}).get("thread_id") or "")},
             )
         except Exception as exc:
             logger.warning("[Feishu] send_slash_confirm failed: %s", shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc))
@@ -2715,6 +2716,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
+        if requester := slash_confirm_refusal(state["session_key"], str(confirm_id), user_id or open_id,
+                                              extra=self.config.extra):
+            return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         coro = self._resolve_slash_confirm(
             confirm_id=confirm_id, choice=choice, user_name=user_name,
             open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id,
@@ -2812,7 +2816,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         await self._feishu_send_with_retry(
                             chat_id=_chat, msg_type="text",
                             payload=json.dumps({"text": result}, ensure_ascii=False),
-                            reply_to=None, metadata=None,
+                            reply_to=None,
+                            metadata={"thread_id": state["thread_id"]} if state.get("thread_id") else None,
                         )
                     except Exception as send_exc:
                         logger.warning("[Feishu] Failed to send slash-confirm resolution message: %s", send_exc)

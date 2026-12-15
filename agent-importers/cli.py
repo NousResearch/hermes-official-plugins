@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+from . import routine_rehearsal
 from .importer import AGENT_DEFAULT_DIRS, SUPPORTED_AGENTS, AgentImporter, detect_agents
 
 logger = logging.getLogger(__name__)
@@ -701,6 +702,12 @@ def _print_routine_next_steps(report: dict[str, Any], product: str,
 
     jobs = [i for i in report.get("items", []) if i.get("kind") == "routine" and i.get("status") == "imported"]
     paused = [i for i in jobs if i.get("paused")]
+    if rehearsal := routine_rehearsal.format_rows(routine_rehearsal.rehearse(report)):
+        # Read back from the cron store: what each routine would do once resumed (nothing runs).
+        print()
+        print_info("Before you resume them — each imported routine, checked here (nothing was run):")
+        for line in rehearsal:
+            print_info(f"  {line}")
     if paused:
         print()
         print_info(f"{len(paused)} routine(s) were created PAUSED so they don't run twice. Once you turn "

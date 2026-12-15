@@ -342,7 +342,7 @@ class FeishuAdapterSettings:
     group_rules: dict[str, FeishuGroupRule] = field(default_factory=dict)
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
-    thread_require_mention: bool = True  # platform-wide default for topic threads
+    thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
 
@@ -1563,11 +1563,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
             reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
-            thread_require_mention=_to_boolean(
-                extra.get(
-                    "thread_require_mention",
-                    _get_scoped_secret("FEISHU_THREAD_REQUIRE_MENTION", "true"),
-                )
+            thread_require_mention=(
+                _to_boolean(thread_raw) if (thread_raw := extra.get("thread_require_mention", _get_scoped_secret("FEISHU_THREAD_REQUIRE_MENTION", ""))) not in (None, "") else None
             ),
         )
 
@@ -3606,7 +3603,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 return group_rule.thread_require_mention
             if group_rule and group_rule.require_mention is not None:
                 return group_rule.require_mention
-            return self._thread_require_mention
+            if self._thread_require_mention is not None:
+                return self._thread_require_mention
+            return self._require_mention
         if group_rule and group_rule.require_mention is not None:
             return group_rule.require_mention
         return self._require_mention

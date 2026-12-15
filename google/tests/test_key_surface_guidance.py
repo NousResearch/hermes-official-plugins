@@ -9,9 +9,6 @@ Host identity must come from the parsed hostname, never from a substring of the 
 
 from __future__ import annotations
 
-import json
-from unittest.mock import MagicMock
-
 import pytest
 
 from conftest import load_plugin_module
@@ -57,6 +54,11 @@ class TestStudioHostIdentity:
     def test_non_permission_denied_gets_no_guidance(self):
         assert _adapter().wrong_gemini_surface_guidance(STUDIO, AQ_KEY, "INVALID_ARGUMENT") == ""
 
+    @pytest.mark.parametrize("base_url", [None, "", "   ", "https://[::1/v1beta"])
+    def test_missing_or_unparsable_base_url_gets_no_guidance(self, base_url):
+        """No host, or a host ``urlparse`` rejects, is never the Gemini surface."""
+        assert _adapter().wrong_gemini_surface_guidance(base_url, AQ_KEY, _permission_denied()) == ""
+
 
 class TestExpressHostIdentity:
     @pytest.mark.parametrize("base_url", [
@@ -69,3 +71,8 @@ class TestExpressHostIdentity:
     def test_real_express_host_gets_studio_guidance(self):
         out = _adapter().wrong_gemini_surface_guidance(EXPRESS, AQ_KEY, _permission_denied())
         assert out, "expected studio-key-on-express guidance for the real express host"
+
+    def test_openapi_endpoints_base_gets_no_guidance(self):
+        """The OAuth Vertex ``/endpoints/openapi`` base is not the express surface."""
+        base = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
+        assert _adapter().wrong_gemini_surface_guidance(base, "AIza" + "x" * 10, _permission_denied()) == ""

@@ -1120,3 +1120,18 @@ def test_account_client_401_refresh_stays_on_the_bearers_account(monkeypatch, tm
     # A's client outlives A's sign-out, leaving B as the only account: never resend as B.
     assert run("ya29.A-old", before_request=lambda: store.delete_account("A")) == ["Bearer ya29.A-old"]
     assert refreshed == []
+
+
+def test_cooldown_survives_failed_file_write_when_store_already_exists(tmp_path, monkeypatch):
+    ep = load_plugin_module("error_policy")
+    tracker = ep.QuotaCooldownTracker(tmp_path / "cooldowns.json", clock=lambda: 1000.0)
+    tracker.record_allowance_limit("m", 600, account_scope="other")
+
+    def disk_full(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ep, "_write_cooldown_file", disk_full)
+    tracker.record_allowance_limit("m", 30, account_scope="acct")
+
+    assert tracker.remaining_seconds(account_scope="acct") == pytest.approx(1800.0)
+    assert tracker.remaining_seconds(account_scope="other") == pytest.approx(600.0)

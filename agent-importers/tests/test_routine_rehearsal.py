@@ -30,11 +30,15 @@ EXPORT = {
 
 
 @pytest.fixture
-def los_angeles(monkeypatch):
-    """This computer's local zone, for the converted time (restored after the test)."""
+def local_zone(monkeypatch):
+    """This computer's local zone for the converted time: Los Angeles where the process can switch
+    zones (POSIX ``time.tzset``), else the machine's own zone (Windows runners use UTC)."""
+    if not hasattr(time, "tzset"):
+        yield None
+        return
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     time.tzset()
-    yield
+    yield ("PST", "PDT")
     monkeypatch.undo()
     time.tzset()
 
@@ -48,7 +52,7 @@ def _run(argv: list[str]) -> None:
     args.func(args)
 
 
-def test_a_paused_cross_zone_routine_is_rehearsed_without_firing(tmp_path, los_angeles, capsys):
+def test_a_paused_cross_zone_routine_is_rehearsed_without_firing(tmp_path, local_zone, capsys):
     """A disabled Asia/Tokyo routine moved to a Los Angeles computer, whose Bot used Gmail (left behind):
     the report names its next 09:00 Tokyo run in local time, the unconnected account and the skill
     that did not come over; the job stays paused, the scheduler finds nothing due, and the export is
@@ -68,7 +72,9 @@ def test_a_paused_cross_zone_routine_is_rehearsed_without_firing(tmp_path, los_a
         due = cron_jobs.get_due_jobs()
         expected = datetime.fromisoformat(cron_jobs.compute_next_run(job["schedule"], None, timezone="Asia/Tokyo"))
     local = expected.astimezone()
-    assert (expected.hour, expected.minute) == (9, 0) and local.tzname() in ("PST", "PDT")
+    assert (expected.hour, expected.minute) == (9, 0)
+    if local_zone:
+        assert local.tzname() in local_zone
     assert f"{expected:%a %Y-%m-%d %H:%M} (Asia/Tokyo) = {local:%a %Y-%m-%d %H:%M} {local.tzname()}" in out
     assert "paused: nothing fires until you resume it" in out
     assert "not connected here (sign in before resuming if the routine uses them): Gmail" in out

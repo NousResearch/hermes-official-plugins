@@ -159,6 +159,31 @@ class TestFeishuCardQuoteContent(unittest.TestCase):
         self.assertNotIn("main_content", normalized.text_content)
         self.assertNotIn("footer", normalized.text_content)
 
+    def test_i18n_content_falls_back_to_a_single_locale(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        def extract(elements):
+            return normalize_feishu_message(
+                message_type="interactive",
+                raw_content=json.dumps({"schema": "2.0", "body": {"elements": elements}}),
+            ).text_content
+
+        self.assertEqual(extract([{"tag": "markdown", "i18n_content": {"zh_cn": "你好", "en_us": "Hello"}}]), "你好")
+        self.assertEqual(extract([{"tag": "markdown", "i18n_content": {"en_us": "Hello", "ja_jp": "こんにちは"}}]), "Hello")
+        self.assertEqual(
+            extract([
+                {
+                    "tag": "markdown",
+                    "i18n_content": {
+                        "zh_cn": {"tag": "plain_text", "content": "中文内容"},
+                        "en_us": {"tag": "plain_text", "content": "English"},
+                    },
+                }
+            ]),
+            "中文内容",
+        )
+        self.assertEqual(extract([{"tag": "markdown", "content": "Direct", "i18n_content": {"zh_cn": "本地化"}}]), "Direct")
+
 
 class TestFeishuAdapterMessaging(unittest.TestCase):
 

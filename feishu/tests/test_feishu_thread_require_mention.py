@@ -26,7 +26,7 @@ def _adapter(monkeypatch, extra: dict):
 @pytest.mark.parametrize(
     "env_value, extra, expected",
     [
-        (None, {}, True),
+        (None, {}, None),
         ("false", {}, False),
         ("true", {}, True),
         ("true", {"thread_require_mention": False}, False),
@@ -80,6 +80,13 @@ def test_platform_thread_policy(monkeypatch):
     adapter = _adapter(monkeypatch, {"thread_require_mention": False})
     assert adapter._require_mention_for("oc_any", "omt_any") is False
     assert adapter._require_mention_for("oc_any", "") is True
+
+
+def test_global_open_gate_still_covers_topics(monkeypatch):
+    """With no thread setting anywhere, topics follow the global gate (no new default-true gate)."""
+    adapter = _adapter(monkeypatch, {"require_mention": False})
+    assert adapter._require_mention_for("oc_any", "") is False
+    assert adapter._require_mention_for("oc_any", "omt_any") is False
 
 
 def test_unconfigured_group_inherits_global(monkeypatch):

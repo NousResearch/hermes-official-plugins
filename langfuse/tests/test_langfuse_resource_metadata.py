@@ -80,11 +80,12 @@ def traced(tmp_path, monkeypatch):
     return mod, roots, propagated, children, home
 
 
-def _open_turn(mod, session="s1", platform="cli"):
+def _open_turn(mod, session="s1", platform="cli", turn=1):
+    turn_id = f"{session}:t{turn}"
     mod.on_pre_llm_request(
         task_id=session, session_id=session, platform=platform, model="m", provider="p", api_mode="chat",
         api_call_count=1, request_messages=[{"role": "user", "content": "hi"}],
-        turn_id=f"{session}:t1", api_request_id=f"{session}:t1:api:1",
+        turn_id=turn_id, api_request_id=f"{turn_id}:api:1",
     )
 
 
@@ -150,8 +151,7 @@ def test_model_call_exports_only_a_first_chunk_inside_the_request(traced, first_
 
 
 def test_subagent_of_a_slack_turn_keeps_the_channel_until_it_stops(traced):
-    """Delegated children run as platform "subagent" in their own traces; a grandchild inherits too."""
-    mod, roots, _, _, home = traced
+    mod, roots, _, children, home = traced
     (home / "config.yaml").write_text(
         "plugins: {entries: {langfuse: {settings: {slack_channel_id: CCHANNEL1}}}}\n", encoding="utf-8")
     _open_turn(mod, session="parent", platform="slack")
@@ -160,6 +160,9 @@ def test_subagent_of_a_slack_turn_keeps_the_channel_until_it_stops(traced):
     mod.on_subagent_start(parent_turn_id="kid:t1", child_session_id="grandkid")
     _open_turn(mod, session="grandkid", platform="subagent")
     mod.on_subagent_stop(parent_turn_id="parent:t1", child_session_id="kid")
-    mod._TRACE_STATE.clear()
-    _open_turn(mod, session="kid", platform="subagent")
-    assert [r["metadata"].get("slack_channel_id") for r in roots] == ["CCHANNEL1"] * 3 + [None]
+    _open_turn(mod, session="kid", platform="subagent", turn=2)
+    _open_turn(mod, session="grandkid", platform="cli", turn=2)
+    expected = ["CCHANNEL1"] * 3 + [None, None]
+    generations = [child for child in children if child["as_type"] == "generation"]
+    assert [root["metadata"].get("slack_channel_id") for root in roots] == expected
+    assert [gen["metadata"].get("slack_channel_id") for gen in generations] == expected

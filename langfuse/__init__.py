@@ -192,8 +192,7 @@ def _deployment_labels(platform: str, session_id: str) -> dict[str, str]:
         channel = _PLUGIN_CTX.get_config("slack_channel_id", "")
         if isinstance(channel, str) and re.fullmatch(r"C[A-Z0-9]{6,31}", channel):
             labels["slack_channel_id"] = channel
-    # A subagent runs as platform "subagent": it keeps the channel of the Slack turn that spawned it.
-    elif channel := _CHANNEL_BY_CHILD_SESSION.get(_profile_attribution_key(str(session_id))):
+    elif platform == "subagent" and (channel := _CHANNEL_BY_CHILD_SESSION.get(_profile_attribution_key(session_id))):
         labels["slack_channel_id"] = channel
     return labels
 

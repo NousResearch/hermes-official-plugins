@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -127,3 +128,114 @@ def test_a_turn_reaps_the_orphaned_lock_of_its_own_login(profile, tmp_path, monk
     assert not lock.exists()
 
 
+# A probe CLI that refreshes its login the way Claude Code does: it takes the refresh lock and bumps it while the token
+# round trip runs (REFRESH_S seconds, "inf" for one that never returns), writes the rotated login to a temp file and
+# renames it over .credentials.json, lets the lock go, and only then answers.
+REFRESHING = textwrap.dedent("""
+    import json, os, sys, time
+    config = os.environ["CLAUDE_CONFIG_DIR"]
+    lock = os.path.join(config, ".oauth_refresh.lock")
+    os.mkdir(lock)
+    open(os.environ["PROBE_LOG"], "w").write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd()}))
+    end = time.monotonic() + float(os.environ["REFRESH_S"])
+    while time.monotonic() < end:
+        time.sleep(0.2)
+        os.utime(lock)
+    tmp = os.path.join(config, ".credentials.json.tmp.1")
+    with open(tmp, "w") as out:
+        json.dump({"claudeAiOauth": {"refreshToken": "rotated"}}, out)
+    os.replace(tmp, os.path.join(config, ".credentials.json"))
+    os.rmdir(lock)
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": "hermes-usage",
+                      "response": {"rate_limits_available": True, "rate_limits": {"limits": []}}}}), flush=True)
+""")
+
+
+def _probe_cli(tmp_path, source, **extra):
+    """A signed-in login folder whose refresh token is about to be spent, and a probe CLI to run against it."""
+    config = tmp_path / "login"
+    config.mkdir()
+    (config / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshToken": "spent"}}), encoding="utf-8")
+    script = tmp_path / "claude.py"
+    script.write_text(source, encoding="utf-8")
+    log = tmp_path / "probe.json"
+    env = {**os.environ, "PATH": os.defpath, "HOME": str(tmp_path), "PROBE_LOG": str(log),
+           "CLAUDE_CONFIG_DIR": str(config), **extra}
+    return config, [sys.executable, str(script)], env, log
+
+
+def _seen(log):
+    """The probe child's own record, or {} before it wrote one."""
+    try:
+        return json.loads(log.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _assert_reaped(log):
+    pid = _seen(log).get("pid")
+    deadline = time.monotonic() + 3
+    while pid and _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not (pid and _alive(pid)), "the probe child outlived the call"
+
+
+def _kill_left(log):
+    import psutil
+    pid = _seen(log).get("pid")
+    if pid and _alive(pid):
+        psutil.Process(pid).kill()
+
+
+def test_a_probe_past_its_deadline_lets_claude_code_finish_refreshing_the_login(profile, tmp_path):
+    """#864: a usage probe that timed out while Claude Code was refreshing its OAuth token was killed after the server
+    had rotated the refresh token but before Claude Code renamed the new login into place. .credentials.json kept the
+    spent token, and the next start lost the login. While a live Claude Code holds its refresh lock, the probe waits."""
+    import directsdk_setup
+    config, command, env, log = _probe_cli(tmp_path, REFRESHING, REFRESH_S="7")
+    started = time.monotonic()
+    try:
+        limits, reason = directsdk_setup.fetch_usage(command=command, env=env, timeout=4)
+        elapsed = time.monotonic() - started
+        login = json.loads((config / ".credentials.json").read_text(encoding="utf-8"))
+        assert login["claudeAiOauth"]["refreshToken"] == "rotated", "the probe killed Claude Code mid-refresh"
+        assert not (config / ".oauth_refresh.lock").exists()
+        assert (limits, reason) == ({"limits": []}, None)
+        assert elapsed < 30, "the probe waited past the end of the refresh"
+        _assert_reaped(log)
+    finally:
+        _kill_left(log)
+
+
+def test_a_refresh_that_never_finishes_still_ends_the_probe(profile, tmp_path, monkeypatch):
+    """The wait is capped at the lock's stale window, so a probe still ends when the refresh never does."""
+    import directsdk_setup
+    monkeypatch.setattr(directsdk_setup, "_REFRESH_LOCK_STALE_S", 1)
+    _, command, env, log = _probe_cli(tmp_path, REFRESHING, REFRESH_S="inf")
+    answers = []
+    probe = threading.Thread(daemon=True, target=lambda: answers.append(
+        directsdk_setup.fetch_usage(command=command, env=env, timeout=4)))
+    try:
+        probe.start()
+        probe.join(30)
+        assert answers == [(None, "Claude Code did not answer in time")], "the probe outwaited the stale window"
+        _assert_reaped(log)
+    finally:
+        _kill_left(log)
+        probe.join(10)
+
+
+def test_a_lock_no_live_process_holds_does_not_delay_a_probe_past_its_deadline(profile, tmp_path):
+    """A lock an earlier kill left behind is younger than Claude Code's 60 s stale window for a while, but nothing bumps
+    it, so it is not a refresh in flight and the probe ends on time."""
+    import directsdk_setup
+    config, command, env, log = _probe_cli(tmp_path, HANG)
+    _lock(config, 30)
+    started = time.monotonic()
+    try:
+        limits, reason = directsdk_setup.fetch_usage(command=command, env=env, timeout=2)
+        assert (limits, reason) == (None, "Claude Code did not answer in time")
+        assert time.monotonic() - started < 10, "the probe waited on a lock no live process held"
+        _assert_reaped(log)
+    finally:
+        _kill_left(log)

@@ -118,6 +118,48 @@ class TestFeishuMessageNormalization(unittest.TestCase):
             "Build Failed\nService: payments-api\nBranch: main\nView Logs\nRetry\nActions: View Logs, Retry",
         )
 
+
+class TestFeishuCardQuoteContent(unittest.TestCase):
+
+    def test_message_get_requests_user_card_content(self):
+        from feishu_plugin.adapter import FeishuAdapter
+
+        request = FeishuAdapter._build_get_message_request("om_card")
+
+        self.assertEqual(request.card_msg_content_type, "user_card_content")
+        queries = getattr(request, "queries", None)
+        if queries is not None:
+            self.assertIn(("card_msg_content_type", "user_card_content"), queries)
+
+    def test_schema2_card_normalization_keeps_body_and_skips_structure_keys(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": "摘要"}},
+                    "header": {
+                        "title": {"tag": "plain_text", "content": "DoraClaw"},
+                        "subtitle": {"tag": "plain_text", "content": "本轮回复结束"},
+                    },
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "**HFC 发现新版本**", "element_id": "main_content"},
+                            {"tag": "markdown", "content": "<text_tag color='green'>已完成</text_tag>", "element_id": "footer"},
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertIn("DoraClaw", normalized.text_content)
+        self.assertIn("**HFC 发现新版本**", normalized.text_content)
+        self.assertNotIn("main_content", normalized.text_content)
+        self.assertNotIn("footer", normalized.text_content)
+
+
 class TestFeishuAdapterMessaging(unittest.TestCase):
 
     def test_disconnect_sends_websocket_close_frame(self):

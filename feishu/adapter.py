@@ -255,6 +255,7 @@ _RICH_BLOCK_TAGS = {
 _SKIP_TEXT_KEYS = {
     "tag", "type", "msg_type", "message_type", "chat_id", "open_chat_id", "share_chat_id", "file_key", "image_key",
     "user_id", "open_id", "union_id", "url", "href", "link", "token", "template", "locale",
+    "element_id", "background_style", "border", "i18n_content",
 }
 
 
@@ -4208,7 +4209,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     @staticmethod
     def _build_get_message_request(message_id: str) -> Any:
-        return _sdk_build(GetMessageRequest, message_id=message_id)
+        # message.get returns a degraded placeholder for schema-2 cards by default;
+        # user_card_content returns the real card JSON, so a quoted card's text can
+        # carry its body instead of only the header.
+        return _sdk_build(
+            GetMessageRequest,
+            message_id=message_id,
+            card_msg_content_type="user_card_content",
+        )
 
     @staticmethod
     def _build_message_resource_request(*, message_id: str, file_key: str, resource_type: str) -> Any:

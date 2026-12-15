@@ -219,6 +219,29 @@ def test_a_chat_attachment_staged_in_the_hermes_home_is_readable_not_writable(sc
     assert SECRET not in env_file
 
 
+def test_a_bundled_skill_script_is_runnable_but_not_writable_in_the_sandbox(scratch):
+    """Skill scripts live under HERMES_HOME/skills; the agent runs them but cannot edit them (#837)."""
+    from hermes_constants import get_hermes_home
+
+    home, _shared = scratch
+    hermes_home = get_hermes_home()
+    (hermes_home / ".env").write_text(f"{SECRET}\n")
+    script = hermes_home / "skills" / "demo" / "scripts" / "hello.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('hello from skill')\n")
+    env = _env(home)
+    try:
+        ran = env.execute(f"python3 {script}")
+        edited = env.execute(f"echo x >> {script}")["returncode"]
+        env_file = env.execute(f"cat {hermes_home}/.env 2>&1")["output"]
+    finally:
+        env.cleanup()
+    assert "hello from skill" in ran["output"], ran
+    assert edited != 0
+    assert script.read_text() == "print('hello from skill')\n"
+    assert SECRET not in env_file
+
+
 def test_a_staging_dir_linked_into_the_rest_of_the_hermes_home_is_not_bound(scratch):
     """A link from HERMES_HOME/attachments to another hidden part of the home must not show that part."""
     from hermes_constants import get_hermes_home

@@ -850,7 +850,9 @@ def reap_orphaned_refresh_lock(env):
 
 def _refresh_in_flight(env):
     """True while a live Claude Code holds ``.oauth_refresh.lock`` in the child's config dir, that is, while the lock
-    was bumped within ``_REFRESH_LOCK_LIVE_S``. A lock an earlier kill left behind stops counting that long after it."""
+    was bumped within ``_REFRESH_LOCK_LIVE_S``. Only the lock's age is known, so a lock an earlier kill left behind
+    counts until it is that old: a probe that times out just after such a kill can wait up to ``_REFRESH_LOCK_LIVE_S``
+    for nothing. A shorter window could kill a live refresh whose bump came late."""
     lock = _config_dir(env) / ".oauth_refresh.lock"
     try:
         return lock.is_dir() and time.time() - lock.stat().st_mtime <= _REFRESH_LOCK_LIVE_S

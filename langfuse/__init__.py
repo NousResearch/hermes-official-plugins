@@ -104,6 +104,9 @@ _LANGFUSE_KEY_PREFIXES: dict[str, str] = {
 _PLACEHOLDER_REMAINDERS = frozenset({"", "...", "***"})
 _PLACEHOLDER_FRAGMENTS = ("placeholder", "your-", "your_", "changeme", "change-me", "test-key",
                           "example", "unset", "dummy", "xxx")
+# Langfuse Cloud onboarding also hands out the project id (a Prisma cuid) as the public key;
+# the server takes a non-``pk-lf-`` Basic-auth username as the target project id.
+_PROJECT_ID_PUBLIC_KEY = re.compile(r"c[a-z0-9]{24}")
 
 # (langfuse usage key, CanonicalUsage attribute / summary-dict key, PricingEntry attribute)
 _USAGE_FIELDS = (
@@ -291,8 +294,11 @@ def _validate_langfuse_key(env_name: str, value: str, *, require_prefix: bool = 
     if not expected:
         return None
     preview = "<empty>" if not value else repr(value) if len(value) <= 12 else repr(value[:6] + "...")
+    if env_name == "HERMES_LANGFUSE_PUBLIC_KEY" and _PROJECT_ID_PUBLIC_KEY.fullmatch(value):
+        return None
     if require_prefix and not value.startswith(expected):
-        return f"{env_name}={preview} (expected {expected!r} prefix)"
+        hint = f"{expected!r} prefix or project ID" if env_name == "HERMES_LANGFUSE_PUBLIC_KEY" else f"{expected!r} prefix"
+        return f"{env_name}={preview} (expected {hint})"
     remainder = value.removeprefix(expected).lower()
     if remainder in _PLACEHOLDER_REMAINDERS or any(f in remainder for f in _PLACEHOLDER_FRAGMENTS):
         return f"{env_name}={preview} (looks like a template value, not an issued key)"
@@ -379,7 +385,7 @@ def _build_client() -> Optional[Langfuse]:
     if placeholder_issues:
         logger.warning(
             "Langfuse plugin: credentials look like placeholders, traces will "
-            "NOT be emitted (%s). Set real Langfuse keys (pk-lf-... / sk-lf-...) "
+            "NOT be emitted (%s). Set real Langfuse keys (pk-lf-... or project ID / sk-lf-...) "
             "or unset HERMES_LANGFUSE_PUBLIC_KEY / HERMES_LANGFUSE_SECRET_KEY to "
             "silence this warning.",
             "; ".join(placeholder_issues),

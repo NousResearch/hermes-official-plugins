@@ -151,7 +151,19 @@ def _post_notify(relay_url, install_key, payload):
         return resp.status, resp.read().decode("utf-8", "replace")[:500]
 
 
-def _notify_failure(status, response):
+def _log_relay_outcome(http_status, result):
+    fields = []
+    if isinstance(result, dict):
+        status = result.get("status")
+        if status in ("sent", "muted", "filtered", "skipped"):
+            fields.append(f"status={status}")
+        for name in ("sent", "failed", "pruned", "filtered"):
+            if type(result.get(name)) in (int, float):
+                fields.append(f"{name}={result[name]}")
+    logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
+
+
+def _notify_failure(status, response, *, log_outcome=False):
     """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
     purpose (a muted conversation, the devices' preferences, a duplicate)."""
     if status != 200:
@@ -159,9 +171,11 @@ def _notify_failure(status, response):
     try:
         result = json.loads(response)
     except ValueError:
-        return ""
+        result = None
     if isinstance(result, dict) and result.get("status") == "failed":
         return f"delivery failed: {response}"
+    if log_outcome:
+        _log_relay_outcome(status, result)
     return ""
 
 
@@ -515,8 +529,8 @@ def _origin_metadata(fields, *, use_context=False):
     session_id = str(fields.get("session_id") or fields.get("session_key") or "")
     if use_context and not source and not session_id:
         # An addressed message (send(), no hook): the session that sent it.
-        source = _session_env("HERMES_SESSION_PLATFORM").strip().lower()
-        session_id = _session_env("HERMES_SESSION_ID")
+        source = _turn_session_env("HERMES_SESSION_PLATFORM").strip().lower()
+        session_id = _turn_session_env("HERMES_SESSION_ID")
         # A child can inherit the parent's messaging platform in its tool
         # context. Hermes' task-local/subprocess marker identifies the actual
         # caller without mutating the parent's environment.
@@ -631,7 +645,8 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         if k not in ("title", "thread_id", "desktop_active") and not str(k).startswith("_")
         and isinstance(v, (str, int, float, bool))
     }
-    hermes.update(_origin_metadata(meta, use_context=True))
+    # A manually triggered job doesn't belong to the turn that requested it.
+    hermes.update(_origin_metadata(meta, use_context=not (cron_result or meta.get("job_id"))))
     # The apps file a notification by its sealed kind (the relay sees only the public one).
     hermes.setdefault("kind", payload["kind"])
     if payload["kind"] == "delivery" and not hermes.get("session_id"):
@@ -727,15 +742,15 @@ class PushAdapter(BasePlatformAdapter):
                 detail = exc.read().decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
-            logger.warning("push relay rejected notification: %s %s", exc.code, detail)
+            logger.warning("push relay rejected notification: HTTP %s", exc.code)
             return SendResult(success=False, error=f"HTTP {exc.code}: {detail}")
         except Exception as exc:
-            logger.warning("push relay unreachable: %s", exc)
+            logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response)
+        failure = _notify_failure(status, response, log_outcome=True)
         if failure:
-            logger.warning("push relay did not deliver the notification: %s", failure)
+            logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
         return SendResult(success=True, message_id=None)
 
@@ -806,7 +821,7 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response)
+    failure = _notify_failure(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
     return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}
@@ -1316,6 +1331,24 @@ def _session_env(name):
         from gateway.session_context import get_session_env
         return str(get_session_env(name, "") or "")
     except Exception:
+        return ""
+
+
+def _turn_session_env(name):
+    """Once turns bind sessions, the process environment may name an unrelated turn."""
+    try:
+        from gateway import session_context
+        bound = getattr(session_context, "bound_session_env", None)
+        engaged = getattr(session_context, "session_context_engaged", None)
+        if not (callable(bound) and callable(engaged) and engaged()):
+            return _session_env(name)
+    except Exception:
+        logger.debug("Could not check session context", exc_info=True)
+        return _session_env(name)
+    try:
+        return str(bound(name) or "")
+    except Exception:
+        logger.debug("Could not read the sending turn's session", exc_info=True)
         return ""
 
 

@@ -33,22 +33,24 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, max_concurrent, note_version,
-        observe_rate_limit, version_key, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env,
-        session_settings, session_idle_seconds, session_min_rounds, session_tested, Upstream)
+        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
+        max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
+        resolve_upstream, scrub_hermes_internal_env, session_settings, session_idle_seconds, session_min_rounds, session_tested,
+        Upstream)
 except ImportError:
     import concurrency
     from admission import steer_tail
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, max_concurrent, note_version,
-        observe_rate_limit, version_key, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env,
-        session_settings, session_idle_seconds, session_min_rounds, session_tested, Upstream)
+        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
+        max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
+        resolve_upstream, scrub_hermes_internal_env, session_settings, session_idle_seconds, session_min_rounds, session_tested,
+        Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -1730,7 +1732,7 @@ class Client:
             # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
             resolved = resolve_claude(self.command, env)
             if resolved is None:
-                raise ClaudeCodeMissing(INSTALL_HINT)
+                raise ClaudeCodeMissing(missing_hint(self.command, env))
             if self._rejected_console_key:
                 raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
             apply_config_dir(env)
@@ -2106,7 +2108,15 @@ class Client:
                 home = env.get('HOME') or env.get('USERPROFILE')
                 login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
                 native.err_drain.join(timeout=1)
-                raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}')
+                # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
+                # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
+                if (self._login and pool_has_another_login(self._login)
+                        and login_confirmed_signed_in(resolved, env)):
+                    raise ClaudeAPIError(
+                        f'Native authentication error (login verified signed in; native: {native_error}; '
+                        f'cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}', 401)
+                hint = logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'), pooled=bool(self._login))
+                raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}', hint)
             native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
             if native_error_code == 'rate_limit' and rejected_reset is not None:
                 raise ClaudeAPIError('Native API error: ' + native_error, native_status,

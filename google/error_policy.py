@@ -794,11 +794,9 @@ class QuotaCooldownTracker:
                         entries, valid = _parse_cooldown_file(path, now=now)
                     if valid:
                         entry = entries.get(key)
-                        if entry is None:
-                            return None
-                        expires_at, recorded_model, exact = entry
-                        remaining = expires_at - now
-                        return (remaining, recorded_model, exact) if remaining > 0 else None
+                        if entry is not None:
+                            expires_at, recorded_model, exact = entry
+                            return (expires_at - now, recorded_model, exact)
             except OSError:
                 pass
         bucket = "" if path is None else str(path)

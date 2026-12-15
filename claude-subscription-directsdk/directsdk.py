@@ -1887,6 +1887,14 @@ class Client:
                     why, session = doubt.why, False
                 self._restart(native, why)
                 native = None
+        except (ClaudeCodeLoggedOut, ClaudeCodeMissing):
+            # Main's fail-closed refusals (no Claude Code, no login, a Console key, an isolated profile on the shared
+            # login, extra_usage's signed-out answer) come before a kept process is resumed. A per-call client keeps no
+            # process on that login or binary, so neither does this one: the one kept between steps, parked on a tool
+            # call (no idle timer) or idle, ends here. One that a step took is this step's and ends below.
+            if native is None:
+                self._end_session()
+            raise
         finally:
             outcome = state.get('outcome')
             try:

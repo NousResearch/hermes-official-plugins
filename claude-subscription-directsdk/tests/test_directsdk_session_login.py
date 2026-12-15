@@ -179,22 +179,27 @@ def folder_client(home, upstream, monkeypatch, session):
 
 def signed_out_on(home, upstream, monkeypatch, session, after_steps):
     """Sign the folder's login out after ``after_steps`` model steps; the error of the next step, the requests that
-    step sent upstream, and the kept process it found."""
+    step sent upstream, the kept process it found, and every restart the client made (a kept step that resumed its
+    process makes none)."""
     file_login(home)
     c = folder_client(home, upstream, monkeypatch, session)
+    restarts = []
+    restart = directsdk.Client._restart
+    monkeypatch.setattr(directsdk.Client, '_restart', staticmethod(lambda native, why: (restarts.append(why), restart(native, why))[1]))
     messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
     kept = set()
     try:
         for _ in range(after_steps):
             message = c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000).choices[0].message.model_dump()
-            messages.append({k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls') and v is not None})
+            # Hermes' own history, reasoning carrier included: anything else is an edit, and the kept process restarts.
+            messages.append({k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls', 'reasoning_details') and v is not None})
             messages += [{'role': 'tool', 'tool_call_id': call['id'], 'content': 'r'} for call in message['tool_calls']]
         kept = session_pids(c)
         Path(home, '.credentials.json').unlink()
         sent = len(upstream.bodies)
         with pytest.raises(directsdk.ClaudeCodeLoggedOut) as raised:
             c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000)
-        return raised.value, upstream.bodies[sent:], kept, c._session
+        return raised.value, upstream.bodies[sent:], kept, c._session, restarts
     finally:
         c.close()
 
@@ -204,11 +209,55 @@ def test_a_login_signed_out_under_a_kept_process_fails_closed_as_per_call_does(h
     """Main's fail-closed sign-in rules (#439 salvage, 0.5.4): a folder login that is signed out answers with the
     sign-in sentence for that folder and leaves core's rotation and fallback open, without an upstream request. A kept
     process holds its login from launch, so it must not serve the next step on a login the folder no longer has: on
-    the first step (nothing kept yet) and on a later one, it fails the same way per-call does and is not kept."""
-    per_call, per_call_sent, _, _ = signed_out_on(home, upstream, monkeypatch, False, after_steps)
-    kept_error, kept_sent, kept, left = signed_out_on(home, upstream, monkeypatch, True, after_steps)
+    the first step (nothing kept yet) and on a later one that resumes it, it fails the same way per-call does and is
+    not kept."""
+    per_call, per_call_sent, _, _, _ = signed_out_on(home, upstream, monkeypatch, False, after_steps)
+    kept_error, kept_sent, kept, left, restarts = signed_out_on(home, upstream, monkeypatch, True, after_steps)
     assert per_call_sent == kept_sent == []
     assert kept_error.user_message == per_call.user_message
     assert 'auth login' in kept_error.user_message and home in kept_error.user_message
-    assert bool(kept) == bool(after_steps) and left is None
+    # The failing step resumed the kept process: no restart, so the refusal came from the process that held the login.
+    assert bool(kept) == bool(after_steps) and restarts == [] and left is None
+    assert all(wait_ended(pid) for pid in kept)
+
+
+def refused_before_resume(home, upstream, monkeypatch, how):
+    """A kept process parked on its first tool call (no idle timer runs while it holds one); the next step meets one
+    of main's fail-closed refusals before any process is resumed."""
+    file_login(home)
+    c = folder_client(home, upstream, monkeypatch, True)
+    messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
+    try:
+        message = c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000).choices[0].message.model_dump()
+        assert message['tool_calls']
+        messages.append({k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls', 'reasoning_details') and v is not None})
+        messages += [{'role': 'tool', 'tool_call_id': call['id'], 'content': 'r'} for call in message['tool_calls']]
+        kept = session_pids(c)
+        assert kept and c._session.idle_since is None
+        if how == 'signed_out':
+            # extra_usage ask/stop with no current usage answer: main's usage check finds no login (#835).
+            hint = directsdk.logged_out_message(CLAUDE, home)
+            def refuse(*_):
+                raise directsdk.ClaudeCodeLoggedOut(hint)
+            monkeypatch.setattr(directsdk, 'check_extra_usage', refuse)
+            error = directsdk.ClaudeCodeLoggedOut
+        else:
+            # Claude Code is gone from where Hermes runs it (an update moved it, the pin points nowhere).
+            monkeypatch.setattr(directsdk, 'resolve_claude', lambda *_: None)
+            error = directsdk.ClaudeCodeMissing
+        sent = len(upstream.bodies)
+        with pytest.raises(error):
+            c.create(model=MODEL, messages=list(messages), tools=TOOLS, max_tokens=1000)
+        return kept, c._session, upstream.bodies[sent:]
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize('how', ['signed_out', 'missing'])
+def test_a_refusal_before_resume_ends_the_parked_kept_process(home, upstream, monkeypatch, how):
+    """Main's refusals for no login (extra_usage's usage check, #835) and no Claude Code come before a kept process is
+    resumed. Per-call keeps nothing on that login or binary; a kept process parked on a tool call has no idle timer,
+    so unless the refusal ends it, it stays on the signed-out login until its client goes. It ends with the refusal."""
+    kept, left, sent = refused_before_resume(home, upstream, monkeypatch, how)
+    assert sent == [] and left is None
     assert all(wait_ended(pid) for pid in kept)

@@ -139,6 +139,10 @@
   Code retries with a non-streaming request, which is not per-call's request: a kept process's relay refuses it before
   upstream and the step replays on a one-shot process, as per-call runs it, so an upstream that keeps resetting fails
   the step once instead of being sent it again by one new process after another.
+- Session mode: main's fail-closed refusals that come before a kept process is resumed (no Claude Code where Hermes
+  runs it, a Console API key, an isolated profile on the shared login, or `extra_usage`'s usage check finding no
+  login) end the process kept between steps, as per-call keeps none. Before, one parked on a tool call (which runs
+  no idle timer) stayed on the signed-out login until its client went.
 
 ## [0.5.5] - 2026-12-13
 

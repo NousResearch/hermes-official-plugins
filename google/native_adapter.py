@@ -35,7 +35,6 @@ from agent.gemini_urls import (
     VERTEX_EXPRESS_BASE_URL,
     gemini_accepts_parameters_json_schema,
     is_native_gemini_base_url,
-    is_vertex_express_base_url,
     normalize_gemini_base_url,
 )
 from agent.bounded_response import read_streaming_error_body
@@ -176,7 +175,7 @@ def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) 
     neither."""
     if (err_status or "").strip().upper() != "PERMISSION_DENIED":
         return ""
-    if _base_url_hostname(base_url) == _VERTEX_EXPRESS_HOST:
+    if _base_url_hostname(base_url) == _VERTEX_EXPRESS_HOST and "/endpoints/" not in str(base_url).lower():
         return _STUDIO_KEY_ON_EXPRESS_GUIDANCE
     if _base_url_hostname(base_url) == _GEMINI_STUDIO_HOST and str(api_key or "").strip().upper().startswith("AQ."):
         return _EXPRESS_KEY_ON_STUDIO_GUIDANCE

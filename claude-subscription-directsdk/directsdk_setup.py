@@ -35,13 +35,14 @@ except ImportError:
     from process_tree import no_window_kwargs
 
 try:
-    from . import cli_facts, extra_usage
+    from . import cli_facts, extra_usage, plan_history
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from .process_tree import kill_process_tree, own_process_group, unreaped
 except ImportError:
     import cli_facts
     import extra_usage
+    import plan_history
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from process_tree import kill_process_tree, own_process_group, unreaped
@@ -1529,5 +1530,7 @@ def check_extra_usage(resolved, env, upstream, timeout=8):
 
 
 def observe_rate_limit(env, summary):
-    """Feed one native ``rate_limit_event`` summary into the profile's extra-usage policy."""
-    extra_usage.observe(extra_usage.account_key(env), summary, _setting)
+    """Feed one native ``rate_limit_event`` summary into the profile's extra-usage policy and plan-limit history."""
+    key = extra_usage.account_key(env)
+    extra_usage.observe(key, summary, _setting)
+    plan_history.record(key, summary, _setting)

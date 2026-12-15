@@ -1025,8 +1025,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not text.strip() and not image_urls:
             return
 
-        if self._chat_type_map.get(chat_id) != qq_chat_type:
-            self._chat_type_map[chat_id] = qq_chat_type
+        changed = self._chat_type_map.pop(chat_id, None) != qq_chat_type
+        self._chat_type_map[chat_id] = qq_chat_type  # re-insert: dict order tracks recency
+        if changed:
             self._save_chat_type_map()  # only write when it changed
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,

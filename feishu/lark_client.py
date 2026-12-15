@@ -7,7 +7,13 @@ Holds the client handle of the comment being answered, the cheap availability pr
 import contextvars
 import json
 
-from .adapter import PLATFORM_NAME, _lark_sdk_installed, app_credentials
+from .adapter import (
+    PLATFORM_NAME,
+    _build_lark_client,
+    _lark_sdk_installed,
+    _sdk_domain,
+    app_credentials,
+)
 
 # The lark client of the comment being answered: feishu_comment sets it around the agent run.
 # A context variable, because each tool call runs on a worker thread that gets a copy of the
@@ -23,6 +29,31 @@ DEFAULT_PLATFORMS = (PLATFORM_NAME,)
 def get_client():
     """Return the lark client of the comment being answered, or None outside a comment run."""
     return current_client.get()
+
+
+def build_client_from_env():
+    """Build a lark client from the profile's Feishu app credentials.
+
+    ``current_client`` is only set around a drive-comment agent run; DM/group turns
+    and other callers have no injected client, so fall back to the credentials the
+    adapter connects with (``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` / ``FEISHU_DOMAIN``
+    or the profile's ``platforms.feishu`` config).
+    """
+    if not _lark_sdk_installed():
+        return None
+    extra = _profile_extra()
+    app_id, app_secret = app_credentials(extra)
+    if not app_id or not app_secret:
+        return None
+    from gateway.platforms._shared import extra_or_secret
+
+    domain = str(extra_or_secret(extra, "domain", "FEISHU_DOMAIN", "feishu")).strip().lower()
+    return _build_lark_client(app_id, app_secret, _sdk_domain(domain))
+
+
+def resolve_client():
+    """Return the comment run's client, else one built from the profile's app credentials."""
+    return get_client() or build_client_from_env()
 
 
 def _profile_extra() -> dict:

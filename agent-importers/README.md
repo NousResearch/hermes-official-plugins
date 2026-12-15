@@ -120,6 +120,12 @@ would do the work twice. Turn the routine off in Grok Bot, then `hermes cron res
 prints each id). `--activate-routines` creates them running instead. Cron output stays in Hermes
 until you pick a destination: `hermes cron edit <id> --deliver telegram` (or discord, slack, ...).
 
+Before the resume lines, the import checks each routine it just created, read back from this
+profile's cron store, and runs nothing: whether it can fire yet, when it would next run if resumed now
+(in its own time zone and in this computer's local time), where results would go, which of the Bot's
+apps are not connected here, and which skills the routine names that did not come over. The same
+check runs after an OpenBot import.
+
 Several Bots in one export are offered a profile each (recommended). Each Bot then gets its own
 profile, made with `hermes profile create <name> --clone` — cloned from the current one, so it can
 chat straight away — with its role in that profile's `SOUL.md` and only its own routines; the printed

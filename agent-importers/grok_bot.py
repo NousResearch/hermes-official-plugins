@@ -606,6 +606,7 @@ class GrokBotImporter(AgentImporter):
                     continue
                 planned.add(job_name)
                 job_skills = [skills[s.lower()] for s in _strings(routine.get("skills")) if s.lower() in skills]
+                missing_skills = [s for s in _strings(routine.get("skills")) if s.lower() not in skills]
                 paused = not self.activate_routines or bool(routine.get("paused"))
                 kwargs = _create_job_kwargs(cron_jobs.create_job, routine, paused, self.PRODUCT)
                 deliver = _delivery_target(self.target_root)
@@ -613,7 +614,7 @@ class GrokBotImporter(AgentImporter):
                     kwargs["deliver"] = deliver
 
                 details: dict[str, Any] = {"schedule": schedule, "paused": paused, "skills": job_skills,
-                                           "deliver": deliver or "local"}
+                                           "deliver": deliver or "local", "missing_skills": missing_skills}
                 if zone_note := _zone_note(routine, kwargs):  # imported rows print only where they went
                     details["timezone_note"] = zone_note
                     where = f"{where} ({zone_note})"

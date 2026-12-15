@@ -71,9 +71,10 @@ MOUNT_FLAGS = {
     "--symlink": 2, "--remount-ro": 1,
 }
 # What a sandbox lists at the top of HERMES_HOME: the directories chat
-# input is staged in (read-only), the scratch dir parent and the state dir
-# parent. The documents cached from messaging platforms stay hidden.
-HERMES_VISIBLE = ["attachments", "cache", "composer-pastes", "images", "sandboxes"]
+# input is staged in and the skills dir (read-only), the scratch dir parent
+# and the state dir parent. The documents cached from messaging platforms
+# stay hidden.
+HERMES_VISIBLE = ["attachments", "cache", "composer-pastes", "images", "sandboxes", "skills"]
 # Sensitive entries that sit below an entry the default allowlist shows.
 # The top-level entries are hidden by the HOME layout and get no mount.
 BELOW_VISIBLE = (

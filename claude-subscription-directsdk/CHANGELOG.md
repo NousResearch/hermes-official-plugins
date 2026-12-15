@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Plan-limit history: each change in the plan windows Claude Code reports with every request (5-hour and weekly utilization, resets, status, extra-usage state) is appended to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home, so how the windows moved over a day or a week can be read back without polling. The login is a one-way hash; no message text; nothing is sent anywhere. `plan_history_days` (default 30) sets how long files are kept; `0` turns it off.
+- `native_admission.rate_limit` keeps each window's utilization, reset and status under `windows`, not only the fuller window's utilization, and carries the event's `status` and `overage_disabled_reason`.
+
 ### Fixed
 
 - With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.

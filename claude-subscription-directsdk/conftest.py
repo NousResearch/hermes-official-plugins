@@ -21,8 +21,17 @@ for path in (str(HERMES_AGENT_REPO), str(REPO_ROOT)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py",
+collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py", "plan_history.py",
                   "inert_mcp.py", "process_tree.py", "concurrency.py", "login_pool.py", "evals"]
+
+
+@pytest.fixture(autouse=True)
+def _plan_history_only_in_a_test_home(request, monkeypatch):
+    """A fake turn outside the ``profile`` fixture runs against the real Hermes home: keep its plan-limit
+    history out of it."""
+    if "profile" not in request.fixturenames:
+        import plan_history
+        monkeypatch.setattr(plan_history, "directory", lambda: None)
 
 
 @pytest.fixture

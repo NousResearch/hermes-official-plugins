@@ -133,6 +133,18 @@ hermes config set plugins.entries.claude-subscription-directsdk-experimental.set
 
 **Plan limits (`/usage`)** are asked of Claude Code itself (its `get_usage` control request), so they follow this per-profile setting, work with `auth.adopt_external_logins: false`, and the plugin never reads or sends the Claude login. Besides the session, weekly and per-model limits, `/usage` lists extra usage (on or off, used and monthly limit), usage credits spent, and this week's share per surface (Claude Code, chats, Cowork). The probe sends no Messages request, and it leaves `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` unset (Claude Code skips the fetch under it) unless you exported it yourself, in which case `/usage` says why the limits are missing.
 
+**Plan-limit history** (`plan_history_days`, default 30). `/usage` shows the plan windows now; this keeps how they moved. Claude Code reports the account's plan windows with every request (`rate_limit_event`), and the plugin appends each change to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home, one JSON object per line:
+
+```json
+{"account":"3f1c9a0e5b7d2c41","overage_disabled_reason":"org_level_disabled","overage_status":"rejected","resets_at":1797296400,"status":"allowed","ts":"2026-12-14T15:02:11Z","using_overage":false,"utilization":0.33,"window":"five_hour","windows":{"five_hour":{"resets_at":1797296400,"status":"allowed","utilization":0.33},"seven_day":{"resets_at":1797318000,"status":"allowed","utilization":0.15}}}
+```
+
+`utilization` is a 0..1 fraction as Claude Code reports it (1% steps), `resets_at` epoch seconds, `window` the window Claude Code names for the request (`rateLimitType`), and `account` a one-way hash of the Claude login (never its token, folder or email), so pooled logins stay apart. No message text is written and nothing is sent anywhere. A line is written only when a login's values change, plus the first one each UTC day; each Hermes process (gateway, CLI, cron) tracks that on its own, so one change can appear once per process. The values are the whole account's (claude.ai and other Claude Code use move them too) at the moment of each request; between requests nothing is recorded. Files older than `plan_history_days` are deleted; `0` turns the history off:
+
+```sh
+hermes config set plugins.entries.claude-subscription-directsdk-experimental.settings.plan_history_days 0
+```
+
 **Claude Code telemetry and error reporting** (`claude_code_telemetry`, off by default). Off, the plugin starts Claude Code with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY` and `DISABLE_ERROR_REPORTING` set (#331). Two zero-inference probes are the exception, because those flags also switch off a fetch they exist for: the model picker's `initialize` handshake runs without `DISABLE_TELEMETRY` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, since either one stops Claude Code's feature-flag fetch and shrinks its picker from every model the account runs to each family's current one (on 2.1.319, 13 rows become 5, #86); and the `/usage` probe runs without `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`. A flag you export yourself is never lifted. Turn the setting on to let Claude Code send its telemetry and error reports on every spawn; that adds about 0.25 s to each spawn (measured on Linux and Windows). Change it in the Desktop app under **Capabilities → Plugins**: the settings gear on the `claude-subscription-directsdk-experimental` row opens the switch. Or from the CLI:
 
 ```sh
@@ -147,7 +159,7 @@ It is read for the active profile on every spawn, so it applies to the next requ
 hermes config set plugins.entries.claude-subscription-directsdk-experimental.settings.max_concurrent 6
 ```
 
-**Extra usage** (`extra_usage`, `allow` | `notify` | `ask` | `stop`, default `notify`). What a request does once Claude Code reports that this account has passed its plan limit and is drawing paid extra usage (#43). Claude Code sends that signal with every request (`rate_limit_event`: `isUsingOverage`, `resetsAt`); the plugin keeps it in memory per process, per Claude login, and writes no files.
+**Extra usage** (`extra_usage`, `allow` | `notify` | `ask` | `stop`, default `notify`). What a request does once Claude Code reports that this account has passed its plan limit and is drawing paid extra usage (#43). Claude Code sends that signal with every request (`rate_limit_event`: `isUsingOverage`, `resetsAt`); the policy keeps it in memory per process, per Claude login (the plan-limit history below is a separate, read-only record).
 
 - `allow`: nothing changes.
 - `notify`: requests continue; one warning per limit window goes to the log (`hermes logs`).

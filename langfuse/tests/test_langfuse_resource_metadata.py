@@ -147,3 +147,19 @@ def test_model_call_exports_only_a_first_chunk_inside_the_request(traced, first_
     expected = (datetime.fromtimestamp(first_chunk_at, tz=timezone.utc)
                 if first_chunk_at == 1_760_000_000.25 else None)
     assert generation.updates[0].get("completion_start_time") == expected
+
+
+def test_subagent_of_a_slack_turn_keeps_the_channel_until_it_stops(traced):
+    """Delegated children run as platform "subagent" in their own traces; a grandchild inherits too."""
+    mod, roots, _, _, home = traced
+    (home / "config.yaml").write_text(
+        "plugins: {entries: {langfuse: {settings: {slack_channel_id: CCHANNEL1}}}}\n", encoding="utf-8")
+    _open_turn(mod, session="parent", platform="slack")
+    mod.on_subagent_start(parent_turn_id="parent:t1", child_session_id="kid")
+    _open_turn(mod, session="kid", platform="subagent")
+    mod.on_subagent_start(parent_turn_id="kid:t1", child_session_id="grandkid")
+    _open_turn(mod, session="grandkid", platform="subagent")
+    mod.on_subagent_stop(parent_turn_id="parent:t1", child_session_id="kid")
+    mod._TRACE_STATE.clear()
+    _open_turn(mod, session="kid", platform="subagent")
+    assert [r["metadata"].get("slack_channel_id") for r in roots] == ["CCHANNEL1"] * 3 + [None]

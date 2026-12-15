@@ -73,6 +73,8 @@ _MAX_TRACE_STATE = 256
 # like the trace state, guarded by ``_STATE_LOCK``, and keyed per profile (``_profile_attribution_key``).
 _SENDER_BY_TURN: OrderedDict[str, str] = OrderedDict()
 _USER_BY_CHILD_SESSION: OrderedDict[str, str] = OrderedDict()
+# Spawning turn's ``slack_channel_id``, by child session; same lifetime as _USER_BY_CHILD_SESSION.
+_CHANNEL_BY_CHILD_SESSION: OrderedDict[str, str] = OrderedDict()
 _LANGFUSE_CLIENT = None
 # Under a multiplexed profile override, one settled client (or _INIT_FAILED) per Hermes home: the
 # keys live in each profile's .env, so a single slot would trace profile B into profile A's project
@@ -175,7 +177,7 @@ def _failsafe(label: str):
 _HOST_LABEL_SETTING = "host_label"
 
 
-def _deployment_labels(platform: str) -> dict[str, str]:
+def _deployment_labels(platform: str, session_id: str) -> dict[str, str]:
     """Flat service and optional deployment metadata read from the served profile.
 
     Langfuse keeps ``metadata`` as a flat ``Map(String,String)``, and only those keys can be filtered
@@ -190,6 +192,9 @@ def _deployment_labels(platform: str) -> dict[str, str]:
         channel = _PLUGIN_CTX.get_config("slack_channel_id", "")
         if isinstance(channel, str) and re.fullmatch(r"C[A-Z0-9]{6,31}", channel):
             labels["slack_channel_id"] = channel
+    # A subagent runs as platform "subagent": it keeps the channel of the Slack turn that spawned it.
+    elif channel := _CHANNEL_BY_CHILD_SESSION.get(_profile_attribution_key(str(session_id))):
+        labels["slack_channel_id"] = channel
     return labels
 
 
@@ -836,7 +841,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     # be joined back to the card without guessing from session names. Omitted outside kanban.
     kanban = {k: v for k, v in (("kanban_task_id", _env("HERMES_KANBAN_TASK")),
                                 ("kanban_run_id", _env("HERMES_KANBAN_RUN_ID"))) if v}
-    labels = _deployment_labels(platform)
+    labels = _deployment_labels(platform, session_id)
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,
@@ -1373,6 +1378,8 @@ def on_subagent_start(*, parent_turn_id: str = "", parent_subagent_id: Any = Non
         if state.propagated.get("user_id"):
             _remember_locked(_USER_BY_CHILD_SESSION, _profile_attribution_key(str(child_session_id)),
                              state.propagated["user_id"])
+        if channel := state.labels.get("slack_channel_id"):
+            _remember_locked(_CHANNEL_BY_CHILD_SESSION, _profile_attribution_key(str(child_session_id)), channel)
         state.subagents[str(child_session_id)] = _start_child_observation(
             state, name=f"Subagent: {child_role or 'delegate'}", as_type="span",
             input_value=_capture_content(child_goal), metadata=metadata)
@@ -1386,6 +1393,7 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
 
     with _STATE_LOCK:
         _USER_BY_CHILD_SESSION.pop(_profile_attribution_key(str(child_session_id)), None)
+        _CHANNEL_BY_CHILD_SESSION.pop(_profile_attribution_key(str(child_session_id)), None)
         state = _state_for_turn(parent_turn_id)
         if state is None:
             return

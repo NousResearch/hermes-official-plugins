@@ -29,6 +29,9 @@ MODES = ("allow", "notify", "ask", "stop")
 DEFAULT_MODE = "notify"
 # How long a probe or event answer stands when it names no reset time.
 _RECHECK_S = 15 * 60
+# A probe that timed out is asked once more after this pause before ask/stop refuses (#841).
+_RETRY_S = 1
+_TIMED_OUT = "did not answer in time"  # directsdk_setup._ask_usage's reason for a probe past its deadline
 
 _lock = threading.Lock()
 _state = {}  # account key -> {"using_overage": bool, "resets_at": float | None, "until": float, "window": str | None}
@@ -180,7 +183,8 @@ def admit(key, setting, probe):
 
     ``probe()`` runs Claude Code's zero-inference ``get_usage`` and returns ``(rate_limits, reason)``; it is
     called only under ``ask``/``stop`` when this process holds no current answer for the account. A probe that
-    cannot tell refuses: these modes exist to prevent unapproved spend. That unknown is not remembered.
+    times out is asked once more. One that still cannot tell refuses: these modes exist to prevent unapproved
+    spend. That unknown is not remembered.
     """
     current = mode(setting)
     if current in ("allow", "notify"):
@@ -195,6 +199,9 @@ def admit(key, setting, probe):
         with _lock:
             _state.pop(key, None)  # a stale answer must not outlive a probe that could not tell
         limits, reason = probe()
+        if limits is None and _TIMED_OUT in (reason or ""):
+            time.sleep(_RETRY_S)
+            limits, reason = probe()
         if limits is None:
             raise ClaudeExtraUsageBlocked(
                 f"Could not check whether this Claude account is drawing paid extra usage ({reason}), and the "

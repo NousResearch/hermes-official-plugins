@@ -220,8 +220,8 @@ class ModelMapDelegationProvider(DelegationProvider):
         options = configured_options(settings)
         chosen = task.get(PARAMETER)
         if chosen and chosen not in options:
-            # The enum is pinned when the session is built but settings are live: a config edit can
-            # remove an option a task still names. Treat it as no option, so a valid default still applies.
+            # Core checks `option` against the live enum before calling us, so this only guards direct
+            # callers. Treat a missing option as unset, so a valid default still applies.
             _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
             chosen = ""
         if not chosen:

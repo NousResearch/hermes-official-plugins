@@ -56,3 +56,23 @@ def test_a_record_cannot_point_outside_the_audio_folder(client, audio, tmp_path)
     os.link(prov.audio_dir() / name, tmp_path / "backup.mp3")  # a backup tool's hard link
     response = http.get("/audio", params={"id": "bbbbbbbbbbbb"})
     assert response.status_code == 410 and "hard link" in response.json()["detail"]
+
+
+def test_non_ascii_track_served_and_refused_reason_preserved(client, audio, tmp_path):
+    from elevenlabs_music_plugin.music_tools import _save
+
+    http, prov = client
+    data = audio.mp3(10)
+    saved = _save(data, "music", "Café 夜のピアノ", "mp3", "111122223333")
+    prov.record({"id": "111122223333", "kind": "song", "title": "Café 夜のピアノ", "file_name": saved.name})
+
+    listing = http.get("/tracks").json()
+    assert listing["tracks"][0]["exists"] is True
+    payload = http.get("/audio", params={"id": "111122223333"})
+    assert payload.status_code == 200
+    assert base64.b64decode(payload.json()["data_url"].split(",", 1)[1]) == data
+
+    # Hard-linked non-ASCII track should report the specific hard-link refusal, not generic gone.
+    os.link(saved, tmp_path / "backup-non-ascii.mp3")
+    refused = http.get("/audio", params={"id": "111122223333"})
+    assert refused.status_code == 410 and "hard link" in refused.json()["detail"]

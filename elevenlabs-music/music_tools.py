@@ -71,7 +71,7 @@ def _slug(text: str) -> str:
     """Filename-safe label in any script: letters, digits and their combining marks kept, every
     other run of characters one dash."""
     text = unicodedata.normalize("NFC", (text or "").lower())
-    kept = "".join(ch if ch.isalnum() or unicodedata.category(ch).startswith("M") else "-" for ch in text)
+    kept = "".join(ch if _provenance.is_slug_char(ch) else "-" for ch in text)
     return re.sub(r"-+", "-", kept).strip("-")[:48] or "track"
 
 

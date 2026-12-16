@@ -158,13 +158,13 @@ or share a hosted link instead.
 - **Voice not transcribed:** check for `asr_refer_text`, then `QQ_STT_API_KEY` / `extra.stt`, then the gateway log.
 - **Messages not delivered:** intents enabled at q.qq.com, `QQ_ALLOWED_USERS` / group policy, the bot
   @-mentioned in groups, `QQBOT_HOME_CHANNEL` for cron.
-- **Connection errors:** reachability of `api.sgroup.qq.com` and the WebSocket gateway; proxy env vars
+- **Connection errors:** reachability of `api.bot.qq.com` and the WebSocket gateway; proxy env vars
   (`WSS_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`) are honoured.
 
 ## Disclosure
 
-- The adapter talks to Tencent's QQ Bot endpoints: the access-token API (`https://bots.qq.com/app/getAppAccessToken`,
-  App ID + App Secret), the REST API (`https://api.sgroup.qq.com`: messages, media uploads, `/gateway`), and the
+- The adapter talks to Tencent's QQ Bot endpoints: the access-token API (`https://api.bot.qq.com/app/getAppAccessToken`,
+  App ID + App Secret), the REST API (`https://api.bot.qq.com`: messages, media uploads, `/gateway`), and the
   bot WebSocket URL that `/gateway` returns. Local files upload in parts to the pre-signed Tencent COS URLs
   the upload-prepare call hands back.
 - Scan-to-configure setup (only when you choose it) posts to the QQ portal (`https://q.qq.com`, or

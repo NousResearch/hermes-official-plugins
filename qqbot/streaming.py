@@ -16,7 +16,6 @@ from typing import Any, Optional
 
 INPUT_STATE_GENERATING = 1
 INPUT_STATE_DONE = 10
-MAX_STREAM_CONTENT_LEN = 4096
 STREAM_SESSION_TTL_SECONDS = 600.0
 
 
@@ -32,6 +31,9 @@ class C2CStream:
         self.last_sent_content = ""
         self.finalized = False
         self.created_at = time.monotonic()
+        self.last_posted_at = 0.0  # monotonic; 0 = nothing posted yet
+        self.pending_text: Optional[str] = None  # newest text held back by the frame interval
+        self.held_frame_posting = False  # the held-back frame's request is on the wire
 
     @property
     def opened(self) -> bool:
@@ -40,24 +42,30 @@ class C2CStream:
     def expired(self, now: Optional[float] = None) -> bool:
         return (now if now is not None else time.monotonic()) - self.created_at > STREAM_SESSION_TTL_SECONDS
 
+    def due(self, now: float, interval: float) -> bool:
+        """True when a frame may be posted now under the minimum ``interval``."""
+        return now - self.last_posted_at >= interval
+
+    def covers(self, content: str) -> bool:
+        """True when ``content`` can be posted as-is: it extends the last accepted text."""
+        return (content or "").startswith(self.last_sent_content)
+
     def outgoing(self, content: str) -> tuple[str, bool]:
         """Full text safe for ``input_mode=replace``.
 
         A frame that does not extend the last accepted text is replaced by that
         text so QQ does not reject the stream. The bool is True when that happens.
         """
-        text = (content or "")[:MAX_STREAM_CONTENT_LEN]
-        last = self.last_sent_content
-        if last and not text.startswith(last):
-            return last, True
-        return text, False
+        if self.covers(content):
+            return content or "", False
+        return self.last_sent_content, True
 
     def request_body(self, content_raw: str, *, done: bool) -> dict[str, Any]:
         body: dict[str, Any] = {
             "input_mode": "replace",
             "input_state": INPUT_STATE_DONE if done else INPUT_STATE_GENERATING,
             "content_type": "markdown",
-            "content_raw": content_raw[:MAX_STREAM_CONTENT_LEN],
+            "content_raw": content_raw,
             "event_id": self.passive_msg_id,
             "msg_id": self.passive_msg_id,
             "msg_seq": self.msg_seq,
@@ -74,6 +82,6 @@ class C2CStream:
             if not stream_id:
                 raise RuntimeError(f"QQ stream response missing id: {response!r}")
             self.stream_msg_id = str(stream_id)
-        self.last_sent_content = sent[:MAX_STREAM_CONTENT_LEN]
+        self.last_sent_content = sent
         self.next_index += 1
         self.finalized = done

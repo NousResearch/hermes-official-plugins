@@ -2,9 +2,12 @@
 
 QQ updates one private-chat bubble via stream_messages. Group and guild chats
 stay on send(). A frame that fails before QQ has shown anything falls back to
-one send(); a later failure must not send the whole answer again.
+one send(); a later failure must not send the whole answer again. A finalize
+reports the frame delivered only when QQ was shown the whole text.
 """
 
+import asyncio
+import time
 from types import SimpleNamespace
 from unittest import mock
 
@@ -20,6 +23,9 @@ def _adapter():
     adapter = QQAdapter(PlatformConfig(enabled=True, extra={"app_id": "a", "client_secret": "b"}))
     adapter._chat_type_map["openid"] = "c2c"
     adapter._last_msg_id["openid"] = "in-1"
+    # Production timings live on the class; tests opt out unless they exercise them.
+    adapter._C2C_FRAME_INTERVAL_SECONDS = 0.0
+    adapter._C2C_FINALIZE_RETRY_BASE_DELAY = 0.0
     return adapter
 
 
@@ -128,6 +134,112 @@ class TestC2CStreamFrames:
         assert await live.send_stream_frame("Hello!", chat_id="openid", turn_id="live", finalize=True) is True
         assert calls["n"] == 3
 
+    @pytest.mark.asyncio
+    async def test_long_text_is_not_cut(self):
+        adapter = _adapter()
+        posts, api = _record([{"id": "s"}, {"id": "s"}])
+        adapter._api_request = api
+        long = "word " * 1000
+        await adapter.send_stream_frame(long, chat_id="openid", turn_id="t1")
+        assert await adapter.send_stream_frame(long, chat_id="openid", turn_id="t1", finalize=True) is True
+        assert posts[-1]["body"]["content_raw"] == long
+
+    @pytest.mark.asyncio
+    async def test_frames_closer_than_the_interval_are_held_back(self):
+        adapter = _adapter()
+        adapter._C2C_FRAME_INTERVAL_SECONDS = 0.06
+        posts, api = _record([{"id": "s"}] * 4)
+        adapter._api_request = api
+
+        for text in ("Hel", "Hello", "Hello wo"):
+            await adapter.send_stream_frame(text, chat_id="openid", turn_id="t1")
+        assert [item["body"]["content_raw"] for item in posts] == ["Hel"]  # first frame at once
+
+        await asyncio.sleep(0.15)  # one trailing frame carries the newest text
+        assert [item["body"]["content_raw"] for item in posts] == ["Hel", "Hello wo"]
+
+        assert await adapter.send_stream_frame(
+            "Hello world", chat_id="openid", turn_id="t1", finalize=True) is True
+        await asyncio.sleep(0.1)  # nothing is left to flush after the close
+        assert [item["body"]["content_raw"] for item in posts] == ["Hel", "Hello wo", "Hello world"]
+        assert [item["body"]["input_state"] for item in posts] == [1, 1, 10]
+        assert [item["body"]["index"] for item in posts] == [0, 1, 2]
+
+    @pytest.mark.asyncio
+    async def test_close_cancels_a_held_frame_that_has_not_been_sent(self):
+        adapter = _adapter()
+        adapter._C2C_FRAME_INTERVAL_SECONDS = 5.0
+        posts, api = _record([{"id": "s"}, {"id": "s"}])
+        adapter._api_request = api
+        await adapter.send_stream_frame("Hel", chat_id="openid", turn_id="t1")
+        await adapter.send_stream_frame("Hello", chat_id="openid", turn_id="t1")
+        assert await adapter.send_stream_frame(
+            "Hello!", chat_id="openid", turn_id="t1", finalize=True) is True
+        assert [item["body"]["content_raw"] for item in posts] == ["Hel", "Hello!"]
+        assert not adapter._c2c_flush_tasks
+
+    @pytest.mark.asyncio
+    async def test_empty_seed_reopens_a_finished_turn(self):
+        adapter = _adapter()
+        posts, api = _record([{"id": "one"}, {"id": "one"}, {"id": "two"}, {"id": "two"}])
+        adapter._api_request = api
+        await adapter.send_stream_frame("Before the prompt", chat_id="openid", turn_id="t1")
+        await adapter.send_stream_frame(
+            "Before the prompt", chat_id="openid", turn_id="t1", finalize=True)
+        assert await adapter.send_stream_frame("", chat_id="openid", turn_id="t1")
+        await adapter.send_stream_frame("After the answer", chat_id="openid", turn_id="t1")
+        assert await adapter.send_stream_frame(
+            "After the answer", chat_id="openid", turn_id="t1", finalize=True)
+        assert [item["body"]["content_raw"] for item in posts] == [
+            "Before the prompt", "Before the prompt", "After the answer", "After the answer"]
+        assert posts[0]["body"]["msg_seq"] != posts[2]["body"]["msg_seq"]
+        assert posts[-1]["body"]["input_state"] == 10
+
+    @pytest.mark.asyncio
+    async def test_failed_close_is_retried(self):
+        # Tail that QQ never saw: report not delivered so core sends the answer.
+        tail = _adapter()
+        calls = {"n": 0}
+
+        async def fail_twice(method, path, body=None, timeout=30.0):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError("down")
+            return {"id": "s"}
+
+        tail._api_request = fail_twice
+        await tail.send_stream_frame("Hel", chat_id="openid", turn_id="t1")
+        assert await tail.send_stream_frame(
+            "Hello", chat_id="openid", turn_id="t1", finalize=True) is False
+        assert calls["n"] == 4  # one frame, three close attempts
+
+        # Text already on screen: only the close is missing, so do not send it again.
+        shown = _adapter()
+        calls = {"n": 0}
+
+        async def fail_close_once(method, path, body=None, timeout=30.0):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("down")
+            return {"id": "s"}
+
+        shown._api_request = fail_close_once
+        await shown.send_stream_frame("Hello", chat_id="openid", turn_id="t1")
+        assert await shown.send_stream_frame(
+            "Hello", chat_id="openid", turn_id="t1", finalize=True) is True
+        assert calls["n"] == 3
+
+    @pytest.mark.asyncio
+    async def test_close_waits_longer_after_each_failure(self):
+        adapter = _adapter()
+        adapter._C2C_FINALIZE_RETRY_BASE_DELAY = 0.02
+        posts, api = _record([{"id": "s"}] + [RuntimeError("down")] * 3)
+        adapter._api_request = api
+        await adapter.send_stream_frame("Hel", chat_id="openid", turn_id="t1")
+        started = time.monotonic()
+        await adapter.send_stream_frame("Hello", chat_id="openid", turn_id="t1", finalize=True)
+        assert time.monotonic() - started >= 0.02 + 0.04  # 1s, then 2s, at production values
+
 
 class TestNativeConsumerContract:
     @pytest.mark.asyncio
@@ -165,3 +277,142 @@ class TestNativeConsumerContract:
         assert await consumer._send_or_edit("Hello", finalize=False)
         assert adapter.send.await_count == 1
         assert len(posts) == 1
+
+    @pytest.mark.asyncio
+    async def test_failed_close_with_unseen_tail_sends_the_answer(self):
+        adapter = _adapter()
+        posts, api = _record([{"id": "s"}] + [RuntimeError("down")] * 3)
+        adapter._api_request = api
+        adapter.send = mock.AsyncMock(
+            return_value=SimpleNamespace(success=True, message_id="sent"))
+        consumer = GatewayStreamConsumer(
+            adapter, "openid", StreamConsumerConfig(chat_type="dm", cursor=""),
+            initial_reply_to_id="in-1")
+        consumer._use_native_streaming = True
+        consumer._native_stream_opened = True
+
+        await consumer._send_or_edit("Hello wor", finalize=False)
+        # The adapter reports the close as not delivered; core's fallback send() delivers it.
+        assert await consumer._send_or_edit("Hello world", finalize=True) is True
+        assert adapter.send.await_count == 1
+        assert adapter.send.call_args.kwargs["content"] == "Hello world"
+
+
+_TOOL_LINE = "🔧 search: foo"
+_ANSWER = "The answer is 42."
+_CODE = "Example:\n```py\nprint(1)\nprint(2)\n```"
+_SETTLE = 0.12  # lets the consumer's run loop push a frame before the next event
+
+
+def _run_adapter(fail_on=()):
+    adapter = _adapter()
+    posts = []
+
+    async def api(method, path, body=None, timeout=30.0):
+        posts.append(dict(body))
+        if len(posts) in fail_on:
+            raise RuntimeError("down")
+        return {"id": "stream-9"}
+
+    adapter._api_request = api
+    adapter.send = mock.AsyncMock(return_value=SimpleNamespace(success=True, message_id="sent"))
+    return adapter, posts
+
+
+async def _run_turn(adapter, feed, final=None):
+    """Drive the real core consumer as the gateway does: run(), events, finish()."""
+    consumer = GatewayStreamConsumer(
+        adapter, "openid", StreamConsumerConfig(chat_type="dm", cursor=""), initial_reply_to_id="in-1")
+    task = asyncio.create_task(consumer.run())
+    await asyncio.sleep(_SETTLE)
+    await feed(consumer)
+    consumer.finish(final)
+    await task
+    return consumer
+
+
+async def _deltas(consumer, *parts):
+    for part in parts:
+        consumer.on_delta(part)
+        await asyncio.sleep(_SETTLE)
+
+
+def _closed_bubbles(posts):
+    return [post["content_raw"] for post in posts if post["input_state"] == 10]
+
+
+class TestNativeConsumerRun:
+    """Frames core really emits are not always extensions of the previous one."""
+
+    @pytest.mark.asyncio
+    async def test_growing_frames_stay_in_one_bubble(self):
+        adapter, posts = _run_adapter()
+        consumer = await _run_turn(adapter, lambda c: _deltas(c, "Hel", "lo wor", "ld"))
+        adapter.send.assert_not_awaited()
+        assert _closed_bubbles(posts) == ["Hello world"]
+        assert consumer.final_response_sent is True
+
+    @pytest.mark.asyncio
+    async def test_tool_line_then_answer_is_sent_in_full(self):
+        async def feed(consumer):
+            consumer.on_tool_progress(_TOOL_LINE)
+            await asyncio.sleep(_SETTLE)
+            await _deltas(consumer, _ANSWER)
+
+        adapter, posts = _run_adapter()
+        await _run_turn(adapter, feed)
+        adapter.send.assert_called_once()
+        assert adapter.send.call_args.kwargs["content"] == _ANSWER
+        assert _closed_bubbles(posts) == [_TOOL_LINE]
+
+    @pytest.mark.asyncio
+    async def test_code_block_across_frames_is_sent_in_full(self):
+        adapter, posts = _run_adapter()
+        await _run_turn(adapter, lambda c: _deltas(c, "Example:\n```py\nprint(1)", "\nprint(2)", "\n```"))
+        adapter.send.assert_called_once()
+        assert adapter.send.call_args.kwargs["content"] == _CODE
+
+    @pytest.mark.asyncio
+    async def test_long_reply_stays_in_one_bubble(self):
+        reply = "word " * 1000
+        adapter, posts = _run_adapter()
+        await _run_turn(adapter, lambda c: _deltas(c, reply[:1500], reply[1500:]))
+        adapter.send.assert_not_awaited()
+        assert _closed_bubbles(posts) == [reply]
+
+    @pytest.mark.asyncio
+    async def test_held_frame_reaches_qq_when_the_model_pauses(self):
+        adapter, posts = _run_adapter()
+        adapter._C2C_FRAME_INTERVAL_SECONDS = 0.06
+
+        async def feed(consumer):
+            await _deltas(consumer, "Hel", "lo wor")
+            await asyncio.sleep(0.2)  # no new delta: the held frame goes out on its own
+
+        await _run_turn(adapter, feed, final="Hello wor")
+        adapter.send.assert_not_awaited()
+        assert [post["content_raw"] for post in posts] == ["Hel", "Hello wor", "Hello wor"]
+
+    @pytest.mark.asyncio
+    async def test_failed_close_with_unseen_tail_sends_the_answer(self):
+        # The last streamed frame stopped at "Hello wor"; the tail only reaches the close frame.
+        adapter, _posts = _run_adapter(fail_on=(3, 4, 5))  # every close attempt
+        await _run_turn(adapter, lambda c: _deltas(c, "Hel", "lo wor"), final="Hello world")
+        adapter.send.assert_called_once()
+        assert adapter.send.call_args.kwargs["content"] == "Hello world"
+
+    @pytest.mark.asyncio
+    async def test_clarify_prompt_opens_a_second_bubble(self):
+        async def feed(consumer):
+            await _deltas(consumer, "Before the prompt")
+            boundary, _flag = consumer.close_for_approval_prompt(
+                "💬 waiting", reason="Clarify", reopen=True)
+            await boundary
+            consumer.request_reopen_seed()
+            await asyncio.sleep(_SETTLE)
+            await _deltas(consumer, "After the answer")
+
+        adapter, posts = _run_adapter()
+        await _run_turn(adapter, feed)
+        adapter.send.assert_not_awaited()
+        assert _closed_bubbles(posts) == ["Before the prompt", "After the answer"]

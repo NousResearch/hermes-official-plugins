@@ -1,5 +1,5 @@
 """QQ Bot platform adapter (Official QQ Bot API v2): WebSocket gateway for inbound
-events, REST (``api.sgroup.qq.com``) for outbound messages and media uploads.
+events, REST (``api.bot.qq.com``) for outbound messages and media uploads.
 
 config.yaml ``platforms.qq.extra``: app_id / client_secret (or QQ_APP_ID /
 QQ_CLIENT_SECRET), markdown_support, dm_policy + allow_from, group_policy +
@@ -203,6 +203,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._c2c_streams: dict[str, Any] = {}  # "{chat}\\n{turn}" → C2CStream
         self._c2c_stream_done: dict[str, float] = {}  # finished keys, so a repeat finalize is a no-op
         self._c2c_stream_blocked: set[str] = set()  # open failed; do not post again this turn
+        self._c2c_flush_tasks: dict[str, asyncio.Task] = {}  # held-back frame waiting for the interval
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
@@ -1809,14 +1810,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._c2c_stream_done[key] = time.monotonic()
 
     async def _post_c2c_stream(self, stream, content: str, *, done: bool) -> bool:
-        outgoing, replayed = stream.outgoing(content)
-        if replayed:
+        outgoing, held = stream.outgoing(content)
+        if held:
             logger.warning(
                 "[%s] C2C stream prefix held at %d chars (incoming %d)",
                 self._log_tag, len(outgoing), len(content or ""))
         if not done and stream.opened and outgoing == stream.last_sent_content:
             return True
         try:
+            stream.last_posted_at = time.monotonic()
             response = await self._api_request(
                 "POST", f"/v2/users/{stream.openid}/stream_messages",
                 stream.request_body(outgoing, done=done))
@@ -1828,15 +1830,93 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._log_tag, stream.next_index, done, exc_info=True)
             return False
 
+    _C2C_FRAME_INTERVAL_SECONDS = 0.5  # QQ's recommended minimum between stream frames
+    _C2C_FINALIZE_ATTEMPTS = 3
+    _C2C_FINALIZE_RETRY_BASE_DELAY = 1.0  # doubled after each failed close: 1s, 2s
+
+    def _hold_c2c_frame(self, key: str, stream, text: str) -> None:
+        """Too soon for another frame: keep the newest text and post it once the interval
+        has passed, so a pause in the model's output does not leave an older text showing."""
+        stream.pending_text = text
+        if key in self._c2c_flush_tasks:
+            return
+        wait = self._C2C_FRAME_INTERVAL_SECONDS - (time.monotonic() - stream.last_posted_at)
+        self._c2c_flush_tasks[key] = asyncio.create_task(self._post_c2c_held_frame(key, stream, wait))
+
+    async def _post_c2c_held_frame(self, key: str, stream, wait: float) -> None:
+        def release() -> None:
+            if self._c2c_flush_tasks.get(key) is asyncio.current_task():
+                self._c2c_flush_tasks.pop(key, None)
+
+        try:
+            await asyncio.sleep(wait)
+            text, stream.pending_text = stream.pending_text, None
+            # Free the slot before the request, so a frame arriving meanwhile gets its own timer.
+            release()
+            if text is not None:
+                stream.held_frame_posting = True
+                await self._post_c2c_stream(stream, text, done=False)
+        finally:
+            release()
+
+    def _block_c2c_stream(self, key: str) -> None:
+        self._c2c_streams.pop(key, None)
+        if len(self._c2c_stream_blocked) > 1000:
+            self._c2c_stream_blocked.clear()
+        self._c2c_stream_blocked.add(key)
+
+    async def _finalize_c2c_stream(self, stream, key: str, text: str) -> bool:
+        """Close the turn's bubble. True only when QQ was shown the whole ``text``.
+
+        Core takes True as "the answer is delivered" and skips its fallback
+        ``send()``, so a held frame must return False even though the stream was
+        closed. The bubble is then closed on the last accepted text.
+        """
+        complete = stream.covers(text)
+        content = text if complete else stream.last_sent_content
+        if not complete:
+            logger.warning(
+                "[%s] C2C stream finalize does not extend the stream (%d chars sent, %d incoming); "
+                "core will deliver the full answer through send()",
+                self._log_tag, len(content), len(text or ""))
+        # The close frame must follow a held-back frame that is already on the wire; one
+        # still waiting for its interval carries nothing newer than this text.
+        held = self._c2c_flush_tasks.pop(key, None)
+        stream.pending_text = None
+        if held is not None:
+            if not stream.held_frame_posting:
+                held.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await held
+        delay = self._C2C_FINALIZE_RETRY_BASE_DELAY
+        for attempt in range(self._C2C_FINALIZE_ATTEMPTS):
+            if await self._post_c2c_stream(stream, content, done=True):
+                self._finish_c2c_stream(key)
+                return complete
+            if attempt + 1 < self._C2C_FINALIZE_ATTEMPTS:
+                await asyncio.sleep(delay)
+                delay *= 2
+        if not stream.opened:
+            self._block_c2c_stream(key)
+            return False
+        # The close frame never landed. The text is on screen only if an earlier
+        # frame already carried all of it; a missing tail goes out through send().
+        shown = complete and stream.last_sent_content == content
+        self._finish_c2c_stream(key)
+        return shown
+
     async def send_stream_frame(
         self, text: str, *, finalize: bool = False, chat_id: Optional[str] = None,
         reply_to: Optional[str] = None, **kwargs,
     ) -> bool:
         """Push one cumulative C2C frame. False lets the consumer fall back to ``send()``.
 
-        An empty seed does not call QQ. A frame that fails before QQ has shown
-        anything returns False. After the bubble exists, a later failure stays
-        on this stream so the consumer does not send the whole answer again.
+        An empty seed does not call QQ; it also reopens a turn core has closed
+        (clarify prompt), so the next frame starts a second bubble. A frame that
+        fails before QQ has shown anything returns False. After the bubble
+        exists, a later failure stays on this stream so the consumer does not
+        send the whole answer again. ``finalize`` returns True only when QQ was
+        shown the whole text.
         """
         chat = str(chat_id or "").strip()
         if not chat or self._guess_chat_type(chat) != "c2c":
@@ -1844,9 +1924,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         key = self._c2c_stream_key(chat, kwargs.get("turn_id"))
         if key in self._c2c_stream_blocked:
             return False
-        if key in self._c2c_stream_done:
-            return True
         if not text and not finalize:
+            self._c2c_stream_done.pop(key, None)  # core reopens this turn
+            return True
+        if key in self._c2c_stream_done:
             return True
         stream = self._c2c_streams.get(key)
         if stream is None:
@@ -1855,20 +1936,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             stream = self._open_c2c_stream(chat, reply_to, key)
             if stream is None:
                 return False
-        ok = await self._post_c2c_stream(stream, text, done=finalize)
-        if ok and finalize:
-            self._finish_c2c_stream(key)
+        if finalize:
+            return await self._finalize_c2c_stream(stream, key, text)
+        if not stream.due(time.monotonic(), self._C2C_FRAME_INTERVAL_SECONDS):
+            self._hold_c2c_frame(key, stream, text)
             return True
-        if ok:
+        stream.pending_text = None
+        if await self._post_c2c_stream(stream, text, done=False):
             return True
         if not stream.opened:
-            self._c2c_streams.pop(key, None)
-            if len(self._c2c_stream_blocked) > 1000:
-                self._c2c_stream_blocked.clear()
-            self._c2c_stream_blocked.add(key)
+            self._block_c2c_stream(key)
             return False
-        if finalize:
-            self._finish_c2c_stream(key)
         return True
 
     # ── Typing indicator ──

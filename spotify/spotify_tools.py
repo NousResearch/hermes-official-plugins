@@ -237,10 +237,15 @@ def _pb_play(client: SpotifyClient, args: dict, action: str) -> str:
         return _pb_play_tracks(client, args, action, uris)
     context_uri = None
     if args.get("context_uri"):
-        raw = str(args.get("context_uri"))
-        # Infer the context type so mismatches raise; unknown kinds pass through unchecked.
+        raw = str(args.get("context_uri")).strip()
+        # Infer the context type so mismatches raise; unknown spotify: context kinds
+        # (e.g. spotify:user:<id>:collection, spotify:collection) pass through unchecked.
         context_type = next((t for t, prefix, frag in _CONTEXT_TYPES if raw.startswith(prefix) or frag in raw), None)
-        context_uri = normalize_spotify_uri(raw, context_type)
+        context_uri = (
+            normalize_spotify_uri(raw, context_type)
+            if context_type is not None or not raw.startswith("spotify:")
+            else raw
+        )
     body = {"context_uri": context_uri, "uris": uris, "offset": payload_offset, "position_ms": args.get("position_ms")}
     return _ok(action, client.request("PUT", "/me/player/play", params={"device_id": args.get("device_id")}, json_body=body))
 

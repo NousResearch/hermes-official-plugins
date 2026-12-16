@@ -1085,10 +1085,7 @@ class TestDefaultInteractionDispatch:
         adapter = self._make_adapter()
         hermes_home = tmp_path / "hermes_home"
         hermes_home.mkdir()
-        monkeypatch.setattr(
-            "hermes_constants.get_hermes_home",
-            lambda: hermes_home,
-        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
         from qqbot_plugin.keyboards import parse_interaction_event
         event = parse_interaction_event({

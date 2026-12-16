@@ -11,7 +11,7 @@ from providers.base import ProviderProfile
 try:
     from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
     from .directsdk_setup import _resolve, missing_hint
-    from .extra_usage import usage_percent as _percent
+    from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
     # and a lazy relative import inside a method then fails as "No module named 'directsdk'".
     from . import directsdk as _directsdk
@@ -20,7 +20,7 @@ try:
 except ImportError:
     from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
     from directsdk_setup import _resolve, missing_hint
-    from extra_usage import usage_percent as _percent
+    from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
     import directsdk_setup as _directsdk_setup
     import login_pool as _login_pool
@@ -115,7 +115,7 @@ def usage_windows(payload):
     if not limits:
         for key, label in LEGACY_WINDOWS:
             window = payload.get(key)
-            used = _percent(window.get('utilization'), fraction=True) if isinstance(window, dict) else None
+            used = _window_percent(window)
             if used is not None:
                 windows.append(AccountUsageWindow(label=label, used_percent=used, reset_at=_reset_at(window.get('resets_at'))))
     return windows, _usage_details(payload, windows)

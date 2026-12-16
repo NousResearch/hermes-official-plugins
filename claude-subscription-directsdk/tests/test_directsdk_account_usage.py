@@ -84,6 +84,14 @@ def test_a_body_without_limits_reads_the_legacy_windows(cli):
     assert snapshot.details == ('Extra usage: 1.50 / 10.00 EUR',)
 
 
+def test_a_percent_window_at_one_percent_is_not_read_as_full(cli):
+    # Real get_usage bodies send whole percents beside utilization_precise: 1 there is 1%, not 100%.
+    cli.reply = _answer({'five_hour': {'utilization': 1, 'utilization_precise': 1, 'resets_at': '2026-12-17T02:00:00+00:00'},
+                         'seven_day': {'utilization': 64, 'utilization_precise': 64.2}})
+    snapshot, _ = _usage()
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [('Current session', 1.0), ('Current week', 64.0)]
+
+
 # The detail get_usage carries beside `limits` on Claude Code 2.1.319 (Max, trimmed from a real answer).
 REAL_2_1_319 = {
     'limits': [{'kind': 'session', 'percent': 1, 'resets_at': '2026-11-09T09:00:00+00:00', 'scope': None},

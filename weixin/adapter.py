@@ -1406,18 +1406,19 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         raw = result.raw_response
         return (isinstance(raw, dict) and bool(raw.get("delivery_uncertain"))) or _SESSION_NOT_READY in (result.error or "")
 
-    def _send_failure(self, label: str, chat_id: str, exc: Exception) -> SendResult:
+    def _send_failure(self, label: str, chat_id: str, exc: Exception, *, retryable: bool = False) -> SendResult:
         """Log and wrap a failed send; the shown text may echo the proxy URL, so it is redacted the same way."""
         shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc)
         logger.error("[%s] %s failed to=%s: %s", self.name, label, _safe_id(chat_id), shown)
+        uncertain = isinstance(exc, _DeliveryUnknownError)
         return SendResult(
-            success=False, error=shown, raw_response={"delivery_uncertain": True} if isinstance(exc, _DeliveryUnknownError) else None)
+            success=False, error=shown, raw_response={"delivery_uncertain": True} if uncertain else None,
+            retryable=retryable and not uncertain)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         context_token = self._token_store.get(self._account_id, chat_id) or self._pending_context_tokens.get(chat_id)
-        last_message_id: Optional[str] = None
         # Extract MEDIA: tags and bare local file paths before text delivery, under the routed
         # profile's scope: Docker MEDIA translation infers the sandbox from the active profile (#109024).
         with self._media_delivery_scope(self.build_source(chat_id=chat_id)):
@@ -1434,15 +1435,65 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 except Exception as exc:
                     logger.warning("[%s] %s delivery failed for %s: %s", self.name, label, path, exc)
             chunks = [c for c in self._split_text(self.format_message(final_content)) if c and c.strip()]
-            for idx, chunk in enumerate(chunks):
-                client_id = f"hermes-weixin-{uuid.uuid4().hex}"
-                await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
-                last_message_id = client_id
-                if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
-                    await asyncio.sleep(self._send_chunk_delay_seconds)
-            return SendResult(success=True, message_id=last_message_id)
         except Exception as exc:
             return self._send_failure("send", chat_id, exc)
+        # One client_id per chunk, fixed up front: a resumed tail re-sends its chunks under the same ids.
+        pending = [(chunk, f"hermes-weixin-{uuid.uuid4().hex}") for chunk in chunks]
+        return await self._send_text_chunks(chat_id, context_token, pending, [])
+
+    async def _send_text_chunks(
+        self, chat_id: str, context_token: Optional[str], pending: list[tuple[str, str]], delivered: list[str],
+    ) -> SendResult:
+        """Send ``(chunk, client_id)`` pairs in order, appending each landed id to ``delivered`` (pre-seeded with the
+        head's ids on resume). The first failure stops the loop and returns :meth:`_with_partial_send`'s result."""
+        for idx, (chunk, client_id) in enumerate(pending):
+            try:
+                await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
+            except Exception as exc:
+                retryable = aiohttp is not None and isinstance(exc, aiohttp.ClientConnectorError)
+                failure = self._send_failure("send", chat_id, exc, retryable=retryable)
+                return self._with_partial_send(failure, pending[idx:], delivered)
+            delivered.append(client_id)
+            if idx < len(pending) - 1 and self._send_chunk_delay_seconds > 0:
+                await asyncio.sleep(self._send_chunk_delay_seconds)
+        return SendResult(success=True, message_id=delivered[-1] if delivered else None)
+
+    @staticmethod
+    def _with_partial_send(result: SendResult, remaining: list[tuple[str, str]], delivered: list[str]) -> SendResult:
+        """Mark a split-send failure with core's partial-delivery contract (the keys Telegram sets): after earlier
+        chunks landed it is ``partial_overflow``, so no caller re-sends the visible head. ``remaining`` starts at the
+        chunk that failed. iLink refused it: it and the rest are ``undelivered_chunks``. Its delivery is unknown
+        (``delivery_uncertain``): it is never re-sent, and only the chunks after it, which never left, are
+        ``unattempted_chunks``. Either tail keeps its ``client_id``s for :meth:`_resume_partial_send`."""
+        raw = dict(result.raw_response) if isinstance(result.raw_response, dict) else {}
+        uncertain = bool(raw.get("delivery_uncertain"))
+        resumable = remaining[1:] if uncertain else remaining
+        if uncertain and resumable:
+            raw["unattempted_chunks"] = tuple(chunk for chunk, _ in resumable)
+        if delivered:
+            raw.update({
+                "partial_overflow": True, "delivered_chunks": len(delivered), "total_chunks": len(delivered) + len(remaining),
+                "last_message_id": delivered[-1], "delivered_message_ids": tuple(delivered)})
+            if not uncertain:
+                raw["undelivered_chunks"] = tuple(chunk for chunk, _ in resumable)
+        if raw.get("undelivered_chunks") or raw.get("unattempted_chunks"):
+            raw["undelivered_client_ids"] = tuple(client_id for _, client_id in resumable)
+        result.raw_response = raw or result.raw_response
+        return result
+
+    async def _resume_partial_send(
+        self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Send only the tail a partial ``send()`` did not deliver (``undelivered_chunks``, or the never-attempted
+        ``unattempted_chunks``) in order, under the chunks' original ``client_id``s; None when no such tail exists."""
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        chunks = list(raw.get("undelivered_chunks") or raw.get("unattempted_chunks") or ())
+        client_ids = list(raw.get("undelivered_client_ids") or ())
+        if not chunks or len(client_ids) != len(chunks) or not self._send_session or not self._token:
+            return None
+        return await self._send_text_chunks(
+            chat_id, self._token_store.get(self._account_id, chat_id), list(zip(chunks, client_ids)),
+            list(raw.get("delivered_message_ids") or ()))
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """Return a valid typing ticket, refreshing via getConfig once the 600s TTL evicts it —

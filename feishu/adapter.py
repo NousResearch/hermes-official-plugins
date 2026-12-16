@@ -1460,6 +1460,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._media_batch_state = FeishuBatchState()
         self._pending_media_batches = self._media_batch_state.events
         self._pending_media_batch_tasks = self._media_batch_state.tasks
+        self._media_dispatch_tasks: set[asyncio.Task] = set()
         # Button-card state: id → {session_key, message_id, chat_id}
         self._approval_state: dict[int, dict[str, str]] = {}
         self._approval_counter = prompt_id_counter()
@@ -1690,6 +1691,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._ws_supervisor = None
         await self._cancel_pending_tasks(self._pending_text_batch_tasks)
         await self._cancel_pending_tasks(self._pending_media_batch_tasks)
+        dispatches = self._media_dispatch_tasks - {asyncio.current_task()}
+        for task in dispatches:
+            task.cancel()
+        if dispatches:
+            await asyncio.gather(*dispatches, return_exceptions=True)
         self._reset_batch_buffers()
         # ``_disable_websocket_auto_reconnect()`` nils ``_ws_client`` — capture first.
         # Send a WebSocket CLOSE frame to Feishu BEFORE tearing down the thread loop. Without this, Feishu's
@@ -2750,14 +2756,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def _enqueue_media_event(self, event: MessageEvent) -> None:
         key = self._media_batch_key(event)
         existing = self._pending_media_batches.get(key)
-        if existing is None:
+        if existing is None or not self._media_batch_is_compatible(existing, event):
             self._pending_media_batches[key] = event
             self._schedule_media_batch_flush(key)
-            return
-        if not self._media_batch_is_compatible(existing, event):
-            await self._flush_media_batch_now(key)
-            self._pending_media_batches[key] = event
-            self._schedule_media_batch_flush(key)
+            if existing is not None:
+                await self._handle_message_with_guards(existing)
             return
         existing.absorb_turn_input(event)
         existing.media_urls.extend(event.media_urls)
@@ -2779,13 +2782,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._pending_media_batch_tasks, key, self._media_batch_delay_seconds, self._flush_media_batch_now,
         )
 
-    @staticmethod
-    async def _delayed_flush(task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
+    async def _delayed_flush(self, task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
         """Sleep ``delay`` then flush; drop our own task handle from ``task_map`` (not a successor's)."""
         current_task = asyncio.current_task()
         try:
             await asyncio.sleep(delay)
-            await flush_now(key)
+            if current_task is None or task_map.get(key) is not current_task:
+                return
+            # Only the debounce sleep is replaceable, not an in-flight dispatch.
+            task_map.pop(key)
+            self._media_dispatch_tasks.add(current_task)
+            try:
+                await flush_now(key)
+            finally:
+                self._media_dispatch_tasks.discard(current_task)
         finally:
             if task_map.get(key) is current_task:
                 task_map.pop(key, None)
@@ -2999,26 +3009,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         chunk_len = len(event.text or "")
 
         def _start_batch() -> None:
+            # Publish the successor before dispatch can yield to another enqueue.
+            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             self._pending_text_batches[key] = event
             self._pending_text_batch_counts[key] = 1
             self._schedule_text_batch_flush(key)
 
         existing = self._pending_text_batches.get(key)
         if existing is None:
-            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             _start_batch()
             return
         if not self._text_batch_is_compatible(existing, event):
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         next_count = self._pending_text_batch_counts.get(key, 1) + 1
         appended_text = event.text or ""
         next_text = f"{existing.text}\n{appended_text}" if existing.text and appended_text else (existing.text or appended_text)
         if next_count > self._text_batch_max_messages or len(next_text) > self._text_batch_max_chars:
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         existing.text = next_text

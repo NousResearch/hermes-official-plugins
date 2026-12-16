@@ -549,6 +549,7 @@ def _assemble_card(elements: List[Dict[str, Any]], *, streaming: bool = False) -
             "wide_screen_mode": True,
             "enable_forward": True,
             "streaming_mode": streaming,
+            "update_multi": True,
         },
         "body": {
             "elements": elements,
@@ -697,14 +698,19 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
             if code_seg and lines and lines[0].strip().startswith("```"):
                 fence_info = lines[0].strip()[3:].strip()
 
-            # Detect table header: first two lines are header + separator
+            # Detect table header: scan for the first header + separator pair.
+            # It may not be at lines[0] if the segment starts with a heading
+            # or other non-table content.
             table_header_lines: List[str] = []
             table_header_len = 0
-            if not code_seg and len(lines) >= 2:
-                l0, l1 = lines[0], lines[1]
-                if l0.startswith("|") and "|" in l0[1:] and l1.startswith("|") and re.match(r"^\|[-:\s|]+\|", l1):
-                    table_header_lines = [l0, l1]
-                    table_header_len = len(l0) + len(l1) + 2  # +2 for newlines
+            if not code_seg:
+                for hi in range(len(lines) - 1):
+                    l0, l1 = lines[hi], lines[hi + 1]
+                    if (l0.startswith("|") and "|" in l0[1:]
+                            and l1.startswith("|") and re.match(r"^\|[-:\s|]+\|", l1)):
+                        table_header_lines = [l0, l1]
+                        table_header_len = len(l0) + len(l1) + 2  # +2 for newlines
+                        break
 
             for line in lines:
                 line_cost = len(line) + 1
@@ -1885,6 +1891,16 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
 
+    @property
+    def REQUIRES_EDIT_FINALIZE(self) -> bool:  # type: ignore[override]
+        """Card streaming needs an explicit finalize to close streaming_mode.
+
+        Without this, the gateway may skip the final edit when preview content
+        equals final content, losing the streaming_mode close and any overflow
+        cards that are only sent on finalize.
+        """
+        return getattr(self, "_reply_as_card", False)
+
     # --- Lifecycle — init / settings / connect / disconnect ---
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
@@ -2509,11 +2525,18 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             cards = _split_elements_into_cards(elements, max_tables=halved)
             last = None
             for idx, card_payload in enumerate(cards):
-                resp = await self._feishu_send_with_retry(
-                    chat_id=chat_id, msg_type="interactive", payload=card_payload,
-                    reply_to=reply_to, metadata=metadata,
-                )
-                if not self._response_succeeded(resp):
+                try:
+                    resp = await self._feishu_send_with_retry(
+                        chat_id=chat_id, msg_type="interactive", payload=card_payload,
+                        reply_to=reply_to, metadata=metadata,
+                    )
+                except Exception:
+                    logger.warning(
+                        "[Feishu] Resplit card %d/%d exception", idx + 1, len(cards),
+                        exc_info=True,
+                    )
+                    resp = None
+                if resp is None or not self._response_succeeded(resp):
                     logger.warning(
                         "[Feishu] Resplit card refused mid-sequence; stopping at card %d/%d",
                         idx + 1, len(cards),
@@ -2527,7 +2550,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         if unsent_text.strip():
                             try:
-                                await self._feishu_send_with_retry(
+                                rescue_resp = await self._feishu_send_with_retry(
                                     chat_id=chat_id, msg_type="text",
                                     payload=json.dumps(
                                         {"text": _strip_markdown_to_plain_text(unsent_text)},
@@ -2535,6 +2558,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                                     ),
                                     reply_to=reply_to, metadata=metadata,
                                 )
+                                if not self._response_succeeded(rescue_resp):
+                                    logger.warning(
+                                        "[Feishu] Text rescue for unsent resplit content also failed"
+                                    )
                             except Exception:
                                 logger.warning(
                                     "[Feishu] Failed to send unsent resplit content as text",
@@ -2549,7 +2576,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.warning("[Feishu] Resplit with max_tables=%d also failed", halved, exc_info=True)
             return None
 
-    async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+    async def edit_message(self, chat_id: str, message_id: str, content: str, *,
+                           finalize: bool = False,
+                           metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         """Edit a previously sent Feishu text/post/interactive message.
 
         When ``reply_as_card`` is enabled, streaming edits (``finalize=False``)
@@ -2566,14 +2595,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         content = self.format_message(content)
 
         async def _update(msg_type: str, payload: str) -> SendResult:
-            # Note: message.update (not message.patch) is correct for
-            # interactive cards — the Feishu update API accepts
-            # msg_type="interactive".  message.patch in
-            # adapter_choice_cards.py serves a different purpose (card
-            # action responses / settled cards).
-            body = self._build_update_message_body(msg_type=msg_type, content=payload)
-            request = self._build_update_message_request(message_id=message_id, request_body=body)
-            response = await self._run_blocking(self._client.im.v1.message.update, request)
+            # Feishu has two edit endpoints:
+            #   - PUT  message.update  → text / post only
+            #   - PATCH message.patch  → interactive cards only
+            # Choose the endpoint based on msg_type.
+            # See: https://open.feishu.cn/document/server-docs/im-v1/message/update
+            #      https://open.feishu.cn/document/server-docs/im-v1/message-card/patch
+            if msg_type == "interactive":
+                body = _sdk_build(PatchMessageRequestBody, content=payload)
+                request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
+                response = await self._run_blocking(self._client.im.v1.message.patch, request)
+            else:
+                body = self._build_update_message_body(msg_type=msg_type, content=payload)
+                request = self._build_update_message_request(message_id=message_id, request_body=body)
+                response = await self._run_blocking(self._client.im.v1.message.update, request)
             return self._finalize_send_result(response, "update failed")
 
         if not self._reply_as_card:
@@ -2612,25 +2647,33 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
             # Update the existing message with the first card/payload.
             result = await _update(first_type, first_payload)
+            fell_back_to_full = False  # True when fallback sent the WHOLE content
             if not result.success and first_type in ("interactive", "post") and _POST_CONTENT_INVALID_RE.search(result.error or ""):
                 if first_type == "interactive":
                     # Try post fallback first
                     logger.warning("[Feishu] Interactive card edit rejected; falling back to post format")
                     result = await _update("post", _build_markdown_post_payload(content))
+                    if result.success:
+                        fell_back_to_full = True  # post carries the whole content
                 if not result.success:
                     logger.warning("[Feishu] Post/card edit payload rejected by API; falling back to plain text")
                     result = await _update(
                         "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
                     )
+                    if result.success:
+                        fell_back_to_full = True  # text carries the whole content
 
             # On finalize, send remaining cards as new messages so no content
             # is dropped.  The edit API can only update one message; overflow
             # cards must be delivered separately.
-            if finalize and remaining and result.success:
+            # SKIP overflow when the first edit fell back to post/text — those
+            # formats already carry the entire content, so sending overflow
+            # cards would duplicate it.
+            if finalize and remaining and result.success and not fell_back_to_full:
                 for idx, (extra_type, extra_payload) in enumerate(remaining):
                     resp = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
-                        reply_to=None, metadata=None,
+                        reply_to=None, metadata=metadata,
                     )
                     if not self._response_succeeded(resp):
                         logger.warning(

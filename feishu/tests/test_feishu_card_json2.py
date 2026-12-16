@@ -287,13 +287,15 @@ def test_card_edit_fallback_card_to_post_to_text():
     call_log = []
 
     class _MessageAPI:
+        def patch(self, request):
+            call_log.append("interactive")
+            return SimpleNamespace(
+                success=lambda: False, code=230001,
+                msg="content format of the post type is incorrect",
+            )
+
         def update(self, request):
             call_log.append(request.request_body.msg_type)
-            if request.request_body.msg_type == "interactive":
-                return SimpleNamespace(
-                    success=lambda: False, code=230001,
-                    msg="content format of the post type is incorrect",
-                )
             if request.request_body.msg_type == "post":
                 return SimpleNamespace(
                     success=lambda: False, code=230001,
@@ -331,6 +333,10 @@ def test_card_edit_sends_remaining_cards_on_finalize():
     send_calls = []
 
     class _MessageAPI:
+        def patch(self, request):
+            update_calls.append("interactive")
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
         def update(self, request):
             update_calls.append(request.request_body.msg_type)
             return SimpleNamespace(success=lambda: True, code=0, msg="ok")
@@ -377,6 +383,10 @@ def test_card_edit_no_overflow_when_not_finalize():
     send_calls = []
 
     class _MessageAPI:
+        def patch(self, request):
+            update_calls.append("interactive")
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
         def update(self, request):
             update_calls.append(request.request_body.msg_type)
             return SimpleNamespace(success=lambda: True, code=0, msg="ok")
@@ -419,6 +429,10 @@ def test_card_edit_overflow_refusal_returns_partial():
     send_calls = []
 
     class _MessageAPI:
+        def patch(self, request):
+            update_calls.append("interactive")
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
         def update(self, request):
             update_calls.append(request.request_body.msg_type)
             return SimpleNamespace(success=lambda: True, code=0, msg="ok")
@@ -460,4 +474,314 @@ def test_card_edit_overflow_refusal_returns_partial():
     raw = result.raw_response
     assert isinstance(raw, dict) and raw.get("partial_overflow") is True, (
         f"Expected partial_overflow in raw_response, got: {raw}"
+    )
+
+
+# --- PATCH vs UPDATE endpoint selection ---
+
+
+def test_card_edit_uses_patch_endpoint():
+    """Card edits should use message.patch (PATCH), not message.update (PUT).
+
+    Feishu documents: PUT message.update supports text/post only;
+    PATCH message.patch is for interactive card updates.
+    """
+    inst = _make_full_card_adapter()
+
+    patch_calls = []
+    update_calls = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            patch_calls.append(request)
+            return SimpleNamespace(success=lambda: True, code=0, msg="success")
+
+        def update(self, request):
+            update_calls.append(request)
+            return SimpleNamespace(success=lambda: True, code=0, msg="success")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+    inst.format_message = lambda c: c
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = "## Heading\n\nSome **bold** text"
+
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat",
+                message_id="om_msg1",
+                content=content,
+                finalize=True,
+            )
+        )
+
+    assert result.success
+    # Card content should use PATCH, not PUT
+    assert len(patch_calls) == 1, f"Expected 1 patch call, got {len(patch_calls)}"
+    assert len(update_calls) == 0, f"Expected 0 update calls, got {len(update_calls)}"
+
+
+def test_text_edit_uses_update_endpoint():
+    """Plain text edits should still use message.update (PUT)."""
+    inst = _make_full_card_adapter()
+    inst._reply_as_card = False  # default path
+
+    update_calls = []
+
+    class _MessageAPI:
+        def update(self, request):
+            update_calls.append(request)
+            return SimpleNamespace(success=lambda: True, code=0, msg="success")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+    inst.format_message = lambda c: c
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = "plain text without markdown"
+
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat",
+                message_id="om_msg2",
+                content=content,
+            )
+        )
+
+    assert result.success
+    assert len(update_calls) == 1, f"Expected 1 update call, got {len(update_calls)}"
+
+
+# --- Edit overflow: full fallback skips overflow ---
+
+
+def test_card_edit_full_fallback_skips_overflow():
+    """When the first card edit falls back to post/text (full content), overflow
+    cards should NOT be sent — that would duplicate the content.
+    """
+    inst = _make_full_card_adapter()
+    send_calls = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            # Card edit rejected
+            return SimpleNamespace(success=lambda: False, code=230001, msg="content format of the post type is incorrect")
+
+        def update(self, request):
+            # post/text fallback succeeds
+            return SimpleNamespace(success=lambda: True, code=0, msg="success", data=SimpleNamespace(message_id="om_progress"))
+
+    async def _mock_send_with_retry(*, chat_id, msg_type, payload, reply_to, metadata):
+        send_calls.append(msg_type)
+        return SimpleNamespace(success=lambda: True, code=0, msg="success", data=SimpleNamespace(message_id="om_new"))
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+    inst._feishu_send_with_retry = _mock_send_with_retry
+    inst.format_message = lambda c: c
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # Build content that splits into 2+ cards
+    long_paragraph = "This is a paragraph. " * 200 + "\n\n"
+    content = "# Title\n\n" + long_paragraph * 25
+
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat",
+                message_id="om_progress",
+                content=content,
+                finalize=True,
+            )
+        )
+
+    assert result.success, f"Result should succeed after text fallback, got error: {result.error}"
+    # NO overflow sends — post/text already delivered the entire content
+    assert len(send_calls) == 0, (
+        f"Overflow cards should be skipped after full fallback, but {len(send_calls)} sends happened"
+    )
+
+
+# --- REQUIRES_EDIT_FINALIZE ---
+
+
+def test_requires_edit_finalize_mirrors_reply_as_card():
+    """REQUIRES_EDIT_FINALIZE should be True when reply_as_card is True."""
+    inst_card = _make_card_adapter()
+    assert inst_card.REQUIRES_EDIT_FINALIZE is True
+
+    inst_plain = object.__new__(_adapter.FeishuAdapter)
+    inst_plain._reply_as_card = False
+    assert inst_plain.REQUIRES_EDIT_FINALIZE is False
+
+
+# --- Table header preservation in long table split ---
+
+
+def test_long_table_continuation_keeps_header():
+    """A table over _CARD_MD_ELEMENT_MAX_CHARS should repeat its header row
+    in each continuation element.
+    """
+    # Build a table header + separator + enough rows to exceed 3800 chars
+    header = "| Column A | Column B | Column C |"
+    sep = "|----------|----------|----------|"
+    row = "| Data val | More val | End vals |"
+    # Each row is ~40 chars; 3800/40 ≈ 95 rows to exceed limit
+    rows = [row] * 120
+    table_md = "\n".join([header, sep] + rows)
+
+    # Prepend a heading to match willbohn's scenario
+    content = f"## Results\n\n{table_md}"
+
+    elements = _adapter._build_markdown_card_elements(content)
+    # Should have at least 2 elements since content > 3800 chars
+    table_elements = [e for e in elements if "| Column A" in e.get("content", "")]
+    assert len(table_elements) >= 2, (
+        f"Expected table to split into 2+ elements, got {len(table_elements)}"
+    )
+    # The first element may start with the heading; subsequent elements
+    # (continuations) must start with the table header + separator.
+    for i, el in enumerate(table_elements):
+        lines = el["content"].strip().split("\n")
+        # Find where the table starts in this element
+        table_start = next(
+            (j for j, l in enumerate(lines) if l.startswith("| Column A")), None
+        )
+        assert table_start is not None, (
+            f"Table element {i} has no header row at all"
+        )
+        if i > 0:
+            # Continuation must have header as the FIRST line
+            assert lines[0].startswith("| Column A"), (
+                f"Continuation element {i} should start with header; starts with: {lines[0][:60]}"
+            )
+            # Separator row should be right after header
+            assert lines[1].startswith("|---"), (
+                f"Continuation element {i} missing separator row; line 1: {lines[1][:60]}"
+            )
+
+
+# --- Resplit rescue failure preserves partial delivery ---
+
+
+def test_resplit_rescue_failure_preserves_partial():
+    """When a resplit card fails mid-sequence AND the text rescue also fails,
+    the function should still return the last successful response (partial delivery)
+    rather than raising or returning None.
+    """
+    inst = _make_full_card_adapter()
+    call_count = {"n": 0}
+
+    async def _mock_send_with_retry(*, chat_id, msg_type, payload, reply_to, metadata):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            # First card succeeds
+            return SimpleNamespace(
+                success=lambda: True, code=0, msg="ok",
+                data=SimpleNamespace(message_id="om_card1"),
+            )
+        # All subsequent sends fail (second card + text rescue)
+        return SimpleNamespace(
+            success=lambda: False, code=230001, msg="refused",
+            data=SimpleNamespace(message_id=None),
+        )
+
+    inst._feishu_send_with_retry = _mock_send_with_retry
+
+    # Build content with enough tables to trigger multi-card resplit
+    content = "## Report\n\n"
+    for i in range(8):
+        header = f"| Col{i}A | Col{i}B |"
+        sep = "|--------|--------|"
+        rows = [f"| r{j:03d}   | d{j:03d}   |" for j in range(30)]
+        content += "\n".join([f"### Table {i}", "", header, sep] + rows) + "\n\n"
+
+    # Call _resplit_and_send_card directly — this is the resplit path
+    result = asyncio.run(inst._resplit_and_send_card(
+        content,
+        chat_id="oc_test",
+        reply_to=None,
+        metadata=None,
+        max_tables=2,  # force resplit with fewer tables per card
+    ))
+
+    # Should return a response (partial delivery), not raise
+    assert result is not None
+    assert call_count["n"] >= 2, "Should have attempted at least 2 sends"
+
+
+# --- Tail card arrives exactly once ---
+
+
+def test_tail_overflow_card_arrives_exactly_once():
+    """When finalize=True with multi-card content, each overflow card is sent
+    exactly once — no duplicates, no omissions.
+    """
+    inst = _make_full_card_adapter()
+    patch_calls = []
+    send_payloads = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            patch_calls.append(request)
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _mock_send_with_retry(*, chat_id, msg_type, payload, reply_to, metadata):
+        send_payloads.append(payload)
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id=f"om_overflow_{len(send_payloads)}"),
+        )
+
+    inst._feishu_send_with_retry = _mock_send_with_retry
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # Build content large enough to split into 3+ cards, with varied text
+    paragraphs = []
+    for i in range(30):
+        paragraphs.append(f"Paragraph {i}: " + f"Unique content block number {i}. " * 60 + "\n\n")
+    content = "# Title\n\n" + "".join(paragraphs)
+
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat",
+                message_id="om_progress",
+                content=content,
+                finalize=True,
+            )
+        )
+
+    assert result.success
+    # First card goes via edit (patch), rest via send
+    assert len(patch_calls) == 1, f"Expected 1 edit call, got {len(patch_calls)}"
+    assert len(send_payloads) >= 1, "Expected at least 1 overflow card"
+
+    # Total cards = 1 (edit) + N (overflow). Rebuild to verify count matches.
+    elements = _adapter._build_markdown_card_elements(content)
+    expected_cards = _adapter._split_elements_into_cards(elements, streaming=False)
+    expected_overflow = len(expected_cards) - 1
+    assert len(send_payloads) == expected_overflow, (
+        f"Expected {expected_overflow} overflow cards, got {len(send_payloads)}"
     )

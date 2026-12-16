@@ -49,7 +49,7 @@ from gateway.platforms.base import (
     SendResult,
 )
 
-from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited
+from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited, persist_rotated_tokens
 from .stream import ActivityStream
 from .crypto import (
     XChatCrypto,
@@ -612,14 +612,7 @@ class XChatAdapter(BasePlatformAdapter):
         """X rotates the refresh token on every renewal — persist both to .env."""
         self._access_token = access_token
         self._refresh_token = refresh_token
-        try:
-            from hermes_cli.config import save_env_value
-
-            save_env_value("XCHAT_ACCESS_TOKEN", access_token)
-            if refresh_token:
-                save_env_value("XCHAT_REFRESH_TOKEN", refresh_token)
-        except Exception:
-            logger.warning("[xchat] failed to persist rotated OAuth tokens", exc_info=True)
+        await persist_rotated_tokens(access_token, refresh_token)
 
     # -- Polling loop -----------------------------------------------------------
 
@@ -1620,6 +1613,7 @@ async def _standalone_send(
 
     api = XChatApi(
         access_token,
+        on_token_refresh=persist_rotated_tokens,
         refresh_token=(extra.get("refresh_token") or os.getenv("XCHAT_REFRESH_TOKEN", "")).strip(),
         client_id=(extra.get("client_id") or os.getenv("XCHAT_CLIENT_ID", "")).strip(),
         client_secret=(extra.get("client_secret") or os.getenv("XCHAT_CLIENT_SECRET", "")).strip(),

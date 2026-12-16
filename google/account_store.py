@@ -70,6 +70,7 @@ class GoogleAccountRecord:
     storage_backend: str = "file"
     refresh_token_ref: Optional[str] = None
     dpop_private_key_ref: Optional[str] = None
+    keychain_unavailable: bool = False  # Session-local read failure, never persisted.
 
     def public_summary(self) -> dict[str, Any]:
         """Non-secret metadata suitable for status display or logs."""
@@ -370,13 +371,14 @@ class GoogleAccountStore:
             return None
         backend = self._resolve_keychain()
         if backend is None:
-            return None
+            logger.warning("OS keychain backend unavailable for saved Google sign-in")
+            raise KeychainUnavailable
         service, account = parsed
         try:
             return backend.get_password(service, account)
         except Exception:  # health: allow BLE001 -- locked/unreachable OS keychain raises backend-specific errors
-            logger.debug("OS keychain lookup failed for ref %s", account)
-            return None
+            logger.warning("OS keychain lookup failed; the keychain may be locked or unreachable")
+            raise KeychainUnavailable from None
 
     def _keychain_delete_ref(self, ref: Optional[str]) -> None:
         parsed = self._parse_keychain_ref(ref)
@@ -458,15 +460,19 @@ class GoogleAccountStore:
         dpop_ref = entry.get("dpop_private_key_ref") if isinstance(entry.get("dpop_private_key_ref"), str) else None
 
         refresh_token = entry.get("refresh_token") if isinstance(entry.get("refresh_token"), str) else None
-        if not refresh_token and refresh_ref:
-            refresh_token = self._keychain_load_secret(refresh_ref)
-
         dpop_jwk = _normalize_jwk(entry.get("dpop_jwk_private"))
-        if dpop_jwk is None and dpop_ref:
-            raw_jwk = self._keychain_load_secret(dpop_ref)
-            if raw_jwk:
-                with contextlib.suppress(ValueError):
-                    dpop_jwk = _normalize_jwk(json.loads(raw_jwk))
+        keychain_unavailable = False
+        try:
+            if not refresh_token and refresh_ref:
+                refresh_token = self._keychain_load_secret(refresh_ref)
+            if dpop_jwk is None and dpop_ref:
+                raw_jwk = self._keychain_load_secret(dpop_ref)
+                if raw_jwk:
+                    with contextlib.suppress(ValueError):
+                        dpop_jwk = _normalize_jwk(json.loads(raw_jwk))
+        except KeychainUnavailable:
+            # Keep metadata readable for status and unrelated accounts in the same store.
+            keychain_unavailable = True
 
         scopes_raw = entry.get("granted_scopes")
         granted_scopes = (
@@ -488,6 +494,7 @@ class GoogleAccountStore:
             storage_backend=storage_backend,
             refresh_token_ref=refresh_ref,
             dpop_private_key_ref=dpop_ref,
+            keychain_unavailable=keychain_unavailable,
         )
 
     def _serialize_entry(self, record: GoogleAccountRecord) -> dict[str, Any]:
@@ -627,6 +634,9 @@ class GoogleAccountStore:
             if not isinstance(raw_entry, Mapping):
                 return None
             current = self._hydrate(sub, raw_entry)
+            if current.keychain_unavailable:
+                # Never overwrite saved references with a partially hydrated record.
+                raise KeychainUnavailable("OS keychain unavailable during token update")
             updated = GoogleAccountRecord(
                 sub=current.sub,
                 email=current.email,

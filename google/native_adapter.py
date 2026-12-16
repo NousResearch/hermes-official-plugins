@@ -801,7 +801,12 @@ class GeminiNativeClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         # read=1200: Gemini 4 hops can think for minutes; Google asks for a >=20 min read timeout (its
         # stream limit), and a shorter one cuts long-decode hops off mid-think.
-        self._http = http_client or httpx.Client(timeout=timeout or httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0))
+        # Kept per request as well as on our own httpx client: an injected keepalive client brings
+        # its own default (typically read=None), so omitting per-call timeout must still enforce this.
+        self._request_timeout = (
+            httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0) if timeout is None else timeout
+        )
+        self._http = http_client or httpx.Client(timeout=self._request_timeout)
 
     def close(self) -> None:
         self.is_closed = True
@@ -867,7 +872,8 @@ class GeminiNativeClient:
         return translate_gemini_response(merge_hop_responses(hops) if len(hops) > 1 else hops[0], model=model)
 
     def _generate(self, url: str, request: dict[str, Any], timeout: Any) -> dict[str, Any]:
-        response = self._http.post(url, json=request, headers=self._headers(), timeout=timeout)
+        req_timeout = self._request_timeout if timeout is None else timeout
+        response = self._http.post(url, json=request, headers=self._headers(), timeout=req_timeout)
         if response.status_code != 200:
             raise self._http_error(response)
         try:
@@ -888,7 +894,8 @@ class GeminiNativeClient:
         while True:
             try:
                 headers = {**self._headers(), "Accept": "text/event-stream"}
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
+                req_timeout = self._request_timeout if timeout is None else timeout
+                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in _iter_sse_events(response):

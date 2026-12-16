@@ -121,7 +121,8 @@ class GeminiClient(GeminiNativeClient):
             dropped: Optional[httpx.HTTPError] = None
             try:
                 headers = {**self._headers(), "Accept": "text/event-stream"}
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
+                req_timeout = self._request_timeout if timeout is None else timeout
+                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in wire.iter_events(_iter_sse_events(response)):

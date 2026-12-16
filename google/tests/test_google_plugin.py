@@ -258,6 +258,57 @@ def test_dpop_es256_proof_structure():
     assert len(sig_raw) == 64  # IEEE P1363 R||S for P-256
 
 
+@pytest.mark.parametrize("kind, fail_on", [("dpop-jwk", 1), ("dpop-jwk", 2), ("refresh-token", 1)])
+def test_locked_keychain_keeps_grant(tmp_path, caplog, kind, fail_on):
+    store = load_plugin_module("account_store")
+    auth = load_plugin_module("account_auth")
+
+    class Keychain(dict):
+        reads = 0
+        locked = False
+
+        def set_password(self, service, account, value):
+            self[service, account] = value
+
+        def get_password(self, service, account):
+            if self.locked and account.endswith(kind):
+                self.reads += 1
+                if self.reads >= fail_on:
+                    raise RuntimeError("private backend detail")
+            return self[service, account]
+
+    backend = Keychain()
+    path = tmp_path / "credentials" / "accounts.json"
+    accounts = store.GoogleAccountStore(store_path=path, keychain=backend)
+    record = store.GoogleAccountRecord(
+        sub="123", refresh_token="fake", dpop_jwk_private=load_plugin_module("dpop").generate_dpop_keypair()
+    )
+    accounts.save_account(record, set_active=True)
+    original = path.read_bytes()
+    backend.locked = True
+    with pytest.raises(auth.AuthError) as error:
+        auth.refresh_access_token(store=accounts, refresh_token="keychain:123")
+    assert error.value.code == "google_account_keychain_unavailable"
+    assert error.value.retryable is True and error.value.relogin_required is False
+    assert "keychain" in str(error.value).lower()
+    assert "OS keychain" in caplog.text and "private backend detail" not in caplog.text
+    assert path.read_bytes() == original
+    backend.locked = False
+    assert accounts.get_account().dpop_jwk_private == record.dpop_jwk_private
+    assert accounts.get_account().refresh_token == record.refresh_token
+
+
+def test_missing_device_key_without_ref_still_requires_login(tmp_path):
+    store = load_plugin_module("account_store")
+    auth = load_plugin_module("account_auth")
+    accounts = store.GoogleAccountStore(store_path=tmp_path / "accounts.json", auto_detect_keychain=False)
+    accounts.save_account(store.GoogleAccountRecord(sub="123", refresh_token="fake"), set_active=True)
+    with pytest.raises(auth.AuthError) as error:
+        auth.refresh_access_token(store=accounts, sub="123")
+    assert error.value.code == "google_legacy_credential_reauth_required"
+    assert error.value.relogin_required is True
+
+
 def test_account_store_roundtrip_and_sub_isolation(tmp_path):
     store = load_plugin_module("account_store")
     dpop = load_plugin_module("dpop")

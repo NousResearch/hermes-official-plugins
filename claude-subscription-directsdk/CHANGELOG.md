@@ -31,6 +31,10 @@
   the client and a finalizer ends the process when the client is collected. A `close()` that lands while a step is
   finishing cannot publish a kept process on the closed client, and resuming a kept process no longer reaps it behind
   the reader thread's back.
+- Session mode: ending the process of a client dropped without `close()` no longer runs inside the garbage
+  collection that freed the client. The collection can land on any thread, one holding the `max_sessions` lock
+  included, so the end took that lock again and that thread hung. The finalizer now only queues the process, and one
+  reaper thread, started with the first client, ends it and gives its place back.
 - Session mode: a kept process whose own history no longer lines up with Hermes' frames (a row more or fewer, a role
   out of place) is refused before upstream and the step replays into a new process, as a request that does not extend
   the previous one is. Before, that request went upstream with native's own tool-result shape in the replayed rows. A

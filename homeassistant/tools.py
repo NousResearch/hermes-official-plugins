@@ -201,40 +201,115 @@ def _operator_filter_violation(entity_id: str) -> Optional[str]:
 # checked against entity-id patterns without resolving them on the server, so a
 # filtered call that uses them is refused (see _service_call_violation).
 _INDIRECT_TARGET_KEYS = ("area_id", "device_id", "floor_id", "label_id")
+# Service-specific target/selector keys that resolve entities or devices on the
+# server (by glob, domain, raw API path, or device identifier) and therefore
+# cannot be checked against entity-id patterns. Keys such as ``device`` stay
+# scoped to the specific service because other services (e.g. remote.send_command)
+# use them as free text.
+_SERVICE_INDIRECT_TARGET_KEYS = {
+    ("recorder", "purge_entities"): frozenset({"entity_globs", "domains"}),
+    ("hdmi_cec", "select_device"): frozenset({"device"}),
+    ("deconz", "configure"): frozenset({"entity", "field"}),
+    ("ecobee", "set_sensors_used_in_climate"): frozenset({"device_ids"}),
+    ("bang_olufsen", "beolink_expand"): frozenset({"beolink_jids"}),
+    ("bang_olufsen", "beolink_unexpand"): frozenset({"beolink_jids"}),
+    ("bang_olufsen", "beolink_join"): frozenset({"beolink_jid"}),
+    ("homeassistant", "reload_config_entry"): frozenset({"entry_id"}),
+}
+# Service-specific flag keys that, when truthy, bypass explicit entity targeting
+# on the server (e.g. zwave_js.multicast_set_value passes nodes=None when
+# broadcast is true, addressing the entire Z-Wave network; bang_olufsen.beolink_expand
+# expands to all discovered peers when all_discovered is true). Falsy values stay
+# permitted when explicit entities are valid.
+_SERVICE_TRUTHY_INDIRECT_KEYS = {
+    ("zwave_js", "multicast_set_value"): frozenset({"broadcast"}),
+    ("bang_olufsen", "beolink_expand"): frozenset({"all_discovered"}),
+}
+# Services that always act on server-resolved peers/devices regardless of the
+# targeted entity_id, so they cannot be checked against allow/deny lists.
+_SERVICE_ALWAYS_REFUSED_WITH_FILTER = frozenset({
+    ("bang_olufsen", "beolink_allstandby"),
+})
+# Services with an optional secondary entity parameter that falls back to a
+# server-chosen entity when omitted (e.g. music_assistant.transfer_queue picks
+# the first PLAYING queue when source_player is absent).
+_SERVICE_REQUIRED_ENTITY_KEYS = {
+    ("music_assistant", "transfer_queue"): frozenset({"source_player"}),
+}
 # Domains whose services act on no entity (they deliver a message), so a call
 # with no entity target is allowed even when the operator lists are set.
 _NON_ENTITY_DOMAINS = frozenset({"notify", "persistent_notification"})
 # Built-in script services; any other ``script.<name>`` service runs the
 # ``script.<name>`` entity itself.
 _SCRIPT_BUILTIN_SERVICES = frozenset({"turn_on", "turn_off", "toggle", "reload"})
+# Secondary entity-bearing keys checked against allow/deny lists, but never allowed
+# to satisfy the "names a target entity" requirement on their own (e.g.
+# google_assistant_sdk.send_text_command accepts a response media_player alongside
+# a free-text command, and must stay refused when filters are set).
+_AUXILIARY_ENTITY_KEYS = frozenset({"media_player", "source_player", "transfer_id"})
 
 
 def _is_entity_key(key: str) -> bool:
-    return key in ("entity_id", "entities", "snapshot_entities") or key.endswith(
-        ("_entity_id", "_entity_ids"))
+    return key in ("entity_id", "entities", "group_members") or key.endswith(
+        ("_entity_id", "_entity_ids", "_entities"))
 
 
-def _collect_service_targets(payload: Any, entity_ids: set, indirect: set) -> None:
-    """Gather the entities a service payload names, recursing into nested dicts.
+def _collect_service_targets(
+    payload: Any,
+    entity_ids: set,
+    indirect: set,
+    auxiliary_entity_ids: set,
+    extra_indirect_keys: frozenset = frozenset(),
+    extra_truthy_indirect_keys: frozenset = frozenset(),
+    target_scope: str = "top",
+) -> None:
+    """Gather the entities a service payload names, recursing into nested dicts and lists.
 
-    ``entity_ids`` gets every value under an entity key (``entity_id``,
-    ``*_entity_id(s)``, ``entities``: list items or dict keys,
-    ``snapshot_entities``); ``indirect`` gets the names of area/device/floor/label
-    target keys that carry a value.
+    ``entity_ids`` gets primary target values that satisfy the "names an entity"
+    rule: top-level entity keys (``entity_id``, ``*_entity_id(s)``, ``entities``,
+    ``*_entities`` such as ``snapshot_entities`` / ``add_entities`` /
+    ``remove_entities``, ``group_members``) and ``target.entity_id``.
+    ``auxiliary_entity_ids`` gets secondary entity references (``media_player``,
+    ``source_player``, ``transfer_id``) and any entity keys nested inside lists or
+    arbitrary dicts (e.g. ``args``, ``params``, ``paramset``, ``options``) so they
+    are still checked against allow/deny lists and ``all`` without satisfying the
+    non-empty-target rule alone.
+    ``indirect`` gets the names of area/device/floor/label, service-specific
+    indirect target/selector keys, and truthy service-specific broadcast flags.
     """
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, (dict, list)):
+                _collect_service_targets(
+                    item, entity_ids, indirect, auxiliary_entity_ids,
+                    extra_indirect_keys, extra_truthy_indirect_keys,
+                    target_scope="nested")
+        return
     if not isinstance(payload, dict):
         return
     for key, value in payload.items():
         if not isinstance(key, str) or value in (None, "", [], {}):
             continue
-        if key in _INDIRECT_TARGET_KEYS:
+        if key in _INDIRECT_TARGET_KEYS or key in extra_indirect_keys:
             indirect.add(key)
+        elif key in extra_truthy_indirect_keys:
+            if bool(value):
+                indirect.add(key)
         elif _is_entity_key(key):
             # Home Assistant lowercases entity ids before matching, so check them the same way.
-            entity_ids.update(
+            extracted = (
                 e.lower() for e in _normalize_id_list(list(value) if isinstance(value, dict) else value))
-        elif isinstance(value, dict):
-            _collect_service_targets(value, entity_ids, indirect)
+            is_primary = target_scope == "top" or (target_scope == "target" and key == "entity_id")
+            (entity_ids if is_primary else auxiliary_entity_ids).update(extracted)
+        elif key in _AUXILIARY_ENTITY_KEYS:
+            auxiliary_entity_ids.update(
+                e.lower() for e in _normalize_id_list(list(value) if isinstance(value, dict) else value))
+        elif isinstance(value, (dict, list)):
+            child_scope = "target" if (target_scope == "top" and key == "target" and isinstance(value, dict)) else "nested"
+            _collect_service_targets(
+                value, entity_ids, indirect, auxiliary_entity_ids,
+                extra_indirect_keys, extra_truthy_indirect_keys,
+                target_scope=child_scope)
 
 
 def _service_call_violation(domain: str, service: str, payload: Any) -> Optional[str]:
@@ -245,38 +320,78 @@ def _service_call_violation(domain: str, service: str, payload: Any) -> Optional
     1. Every entity the payload names, and the script selected by a custom
        ``script.<name>`` service, must pass the same check as ha_get_state
        (deny is a final veto; with an allowlist, every entity must match it).
-    2. Area/device/floor/label targets are refused: they select entities on the
-       server, where the lists cannot be checked.
+    2. Area/device/floor/label, service-specific indirect targets, and truthy
+       broadcast flags (such as ``zwave_js.multicast_set_value`` ``broadcast``)
+       are refused: they select entities on the server, where the lists cannot
+       be checked.
     3. ``entity_id: all`` is refused: it acts on every entity of the domain.
-    4. A call that names no entity is refused (an entity service with no target
-       can act on every entity of its domain), except ``notify.*`` /
+    4. A call that names no primary entity is refused (an entity service with no
+       target can act on every entity of its domain), except ``notify.*`` /
        ``persistent_notification.*``, which act on no entity, and
        ``script.<name>``, which is checked as the entity ``script.<name>``.
+       Secondary fields (such as ``media_player``) and entity keys nested inside
+       lists or non-``target`` dicts are checked by rule 1 but do not satisfy
+       rule 4 on their own.
     """
     allow, deny = _get_entity_filter_config()
     if not allow and not deny:
         return None
     hint = ("Call ha_call_service with explicit entity_id values that the operator "
             "allow/deny lists permit, or ask the operator to adjust the lists.")
+    if (domain, service) in _SERVICE_ALWAYS_REFUSED_WITH_FILTER:
+        return (f"{domain}.{service} acts on server-resolved devices beyond its target entity, "
+                f"which cannot be checked against HASS_ENTITY_ALLOWLIST/HASS_ENTITY_DENYLIST. {hint}")
     entity_ids: set = set()
+    auxiliary_entity_ids: set = set()
     indirect: set = set()
-    _collect_service_targets(payload, entity_ids, indirect)
+    extra_indirect = _SERVICE_INDIRECT_TARGET_KEYS.get((domain, service), frozenset())
+    extra_truthy_indirect = _SERVICE_TRUTHY_INDIRECT_KEYS.get((domain, service), frozenset())
+    _collect_service_targets(
+        payload, entity_ids, indirect, auxiliary_entity_ids,
+        extra_indirect, extra_truthy_indirect)
     if indirect:
         return (f"{domain}.{service} targets by {', '.join(sorted(indirect))}, which cannot be "
                 f"checked against HASS_ENTITY_ALLOWLIST/HASS_ENTITY_DENYLIST. {hint}")
-    if "all" in entity_ids:
+    if "all" in entity_ids or "all" in auxiliary_entity_ids:
         return (f"{domain}.{service} with entity_id 'all' would act on every entity, which "
                 f"HASS_ENTITY_ALLOWLIST/HASS_ENTITY_DENYLIST do not permit. {hint}")
     entity_ids.discard("none")
+    auxiliary_entity_ids.discard("none")
+    required_keys = _SERVICE_REQUIRED_ENTITY_KEYS.get((domain, service), frozenset())
+    if required_keys:
+        missing_required = []
+        for req_key in sorted(required_keys):
+            raw = payload.get(req_key) if isinstance(payload, dict) else None
+            vals = [e.lower() for e in _normalize_id_list(list(raw) if isinstance(raw, dict) else raw)
+                    if e.lower() != "none"]
+            if not vals:
+                missing_required.append(req_key)
+        if missing_required:
+            return (f"{domain}.{service} without {', '.join(missing_required)} selects an entity on "
+                    f"the server, which cannot be checked against HASS_ENTITY_ALLOWLIST/HASS_ENTITY_DENYLIST. {hint}")
     # The service name selects this script even when its payload names other entities.
     if domain == "script" and service not in _SCRIPT_BUILTIN_SERVICES:
         entity_ids.add(f"script.{service}")
-    if not entity_ids:
-        if domain in _NON_ENTITY_DOMAINS:
-            return None
+    # Services that name a target entity by its object slug rather than a full entity_id.
+    # Home Assistant validates object_id/scene_id with cv.slug, which stringifies non-str
+    # values such as JSON integers (e.g. 123 -> "123").
+    if isinstance(payload, dict):
+        if domain == "group" and service in ("set", "remove"):
+            object_id = payload.get("object_id")
+            if object_id is not None:
+                slug = str(object_id).strip().lower()
+                if slug:
+                    entity_ids.add(f"group.{slug}")
+        elif domain == "scene" and service == "create":
+            scene_id = payload.get("scene_id")
+            if scene_id is not None:
+                slug = str(scene_id).strip().lower()
+                if slug:
+                    entity_ids.add(f"scene.{slug}")
+    if not entity_ids and domain not in _NON_ENTITY_DOMAINS:
         return (f"{domain}.{service} names no entity, so it could act on every {domain} "
                 f"entity while HASS_ENTITY_ALLOWLIST/HASS_ENTITY_DENYLIST are set. {hint}")
-    for eid in sorted(entity_ids):
+    for eid in sorted(entity_ids | auxiliary_entity_ids):
         if deny:
             hit = next((p for p in deny if _entity_matches(eid, [p])), None)
             if hit:

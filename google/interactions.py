@@ -15,7 +15,6 @@ Spec: https://aistudio.google.com/api-reference/interactions.openapi.json
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import re
@@ -133,15 +132,10 @@ def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     raw = item.get("image_url")
     url = (raw.get("url") if isinstance(raw, dict) else raw) or item.get("url") or ""
-    if not isinstance(url, str) or not url.startswith("data:"):
+    parsed = _parse_b64_data_url(url) if isinstance(url, str) else None
+    if not parsed or parsed[0] not in _IMAGE_MIME_TYPES:
         return None
-    try:
-        header, encoded = url.split(",", 1)
-        mime = header.split(":", 1)[1].split(";", 1)[0].strip().lower()
-        data = base64.b64encode(base64.b64decode(encoded)).decode("ascii")
-    except (ValueError, IndexError):  # malformed data URL (binascii.Error is a ValueError)
-        return None
-    return {"type": "image", "mime_type": mime, "data": data} if mime in _IMAGE_MIME_TYPES else None
+    return {"type": "image", "mime_type": parsed[0], "data": parsed[1]}
 
 
 def _normalize_youtube_url(url: str) -> Optional[str]:

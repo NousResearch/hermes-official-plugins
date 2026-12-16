@@ -321,6 +321,8 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
         {"type": "video_url", "video_url": {"url": "data:video/mp4,raw-not-base64"}},
         {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,!!!not-b64!!!"}},
         {"type": "video_url", "video_url": {"url": "data:video/mp4;base64x,AAAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64x,AAAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,!!!!"}},
         {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
         {"type": "video_url", "video_url": {"url": "https://youtu.be/shorts/dQw4w9WgXcQ"}},
     ):

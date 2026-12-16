@@ -1679,27 +1679,58 @@ async def _standalone_send(
                 crypto.set_signing_keys(signing_keys)
             try:
                 batch = crypto.decrypt_batch(events_b64)
+                verified_versions: Set[str] = set()
                 for m in batch.get("messages") or []:
-                    conv = (m.get("event") or {}).get("conversation_id")
-                    if conv:
+                    ev = m.get("event") or {}
+                    conv = ev.get("conversation_id")
+                    if conv and canonical == chat_id:
                         canonical = str(conv)
-                        break
+                    if (
+                        ev.get("type") == "KeyChange"
+                        and ev.get("verified") is True
+                        and ev.get("key_version") is not None
+                    ):
+                        verified_versions.add(str(ev["key_version"]))
                 conv_keys = (batch.get("conversation_keys") or {}).get("keys") or {}
+                # Only treat a backlog key as usable when decrypt_batch emitted
+                # a verified KeyChange event for it: chat_xdk returns raw keys
+                # in conversation_keys even when signature verification fails,
+                # while encrypt_text() only uses its verified-key cache.
+                verified_keys = {
+                    str(ver): key
+                    for ver, key in conv_keys.items()
+                    if key and str(ver) in verified_versions
+                }
                 latest = batch.get("latest_key_version")
-                if conv_keys:
-                    if latest and str(latest) in conv_keys:
+                if verified_keys:
+                    if latest and str(latest) in verified_keys:
                         raw_key_version = str(latest)
                     else:
                         try:
-                            raw_key_version = max(conv_keys, key=lambda v: int(v))
+                            raw_key_version = max(verified_keys, key=lambda v: int(v))
                         except (ValueError, TypeError):
-                            raw_key_version = next(iter(conv_keys))
-                    raw_key = conv_keys[raw_key_version]
+                            raw_key_version = next(iter(verified_keys))
+                    raw_key = verified_keys[raw_key_version]
             except Exception as e:
                 logger.debug("[xchat] standalone backlog decrypt: %s", e)
 
         explicit_key: Optional[bytes] = None
         explicit_key_version: Optional[str] = None
+
+        # Ensure a verified conversation key exists before encrypting/uploading
+        # media. For a bare user id with no verified backlog key, perform the
+        # conversation-key handshake upfront so attachments and the message
+        # both use the fresh key and canonical conversation id.
+        if raw_key is None and _is_bare_user_id(chat_id):
+            try:
+                init = await _initiate_conversation(api, crypto, user_id, chat_id)
+            except (XChatApiError, ValueError) as e:
+                return {"error": f"xchat: conversation-key handshake failed: {e}"}
+            canonical = init["conversation_id"] or chat_id
+            explicit_key = init["conversation_key"]
+            explicit_key_version = init["conversation_key_version"]
+            raw_key = explicit_key
+            raw_key_version = explicit_key_version
 
         # Encrypt + upload media attachments (needs the RAW conversation key).
         attachments: List[Dict[str, Any]] = []
@@ -1733,16 +1764,20 @@ async def _standalone_send(
         if media_errors:
             logger.warning("[xchat] standalone media skipped: %s", "; ".join(media_errors))
 
-        try:
+        if explicit_key is not None:
             body = crypto.encrypt_text(
-                canonical, message, attachments=attachments or None
+                canonical,
+                message,
+                attachments=attachments or None,
+                conversation_key=explicit_key,
+                conversation_key_version=explicit_key_version,
             )
-        except ValueError:
-            # No verified conversation key. For a bare recipient user id
-            # (brand-new 1:1), perform the conversation-key handshake:
-            # verify both parties' key bindings, wrap a fresh key for each,
-            # and POST it — then encrypt under the raw key directly.
-            if not _is_bare_user_id(chat_id):
+        else:
+            try:
+                body = crypto.encrypt_text(
+                    canonical, message, attachments=attachments or None
+                )
+            except ValueError:
                 return {
                     "error": (
                         "xchat: no verified conversation key — the target must have "
@@ -1750,28 +1785,20 @@ async def _standalone_send(
                         "recipient's bare user id to start a new one"
                     )
                 }
-            try:
-                init = await _initiate_conversation(api, crypto, user_id, chat_id)
-            except (XChatApiError, ValueError) as e:
-                return {"error": f"xchat: conversation-key handshake failed: {e}"}
-            canonical = init["conversation_id"] or chat_id
-            explicit_key = init["conversation_key"]
-            explicit_key_version = init["conversation_key_version"]
-            body = crypto.encrypt_text(
-                canonical,
-                message,
-                conversation_key=explicit_key,
-                conversation_key_version=explicit_key_version,
-            )
         _remember_sent(str(body.get("message_id") or ""))
         out = await api.send_message(canonical, body)
         data = out.get("data") or {}
-        return {
+        result: Dict[str, Any] = {
             "success": True,
             "platform": "xchat",
             "chat_id": canonical,
             "message_id": str(data.get("message_id") or body.get("message_id") or ""),
         }
+        if attachments:
+            result["media_delivered"] = True
+        if media_errors:
+            result["warnings"] = list(media_errors)
+        return result
     except XChatApiError as e:
         return {"error": f"xchat standalone send failed: {e}"}
     except Exception as e:

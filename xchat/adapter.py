@@ -207,12 +207,25 @@ def _sent_path() -> Path:
     return _state_dir() / "sent_message_ids.json"
 
 
-def _load_sent_ids() -> List[str]:
+def _read_sent_ids() -> List[str]:
+    """The recorded ids, ``[]`` when there is no file yet. A file that exists but cannot be read
+    right now raises: to a writer that is not an empty list it may overwrite."""
     try:
-        data = json.loads(_sent_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = _sent_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
         return []
     return [str(m) for m in data] if isinstance(data, list) else []
+
+
+def _load_sent_ids() -> List[str]:
+    try:
+        return _read_sent_ids()
+    except OSError:
+        return []
 
 
 def _remember_sent(message_id: str) -> None:
@@ -253,7 +266,18 @@ def _remember_sent(message_id: str) -> None:
                 else:
                     time.sleep(0.05 * (attempt + 1))
         try:
-            ids = [m for m in _load_sent_ids() if m != message_id] + [message_id]
+            # Windows refuses the read while another process replaces the file or a scanner holds
+            # it, the same sharing violation the replace below retries. Reading that as "no ids"
+            # would replace every recorded id with this one, so retry, then leave the file alone.
+            for attempt in range(5):
+                try:
+                    recorded = _read_sent_ids()
+                    break
+                except OSError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            ids = [m for m in recorded if m != message_id] + [message_id]
             path = _sent_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")

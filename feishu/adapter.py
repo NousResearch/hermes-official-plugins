@@ -116,6 +116,9 @@ PLATFORM_NAME = "feishu"
 # --- Regex patterns ---
 _FEISHU_CARD_TAGS = r"font|text_tag|link|person|number_tag"
 
+# Shared markdown-hint regex — identical to upstream's plain-message path.
+# Must NOT include card-only patterns (emoji shortcodes, card XML tags) so
+# that the default ``reply_as_card=False`` path stays unchanged.  See #640.
 _MARKDOWN_HINT_RE = re.compile(
     # Pipe table: any header line + separator line both starting with '|'.
     r"(^\|.*\|\s*\n\|[-:|\s]+\|)"
@@ -131,13 +134,31 @@ _MARKDOWN_HINT_RE = re.compile(
     r"|(<u>.+?</u>)"
     r"|(\*[^*\n]+\*)"
     r"|(\[[^\]]+\]\([^)]+\))"
-    r"|(^>\s)"
+    r"|(^>\s)",
+    re.MULTILINE,
+)
+
+# Card-only hints: patterns that should trigger card rendering but must NOT
+# affect the default post/text path.  Checked only when ``reply_as_card=True``.
+_CARD_HINT_RE = re.compile(
     # Feishu emoji shortcodes — e.g. :THUMBSUP:, :smile:, :DONE:
-    r"|(:(?:[A-Z][A-Za-z0-9_]+):)"
+    r"(:(?:[A-Z][A-Za-z0-9_]+):)"
     # Feishu Card-exclusive XML tags that only render inside Card JSON 2.0
     r"|(<(?:" + _FEISHU_CARD_TAGS + r")\b[^>]*?>)",
     re.MULTILINE,
 )
+
+
+def _wants_card(content: str) -> bool:
+    """Return True when *content* should use Card JSON 2.0 rendering.
+
+    Checks both the shared markdown hints (tables, headings, …) and the
+    card-only patterns (emoji shortcodes, Card XML tags).  Only called
+    when ``reply_as_card=True``; the default path uses ``_MARKDOWN_HINT_RE``
+    alone — identical to upstream.
+    """
+    return bool(_MARKDOWN_HINT_RE.search(content) or _CARD_HINT_RE.search(content))
+
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
@@ -664,20 +685,55 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
         if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS:
             elements.append(base)
         else:
-            # Split at line boundaries respecting the char limit
+            # Split at line boundaries respecting the char limit.
+            # For code blocks: close the fence at each cut and reopen it.
+            # For tables: repeat the header + separator row in each chunk.
             lines = seg.split("\n")
             chunk_lines: List[str] = []
             chunk_len = 0
+
+            # Detect code-fence info string (e.g. "python" from "```python")
+            fence_info = ""
+            if code_seg and lines and lines[0].strip().startswith("```"):
+                fence_info = lines[0].strip()[3:].strip()
+
+            # Detect table header: first two lines are header + separator
+            table_header_lines: List[str] = []
+            table_header_len = 0
+            if not code_seg and len(lines) >= 2:
+                l0, l1 = lines[0], lines[1]
+                if l0.startswith("|") and "|" in l0[1:] and l1.startswith("|") and re.match(r"^\|[-:\s|]+\|", l1):
+                    table_header_lines = [l0, l1]
+                    table_header_len = len(l0) + len(l1) + 2  # +2 for newlines
+
             for line in lines:
-                if chunk_len + len(line) + 1 > _CARD_MD_ELEMENT_MAX_CHARS and chunk_lines:
+                line_cost = len(line) + 1
+                # Reserve space for closing fence if we're in a code block
+                close_cost = (len("```") + 1) if code_seg else 0
+                if chunk_len + line_cost + close_cost > _CARD_MD_ELEMENT_MAX_CHARS and chunk_lines:
+                    # Close the chunk
+                    if code_seg:
+                        # Close the fence if the last line isn't already a closing fence
+                        if not chunk_lines[-1].strip().startswith("```") or chunk_lines[-1].strip() != "```":
+                            chunk_lines.append("```")
                     el: Dict[str, Any] = {"tag": "markdown", "content": "\n".join(chunk_lines)}
                     if code_seg:
                         el["text_size"] = "notation"
                     elements.append(el)
+                    # Start new chunk
                     chunk_lines = []
                     chunk_len = 0
+                    if code_seg:
+                        # Reopen the fence with the same info string
+                        opener = f"```{fence_info}" if fence_info else "```"
+                        chunk_lines.append(opener)
+                        chunk_len = len(opener) + 1
+                    elif table_header_lines:
+                        # Repeat the table header
+                        chunk_lines = list(table_header_lines)
+                        chunk_len = table_header_len
                 chunk_lines.append(line)
-                chunk_len += len(line) + 1
+                chunk_len += line_cost
             if chunk_lines:
                 el = {"tag": "markdown", "content": "\n".join(chunk_lines)}
                 if code_seg:
@@ -2271,8 +2327,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # --- Card JSON 2.0 path (reply_as_card enabled) ---
         # Lock the decision at the whole-message level so every chunk consistently
         # uses the same format (interactive card for markdown content).
-        prefer_card = bool(_MARKDOWN_HINT_RE.search(formatted))
-        last_response = None
+        prefer_card = bool(_wants_card(formatted))
 
         async def _send_post_fallback(chunk: str) -> Any:
             """Fallback to legacy post format when interactive card fails."""
@@ -2305,7 +2360,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     # Fall back to post format
                     logger.warning("[Feishu] Interactive card rejected by API; falling back to post format")
                     try:
-                        return await _send_post_fallback(chunk)
+                        post_response = await _send_post_fallback(chunk)
+                        if self._response_succeeded(post_response):
+                            return post_response
                     except Exception:
                         pass
                 logger.warning("[Feishu] Post/card payload rejected by API; falling back to plain text")
@@ -2327,23 +2384,46 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 if msg_type == "interactive":
                     logger.warning("[Feishu] Interactive card rejected in response; falling back to post")
                     try:
-                        return await _send_post_fallback(chunk)
+                        post_response = await _send_post_fallback(chunk)
+                        if self._response_succeeded(post_response):
+                            return post_response
                     except Exception:
                         pass
                 logger.warning("[Feishu] Post/card payload rejected in response; falling back to plain text")
                 return await _send_plain(chunk)
             return response
 
+        def _card_source(payload: str) -> str:
+            """Extract the markdown source text from a card JSON payload."""
+            try:
+                return "\n".join(e.get("content", "") for e in json.loads(payload)["body"]["elements"])
+            except (KeyError, json.JSONDecodeError):
+                return payload
+
         try:
+            # Build a flat list of (msg_type, payload, source_text) units so
+            # each card carries its own source for fallback — not the whole
+            # chunk.  This avoids re-sending card 1's content when card 2
+            # falls back, and lets send_chunks stop on the first refusal.
+            units: list[tuple[str, str, str]] = []
             for chunk in chunks:
                 result = self._build_outbound_payload(chunk, prefer_card=prefer_card)
                 if isinstance(result, list):
-                    # Multi-card split — send each card independently
                     for msg_type, payload in result:
-                        last_response = await _send_single(msg_type, payload, chunk)
+                        units.append((msg_type, payload, _card_source(payload)))
                 else:
                     msg_type, payload = result
-                    last_response = await _send_single(msg_type, payload, chunk)
+                    units.append((msg_type, payload, chunk))
+
+            # We iterate and stop on the first refusal so that already-
+            # delivered cards are not re-sent on fallback.
+            last_response = None
+            for msg_type, payload, source_text in units:
+                resp = await _send_single(msg_type, payload, source_text)
+                sr = self._finalize_send_result(resp, "send failed")
+                if not sr.success:
+                    return sr
+                last_response = resp
 
             return self._finalize_send_result(last_response, "send failed")
         except Exception as exc:
@@ -2395,7 +2475,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
         max_tables: int = _CARD_MAX_TABLES,
     ) -> Any:
-        """Resplit card with halved table limit and resend. Returns last response or None on failure."""
+        """Resplit card with halved table limit and resend.
+
+        Returns the last *successful* response, or None when any card in the
+        sequence is refused (stops sending further cards to avoid duplicates).
+        """
         halved = max(1, max_tables // 2)
         try:
             elements = _build_markdown_card_elements(content)
@@ -2403,10 +2487,16 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             cards = _split_elements_into_cards(elements, max_tables=halved)
             last = None
             for card_payload in cards:
-                last = await self._feishu_send_with_retry(
+                resp = await self._feishu_send_with_retry(
                     chat_id=chat_id, msg_type="interactive", payload=card_payload,
                     reply_to=reply_to, metadata=metadata,
                 )
+                if not self._response_succeeded(resp):
+                    # Stop: returning None signals the caller to fall back.
+                    # Cards already sent are delivered; we don't resend them.
+                    logger.warning("[Feishu] Resplit card refused mid-sequence; stopping at card %d/%d", cards.index(card_payload) + 1, len(cards))
+                    return None
+                last = resp
             return last
         except Exception:
             logger.warning("[Feishu] Resplit with max_tables=%d also failed", halved, exc_info=True)
@@ -2429,6 +2519,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         content = self.format_message(content)
 
         async def _update(msg_type: str, payload: str) -> SendResult:
+            # Note: message.update (not message.patch) is correct for
+            # interactive cards — the Feishu update API accepts
+            # msg_type="interactive".  message.patch in
+            # adapter_choice_cards.py serves a different purpose (card
+            # action responses / settled cards).
             body = self._build_update_message_body(msg_type=msg_type, content=payload)
             request = self._build_update_message_request(message_id=message_id, request_body=body)
             response = await self._run_blocking(self._client.im.v1.message.update, request)
@@ -2461,15 +2556,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
         try:
             build_result = self._build_outbound_payload(content, streaming=streaming)
-            # edit_message can only update a single message — if the payload
-            # splits into multiple cards, use only the first card.
             if isinstance(build_result, list):
-                msg_type, payload = build_result[0]
+                first_type, first_payload = build_result[0]
+                remaining = build_result[1:]
             else:
-                msg_type, payload = build_result
-            result = await _update(msg_type, payload)
-            if not result.success and msg_type in ("interactive", "post") and _POST_CONTENT_INVALID_RE.search(result.error or ""):
-                if msg_type == "interactive":
+                first_type, first_payload = build_result
+                remaining = []
+
+            # Update the existing message with the first card/payload.
+            result = await _update(first_type, first_payload)
+            if not result.success and first_type in ("interactive", "post") and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+                if first_type == "interactive":
                     # Try post fallback first
                     logger.warning("[Feishu] Interactive card edit rejected; falling back to post format")
                     result = await _update("post", _build_markdown_post_payload(content))
@@ -2478,6 +2575,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     result = await _update(
                         "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
                     )
+
+            # On finalize, send remaining cards as new messages so no content
+            # is dropped.  The edit API can only update one message; overflow
+            # cards must be delivered separately.
+            if finalize and remaining and result.success:
+                for extra_type, extra_payload in remaining:
+                    resp = await self._feishu_send_with_retry(
+                        chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
+                        reply_to=None, metadata=None,
+                    )
+                    if not self._response_succeeded(resp):
+                        logger.warning("[Feishu] Failed to send overflow card after edit finalize")
+                        # Don't fail the whole edit — the first card was updated
+                        break
+
             if result.success:
                 result.message_id = message_id
             return result
@@ -4537,7 +4649,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         the card config includes ``streaming_mode`` for progressive edits.
         """
         if self._reply_as_card:
-            if prefer_card or _MARKDOWN_HINT_RE.search(content):
+            if prefer_card or _wants_card(content):
                 result = _build_markdown_card_payload(content, streaming=streaming)
                 if isinstance(result, list):
                     return [("interactive", p) for p in result]

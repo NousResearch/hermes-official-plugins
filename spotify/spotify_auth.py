@@ -299,8 +299,13 @@ def _token_post(
 
     if response.status_code >= 400:
         detail = response.text.strip()
-        raise _err(f"Spotify {what} failed.{failed_suffix}" + (f" Response: {detail}" if detail else ""),
-                   failed_code, relogin=relogin_required)
+        # A 5xx, timeout (408) or rate limit (429) is a temporary endpoint failure, not Spotify
+        # rejecting the grant: no relogin, so the refresh token is not quarantined.
+        temporary = response.status_code >= 500 or response.status_code in (408, 429)
+        relogin = relogin_required and not temporary
+        suffix = "" if temporary else failed_suffix
+        raise _err(f"Spotify {what} failed.{suffix}" + (f" Response: {detail}" if detail else ""),
+                   failed_code, relogin=relogin)
     try:
         payload = response.json()
     except ValueError as exc:

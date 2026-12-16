@@ -229,6 +229,7 @@ _GEMINI_AUDIO_MIMES = {
     "aac": "audio/aac",
     "ogg": "audio/ogg",
     "flac": "audio/flac",
+    "webm": "audio/webm",
 }
 
 
@@ -238,12 +239,14 @@ def _audio_inline_data_part(item: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(audio, dict):
         raise ValueError("input_audio must contain data and format")
     fmt = audio.get("format")
-    mime = _GEMINI_AUDIO_MIMES.get(fmt) if isinstance(fmt, str) else None
-    data = audio.get("data")
-    if not mime or not isinstance(data, str) or not data:
+    mime = _GEMINI_AUDIO_MIMES.get(fmt.strip().lower()) if isinstance(fmt, str) else None
+    raw_data = audio.get("data")
+    data = "".join(raw_data.split()) if isinstance(raw_data, str) else ""
+    if not mime or not data:
         raise ValueError("input_audio requires nonempty base64 data and a supported audio format")
     # Refuse malformed audio rather than silently sending only the accompanying question.
-    base64.b64decode(data, validate=True)
+    if not base64.b64decode(data, validate=True):
+        raise ValueError("input_audio requires nonempty base64 data and a supported audio format")
     return {"inlineData": {"mimeType": mime, "data": data}}
 
 

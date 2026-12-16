@@ -348,7 +348,10 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "oauth" not in out.lower()
 
 
-@pytest.mark.parametrize("fmt,mime", [("wav", "audio/wav"), ("m4a", "audio/m4a")])
+@pytest.mark.parametrize(
+    "fmt,mime",
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/m4a"), ("webm", "audio/webm")],
+)
 def test_native_adapter_translates_input_audio_blocks(fmt, mime):
     adapter = load_plugin_module("native_adapter")
     encoded = base64.b64encode(b"RIFF-audio-fixture").decode()
@@ -372,9 +375,35 @@ def test_native_adapter_translates_input_audio_blocks(fmt, mime):
     ]
 
 
+def test_native_adapter_normalizes_wrapped_base64_and_case_for_input_audio():
+    adapter = load_plugin_module("native_adapter")
+    encoded = base64.b64encode(b"RIFF-audio-fixture").decode()
+    wrapped = f"{encoded[:8]}\r\n{encoded[8:16]}\n{encoded[16:]}"
+    contents, _ = adapter._build_gemini_contents([
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": wrapped, "format": " WAV "}},
+            ],
+        }
+    ])
+    assert contents == [
+        {
+            "role": "user",
+            "parts": [{"inlineData": {"mimeType": "audio/wav", "data": encoded}}],
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "audio",
-    [None, {"data": "***", "format": "wav"}, {"data": "YQ==", "format": "unknown"}],
+    [
+        None,
+        {"data": "   \n", "format": "wav"},
+        {"data": "***", "format": "wav"},
+        {"data": "data:audio/wav;base64,YQ==", "format": "wav"},
+        {"data": "YQ==", "format": "unknown"},
+    ],
 )
 def test_native_adapter_rejects_invalid_input_audio(audio):
     adapter = load_plugin_module("native_adapter")
@@ -388,3 +417,81 @@ def test_native_adapter_rejects_invalid_input_audio(audio):
                 ],
             }
         ])
+
+
+@pytest.mark.parametrize(
+    "fmt,mime",
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/m4a"), ("webm", "audio/webm")],
+)
+def test_interactions_translates_input_audio_blocks(fmt, mime):
+    wire = load_plugin_module("interactions")
+    encoded = base64.b64encode(b"RIFF-audio-fixture").decode()
+    wrapped = f"{encoded[:8]}\n{encoded[8:]}"
+    steps, _ = wire.build_input_steps([
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Which instruments?"},
+                {"type": "input_audio", "input_audio": {"data": wrapped, "format": fmt}},
+            ],
+        }
+    ])
+    assert steps == [
+        {
+            "type": "user_input",
+            "content": [
+                {"type": "text", "text": "Which instruments?"},
+                {"type": "audio", "mime_type": mime, "data": encoded},
+            ],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [
+        None,
+        {"data": "", "format": "mp3"},
+        {"data": "***", "format": "mp3"},
+        {"data": "YQ==", "format": "unknown"},
+    ],
+)
+def test_interactions_rejects_invalid_input_audio(audio):
+    wire = load_plugin_module("interactions")
+    with pytest.raises(ValueError):
+        wire.build_input_steps([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this"},
+                    {"type": "input_audio", "input_audio": audio},
+                ],
+            }
+        ])
+
+
+def test_interactions_function_result_preserves_audio_blocks():
+    wire = load_plugin_module("interactions")
+    encoded = base64.b64encode(b"RIFF-audio-fixture").decode()
+    steps, _ = wire.build_input_steps([
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "load_audio",
+            "content": [
+                {"type": "text", "text": "Loaded clip"},
+                {"type": "input_audio", "input_audio": {"data": encoded, "format": "mp3"}},
+            ],
+        }
+    ])
+    assert steps == [
+        {
+            "type": "function_result",
+            "call_id": "call_1",
+            "name": "load_audio",
+            "result": [
+                {"type": "text", "text": "Loaded clip"},
+                {"type": "audio", "mime_type": "audio/mpeg", "data": encoded},
+            ],
+        }
+    ]

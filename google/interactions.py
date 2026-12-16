@@ -26,6 +26,7 @@ from .native_adapter import (
     _FREE_TIER_GUIDANCE,
     _SKIP_SIGNATURE,
     GeminiAPIError,
+    _audio_inline_data_part,
     _response_text,
     gemini_http_error,
     _coerce_content_to_text,
@@ -103,6 +104,9 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
         text = _text_of(item)
         if text:
             blocks.append({"type": "text", "text": text})
+        elif isinstance(item, dict) and item.get("type") == "input_audio":
+            inline = _audio_inline_data_part(item)["inlineData"]
+            blocks.append({"type": "audio", "mime_type": inline["mimeType"], "data": inline["data"]})
         elif isinstance(item, dict) and (image := _image_content(item)):
             blocks.append(image)
     return blocks
@@ -125,9 +129,9 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
     except json.JSONDecodeError:
         parsed = None
-    images = [b for b in _content_blocks(raw) if b["type"] == "image"] if isinstance(raw, list) else []
-    if images:
-        result: Any = [*([{"type": "text", "text": text}] if text else []), *images]
+    media = [b for b in _content_blocks(raw) if b["type"] in ("image", "audio")] if isinstance(raw, list) else []
+    if media:
+        result: Any = [*([{"type": "text", "text": text}] if text else []), *media]
     elif isinstance(parsed, dict) and not _looks_like_json_schema(parsed):
         # Same rule as generateContent: a result that is itself a JSON Schema ($ref pointers) goes as text.
         result = parsed

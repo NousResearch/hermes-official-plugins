@@ -47,7 +47,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
 from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from .constants import (
@@ -191,6 +191,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
+        self._update_prompt_sessions: dict[str, str] = {}  # chat_id → session_key from send_update_prompt
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
         self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
         self._seen_message_order: list[str] = []
@@ -796,8 +797,55 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     def _update_prompt_session_key(self, event: InteractionEvent, chat: str) -> str:
         """Session key an update-prompt click is authorized against, built by the ONE key builder so
         it carries the profile namespace (a hard-coded ``agent:main:`` prefix never matched a
-        multiplexed secondary bot's lane). No participant: ``c2c`` authorizes on chat == operator."""
+        multiplexed secondary bot's lane). For group chats, prefers the real ``session_key`` recorded
+        by ``send_update_prompt`` (carrying the requester segment) when available."""
+        if event.scene in {"group", "guild"}:
+            recorded = getattr(self, "_update_prompt_sessions", {}).get(chat)
+            if recorded:
+                return recorded
         return self._source_session_key(self.build_source(chat_id=chat, chat_type=event.scene))
+
+    @staticmethod
+    def _has_pending_update_authority_for_chat(chat: str) -> bool:
+        """True when a pending ``/update`` marker targets this QQ chat and records requester authority."""
+        try:
+            home = get_process_hermes_home()
+        except Exception:
+            return False
+        for name in (".update_pending.claimed.json", ".update_pending.json"):
+            try:
+                marker = json.loads((home / name).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(marker, dict):
+                return False
+            authority = marker.get("authority")
+            return (
+                marker.get("platform") == PLATFORM_NAME
+                and str(marker.get("chat_id") or "") == chat
+                and isinstance(authority, dict)
+                and bool(str(authority.get("requester_id") or "").strip())
+            )
+        return False
+
+    def _is_authorized_update_prompt_click(self, event: InteractionEvent, chat: str) -> bool:
+        """Authorize an update-prompt button click against core's ``/update`` authority and session owner."""
+        operator = str(event.operator_openid or "").strip()
+        if not chat or not operator:
+            return False
+        extra = getattr(getattr(self, "config", None), "extra", None)
+        from gateway.approval_actor import update_prompt_refusal
+        if update_prompt_refusal(operator, extra=extra) is not None:
+            return False
+        if self._is_authorized_interaction_for_session(event, self._update_prompt_session_key(event, chat)):
+            return True
+        # Shared group sessions (no :user_id segment) or group admins answering a pending /update:
+        # allow only when the group is admitted and a pending marker targets this chat with authority
+        # (already verified by update_prompt_refusal above).
+        if event.scene == "group" and self._is_group_allowed(chat, operator):
+            if self._has_pending_update_authority_for_chat(chat):
+                return True
+        return False
 
     async def _default_interaction_dispatch(self, event: InteractionEvent) -> None:
         """Default interaction callback: ``approve:<session_key>:<decision>`` →
@@ -834,11 +882,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         update_answer = parse_update_prompt_button_data(button_data)
         if update_answer is not None:
             chat = event.group_openid or event.guild_id or event.user_openid
-            if not self._is_authorized_interaction_for_session(event, self._update_prompt_session_key(event, chat)):
+            if not self._is_authorized_update_prompt_click(event, chat):
                 logger.warning(
                     "[%s] Rejected unauthorized update prompt click (operator=%s)", self._log_tag, event.operator_openid
                 )
                 return
+            getattr(self, "_update_prompt_sessions", {}).pop(chat, None)
             self._write_update_response(update_answer, event.operator_openid)
             return
 
@@ -849,8 +898,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """Atomically (tmp + rename) write the update-prompt answer to
         ``.update_response``, polled by the detached ``hermes update --gateway`` watcher."""
         try:
-            from hermes_constants import get_hermes_home
-            response_path = get_hermes_home() / ".update_response"
+            response_path = get_process_hermes_home() / ".update_response"
             tmp = response_path.with_suffix(".tmp")
             tmp.write_text(answer, encoding="utf-8")
             tmp.replace(response_path)
@@ -1648,7 +1696,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Yes/No update-confirmation prompt; button clicks (``update_prompt:y|n``)
         are written to ``~/.hermes/.update_response`` by the interaction callback."""
-        del session_key, metadata  # present for contract parity only.
+        del metadata  # present for contract parity only.
+        if session_key and self._parse_gateway_session_key(session_key):
+            sessions = getattr(self, "_update_prompt_sessions", None)
+            if sessions is None:
+                sessions = self._update_prompt_sessions = {}
+            sessions[chat_id] = session_key
         default_hint = f" (default: {default})" if default else ""
         content = f"☤ **Update Needs Your Input**\n\n{prompt}{default_hint}"
         return await self.send_with_keyboard(

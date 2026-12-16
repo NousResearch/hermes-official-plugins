@@ -304,6 +304,35 @@ class ContextTokenStore:
 
     async def set(self, account_id: str, user_id: str, token: str) -> None:
         self._cache[self._key(account_id, user_id)] = token
+        await self._flush(account_id)
+
+    async def discard(self, account_id: str, user_id: str, token: str) -> bool:
+        """Forget ``token`` for this peer in memory AND on disk (else ``restore()`` brings it back), but only while it
+        is still the stored token: a fresher one set concurrently in memory or on disk by another process (e.g. a live
+        gateway alongside a throwaway ``send_weixin_direct`` store) is never clobbered."""
+        key = self._key(account_id, user_id)
+        if self._cache.get(key) != token:
+            return False
+        del self._cache[key]
+        async with self._persist_lock:
+            await asyncio.to_thread(self._discard_on_disk, account_id, user_id, token)
+        return True
+
+    def _discard_on_disk(self, account_id: str, user_id: str, token: str) -> None:
+        path = self._root / f"{account_id}.context-tokens.json"
+        if not path.exists():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            logger.warning("weixin: failed to read context tokens for discard (%s): %s", _safe_id(account_id), exc)
+            return
+        if not isinstance(data, dict) or data.get(user_id) != token:
+            return
+        del data[user_id]
+        self._persist(account_id, data)
+
+    async def _flush(self, account_id: str) -> None:
         # atomic_json_write() fsyncs, so the flush is offloaded off the loop; the payload is snapshotted
         # here (the worker never iterates ``_cache`` mid-mutation) and the lock keeps flushes in order.
         async with self._persist_lock:
@@ -1334,14 +1363,19 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._rate_limit_circuit_until = max(self._rate_limit_circuit_until, time.monotonic() + self._rate_limit_circuit_open_seconds)
         return self._rate_limit_cooldown_remaining() > 0
 
-    async def _send_text_chunk(self, *, chat_id: str, chunk: str, context_token: Optional[str], client_id: str) -> None:
+    async def _send_text_chunk(self, *, chat_id: str, chunk: str, context_token: Optional[str], client_id: str) -> Optional[str]:
         """Send one text chunk with retry/backoff under the adapter-wide text gate. A stale-session response (``-14``,
         or ``-2`` with ``prepare failed``/``unknown error``) is re-sent once *without* ``context_token`` — iLink accepts
         tokenless sends as a degraded fallback, which keeps cron pushes working when no user message refreshed the
-        session. A ``-2`` that survives that fails fast via ``_session_not_ready_error``."""
+        session. A ``-2`` that survives that fails fast via ``_session_not_ready_error``.
+
+        Returns the ``context_token`` the delivered request carried (None after the tokenless fallback), so the
+        caller's later chunks do not replay a token iLink just refused. The stored token is discarded only once the
+        tokenless re-send is ACCEPTED: when that fails too, the peer session is not ready and the token is not the
+        cause, so it is kept for the next send."""
         async with self._send_text_gate:
             last_error: Optional[Exception] = None
-            retried_without_token = False
+            stale_token: Optional[str] = None  # the token iLink refused, set once the tokenless re-send is under way
             delivery_unknown = False  # sticky: once an attempt may have landed, the chunk's outcome stays unknown
             attempt = 0  # counts real failures only — the tokenless re-send must not eat the retry budget
             while True:
@@ -1355,9 +1389,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     ret, errcode = (resp.get("ret"), resp.get("errcode")) if resp and isinstance(resp, dict) else (None, None)
                     if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
                         errmsg = resp.get("errmsg") or resp.get("msg")
-                        if _is_session_expired(resp, ret, errcode) and not retried_without_token and context_token:
-                            retried_without_token, context_token = True, None
-                            self._token_store._cache.pop(self._token_store._key(self._account_id, chat_id), None)
+                        if _is_session_expired(resp, ret, errcode) and stale_token is None and context_token:
+                            stale_token, context_token = context_token, None
                             logger.warning("[%s] session expired for %s; retrying without context_token", self.name, _safe_id(chat_id))
                             continue
                         if _is_stale_session_ret(ret, errcode, errmsg):
@@ -1382,7 +1415,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         continue
                     self._rate_limit_events.clear()
                     self._rate_limit_circuit_until = 0.0
-                    return
+                    if stale_token is not None:
+                        await self._discard_refused_token(chat_id, stale_token)
+                    return context_token
                 except Exception as exc:
                     last_error = exc
                     delivery_unknown = delivery_unknown or not isinstance(exc, _UNDELIVERED_SEND_ERRORS)
@@ -1414,6 +1449,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return SendResult(
             success=False, error=shown, raw_response={"delivery_uncertain": True} if uncertain else None,
             retryable=retryable and not uncertain)
+
+    async def _discard_refused_token(self, chat_id: str, token: str) -> None:
+        """iLink refused ``token`` and then accepted the same payload without it: forget it (persistently)."""
+        if await self._token_store.discard(self._account_id, chat_id, token):
+            logger.info("[%s] dropped the refused context_token for %s", self.name, _safe_id(chat_id))
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not self._send_session or not self._token:
@@ -1448,7 +1488,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         head's ids on resume). The first failure stops the loop and returns :meth:`_with_partial_send`'s result."""
         for idx, (chunk, client_id) in enumerate(pending):
             try:
-                await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
+                context_token = await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
             except Exception as exc:
                 retryable = aiohttp is not None and isinstance(exc, aiohttp.ClientConnectorError)
                 failure = self._send_failure("send", chat_id, exc, retryable=retryable)
@@ -1609,6 +1649,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if caption:
             item_lists.insert(0, [{"type": ITEM_TEXT, "text_item": {"text": self.format_message(caption)}}])
         last_message_id = ""
+        stale_token: Optional[str] = None
         for item_list in item_lists:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
             while True:
@@ -1623,17 +1664,20 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 ret, errcode = (resp.get("ret"), resp.get("errcode")) if resp and isinstance(resp, dict) else (None, None)
                 if (ret is None or ret == 0) and (errcode is None or errcode == 0):
                     break
-                # Same stale-session fallback as _send_text_chunk: re-send once without context_token. Clearing the
-                # token also covers the remaining item lists (caption, then media) and bounds this loop.
+                # Same stale-session fallback as _send_text_chunk: re-send once without context_token. Dropping the
+                # token for this send also covers the remaining item lists (caption, then media) and bounds this loop;
+                # the stored token is discarded only once a tokenless send is accepted.
                 if _is_session_expired(resp, ret, errcode) and context_token:
-                    context_token = None
-                    self._token_store._cache.pop(self._token_store._key(self._account_id, chat_id), None)
+                    stale_token, context_token = context_token, None
                     logger.warning("[%s] session expired for %s; re-sending media without context_token", self.name, _safe_id(chat_id))
                     continue
                 errmsg = resp.get("errmsg") or resp.get("msg")
                 if _is_stale_session_ret(ret, errcode, errmsg):
                     raise _session_not_ready_error(ret, errcode, errmsg)
                 raise RuntimeError(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
+            if stale_token is not None:
+                await self._discard_refused_token(chat_id, stale_token)
+                stale_token = None
         return last_message_id
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):

@@ -637,6 +637,17 @@ def exchange_authorization_code(
     }
 
 
+def _check_keychain(record: Optional[GoogleAccountRecord]) -> None:
+    if record is not None and record.keychain_unavailable:
+        raise _err(
+            "The OS keychain is locked or unreachable from this session. Unlock it or retry "
+            "from your logged-in desktop session. Your Google AI Ultra sign-in is kept.",
+            "google_account_keychain_unavailable",
+            relogin=False,
+            retryable=True,
+        )
+
+
 def _legacy_reauth_error() -> AuthError:
     return _err(
         "This saved Google AI Ultra sign-in was created with a legacy broker and has no device DPoP key. "
@@ -672,12 +683,14 @@ def refresh_access_token(
     """
     account_store = store or GoogleAccountStore()
     record, owning_store = _locate_account_with_store(account_store, sub=sub, refresh_token=refresh_token)
+    _check_keychain(record)
     if record is None or not record.dpop_jwk_private:
         raise _legacy_reauth_error()
 
     with _refresh_lock_for(record.sub):
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
         latest = owning_store.get_account(record.sub)
+        _check_keychain(latest)
         if latest is None or not latest.dpop_jwk_private:
             raise _legacy_reauth_error()
         caller_tok = str(caller_access_token or "").strip()
@@ -1290,7 +1303,7 @@ def _has_legacy_pilot_credentials(provider: str, account_store: GoogleAccountSto
         if not entry_sub:
             return True
         acct = account_store.get_account(entry_sub)
-        if acct is None or not acct.dpop_jwk_private:
+        if acct is None or (not acct.keychain_unavailable and not acct.dpop_jwk_private):
             return True
     return False
 

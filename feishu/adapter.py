@@ -714,7 +714,7 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
                     # Close the chunk
                     if code_seg:
                         # Close the fence if the last line isn't already a closing fence
-                        if not chunk_lines[-1].strip().startswith("```") or chunk_lines[-1].strip() != "```":
+                        if chunk_lines[-1].strip() != "```":
                             chunk_lines.append("```")
                     el: Dict[str, Any] = {"tag": "markdown", "content": "\n".join(chunk_lines)}
                     if code_seg:
@@ -735,6 +735,8 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
                 chunk_lines.append(line)
                 chunk_len += line_cost
             if chunk_lines:
+                if code_seg and chunk_lines[-1].strip() != "```":
+                    chunk_lines.append("```")
                 el = {"tag": "markdown", "content": "\n".join(chunk_lines)}
                 if code_seg:
                     el["text_size"] = "notation"
@@ -2396,8 +2398,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         def _card_source(payload: str) -> str:
             """Extract the markdown source text from a card JSON payload."""
             try:
-                return "\n".join(e.get("content", "") for e in json.loads(payload)["body"]["elements"])
-            except (KeyError, json.JSONDecodeError):
+                result = "\n".join(e.get("content", "") for e in json.loads(payload)["body"]["elements"])
+                return result or payload  # empty elements → use original payload
+            except (KeyError, json.JSONDecodeError, TypeError):
                 return payload
 
         try:
@@ -2415,17 +2418,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     msg_type, payload = result
                     units.append((msg_type, payload, chunk))
 
-            # We iterate and stop on the first refusal so that already-
-            # delivered cards are not re-sent on fallback.
-            last_response = None
-            for msg_type, payload, source_text in units:
-                resp = await _send_single(msg_type, payload, source_text)
-                sr = self._finalize_send_result(resp, "send failed")
-                if not sr.success:
-                    return sr
-                last_response = resp
+            # Wrap _send_single so it matches the send_chunks(chunks, send_one)
+            # contract: send_one(unit) -> SendResult.  send_chunks provides
+            # partial_overflow tracking that the gateway reads downstream.
+            async def _send_unit(unit: tuple) -> SendResult:
+                t, p, src = unit
+                resp = await _send_single(t, p, src)
+                return self._finalize_send_result(resp, "send failed")
 
-            return self._finalize_send_result(last_response, "send failed")
+            return await send_chunks(units, _send_unit)
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
@@ -2477,8 +2478,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> Any:
         """Resplit card with halved table limit and resend.
 
-        Returns the last *successful* response, or None when any card in the
-        sequence is refused (stops sending further cards to avoid duplicates).
+        Returns the last *successful* response when at least one card was
+        delivered, or ``None`` when the very first card is refused (signalling
+        the caller to fall back to post/text for the whole content).
+
+        When a card is refused *mid-sequence* (some cards already landed), the
+        last successful response is returned so the caller does **not** re-send
+        content that was already delivered.
         """
         halved = max(1, max_tables // 2)
         try:
@@ -2486,15 +2492,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             elements = _explode_multi_table_elements(elements)
             cards = _split_elements_into_cards(elements, max_tables=halved)
             last = None
-            for card_payload in cards:
+            for idx, card_payload in enumerate(cards):
                 resp = await self._feishu_send_with_retry(
                     chat_id=chat_id, msg_type="interactive", payload=card_payload,
                     reply_to=reply_to, metadata=metadata,
                 )
                 if not self._response_succeeded(resp):
-                    # Stop: returning None signals the caller to fall back.
-                    # Cards already sent are delivered; we don't resend them.
-                    logger.warning("[Feishu] Resplit card refused mid-sequence; stopping at card %d/%d", cards.index(card_payload) + 1, len(cards))
+                    logger.warning(
+                        "[Feishu] Resplit card refused mid-sequence; stopping at card %d/%d",
+                        idx + 1, len(cards),
+                    )
+                    if last is not None:
+                        # Some cards already landed — return the last success
+                        # so the caller does NOT fallback the whole content.
+                        return last
+                    # Very first card refused — signal caller to try post/text
                     return None
                 last = resp
             return last
@@ -2580,14 +2592,24 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             # is dropped.  The edit API can only update one message; overflow
             # cards must be delivered separately.
             if finalize and remaining and result.success:
-                for extra_type, extra_payload in remaining:
+                for idx, (extra_type, extra_payload) in enumerate(remaining):
                     resp = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
                         reply_to=None, metadata=None,
                     )
                     if not self._response_succeeded(resp):
-                        logger.warning("[Feishu] Failed to send overflow card after edit finalize")
-                        # Don't fail the whole edit — the first card was updated
+                        logger.warning(
+                            "[Feishu] Overflow card %d/%d refused after edit finalize; "
+                            "marking result as partial",
+                            idx + 1, len(remaining),
+                        )
+                        # Mark the result as partial — first card updated but
+                        # overflow cards were not fully delivered.
+                        result = SendResult(
+                            success=False,
+                            error=f"edit partial: overflow card {idx + 1}/{len(remaining)} refused",
+                            message_id=message_id,
+                        )
                         break
 
             if result.success:

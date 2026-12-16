@@ -1492,6 +1492,1230 @@ class TestCaptureModes:
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert self._exported_tool_output(mod, monkeypatch, json.dumps({"output": json.dumps(inner)}))["output"] == inner
 
+    def test_sanitized_mode_masks_structured_and_header_secrets_in_tool_calls_and_pre_tool_input(self, monkeypatch):
+        """Structured secrets under secret-named tool arguments and nested JSON strings
+        must be redacted in generation output, root trace output, tool input, and subagent
+        tool_call_history without regressing header-key redaction (e.g. X-Api-Key, Cookie)."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        mod._TRACE_STATE.clear()
+
+        s_blob = "opaqBlob-" + "7Qm2Xv9LkP4zR8wN"
+        s_tok = "opaqTok-" + "1bY6Lk4zR8wN7Qm2"
+        s_hdr = "opaqHdr-" + "9zK4pL2mN8xV3qW1"
+        s_cookie = "sid=opaqCookie-" + "5rT8yU2iO6pA3sD9"
+
+        call_args = {
+            "credentials": {"account": "prod", "blob": s_blob},
+            "token": [s_tok],
+            "headers": {"X-Api-Key": s_hdr, "Cookie": s_cookie, "Accept": "application/json"},
+            "username": "alice",
+        }
+        tool_call = SimpleNamespace(
+            id="call-1", type="function",
+            function=SimpleNamespace(name="http_request", arguments=json.dumps(call_args)),
+        )
+
+        # Direct _serialize_tool_call check (also preserves X-Api-Key / Cookie coverage).
+        serialized = mod._serialize_tool_call(tool_call)
+        expected_args = {
+            "credentials": "[REDACTED]",
+            "token": "[REDACTED]",
+            "headers": {"X-Api-Key": "[REDACTED]", "Cookie": "[REDACTED]", "Accept": "application/json"},
+            "username": "alice",
+        }
+        assert serialized["arguments"] == expected_args
+        assert serialized["function"]["arguments"] == expected_args
+
+        # End-to-end hook sequence: generation output, root trace output, and pre_tool_call nested JSON.
+        child_starts = []
+        gen_updates = []
+        root_updates = []
+        trace_io = []
+
+        def make_child(**kw):
+            child_starts.append(kw)
+            obs = MagicMock()
+            if kw.get("as_type") == "generation":
+                obs.update.side_effect = lambda **u: gen_updates.append(u)
+            return obs
+
+        root = MagicMock()
+        root.start_observation.side_effect = make_child
+        root.update.side_effect = lambda **u: root_updates.append(u)
+        root.set_trace_io.side_effect = lambda **u: trace_io.append(u)
+
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-sec-1"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", api_call_count=1,
+            messages=[{"role": "user", "content": "call tool"}], model="m",
+        )
+        mod.on_post_llm_call(
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", api_call_count=1,
+            assistant_message=SimpleNamespace(role="assistant", content="", tool_calls=[tool_call]),
+        )
+        nested_body = json.dumps({"token": [s_tok], "headers": {"X-Api-Key": s_hdr}})
+        mod.on_pre_tool_call(
+            tool_name="http_request",
+            args={"url": "https://x.test", "body": nested_body},
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", tool_call_id="call-1",
+        )
+        mod.on_post_tool_call(
+            tool_name="http_request",
+            args={"url": "https://x.test", "body": nested_body},
+            result='{"ok": true}',
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", tool_call_id="call-1",
+        )
+        mod.on_pre_llm_request(
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", api_call_count=2,
+            messages=[{"role": "user", "content": "call tool"}], model="m",
+        )
+        mod.on_post_llm_call(
+            task_id="t1", session_id="s1", turn_id="turn-sec-1", api_call_count=2,
+            assistant_message=SimpleNamespace(role="assistant", content="done", tool_calls=[]),
+        )
+
+        # Tool observation input from on_pre_tool_call must parse and mask nested JSON string.
+        tool_starts = [c for c in child_starts if c.get("as_type") == "tool"]
+        assert len(tool_starts) == 1
+        assert tool_starts[0]["input"] == {
+            "url": "https://x.test",
+            "body": {"token": "[REDACTED]", "headers": {"X-Api-Key": "[REDACTED]"}},
+        }
+
+        # None of the raw secrets may appear in generation output, root output, or trace I/O.
+        exported_blob = json.dumps({"gen": gen_updates, "root": root_updates, "io": trace_io}, default=str)
+        for secret in (s_blob, s_tok, s_hdr, s_cookie):
+            assert secret not in exported_blob, f"{secret} leaked in {exported_blob}"
+
+    def test_sanitized_mode_masks_structured_secrets_in_subagent_tool_call_history(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        mod._TRACE_STATE.clear()
+
+        s_tok = "opaqSubTok-" + "4kL9mN2pQ7rS1tV8"
+        sub_obs = MagicMock()
+        sub_updates = []
+        sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+        state = mod.TraceState(trace_id="t", root_span=MagicMock(), subagents={"child-1": sub_obs})
+        mod._TRACE_STATE[mod._trace_key("p", "s", turn_id="turn-parent")] = state
+
+        mod.on_subagent_stop(
+            parent_turn_id="turn-parent",
+            child_session_id="child-1",
+            child_role="worker",
+            child_summary="done",
+            tool_call_history=[{"name": "api", "arguments": json.dumps({"token": [s_tok]})}],
+        )
+
+        exported = json.dumps(sub_updates, default=str)
+        assert s_tok not in exported
+        assert sub_updates[0]["metadata"]["tool_calls"][0]["arguments"] == {"token": "[REDACTED]"}
+
+    def test_sanitized_mode_masks_argv_secrets_and_secret_dict_keys_at_all_call_sites(self, monkeypatch):
+        """Parsing JSON strings must not regress redaction of argv-style secret flags
+        (--password, --token, docker login -p) or secrets embedded in dict keys."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        mod._TRACE_STATE.clear()
+
+        s_pw = "hunter22PassSecret99"
+        s_tok = "tokArgvSecret8812345"
+        s_dkr = "dockerLoginSecret776"
+        s_env_key = "envKeyValSecret66543"
+        s_sk_key = "sk-proj-" + "AbCdEfGhIjKlMnOpQrStUvWx"
+
+        payload = {
+            "mysql_argv": ["mysql", "--password", s_pw],
+            "cli_argv": ["mycli", "--token", s_tok],
+            "docker_login": ["docker", "login", "-u", "alice", "-p", s_dkr],
+            "docker_run": ["docker", "run", "-p", "8080:80", "nginx"],
+            "extra": {
+                f"API_KEY={s_env_key}": "v1",
+                s_sk_key: "v2",
+            },
+        }
+        raw_args = json.dumps(payload)
+        tool_call = SimpleNamespace(
+            id="call-argv-1",
+            type="function",
+            function=SimpleNamespace(name="exec_argv", arguments=raw_args),
+        )
+
+        # 1) _serialize_tool_call + end-to-end generation/root/trace output + on_pre_tool_call
+        child_starts = []
+        gen_updates = []
+        root_updates = []
+        trace_io = []
+
+        def make_child(**kw):
+            child_starts.append(kw)
+            obs = MagicMock()
+            if kw.get("as_type") == "generation":
+                obs.update.side_effect = lambda **u: gen_updates.append(u)
+            return obs
+
+        root = MagicMock()
+        root.start_observation.side_effect = make_child
+        root.update.side_effect = lambda **u: root_updates.append(u)
+        root.set_trace_io.side_effect = lambda **u: trace_io.append(u)
+
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-argv-1"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", api_call_count=1,
+            messages=[{"role": "user", "content": "run"}], model="m",
+        )
+        mod.on_post_llm_call(
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", api_call_count=1,
+            assistant_message=SimpleNamespace(role="assistant", content="", tool_calls=[tool_call]),
+        )
+        mod.on_pre_tool_call(
+            tool_name="exec_argv",
+            args={"nested": raw_args},
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", tool_call_id="call-argv-1",
+        )
+        mod.on_post_tool_call(
+            tool_name="exec_argv",
+            args={"nested": raw_args},
+            result='{"ok": true}',
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", tool_call_id="call-argv-1",
+        )
+        mod.on_pre_llm_request(
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", api_call_count=2,
+            messages=[{"role": "user", "content": "run"}], model="m",
+        )
+        mod.on_post_llm_call(
+            task_id="t-argv", session_id="s-argv", turn_id="turn-argv-1", api_call_count=2,
+            assistant_message=SimpleNamespace(role="assistant", content="done", tool_calls=[]),
+        )
+
+        # 2) on_subagent_stop tool_call_history
+        sub_obs = MagicMock()
+        sub_updates = []
+        sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+        state = mod.TraceState(trace_id="t-sub", root_span=MagicMock(), subagents={"child-argv": sub_obs})
+        mod._TRACE_STATE[mod._trace_key("p", "s", turn_id="turn-parent-argv")] = state
+        mod.on_subagent_stop(
+            parent_turn_id="turn-parent-argv",
+            child_session_id="child-argv",
+            child_role="worker",
+            child_summary="done",
+            tool_call_history=[{"name": "exec_argv", "arguments": raw_args}],
+        )
+
+        tool_starts = [c for c in child_starts if c.get("as_type") == "tool"]
+        assert len(tool_starts) == 1
+        nested_in = tool_starts[0]["input"]["nested"]
+        assert nested_in["mysql_argv"] == ["mysql", "--password", "[REDACTED]"]
+        assert nested_in["cli_argv"] == ["mycli", "--token", "[REDACTED]"]
+        assert nested_in["docker_login"] == ["docker", "login", "-u", "alice", "-p", "[REDACTED]"]
+        assert nested_in["docker_run"] == ["docker", "run", "-p", "8080:80", "nginx"]
+
+        sub_args = sub_updates[0]["metadata"]["tool_calls"][0]["arguments"]
+        assert sub_args["mysql_argv"] == ["mysql", "--password", "[REDACTED]"]
+        assert sub_args["cli_argv"] == ["mycli", "--token", "[REDACTED]"]
+        assert sub_args["docker_login"] == ["docker", "login", "-u", "alice", "-p", "[REDACTED]"]
+        assert sub_args["docker_run"] == ["docker", "run", "-p", "8080:80", "nginx"]
+
+        all_exported = json.dumps({
+            "gen": gen_updates,
+            "root": root_updates,
+            "io": trace_io,
+            "tool": tool_starts,
+            "sub": sub_updates,
+        }, default=str)
+        for secret in (s_pw, s_tok, s_dkr, s_env_key, s_sk_key):
+            assert secret not in all_exported, f"{secret} leaked in {all_exported}"
+
+    def test_full_mode_preserves_raw_json_strings_in_pre_tool_input_and_subagent_history(self, monkeypatch):
+        """HERMES_LANGFUSE_CAPTURE=full must keep raw JSON strings intact (neither parsed nor
+        clipped to 50 items / max depth) in on_pre_tool_call input and on_subagent_stop metadata."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        mod._TRACE_STATE.clear()
+
+        deep_rows = [{"row": i, "nested": {"a": {"b": {"c": {"d": i}}}}} for i in range(60)]
+        raw_content = json.dumps(deep_rows)
+
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-full-raw"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-full", session_id="s-full", turn_id="turn-full-1", api_call_count=1,
+            messages=[{"role": "user", "content": "write"}], model="m",
+        )
+        mod.on_pre_tool_call(
+            tool_name="write_file",
+            args={"path": "x.json", "content": raw_content},
+            task_id="t-full", session_id="s-full", turn_id="turn-full-1", tool_call_id="call-full-1",
+        )
+
+        tool_starts = [c for c in child_starts if c.get("as_type") == "tool"]
+        assert len(tool_starts) == 1
+        assert tool_starts[0]["input"]["content"] == raw_content
+
+        sub_obs = MagicMock()
+        sub_updates = []
+        sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+        state = mod.TraceState(trace_id="t-sub-full", root_span=MagicMock(), subagents={"child-full": sub_obs})
+        mod._TRACE_STATE[mod._trace_key("p", "s", turn_id="turn-parent-full")] = state
+        mod.on_subagent_stop(
+            parent_turn_id="turn-parent-full",
+            child_session_id="child-full",
+            child_role="worker",
+            child_summary="done",
+            tool_call_history=[{"name": "write_file", "arguments": raw_content}],
+        )
+        assert sub_updates[0]["metadata"]["tool_calls"][0]["arguments"] == raw_content
+
+    def test_sanitized_mode_disambiguates_colliding_redacted_dict_keys(self, monkeypatch):
+        """Distinct dict keys that redact to the same text must not overwrite each other."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        contacts = mod._safe_value({"+14155551234": "al", "+14155561234": "bo"})
+        assert len(contacts) == 2
+        assert list(contacts.values()) == ["al", "bo"]
+        exported_contacts = json.dumps(contacts)
+        assert "+14155551234" not in exported_contacts
+        assert "+14155561234" not in exported_contacts
+
+        env_map = mod._safe_value({"API_KEY=aaaaaaa1": 1, "API_KEY=bbbbbbb2": 2})
+        assert len(env_map) == 2
+        assert list(env_map.values()) == [1, 2]
+        exported_env = json.dumps(env_map)
+        assert "aaaaaaa1" not in exported_env
+        assert "bbbbbbb2" not in exported_env
+
+    def test_sanitized_mode_masks_inline_flag_equals_numeric_secrets_in_argv_lists(self, monkeypatch):
+        """Inline '--flag=value' argv items (including bare numeric values) must mask secret flags
+        while leaving non-secret flags intact."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        raw = json.dumps([
+            "x",
+            "--pass=987654321012",
+            "--token=987654321012",
+            "--port=8080",
+        ])
+        captured = mod._capture_content(raw, parse_json_strings=True)
+        assert captured == ["x", "--pass=[REDACTED]", "--token=[REDACTED]", "--port=8080"]
+        assert "987654321012" not in json.dumps(captured)
+
+        docker_login = mod._capture_content(
+            json.dumps(["docker", "login", "-u", "alice", "-p=987654321012"]),
+            parse_json_strings=True,
+        )
+        assert docker_login == ["docker", "login", "-u", "alice", "-p=[REDACTED]"]
+
+        docker_run = mod._capture_content(
+            json.dumps(["docker", "run", "-p=8080:80", "nginx"]),
+            parse_json_strings=True,
+        )
+        assert docker_run == ["docker", "run", "-p=8080:80", "nginx"]
+
+    @staticmethod
+    def _synthetic_private_key_blocks():
+        """Inert synthetic PEM and PGP blocks matching core's BEGIN...END redaction patterns."""
+        pem_body = [f"DUMMYPEMBODY{i:02d}SyntheticInertTestLineNotARealKeyAA" for i in range(6)]
+        pem_lines = [
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            *(f"{line}\n" for line in pem_body),
+            "-----END RSA PRIVATE KEY-----\n",
+        ]
+        pgp_body = [f"DUMMYPGPBODY{i:02d}SyntheticInertTestLineNotARealKeyBB" for i in range(6)]
+        pgp_lines = [
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n",
+            "Version: Synthetic-Inert-Test\n",
+            "\n",
+            *(f"{line}\n" for line in pgp_body),
+            "=AAAA\n",
+            "-----END PGP PRIVATE KEY BLOCK-----\n",
+        ]
+        return pem_lines, pem_body, pgp_lines, pgp_body
+
+    def test_sanitized_mode_redacts_split_pem_and_pgp_blocks_across_list_items_at_all_three_sites(self, monkeypatch):
+        """PEM and PGP private-key blocks split across JSON list items must export 0 body lines
+        in sanitized mode across _serialize_tool_call, on_pre_tool_call, and on_subagent_stop."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        mod._TRACE_STATE.clear()
+
+        pem_lines, pem_body, pgp_lines, pgp_body = self._synthetic_private_key_blocks()
+
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-split-list"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-sl", session_id="s-sl", turn_id="turn-sl-1", api_call_count=1,
+            messages=[{"role": "user", "content": "edit"}], model="m",
+        )
+
+        for label, lines, body_lines in (("pem", pem_lines, pem_body), ("pgp", pgp_lines, pgp_body)):
+            raw_payload = json.dumps({"source": lines, "note": f"keep-{label}"})
+
+            # 1. _serialize_tool_call
+            tc = SimpleNamespace(
+                id=f"call-sl-{label}", type="function",
+                function=SimpleNamespace(name="edit_notebook", arguments=raw_payload),
+            )
+            serialized = mod._serialize_tool_call(tc)
+            exported_tc = json.dumps(serialized)
+            for body in body_lines:
+                assert body not in exported_tc, f"{label} body leaked in _serialize_tool_call"
+            assert f"keep-{label}" in exported_tc
+
+            # 2. on_pre_tool_call (nested JSON string)
+            before_count = len(child_starts)
+            mod.on_pre_tool_call(
+                tool_name="edit_notebook",
+                args={"path": f"{label}.ipynb", "body": raw_payload},
+                task_id="t-sl", session_id="s-sl", turn_id="turn-sl-1", tool_call_id=f"call-sl-{label}",
+            )
+            tool_input = child_starts[before_count]["input"]
+            exported_pre = json.dumps(tool_input)
+            for body in body_lines:
+                assert body not in exported_pre, f"{label} body leaked in on_pre_tool_call"
+            assert f"keep-{label}" in exported_pre
+
+            # 3. on_subagent_stop (tool_call_history)
+            sub_obs = MagicMock()
+            sub_updates = []
+            sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+            state = mod.TraceState(trace_id=f"t-sub-{label}", root_span=MagicMock(), subagents={f"child-{label}": sub_obs})
+            mod._TRACE_STATE[mod._trace_key("p", "s", turn_id=f"turn-sub-sl-{label}")] = state
+            mod.on_subagent_stop(
+                parent_turn_id=f"turn-sub-sl-{label}",
+                child_session_id=f"child-{label}",
+                child_role="worker",
+                child_summary="done",
+                tool_call_history=[{"name": "edit_notebook", "arguments": raw_payload}],
+            )
+            exported_sub = json.dumps(sub_updates[0]["metadata"]["tool_calls"])
+            for body in body_lines:
+                assert body not in exported_sub, f"{label} body leaked in on_subagent_stop"
+            assert f"keep-{label}" in exported_sub
+
+        # full mode must keep raw JSON strings untouched and unredacted
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        raw_pem = json.dumps({"source": pem_lines})
+        tc_full = SimpleNamespace(
+            id="call-sl-full", type="function",
+            function=SimpleNamespace(name="edit_notebook", arguments=raw_pem),
+        )
+        assert mod._serialize_tool_call(tc_full)["arguments"] == raw_pem
+
+    def test_sanitized_mode_redacts_split_pem_and_pgp_blocks_across_sibling_objects_at_all_three_sites(self, monkeypatch):
+        """PEM and PGP private-key blocks split across sibling objects (e.g. line-edit arrays)
+        must export 0 body lines in sanitized mode across _serialize_tool_call, on_pre_tool_call,
+        and on_subagent_stop."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        # Raise depth above 4 so on_subagent_stop tool_call_history -> arguments -> edits[i].text
+        # is actually exported rather than hidden behind "<max-depth>".
+        monkeypatch.setenv("HERMES_LANGFUSE_MAX_DEPTH", "6")
+        mod._TRACE_STATE.clear()
+
+        pem_lines, pem_body, pgp_lines, pgp_body = self._synthetic_private_key_blocks()
+
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-split-obj"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-so", session_id="s-so", turn_id="turn-so-1", api_call_count=1,
+            messages=[{"role": "user", "content": "patch"}], model="m",
+        )
+
+        for label, lines, body_lines in (("pem", pem_lines, pem_body), ("pgp", pgp_lines, pgp_body)):
+            edits = [{"line": idx + 1, "text": text.rstrip("\n")} for idx, text in enumerate(lines)]
+            raw_payload = json.dumps({"edits": edits, "after": f"keep-sibling-{label}"})
+
+            # 1. _serialize_tool_call
+            tc = SimpleNamespace(
+                id=f"call-so-{label}", type="function",
+                function=SimpleNamespace(name="patch_lines", arguments=raw_payload),
+            )
+            exported_tc = json.dumps(mod._serialize_tool_call(tc))
+            for body in body_lines:
+                assert body not in exported_tc, f"{label} body leaked in _serialize_tool_call"
+            assert f"keep-sibling-{label}" in exported_tc
+
+            # 2. on_pre_tool_call (nested JSON string)
+            before_count = len(child_starts)
+            mod.on_pre_tool_call(
+                tool_name="patch_lines",
+                args={"path": f"{label}.key", "body": raw_payload},
+                task_id="t-so", session_id="s-so", turn_id="turn-so-1", tool_call_id=f"call-so-{label}",
+            )
+            exported_pre = json.dumps(child_starts[before_count]["input"])
+            for body in body_lines:
+                assert body not in exported_pre, f"{label} body leaked in on_pre_tool_call"
+            assert f"keep-sibling-{label}" in exported_pre
+
+            # 3. on_subagent_stop (tool_call_history)
+            sub_obs = MagicMock()
+            sub_updates = []
+            sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+            state = mod.TraceState(trace_id=f"t-sub-so-{label}", root_span=MagicMock(), subagents={f"child-so-{label}": sub_obs})
+            mod._TRACE_STATE[mod._trace_key("p", "s", turn_id=f"turn-sub-so-{label}")] = state
+            mod.on_subagent_stop(
+                parent_turn_id=f"turn-sub-so-{label}",
+                child_session_id=f"child-so-{label}",
+                child_role="worker",
+                child_summary="done",
+                tool_call_history=[{"name": "patch_lines", "arguments": raw_payload}],
+            )
+            exported_sub = json.dumps(sub_updates[0]["metadata"]["tool_calls"])
+            for body in body_lines:
+                assert body not in exported_sub, f"{label} body leaked in on_subagent_stop"
+            assert f"keep-sibling-{label}" in exported_sub
+
+    def test_sanitized_mode_redacts_split_private_keys_in_parsed_containers_and_edge_cases(self, monkeypatch):
+        """Already-parsed dicts/lists in _safe_value, keys spanning past the 50-item cap,
+        mismatched nesting alongside structured secrets, and unclosed BEGIN prose mentions."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        pem_lines, pem_body, pgp_lines, pgp_body = self._synthetic_private_key_blocks()
+
+        # Already-parsed dict/list (e.g. on_pre_tool_call / metadata.args / _serialize_message)
+        parsed_pem = mod._safe_value({"source": pem_lines, "note": "visible-pem"})
+        for body in pem_body:
+            assert body not in json.dumps(parsed_pem)
+        assert parsed_pem["note"] == "visible-pem"
+
+        parsed_pgp = mod._safe_value({
+            "edits": [{"line": i + 1, "text": t.rstrip("\n")} for i, t in enumerate(pgp_lines)],
+            "note": "visible-pgp",
+        })
+        for body in pgp_body:
+            assert body not in json.dumps(parsed_pgp)
+        assert parsed_pgp["note"] == "visible-pgp"
+
+        # Key spanning past the 50-item container cap (BEGIN at 0, END at 59)
+        long_body = [f"LONGBODY{i:03d}SyntheticInertTestLineNotARealKeyCC" for i in range(58)]
+        long_lines = ["-----BEGIN RSA PRIVATE KEY-----", *long_body, "-----END RSA PRIVATE KEY-----"]
+        capped = mod._safe_value({"source": long_lines, "after": "still-visible"})
+        exported_capped = json.dumps(capped)
+        for body in long_body:
+            assert body not in exported_capped
+        assert capped["after"] == "still-visible"
+
+        # Mismatched nesting depth + structured #890 secret in the same raw JSON string:
+        # split-key scrubbing must not break JSON parsing or leak structured secrets.
+        s_blob = "opaqMixed-" + "7Qm2Xv9LkP4zR8wN"
+        mixed_raw = json.dumps({
+            "a": {"k": "-----BEGIN RSA PRIVATE KEY-----"},
+            "b": pem_body[0],
+            "c": "-----END RSA PRIVATE KEY-----",
+            "credentials": {"blob": s_blob},
+            "ok": "keep-me",
+        })
+        mixed = mod._capture_content(mixed_raw, parse_json_strings=True)
+        exported_mixed = json.dumps(mixed)
+        assert pem_body[0] not in exported_mixed
+        assert s_blob not in exported_mixed
+        assert mixed["credentials"] == "[REDACTED]"
+        assert mixed["ok"] == "keep-me"
+
+        # Unclosed BEGIN mention with no matching END must not wipe subsequent items
+        unclosed = mod._safe_value([
+            "docs: never commit -----BEGIN RSA PRIVATE KEY----- headers",
+            "normal-following-line",
+        ])
+        assert unclosed[1] == "normal-following-line"
+
+    def test_sanitized_mode_redacts_split_private_keys_beyond_traversal_limits_at_all_three_sites(self, monkeypatch):
+        """Split PEM blocks placed past >20,000 nodes, >4,096 items before END, or >=20 nesting
+        levels must export 0/6 body lines at _serialize_tool_call, on_pre_tool_call, and
+        on_subagent_stop (never failing open against raw-JSON redaction)."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        mod._TRACE_STATE.clear()
+
+        pem_lines, pem_body, _, _ = self._synthetic_private_key_blocks()
+
+        # 1) Node budget trigger: >20,000 nodes (1,000 dicts x 10 key/int pairs) before the key block
+        rows = [{f"k{j}": j for j in range(10)} for _ in range(1000)]
+        node_budget_payload = json.dumps({"note": "keep-node", "rows": rows, "key": pem_lines})
+
+        # 2) Item cap trigger: >4,096 items between BEGIN and END
+        wide_list = [pem_lines[0], *pem_lines[1:-1], *(["pad"] * 4200), pem_lines[-1]]
+        item_cap_payload = json.dumps({"note": "keep-items", "key": wide_list})
+
+        # 3) Depth limit trigger: END nested 25 levels deep (past max(MAX_DEPTH + 4, 16))
+        deep_end = pem_lines[-1]
+        for _ in range(25):
+            deep_end = {"d": deep_end}
+        depth_limit_payload = json.dumps({
+            "note": "keep-depth",
+            "key": [pem_lines[0], *pem_lines[1:-1], deep_end],
+            "after": "keep-depth-after",
+        })
+
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-split-limits"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-lim", session_id="s-lim", turn_id="turn-lim-1", api_call_count=1,
+            messages=[{"role": "user", "content": "check limits"}], model="m",
+        )
+
+        cases = (
+            ("node_budget", node_budget_payload, "keep-node"),
+            ("item_cap", item_cap_payload, "keep-items"),
+            ("depth_limit", depth_limit_payload, "keep-depth"),
+        )
+        for label, raw_payload, expected_marker in cases:
+            # 1. _serialize_tool_call
+            tc = SimpleNamespace(
+                id=f"call-lim-{label}", type="function",
+                function=SimpleNamespace(name="bulk_tool", arguments=raw_payload),
+            )
+            exported_tc = json.dumps(mod._serialize_tool_call(tc))
+            leaked_tc = [b for b in pem_body if b in exported_tc]
+            assert not leaked_tc, f"{label} leaked {len(leaked_tc)}/6 body lines in _serialize_tool_call"
+            assert expected_marker in exported_tc
+
+            # 2. on_pre_tool_call (nested JSON string)
+            before_count = len(child_starts)
+            mod.on_pre_tool_call(
+                tool_name="bulk_tool",
+                args={"path": f"{label}.json", "body": raw_payload},
+                task_id="t-lim", session_id="s-lim", turn_id="turn-lim-1", tool_call_id=f"call-lim-{label}",
+            )
+            exported_pre = json.dumps(child_starts[before_count]["input"])
+            leaked_pre = [b for b in pem_body if b in exported_pre]
+            assert not leaked_pre, f"{label} leaked {len(leaked_pre)}/6 body lines in on_pre_tool_call"
+            assert expected_marker in exported_pre
+
+            # 3. on_subagent_stop (tool_call_history)
+            sub_obs = MagicMock()
+            sub_updates = []
+            sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+            state = mod.TraceState(trace_id=f"t-sub-lim-{label}", root_span=MagicMock(), subagents={f"child-lim-{label}": sub_obs})
+            mod._TRACE_STATE[mod._trace_key("p", "s", turn_id=f"turn-sub-lim-{label}")] = state
+            mod.on_subagent_stop(
+                parent_turn_id=f"turn-sub-lim-{label}",
+                child_session_id=f"child-lim-{label}",
+                child_role="worker",
+                child_summary="done",
+                tool_call_history=[{"name": "bulk_tool", "arguments": raw_payload}],
+            )
+            exported_sub = json.dumps(sub_updates[0]["metadata"]["tool_calls"])
+            leaked_sub = [b for b in pem_body if b in exported_sub]
+            assert not leaked_sub, f"{label} leaked {len(leaked_sub)}/6 body lines in on_subagent_stop"
+            assert expected_marker in exported_sub
+
+    @pytest.mark.parametrize("max_depth", [4, 6])
+    def test_sanitized_mode_redacts_private_key_in_read_file_shaped_json_at_all_three_sites(self, monkeypatch, max_depth):
+        """read_file-shaped JSON over 40 numbered lines must scrub BEGIN...END private-key blocks
+        BEFORE _normalize_payload() truncates the middle lines (key-in-head and key-in-tail),
+        at default and raised HERMES_LANGFUSE_MAX_DEPTH across all three capture sites."""
+        from unittest.mock import MagicMock
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        monkeypatch.setenv("HERMES_LANGFUSE_MAX_DEPTH", str(max_depth))
+
+        pem_body = [f"SYNTHETICREADFILEKEYLINE{i:02d}XXXXXXXXXXXXXXXXXXXX" for i in range(26)]
+        pem_block = ["-----BEGIN RSA PRIVATE KEY-----", *pem_body, "-----END RSA PRIVATE KEY-----"]
+        filler = [f"plain_line_{i:02d} = True" for i in range(60)]
+
+        def make_read_file_json(lines: list[str]) -> str:
+            numbered = "\n".join(f"{idx}|{line}" for idx, line in enumerate(lines, start=1))
+            return json.dumps({
+                "content": numbered,
+                "total_lines": len(lines),
+                "file_size": len(numbered),
+                "is_binary": False,
+                "is_image": False,
+            })
+
+        cases = (
+            ("key_in_head", make_read_file_json([*pem_block, *filler])),
+            ("key_in_tail", make_read_file_json([*filler, *pem_block])),
+        )
+
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-rf-pem"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-rf", session_id="s-rf", turn_id=f"turn-rf-{max_depth}", api_call_count=1,
+            messages=[{"role": "user", "content": "check read_file pem"}], model="m",
+        )
+
+        for label, raw_payload in cases:
+            # 1. _serialize_tool_call
+            tc = SimpleNamespace(
+                id=f"call-rf-{label}-{max_depth}", type="function",
+                function=SimpleNamespace(name="read_file", arguments=raw_payload),
+            )
+            exported_tc = json.dumps(mod._serialize_tool_call(tc))
+            leaked_tc = [b for b in pem_body if b in exported_tc]
+            assert not leaked_tc, f"{label} (depth={max_depth}) leaked {len(leaked_tc)} lines in _serialize_tool_call"
+
+            # 2. on_pre_tool_call (nested JSON string)
+            before_count = len(child_starts)
+            mod.on_pre_tool_call(
+                tool_name="read_file",
+                args={"path": f"{label}.json", "body": raw_payload},
+                task_id="t-rf", session_id="s-rf", turn_id=f"turn-rf-{max_depth}", tool_call_id=f"call-rf-{label}-{max_depth}",
+            )
+            exported_pre = json.dumps(child_starts[before_count]["input"])
+            leaked_pre = [b for b in pem_body if b in exported_pre]
+            assert not leaked_pre, f"{label} (depth={max_depth}) leaked {len(leaked_pre)} lines in on_pre_tool_call"
+
+            # 3. on_subagent_stop (direct and nested tool_call_history)
+            for sub_variant, sub_args in (("direct", raw_payload), ("nested", json.dumps({"body": raw_payload}))):
+                sub_obs = MagicMock()
+                sub_updates = []
+                sub_obs.update.side_effect = lambda **u: sub_updates.append(u)
+                tid = f"turn-sub-rf-{label}-{sub_variant}-{max_depth}"
+                cid = f"child-rf-{label}-{sub_variant}-{max_depth}"
+                state = mod.TraceState(trace_id=f"t-{tid}", root_span=MagicMock(), subagents={cid: sub_obs})
+                mod._TRACE_STATE[mod._trace_key("p", "s", turn_id=tid)] = state
+                mod.on_subagent_stop(
+                    parent_turn_id=tid,
+                    child_session_id=cid,
+                    child_role="worker",
+                    child_summary="done",
+                    tool_call_history=[{"name": "read_file", "arguments": sub_args}],
+                )
+                exported_sub = json.dumps(sub_updates[0]["metadata"]["tool_calls"])
+                leaked_sub = [b for b in pem_body if b in exported_sub]
+                assert not leaked_sub, f"{label}/{sub_variant} (depth={max_depth}) leaked {len(leaked_sub)} lines in on_subagent_stop"
+
+    def test_sanitized_mode_redacts_private_key_in_on_post_tool_call_read_file_result(self, monkeypatch):
+        """on_post_tool_call must scrub BEGIN...END private-key blocks in read_file results
+        BEFORE _normalize_payload() collapses them to a 25-line head / 15-line tail preview,
+        protecting both the tool observation output and the generation backfill."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        pem_hdr = "-" * 5 + "BEGIN " + "RSA PRIVATE KEY" + "-" * 5
+        pem_ftr = "-" * 5 + "END " + "RSA PRIVATE KEY" + "-" * 5
+        pem_body = [f"SYNTHETICPOSTTOOLKEYLINE{i:02d}XXXXXXXXXXXXXXXXXXXX" for i in range(26)]
+        pem_block = [pem_hdr, *pem_body, pem_ftr]
+        lead_filler = [f"lead_plain_{i:02d} = True" for i in range(10)]
+        mid_filler = [f"mid_plain_{i:02d} = True" for i in range(60)]
+        tail_filler = [f"tail_plain_{i:02d} = True" for i in range(5)]
+
+        def make_read_file_json(lines: list[str]) -> str:
+            numbered = "\n".join(f"{idx}|{line}" for idx, line in enumerate(lines, start=1))
+            return json.dumps({
+                "content": numbered,
+                "total_lines": len(lines),
+                "file_size": len(numbered),
+                "is_binary": False,
+                "is_image": False,
+            })
+
+        cases = (
+            # BEGIN at line 11 (inside 25-line head), END at line 38 (dropped by preview)
+            ("crosses_head_boundary", make_read_file_json([*lead_filler, *pem_block, *mid_filler])),
+            # BEGIN at line 61 (dropped by preview), END at line 88 (inside 15-line tail)
+            ("crosses_tail_boundary", make_read_file_json([*mid_filler, *pem_block, *tail_filler])),
+        )
+
+        for label, raw_result in cases:
+            obs = object()
+            call_id = f"call-post-{label}"
+            state = mod.TraceState(trace_id=f"trace-post-{label}", root_span=None)
+            state.tools[call_id] = obs
+            state.turn_tool_calls.append({
+                "id": call_id,
+                "type": "function",
+                "name": "read_file",
+                "arguments": json.dumps({"path": f"{label}.pem"}),
+                "function": {
+                    "name": "read_file",
+                    "arguments": json.dumps({"path": f"{label}.pem"}),
+                },
+            })
+            task_key = mod._trace_key("t-post", "s-post", turn_id=f"turn-post-{label}")
+            monkeypatch.setitem(mod._TRACE_STATE, task_key, state)
+
+            ended = {}
+
+            def fake_end_observation(o, *, output=None, metadata=None, **_):
+                ended["observation"] = o
+                ended["output"] = output
+                ended["metadata"] = metadata
+
+            monkeypatch.setattr(mod, "_end_observation", fake_end_observation)
+
+            mod.on_post_tool_call(
+                tool_name="read_file",
+                args={"path": f"{label}.pem"},
+                result=raw_result,
+                task_id="t-post",
+                session_id="s-post",
+                turn_id=f"turn-post-{label}",
+                tool_call_id=call_id,
+            )
+
+            assert ended["observation"] is obs
+            exported_obs = json.dumps(ended["output"])
+            exported_tc = json.dumps(state.turn_tool_calls[0]["output"])
+            exported_fn = json.dumps(state.turn_tool_calls[0]["function"]["output"])
+
+            for sink, exported in (
+                ("observation", exported_obs),
+                ("turn_tool_call", exported_tc),
+                ("turn_tool_call.function", exported_fn),
+            ):
+                leaked = [b for b in pem_body if b in exported]
+                assert not leaked, f"{label} leaked {len(leaked)}/26 key body lines in {sink}"
+                assert "[REDACTED" in exported, f"{label} missing redaction marker in {sink}"
+
+    def test_sanitized_mode_split_private_key_limits_parsed_containers_cycles_and_fail_closed(self, monkeypatch):
+        """Already-parsed containers beyond 20k nodes / 4,096 items / 20+ depth redact 0/6 body
+        lines while preserving trailing siblings, cycles terminate safely, safety-ceiling exhaustion
+        fails closed, and large benign or unclosed-BEGIN payloads are not over-redacted."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        pem_lines, pem_body, _, _ = self._synthetic_private_key_blocks()
+
+        # 1) Already-parsed node-budget container (>20,000 nodes) preserves trailing sibling
+        rows = [{f"k{j}": j for j in range(10)} for _ in range(1000)]
+        out_node = mod._safe_value({"rows": rows, "key": pem_lines, "after": "keep-after-node"})
+        exported_node = json.dumps(out_node)
+        assert not [b for b in pem_body if b in exported_node]
+        assert out_node["after"] == "keep-after-node"
+
+        # 2) Already-parsed item-cap container (>4,096 items before END) preserves trailing sibling
+        wide_list = [pem_lines[0], *pem_lines[1:-1], *(["pad"] * 4200), pem_lines[-1]]
+        out_wide = mod._safe_value({"key": wide_list, "after": "keep-after-wide"})
+        exported_wide = json.dumps(out_wide)
+        assert not [b for b in pem_body if b in exported_wide]
+        assert out_wide["after"] == "keep-after-wide"
+
+        # 3) Already-parsed deep container: END 25 levels deep, and full block 22 levels deep with MAX_DEPTH=25
+        deep_end = pem_lines[-1]
+        for _ in range(25):
+            deep_end = {"d": deep_end}
+        out_deep_end = mod._safe_value({"key": [pem_lines[0], *pem_lines[1:-1], deep_end], "after": "keep-after-deep"})
+        exported_deep_end = json.dumps(out_deep_end)
+        assert not [b for b in pem_body if b in exported_deep_end]
+        assert out_deep_end["after"] == "keep-after-deep"
+
+        monkeypatch.setenv("HERMES_LANGFUSE_MAX_DEPTH", "25")
+        deep_block = list(pem_lines)
+        for _ in range(22):
+            deep_block = {"d": deep_block}
+        out_deep_block = mod._safe_value({"nested": deep_block, "after": "keep-after-deep-block"})
+        exported_deep_block = json.dumps(out_deep_block)
+        assert not [b for b in pem_body if b in exported_deep_block]
+        assert out_deep_block["after"] == "keep-after-deep-block"
+        monkeypatch.delenv("HERMES_LANGFUSE_MAX_DEPTH", raising=False)
+
+        # 4) Self-referencing cycle alongside split private key terminates and exports 0/6 body lines
+        cyclic = []
+        cyclic.append(cyclic)
+        out_cyclic = mod._safe_value({"loop": cyclic, "key": pem_lines, "after": "keep-after-cycle"})
+        exported_cyclic = json.dumps(out_cyclic)
+        assert not [b for b in pem_body if b in exported_cyclic]
+        assert out_cyclic["after"] == "keep-after-cycle"
+
+        # 5) Safety-ceiling exhaustion fails closed (0/6 body lines exported)
+        monkeypatch.setattr(mod, "_PRIVATE_KEY_SCAN_MAX_NODES", 25)
+        out_exhausted = mod._safe_value({"rows": rows[:10], "key": pem_lines})
+        assert not [b for b in pem_body if b in json.dumps(out_exhausted)]
+        assert out_exhausted == "[REDACTED PRIVATE KEY]"
+        monkeypatch.setattr(mod, "_PRIVATE_KEY_SCAN_MAX_NODES", 1_000_000)
+
+        # 6) Large benign payload (>20,000 nodes) with an unclosed BEGIN prose mention is NOT over-redacted
+        out_unclosed = mod._safe_value({
+            "rows": rows,
+            "docs": [
+                "never commit -----BEGIN RSA PRIVATE KEY----- headers",
+                "normal-following-line",
+            ],
+            "after": "still-visible-benign",
+        })
+        assert out_unclosed["docs"][1] == "normal-following-line"
+        assert out_unclosed["after"] == "still-visible-benign"
+
+    def test_sanitized_mode_redacts_putty_private_lines_in_read_file_json_at_all_four_sites(self, monkeypatch):
+        """read_file-shaped JSON containing a PuTTY Private-Lines block must redact the key body
+        BEFORE _normalize_payload() splits lines across _serialize_tool_call, on_pre_tool_call,
+        on_subagent_stop, and on_post_tool_call."""
+        from unittest.mock import MagicMock
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        secret_lines = [
+            "SYNTHETICPUTTYBODYLINE01AAAAAAAAAAAAAAAAAAAA",
+            "SYNTHETICPUTTYBODYLINE02BBBBBBBBBBBBBBBBBBBB",
+            "SYNTHETICPUTTYBODYLINE03CCCCCCCCCCCCCCCCCCCC",
+            "SYNTHETICPUTTYBODYLINE04DDDDDDDDDDDDDDDDDDDD",
+        ]
+        putty_lines = [
+            "PuTTY-User-Key-File-2: ssh-rsa",
+            "Encryption: none",
+            "Comment: rsa-key-test",
+            "Public-Lines: 1",
+            "AAAAB3NzaC1yc2EAAAABJQAAAQEAsyntheticpublic",
+            f"Private-Lines: {len(secret_lines)}",
+            *secret_lines,
+            "Private-MAC: 0123456789abcdef0123456789abcdef01234567",
+        ]
+        numbered = "\n".join(f"{idx}|{line}" for idx, line in enumerate(putty_lines, start=1))
+        raw_payload = json.dumps({
+            "content": numbered,
+            "total_lines": len(putty_lines),
+            "file_size": len(numbered),
+            "is_binary": False,
+            "is_image": False,
+        })
+
+        # 1. _serialize_tool_call
+        tc = SimpleNamespace(
+            id="call-putty-1", type="function",
+            function=SimpleNamespace(name="read_file", arguments=raw_payload),
+        )
+        exported_tc = json.dumps(mod._serialize_tool_call(tc))
+        assert not [s for s in secret_lines if s in exported_tc]
+        assert "[REDACTED" in exported_tc
+
+        # 2. on_pre_tool_call
+        child_starts = []
+        root = MagicMock()
+        root.start_observation.side_effect = lambda **kw: child_starts.append(kw) or MagicMock()
+        client = MagicMock()
+        client.create_trace_id.return_value = "trace-putty"
+        client.start_observation.return_value = root
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        mod.on_pre_llm_request(
+            task_id="t-putty", session_id="s-putty", turn_id="turn-putty", api_call_count=1,
+            messages=[{"role": "user", "content": "check putty"}], model="m",
+        )
+        child_starts.clear()
+        mod.on_pre_tool_call(
+            task_id="t-putty", session_id="s-putty", turn_id="turn-putty",
+            tool_name="read_file", args={"payload": raw_payload}, tool_call_id="call-putty-pre",
+        )
+        exported_pre = json.dumps(child_starts[-1]["input"])
+        assert not [s for s in secret_lines if s in exported_pre]
+        assert "[REDACTED" in exported_pre
+
+        # 3. on_subagent_stop
+        sub_updates = []
+        sub_obs = MagicMock()
+        sub_obs.update.side_effect = lambda **kw: sub_updates.append(kw)
+        state = mod._TRACE_STATE[mod._trace_key("t-putty", "s-putty", turn_id="turn-putty")]
+        state.subagents["child-putty"] = sub_obs
+        mod.on_subagent_stop(
+            parent_turn_id="turn-putty", child_session_id="child-putty",
+            child_role="worker", child_summary="done",
+            tool_call_history=[{"name": "read_file", "arguments": raw_payload}],
+        )
+        exported_sub = json.dumps(sub_updates[0]["metadata"]["tool_calls"])
+        assert not [s for s in secret_lines if s in exported_sub]
+        assert "[REDACTED" in exported_sub
+
+        # 4. on_post_tool_call
+        ended = {}
+        monkeypatch.setattr(mod, "_end_observation", lambda o, **kw: ended.update(kw))
+        state.tools["call-putty-post"] = object()
+        mod.on_post_tool_call(
+            tool_name="read_file", args={"path": "id.ppk"}, result=raw_payload,
+            task_id="t-putty", session_id="s-putty", turn_id="turn-putty",
+            tool_call_id="call-putty-post",
+        )
+        exported_post = json.dumps(ended["output"])
+        assert not [s for s in secret_lines if s in exported_post]
+        assert "[REDACTED" in exported_post
+
+        # Full capture mode preserves the raw lines without redacting
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        full_post = json.dumps(mod._capture_content(raw_payload, tool_result_of=("read_file", {"path": "id.ppk"})))
+        assert secret_lines[0] in full_post
+
+    def test_sanitized_mode_argv_eq_flags_preserve_benign_and_mask_secret_flags(self, monkeypatch):
+        """_is_secret_argv_eq_flag must not trigger line-start config-file regexes on benign flags
+        like --max-tokens=4096 while still redacting true secret --flag=value arguments."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        benign_argv = [
+            "tool",
+            "--max-tokens=4096",
+            "--token-count=100",
+            "--password-policy=strict",
+            "--secret-name=prod-db",
+            "--api-key-id=key_123",
+            "--auth-mode=oauth",
+            "--password-stdin=true",
+            "--token-type=bearer",
+            "--token-budget=2000",
+            "--max-password-age=90",
+            "--cache_key=users",
+            "--sort_key=name",
+            "--MAX_TOKENS=4096",
+        ]
+        assert mod._safe_value(benign_argv) == benign_argv
+
+        # Benign --flag=value still masks URL credentials or opaque secrets in its value
+        benign_with_cred = mod._safe_value([
+            "tool",
+            "--password-policy=https://alice:hunter2@example.com/p",
+            "--cookie=session=supersecret8",
+        ])
+        assert "hunter2" not in benign_with_cred[1]
+        assert benign_with_cred[1].startswith("--password-policy=https://")
+        assert "supersecret8" not in benign_with_cred[2]
+
+        secret_argv = [
+            "tool",
+            "--token=supersecret1",
+            "--api-key=supersecret2",
+            "--password=supersecret3",
+            "--secret=supersecret4",
+            "--auth-token=supersecret5",
+            "--bearer=supersecret6",
+            "--client-secret=supersecret7",
+        ]
+        out = mod._safe_value(secret_argv)
+        assert out[0] == "tool"
+        for idx, item in enumerate(out[1:], start=1):
+            flag = secret_argv[idx].partition("=")[0]
+            assert item == f"{flag}=[REDACTED]", f"expected {flag}=[REDACTED], got {item!r}"
+
+    def test_sanitized_mode_redacts_structured_secrets_in_anthropic_and_bedrock_tool_blocks(self, monkeypatch):
+        """_serialize_message must parse JSON strings inside Anthropic tool_use/tool_result and
+        Bedrock toolUse/toolResult blocks in sanitized mode while leaving plain text and full mode intact."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        s_anth_use = "anth-use-secret-9911"
+        s_anth_res = "anth-res-secret-9922"
+        s_anth_list = "anth-list-secret-9933"
+        s_bed_use = "bed-use-secret-9944"
+        s_bed_res = "bed-res-secret-9955"
+        plain_json = json.dumps({"note": "keep-plain-json"})
+
+        messages = [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": plain_json},
+                    {"type": "tool_use", "id": "tu_1", "name": "call_api",
+                     "input": {"payload": json.dumps({"credentials": [s_anth_use]})}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1",
+                     "content": json.dumps({"token": [s_anth_res]})},
+                    {"type": "tool_result", "tool_use_id": "tu_2",
+                     "content": [{"type": "text", "text": json.dumps({"api_key": [s_anth_list]})}]},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "bu_1", "name": "call_api",
+                                 "input": {"payload": json.dumps({"credentials": [s_bed_use]})}}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"toolResult": {"toolUseId": "bu_1",
+                                    "content": [{"text": json.dumps({"token": [s_bed_res]})}]}},
+                ],
+            },
+        ]
+        serialized = mod._serialize_messages(messages)
+        exported = json.dumps(serialized)
+        for leaked_candidate in (s_anth_use, s_anth_res, s_anth_list, s_bed_use, s_bed_res):
+            assert leaked_candidate not in exported, f"leaked {leaked_candidate}"
+        # Plain assistant text block stays an unparsed string (not parsed as JSON dict)
+        assert serialized[0]["content"][0]["text"] == plain_json
+        assert serialized[0]["content"][1]["input"]["payload"]["credentials"] == "[REDACTED]"
+        assert serialized[1]["content"][0]["content"]["token"] == "[REDACTED]"
+        assert serialized[1]["content"][1]["content"][0]["text"]["api_key"] == "[REDACTED]"
+        assert serialized[2]["content"][0]["toolUse"]["input"]["payload"]["credentials"] == "[REDACTED]"
+        assert serialized[3]["content"][0]["toolResult"]["content"][0]["text"]["token"] == "[REDACTED]"
+
+        # Full capture mode preserves raw JSON strings
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        full_serialized = mod._serialize_messages(messages)
+        assert isinstance(full_serialized[1]["content"][0]["content"], str)
+        assert s_anth_res in full_serialized[1]["content"][0]["content"]
+
+    def test_sanitized_mode_scrub_split_key_preserves_secret_key_masking_for_non_string_values(self, monkeypatch):
+        """Renaming a secret-named dict key inside an active BEGIN..END span (including #2 collision
+        suffixes) must still mask its non-string and container values without leaking or stranding active state."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        pem_lines, _, _, _ = self._synthetic_private_key_blocks()
+        payload = {
+            "a": pem_lines[0],
+            "b": pem_lines[1],
+            "api_key": 222222222,
+            "credentials": [333333333, pem_lines[-1]],
+            "after": "keep-after-split",
+        }
+        out = mod._safe_value(payload)
+        exported = json.dumps(out)
+        assert "222222222" not in exported
+        assert "333333333" not in exported
+        assert out["after"] == "keep-after-split"
+
+    def test_sanitized_mode_anthropic_bedrock_split_private_keys_and_structured_secrets(self, monkeypatch):
+        """Split BEGIN..END private keys inside or crossing Anthropic/Bedrock tool content blocks
+        must NOT corrupt nested JSON strings or disable post-scrub JSON parsing for structured secrets,
+        while keeping plain text blocks unparsed."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+
+        pem_lines, pem_body, _, _ = self._synthetic_private_key_blocks()
+        plain_json = json.dumps({"keep_text": "unparsed"})
+
+        # 1) Single-block mismatched-depth split private key + structured secret inside Anthropic tool_result
+        s_single_anth = "single-anth-cred-8811"
+        single_anth_msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": plain_json},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_single",
+                    "content": json.dumps({
+                        "head": pem_lines[0],
+                        "nested": [pem_lines[1], pem_lines[2], pem_lines[-1]],
+                        "credentials": {"blob": s_single_anth},
+                    }),
+                },
+            ],
+        }
+        out_single_anth = mod._serialize_message(single_anth_msg)
+        exp_single_anth = json.dumps(out_single_anth)
+        assert not [b for b in pem_body if b in exp_single_anth]
+        assert s_single_anth not in exp_single_anth
+        assert out_single_anth["content"][0]["text"] == plain_json
+        assert out_single_anth["content"][1]["content"]["credentials"] == "[REDACTED]"
+
+        # 2) Cross-block split private key from earlier text block into Anthropic tool_result
+        # (renames tool_result's 'type' key during scrub; pre-recorded tool_flags must keep parsing enabled)
+        s_cross_anth = "cross-anth-cred-8822"
+        s_cross_anth_inner = "cross-anth-inner-8823"
+        cross_anth_msg = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": pem_lines[0]},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_cross",
+                    "content": json.dumps({
+                        "mid": pem_lines[1],
+                        "api_key": 999888777,
+                        "tail": pem_lines[-1],
+                        "credentials": {"blob": s_cross_anth},
+                        "extra": json.dumps({"token": [s_cross_anth_inner]}),
+                    }),
+                },
+                {"type": "text", "text": plain_json},
+            ],
+        }
+        out_cross_anth = mod._serialize_message(cross_anth_msg)
+        exp_cross_anth = json.dumps(out_cross_anth)
+        assert not [b for b in pem_body if b in exp_cross_anth]
+        assert "999888777" not in exp_cross_anth
+        assert s_cross_anth not in exp_cross_anth
+        assert s_cross_anth_inner not in exp_cross_anth
+        assert out_cross_anth["content"][2]["text"] == plain_json
+
+        # 3) Cross-block split private key into Bedrock toolResult with nested JSON string after END
+        s_cross_bed = "cross-bed-cred-8833"
+        cross_bed_msg = {
+            "role": "user",
+            "content": [
+                {"text": pem_lines[0]},
+                {
+                    "toolResult": {
+                        "toolUseId": "bu_cross",
+                        "content": [{
+                            "text": json.dumps({
+                                "mid": pem_lines[1],
+                                "tail": pem_lines[-1],
+                                "credentials": {"blob": s_cross_bed},
+                            }),
+                        }],
+                    },
+                },
+                {"text": plain_json},
+            ],
+        }
+        out_cross_bed = mod._serialize_message(cross_bed_msg)
+        exp_cross_bed = json.dumps(out_cross_bed)
+        assert not [b for b in pem_body if b in exp_cross_bed]
+        assert s_cross_bed not in exp_cross_bed
+        assert out_cross_bed["content"][2]["text"] == plain_json
+
 
 # ---------------------------------------------------------------------------
 # api_request_error hook

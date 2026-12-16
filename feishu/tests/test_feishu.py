@@ -209,6 +209,45 @@ class TestFeishuCardQuoteContent(unittest.TestCase):
 
         self.assertEqual(normalized.text_content, "Hello\nApprove\nActions: Approve")
 
+    def test_headerless_card_quote_ignores_callback_titles_and_button_name(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": "Approve"},
+                                "name": "approve_btn",
+                                "behaviors": [{"type": "callback", "value": {"title": "internal"}}],
+                            }
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Approve\nActions: Approve")
+
+    def test_i18n_content_skips_blank_locale(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {"elements": [{"tag": "markdown", "i18n_content": {"zh_cn": "  ", "en_us": "Hello"}}]},
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Hello")
+
 
 class TestFeishuAdapterMessaging(unittest.TestCase):
 

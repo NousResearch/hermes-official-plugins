@@ -1424,7 +1424,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._dedup_persist_lock = asyncio.Lock()
         self._sender_name_cache: dict[str, tuple[str, float]] = {}  # sender_id → (name, expire_at)
         self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
-        self._webhook_anomaly_counts: dict[str, tuple[int, str, float]] = {}  # ip → (count, last_status, first_seen)
+        self._webhook_anomaly_counts: OrderedDict[str, tuple[int, str, float]] = OrderedDict()  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
         # thread_id → newest message_id in that topic (LRU). Feishu rejects
         # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
@@ -2623,6 +2623,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 count, status, remote_ip, now - first_seen,
             )
         self._webhook_anomaly_counts[remote_ip] = (count, status, first_seen)
+        self._webhook_anomaly_counts.move_to_end(remote_ip)
+        if len(self._webhook_anomaly_counts) > _FEISHU_WEBHOOK_RATE_MAX_KEYS:
+            self._webhook_anomaly_counts.popitem(last=False)
 
     def _clear_webhook_anomaly(self, remote_ip: str) -> None:
         """Reset the anomaly counter for remote_ip after a successful request."""

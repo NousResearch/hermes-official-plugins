@@ -2,12 +2,31 @@
 import re
 from ..canonical import canonical_json, sha256_hex, stable_id, utcnow
 from ..errors import ValidationError
+from ..target.redact import redact_secrets
 
-_SECRET=re.compile(r'(?im)(?:\b(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*[\"\']?[^\s\"\',;]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_-]{16,}\b|Bearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----)')
+_SECRET=re.compile(r'(?im)(?:\b(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*[\"\']?(?:(?:Bearer|Basic|Token)\s+)?[^\s\"\',;]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_-]{16,}\b|Bearer\s+\S+|-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----)')
 
 def redact_output(text):
     """Never persist recognized credential values from harness output."""
-    return _SECRET.sub('[REDACTED]',str(text))
+    redacted, _ = redact_secrets(str(text))
+    redacted = _SECRET.sub('[REDACTED]', redacted)
+    redacted, _ = redact_secrets(redacted)
+    return redacted
+
+def _bounded_excerpt(text, limit=4000):
+    """Redact and bound to ``limit`` chars, re-redacting after truncation so the cut cannot create a secret match."""
+    excerpt = redact_output(text)
+    if len(excerpt) <= limit:
+        return excerpt
+    cut = limit
+    while True:
+        candidate = redact_output(excerpt[:cut])
+        if len(candidate) <= limit:
+            return candidate
+        excess = len(candidate) - limit
+        if cut <= excess:
+            return ''
+        cut -= excess
 
 def validate_receipt(receipt):
     """Reject malformed receipts and unsupported runtime-success claims."""
@@ -36,7 +55,7 @@ def build_receipt(plan, *, status, positive=None, negative=None, started_at=None
            status=status,positive=positive or {},negative=negative or {},
            commandsDigest='sha256:'+sha256_hex(canonical_json({'commands':plan.get('commands',[]),'requests':plan.get('requests',[])})),
            startedAt=started_at or utcnow(),finishedAt=utcnow(),cleanup=cleanup or {'done':True,'detail':'no runtime work'},
-           outputExcerpt=redact_output(output)[:4000],notes=[redact_output(n) for n in (notes or [])])
+           outputExcerpt=_bounded_excerpt(output, 4000),notes=[redact_output(n) for n in (notes or [])])
     r['receiptId']=stable_id('vrc',r)
     return validate_receipt(r)
 

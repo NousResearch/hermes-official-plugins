@@ -900,6 +900,49 @@ class TestCliWiring:
 # ---------------------------------------------------------------------------
 
 class TestSyncManifest:
+    def test_digest_permission_error(self, claude_tree, hermes_home, monkeypatch, caplog):
+        from agent_importers_plugin import sync
+
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        attempts = []
+
+        def denied(agent, source):
+            attempts.append(installed.exists())
+            raise PermissionError("locked directory")
+
+        monkeypatch.setattr(sync, "compute_source_digest", denied)
+        self._run_command("claude-code", claude_tree)
+        assert installed.is_file()
+        assert "Could not update import sync manifest" in caplog.text
+        assert "claude-code" not in sync.load_sync_manifest(hermes_home)["agents"]
+        assert attempts == [False]  # Once before copying, never after.
+
+    @pytest.mark.parametrize("sync", [False, True])
+    def test_edit_during_import(self, claude_tree, hermes_home, monkeypatch, sync):
+        skill = claude_tree / "skills" / "deploy-helper" / "SKILL.md"
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        if sync:
+            self._run_command("claude-code", claude_tree)
+            skill.write_text(skill.read_text(encoding="utf-8") + " v2", encoding="utf-8")
+        before = skill.read_text(encoding="utf-8")
+        run = AgentImporter.run
+
+        def edit_after_copy(importer):
+            report = run(importer)
+            if importer.execute:
+                skill.write_text(before + " edited", encoding="utf-8")
+            return report
+
+        with monkeypatch.context() as m:
+            m.setattr(AgentImporter, "run", edit_after_copy)
+            if sync:
+                self._run_command(None, None, sync=True)
+            else:
+                self._run_command("claude-code", claude_tree)
+        assert installed.read_text(encoding="utf-8") == before
+        self._run_command(None, None, sync=True)
+        assert installed.read_text(encoding="utf-8") == before + " edited"
+
     def _run_command(self, agent, source, dry_run=False, sync=False):
         import types
         from agent_importers_plugin.cli import import_agent_command

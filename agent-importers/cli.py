@@ -467,6 +467,15 @@ def import_agent_command(args) -> None:
             if any(target is not None for target in targets):
                 print_info("The profiles created above stay; nothing was imported into them.")
             return
+    source_digest = None
+    if agent not in (GROK_BOT, OPENBOT):
+        from .sync import compute_source_digest
+
+        # An edit during the copy must still be visible to the next sync.
+        try:
+            source_digest = compute_source_digest(agent, source_dir.resolve())
+        except OSError as exc:
+            logger.warning("Could not update import sync manifest: %s", exc)
     applied = run_imports(True, "")
     if applied is None:
         raise SystemExit(1)
@@ -476,8 +485,8 @@ def import_agent_command(args) -> None:
         if agent in (GROK_BOT, OPENBOT):
             _print_routine_next_steps(report, "Grok Bot" if agent == GROK_BOT else "OpenBot",
                                       profile=target.profile if target else None)
-    if agent not in (GROK_BOT, OPENBOT):
-        _register_for_sync(agent, source_dir, hermes_home, overwrite, applied[0][1])
+    if source_digest is not None:
+        _register_for_sync(agent, source_dir, hermes_home, overwrite, applied[0][1], source_digest)
     print()
     if errors := combined(applied).get("error"):
         print_error(f"Import finished with {errors} error(s); see the list above.")
@@ -558,12 +567,13 @@ def _is_named_profile(home: Path) -> bool:
 
 
 def _register_for_sync(agent: str, source_dir: Path, hermes_home: Path, overwrite: bool,
-                       report: dict[str, Any]) -> None:
+                       report: dict[str, Any], source_digest: str) -> None:
     from hermes_cli.cli_output import print_info
 
     from .sync import update_sync_manifest
     try:
-        update_sync_manifest(agent, source_dir.resolve(), hermes_home.resolve(), overwrite, report)
+        update_sync_manifest(agent, source_dir.resolve(), hermes_home.resolve(), overwrite, report,
+                             source_digest=source_digest)
         print_info("Source registered for sync — re-run 'hermes import-agent --sync' "
                    "any time to pull in changes.")
     except OSError as exc:

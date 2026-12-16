@@ -107,7 +107,8 @@ def save_sync_manifest(target_root: Path, manifest: dict[str, Any]) -> None:
 
 
 def update_sync_manifest(agent: str, source_root: Path, target_root: Path,
-                         overwrite: bool, report: dict[str, Any], *, refresh_digest: bool = True) -> None:
+                         overwrite: bool, report: dict[str, Any], *, source_digest: str,
+                         refresh_digest: bool = True) -> None:
     """Record/refresh the sync entry for ``agent`` after a real (non-dry-run) import.
 
     ``imported_skills`` maps every skill this command ever copied for the agent to the digest of
@@ -127,7 +128,7 @@ def update_sync_manifest(agent: str, source_root: Path, target_root: Path,
     entry.update({"source": str(source_root), "overwrite": bool(overwrite),
                   "last_import": int(time.time()), "imported_skills": dict(sorted(skills.items()))})
     if refresh_digest or "digest" not in entry:
-        entry["digest"] = compute_source_digest(agent, Path(source_root))
+        entry["digest"] = source_digest
     agents[agent] = entry
     save_sync_manifest(target_root, manifest)
 
@@ -162,7 +163,8 @@ def sync_imported_agents(args) -> None:
         if not source_dir.is_dir():
             print_info(f"{agent_name}: source {source_dir} no longer exists — skipped")
             continue
-        if compute_source_digest(agent_name, source_dir) == entry.get("digest"):
+        source_digest = compute_source_digest(agent_name, source_dir)
+        if source_digest == entry.get("digest"):
             print_info(f"{agent_name}: unchanged since last import")
             unchanged += 1
             continue
@@ -185,7 +187,7 @@ def sync_imported_agents(args) -> None:
             try:
                 # Errors keep the old source digest so the next sync retries the failed items.
                 update_sync_manifest(agent_name, source_dir, hermes_home, overwrite, report,
-                                     refresh_digest=not had_errors)
+                                     source_digest=source_digest, refresh_digest=not had_errors)
             except OSError as exc:
                 logger.warning("Could not update import sync manifest: %s", exc)
         synced += 1

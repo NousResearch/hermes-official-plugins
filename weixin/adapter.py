@@ -92,14 +92,44 @@ def _is_session_expired(resp: dict[str, Any], ret: Any, errcode: Any) -> bool:
     return SESSION_EXPIRED_ERRCODE in (ret, errcode) or _is_stale_session_ret(ret, errcode, resp.get("errmsg") or resp.get("msg"))
 
 
+_SESSION_NOT_READY = "session not ready:"
+
+
 def _session_not_ready_error(ret: Any, errcode: Any, errmsg: Any) -> RuntimeError:
     """The stale-session ``-2`` after the tokenless re-send is exhausted (or with no token to drop): iLink will not
     prepare a bot-initiated send until this peer messages the bot again. Deterministic, so it is neither retried nor
     fed to the rate-limit breaker (#80125). The text must not contain "rate limit" — ``classify_send_error`` would
     route it back into the rate-limited redelivery lane."""
-    return RuntimeError(
-        f"iLink sendmessage session not ready: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}"
+    return _ILinkRejected(
+        f"iLink sendmessage {_SESSION_NOT_READY} ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}"
         " — the user must send the bot a message first (or re-pair)")
+
+
+class _ILinkRejected(RuntimeError):
+    """iLink answered ``sendmessage`` with a non-zero ``ret``/``errcode``: the request was refused, not delivered."""
+
+
+class _DeliveryUnknownError(RuntimeError):
+    """A ``sendmessage`` failed after its request may have reached iLink (timeout, dropped connection, HTTP 408/5xx
+    error, or unparseable 2xx body). iLink returns no delivery receipt, so whether it landed is unknown: the send
+    result carries core's ``raw_response["delivery_uncertain"]`` contract and is not re-sent under a fresh
+    ``client_id`` by adapter retries (#825)."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(
+            f"iLink sendmessage delivery unknown: the request timed out or failed after it was sent "
+            f"({type(cause).__name__}: {cause})")
+
+
+class _EmptyMessageError(ValueError):
+    """Local validation error raised before any HTTP request is sent when text is empty."""
+
+
+# Failures that prove a text chunk never reached iLink: an explicit refusal, an empty payload rejected locally,
+# or a TCP/TLS connect that never completed. Anything else raised mid-request (including json.JSONDecodeError or
+# UnicodeDecodeError on an HTTP 2xx body, which subclass ValueError) leaves delivery unknown.
+_UNDELIVERED_SEND_ERRORS: tuple[type[BaseException], ...] = (_ILinkRejected, _EmptyMessageError) + (
+    (aiohttp.ClientConnectorError,) if AIOHTTP_AVAILABLE else ())
 
 
 def _make_ssl_connector() -> Optional[aiohttp.TCPConnector]:
@@ -334,7 +364,10 @@ async def _api_request(
         async with getattr(session, method.lower())(f"{base_url.rstrip('/')}/{endpoint}", headers=headers, **kwargs) as response:
             raw = await response.text()
             if not response.ok:
-                raise RuntimeError(f"iLink {method} {endpoint} HTTP {response.status}: {raw[:200]}")
+                msg = f"iLink {method} {endpoint} HTTP {response.status}: {raw[:200]}"
+                if 400 <= response.status < 500 and response.status != 408:
+                    raise _ILinkRejected(msg)
+                raise RuntimeError(msg)
             return json.loads(raw)
     return await asyncio.wait_for(_do(), timeout=timeout_ms / 1000)
 
@@ -373,7 +406,7 @@ async def _send_message(
     session: aiohttp.ClientSession, *, base_url: str, token: str, to: str, text: str, context_token: Optional[str], client_id: str,
 ) -> dict[str, Any]:
     if not text or not text.strip():
-        raise ValueError("_send_message: text must not be empty")
+        raise _EmptyMessageError("_send_message: text must not be empty")
     item_list = [{"type": ITEM_TEXT, "text_item": {"text": text}}]
     return await _send_items(session, base_url=base_url, token=token, to=to, item_list=item_list, context_token=context_token, client_id=client_id)
 
@@ -1309,10 +1342,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         async with self._send_text_gate:
             last_error: Optional[Exception] = None
             retried_without_token = False
+            delivery_unknown = False  # sticky: once an attempt may have landed, the chunk's outcome stays unknown
             attempt = 0  # counts real failures only — the tokenless re-send must not eat the retry budget
             while True:
                 if self._rate_limit_cooldown_remaining() > 0:
-                    raise RuntimeError(f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+                    last_error = RuntimeError(f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+                    break
                 try:
                     resp = await _send_message(
                         self._send_session, base_url=self._base_url, token=self._token, to=chat_id, text=chunk,
@@ -1330,7 +1365,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                             last_error = _session_not_ready_error(ret, errcode, errmsg)
                             break
                         if ret != RATE_LIMIT_ERRCODE and errcode != RATE_LIMIT_ERRCODE:
-                            raise RuntimeError(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
+                            raise _ILinkRejected(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
                         # Keep a descriptive error for when the loop exhausts while still limited.
                         last_error = RuntimeError(f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}")
                         if self._record_rate_limit_event():
@@ -1350,6 +1385,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     return
                 except Exception as exc:
                     last_error = exc
+                    delivery_unknown = delivery_unknown or not isinstance(exc, _UNDELIVERED_SEND_ERRORS)
                     if attempt >= self._send_chunk_retries:
                         break
                     attempt += 1
@@ -1359,7 +1395,23 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     if wait > 0:
                         await asyncio.sleep(wait)
             assert last_error is not None
+            if delivery_unknown:
+                raise _DeliveryUnknownError(last_error) from last_error
             raise last_error
+
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """Neither core's retry nor its plain-text fallback may re-send: a reply that may already be in the chat
+        (``delivery_uncertain``; a re-send mints a new ``client_id``, so iLink cannot dedupe it), or a ``session not
+        ready`` refusal, which is deterministic until the peer messages the bot again."""
+        raw = result.raw_response
+        return (isinstance(raw, dict) and bool(raw.get("delivery_uncertain"))) or _SESSION_NOT_READY in (result.error or "")
+
+    def _send_failure(self, label: str, chat_id: str, exc: Exception) -> SendResult:
+        """Log and wrap a failed send; the shown text may echo the proxy URL, so it is redacted the same way."""
+        shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc)
+        logger.error("[%s] %s failed to=%s: %s", self.name, label, _safe_id(chat_id), shown)
+        return SendResult(
+            success=False, error=shown, raw_response={"delivery_uncertain": True} if isinstance(exc, _DeliveryUnknownError) else None)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not self._send_session or not self._token:
@@ -1390,8 +1442,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     await asyncio.sleep(self._send_chunk_delay_seconds)
             return SendResult(success=True, message_id=last_message_id)
         except Exception as exc:
-            logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), shown := describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc))
-            return SendResult(success=False, error=shown)  # the text may echo the proxy URL
+            return self._send_failure("send", chat_id, exc)
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """Return a valid typing ticket, refreshing via getConfig once the 600s TTL evicts it —
@@ -1444,8 +1495,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         try:
             return SendResult(success=True, message_id=await self._send_file(chat_id, path, caption, **kwargs))
         except Exception as exc:
-            logger.error("[%s] %s failed to=%s: %s", self.name, label, _safe_id(chat_id), shown := describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc))
-            return SendResult(success=False, error=shown)
+            return self._send_failure(label, chat_id, exc)
 
     async def send_document(
         self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None, reply_to: Optional[str] = None,
@@ -1511,9 +1561,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         for item_list in item_lists:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
             while True:
-                resp = await _send_items(
-                    self._send_session, base_url=self._base_url, token=self._token, to=chat_id, item_list=item_list,
-                    context_token=context_token, client_id=last_message_id)
+                try:
+                    resp = await _send_items(
+                        self._send_session, base_url=self._base_url, token=self._token, to=chat_id, item_list=item_list,
+                        context_token=context_token, client_id=last_message_id)
+                except _UNDELIVERED_SEND_ERRORS:
+                    raise
+                except Exception as exc:  # the upload legs above are pre-send; only this request may have landed
+                    raise _DeliveryUnknownError(exc) from exc
                 ret, errcode = (resp.get("ret"), resp.get("errcode")) if resp and isinstance(resp, dict) else (None, None)
                 if (ret is None or ret == 0) and (errcode is None or errcode == 0):
                     break

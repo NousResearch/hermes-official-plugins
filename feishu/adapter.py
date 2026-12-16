@@ -3777,7 +3777,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             with open(file_path, "rb") as f:
                 data = f.read()
             pos = last_granule = 0
-            while pos < len(data) - 27:
+            while pos + 27 <= len(data):
                 pos = data.find(b"OggS", pos)
                 if pos == -1 or pos + 27 > len(data):
                     break
@@ -3786,7 +3786,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 last_granule = granule if granule > 0 else last_granule
                 if pos + 27 + num_segments > len(data):
                     break
-                pos += num_segments + sum(data[pos + 27 : pos + 27 + num_segments])
+                pos += 27 + num_segments + sum(data[pos + 27 : pos + 27 + num_segments])
             return int(last_granule / 48000 * 1000) if last_granule > 0 else 0
         except Exception:
             return 0

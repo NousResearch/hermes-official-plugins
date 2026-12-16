@@ -567,6 +567,9 @@ def test_inside_its_namespaces_the_test_reaches_nothing_but_loopback(tmp_path):
     try:
         probe.connect(('192.0.2.1', 9))  # no packet is sent: this only picks the outward interface's address
         address = probe.getsockname()[0]
+    except OSError:
+        # No outward route at all (a loopback-only sandbox): there is no address to try, as with a loopback one.
+        pytest.skip('this machine has no outward route')
     finally:
         probe.close()
     if address.startswith('127.'):

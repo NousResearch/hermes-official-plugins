@@ -165,18 +165,10 @@ def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     if yt_url := _normalize_youtube_url(url):
         return {"type": "video", "uri": yt_url}
-    if not url.startswith("data:"):
+    parsed = _parse_b64_data_url(url)
+    if not parsed or parsed[0] not in _VIDEO_MIME_TYPES:
         return None
-    header, sep, encoded = url.partition(",")
-    if not sep or ";base64" not in header.lower():
-        return None
-    mime = header[5:].split(";", 1)[0].strip().lower()
-    if mime not in _VIDEO_MIME_TYPES:
-        return None
-    cleaned = "".join(encoded.split()) if ("\n" in encoded or "\r" in encoded or " " in encoded) else encoded
-    if not cleaned or len(cleaned) % 4 != 0 or not _STRICT_BASE64_RE.fullmatch(cleaned):
-        return None
-    return {"type": "video", "mime_type": mime, "data": cleaned}
+    return {"type": "video", "mime_type": parsed[0], "data": parsed[1]}
 
 
 def _clean_strict_b64(encoded: str) -> Optional[str]:
@@ -190,7 +182,7 @@ def _parse_b64_data_url(url: str) -> Optional[tuple[str, str]]:
     if not isinstance(url, str) or not url.startswith("data:"):
         return None
     header, sep, encoded = url.partition(",")
-    if not sep or ";base64" not in header.lower():
+    if not sep or not header.lower().endswith(";base64"):
         return None
     mime = header[5:].split(";", 1)[0].strip().lower()
     cleaned = _clean_strict_b64(encoded)

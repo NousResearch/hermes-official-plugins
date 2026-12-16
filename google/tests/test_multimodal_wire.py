@@ -65,6 +65,9 @@ def test_inline_data_part_rejects_non_base64_and_non_media_mime(native_adapter):
     assert native_adapter._inline_data_part(
         {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,!!!invalid!!!"}}
     ) is None
+    assert native_adapter._inline_data_part(
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64x,AAAA"}}
+    ) is None
 
 
 def test_build_gemini_request_translates_inline_video_and_youtube_file_data(native_adapter):
@@ -317,6 +320,7 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
         {"type": "video_url", "video_url": {"url": f"data:video/ogg;base64,{_TINY_VIDEO_B64}"}},
         {"type": "video_url", "video_url": {"url": "data:video/mp4,raw-not-base64"}},
         {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,!!!not-b64!!!"}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64x,AAAA"}},
         {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
         {"type": "video_url", "video_url": {"url": "https://youtu.be/shorts/dQw4w9WgXcQ"}},
     ):

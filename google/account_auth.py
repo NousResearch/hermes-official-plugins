@@ -1478,6 +1478,16 @@ def google_refresh_credential(
     return refresh
 
 
+def _expired_account_status(email: Optional[str]) -> dict[str, Any]:
+    return {
+        "logged_in": False,
+        "source": None,
+        "expired": True,
+        "email": email,
+        "account_email": email,
+    }
+
+
 def google_account_status(*, store: Optional[GoogleAccountStore] = None, now: Optional[float] = None) -> dict[str, Any]:
     """Network-free status dict for Desktop/dashboard ``/api/providers/oauth`` (includes connected email)."""
     from datetime import UTC, datetime
@@ -1487,16 +1497,14 @@ def google_account_status(*, store: Optional[GoogleAccountStore] = None, now: Op
     accounts = effective_store.list_accounts()
     active = effective_store.get_account() or (accounts[0] if accounts else None)
     if active is None:
+        # A terminal refresh error removes the account but leaves its pool entry.
+        expired_label = _expired_pool_session_label("google-ai-ultra")
+        if expired_label is not None:
+            return _expired_account_status(expired_label)
         return {"logged_in": False, "source": None}
     current = time.time() if now is None else float(now)
     if _is_grant_expired(active, now=current):
-        return {
-            "logged_in": False,
-            "source": None,
-            "expired": True,
-            "email": active.email or None,
-            "account_email": active.email or None,
-        }
+        return _expired_account_status(active.email or None)
     expires_iso = (
         datetime.fromtimestamp(int(active.expires_at), tz=UTC).isoformat().replace("+00:00", "Z")
         if active.expires_at

@@ -37,6 +37,21 @@ def test_the_longest_idle_gives_its_place_and_one_that_cannot_is_left_as_it_is(m
     assert directsdk._place(3) is None and parked.calls == []
 
 
+def test_a_cap_that_eviction_cannot_meet_evicts_nothing(monkeypatch):
+    """The registry is shared by every profile in the Hermes process; the cap is the asking profile's. A profile with
+    ``max_sessions: 0`` keeps no process, and one whose lower cap is already met by processes serving a step or holding
+    a parked call cannot get a place by ending idle ones: neither ends another profile's idle process."""
+    idle = Kept(1.0, True)
+    monkeypatch.setattr(directsdk, '_live', {idle})
+    assert directsdk._place(0) is None and idle.calls == [] and idle in directsdk._live
+    busy, parked = Kept(None, True), Kept(None, True)
+    monkeypatch.setattr(directsdk, '_live', {busy, parked, idle})
+    assert directsdk._place(2) is None and idle.calls == [] and idle in directsdk._live
+    # Ordinary case unchanged: at the cap, ending the idle one frees a place for the step asking now.
+    reservation = directsdk._place(3)
+    assert isinstance(reservation, directsdk._Reservation) and idle.calls == [True] and idle not in directsdk._live
+
+
 class Orphan:
     """A collected client's kept process: its teardown takes the registry lock, as ``_Native.release`` does."""
 

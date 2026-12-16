@@ -667,7 +667,11 @@ def _place(cap):
                 _live.add(reservation)
                 return reservation
             idle = [(since, id(n), n) for n in _live if n not in tried and (since := getattr(n, 'idle_since', None)) is not None]
-        if not idle:
+            # Processes serving a step, holding a parked call, or already tried keep their places whatever is evicted:
+            # a cap they meet (max_sessions 0, or a lower cap of another profile) cannot be reached by ending idle
+            # ones, so none is ended (the registry is shared, the cap is the asking profile's).
+            fixed = len(_live) - len(idle)
+        if not idle or fixed >= cap:
             return None
         oldest = min(idle)[2]
         tried.add(oldest)

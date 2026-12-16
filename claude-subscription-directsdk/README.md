@@ -151,7 +151,7 @@ hermes config set $S.upstream_ca_file /etc/ssl/corp-root.pem
 |---|---|---|
 | `session_mode` | `true` | Keep one Claude Code process per agent between model calls. `false`: a new process for every call, as before 0.4.0. |
 | `session_min_rounds` | `8` | A conversation starts a kept process only once it has had this many tool rounds (sets of tool results); before that every call runs per-call. Short chats and most subagents then hold none. A process kept already meets every later step, and ends if the history no longer fits it (a compaction). `0`: keep from the first step. |
-| `max_sessions` | `4` | At most this many kept processes in one Hermes process. At the cap, the one that has waited longest for its user gives its place to the step asking now; if every one is serving a step or holds a parked tool call, that step runs per-call. |
+| `max_sessions` | `4` | At most this many kept processes in one Hermes process. At the cap, the one that has waited longest for its user gives its place to the step asking now; if every one is serving a step or holds a parked tool call, that step runs per-call. `0` keeps no process for this profile: every step runs per-call, and no other profile's kept process is ended for it. |
 | `session_idle_seconds` | `3600` | A kept process that waits this long for its user ends. A parked tool call does not count as waiting: the process stays while Hermes runs the tool, and ends at the next step if that step cannot continue it, or when its client closes. The default is the prompt cache's lifetime. |
 | `session_unlisted_versions` | `honor` | On a Claude Code release the tested list does not name: `honor` runs every call per-call; `self-test` keeps processes on it once the plugin's own offline test of that binary has passed; `force` keeps processes on it, with one warning. See below. |
 
@@ -162,7 +162,8 @@ to 307 MB on macOS, 325 MB the most seen. So `max_sessions` 4 can hold about 1 t
 cannot make so is refused before upstream, and the step replays on a new process), so cost and caching do not change.
 
 Session mode runs only on the Claude Code versions its tests passed on, listed in `plugin.yaml`
-(`session_versions` on the `claude` dependency: 2.1.292, the CI pin, plus 2.1.322 to 2.1.329). Any other version
+(`session_versions` on the `claude` dependency: 2.1.292, the CI pin, plus 2.1.322 to 2.1.337, 2.1.339 to 2.1.341,
+and 2.1.345 to 2.1.347). Any other version
 runs every call per-call, and the log says so once (`session mode runs only on Claude Code ...; this is ..., so every
 call runs per-call`). An update of Claude Code then costs latency, never correctness. A kept process ends at its
 next step when its binary changes or its version leaves the list, and a process that reports another version than the

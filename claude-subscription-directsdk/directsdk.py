@@ -637,7 +637,13 @@ def _hand_off(native):
 # Filled in before it is published, so a copy importing at the same time finds it whole or not at all.
 _LIVE = ModuleType('_claude_subscription_directsdk_live_v1')
 _LIVE.natives, _LIVE.lock = set(), threading.Lock()
+# Processes collected clients still held, for the one reaper thread to end (see _end_orphan).
+_LIVE.orphans, _LIVE.reaper, _LIVE.reaper_lock = queue.SimpleQueue(), None, threading.Lock()
 _LIVE = sys.modules.setdefault(_LIVE.__name__, _LIVE)
+with _LIVE.lock:
+    if not hasattr(_LIVE, 'orphans'):
+        # A registry an earlier copy of the plugin published without the reaper's fields.
+        _LIVE.orphans, _LIVE.reaper, _LIVE.reaper_lock = queue.SimpleQueue(), None, threading.Lock()
 _live, _live_lock = _LIVE.natives, _LIVE.lock
 # Unlisted releases whose kept process sent a first request that was not per-call's (shared by every copy too): they
 # run per-call for the rest of this Hermes process, instead of paying a probe and a refused launch on every step.
@@ -664,7 +670,11 @@ def _place(cap):
                 _live.add(reservation)
                 return reservation
             idle = [(since, id(n), n) for n in _live if n not in tried and (since := getattr(n, 'idle_since', None)) is not None]
-        if not idle:
+            # Processes serving a step, holding a parked call, or already tried keep their places whatever is evicted:
+            # a cap they meet (max_sessions 0, or a lower cap of another profile) cannot be reached by ending idle
+            # ones, so none is ended (the registry is shared, the cap is the asking profile's).
+            fixed = len(_live) - len(idle)
+        if not idle or fixed >= cap:
             return None
         oldest = min(idle)[2]
         tried.add(oldest)
@@ -680,10 +690,35 @@ def _end_orphan_native(native):
 
 
 def _end_orphan(kept):
-    """End the process a collected client still held (``kept`` is the client's holder, not the client)."""
+    """Hand the process a collected client still held to the reaper (``kept`` is the client's holder, not the client).
+
+    The cyclic collector runs this on whatever thread it lands in, which may hold ``_live_lock`` (``_place``,
+    ``_kill_draining`` and the registry's other holders allocate under it) or be any step's thread. Ending the process
+    here would take that lock again, or wait up to seconds on a process and its reader in a thread that never asked
+    for it. So this only queues it: ``SimpleQueue.put`` takes no lock a collection could interrupt, and starts no
+    thread (starting one takes ``threading``'s own locks)."""
     native = kept.pop('native', None)
     if native is not None:
-        _end_orphan_native(native)
+        _LIVE.orphans.put(native)
+
+
+def _reap(orphans):
+    """The reaper: end each orphan in turn, killed first, then its relay, pipes, launch files and place."""
+    while True:
+        native = orphans.get()
+        try:
+            _end_orphan_native(native)
+        except Exception:
+            logger.debug('Ending a collected client\'s Claude process failed', exc_info=True)
+        native = None
+
+
+def _start_reaper():
+    """The one reaper thread of this Hermes process, started from a client's constructor, never from a finalizer."""
+    with _LIVE.reaper_lock:
+        if _LIVE.reaper is None or not _LIVE.reaper.is_alive():
+            _LIVE.reaper = threading.Thread(target=_reap, args=(_LIVE.orphans,), daemon=True, name='directsdk-orphans')
+            _LIVE.reaper.start()
 _LAUNCH_DIR = re.compile(r'claude-directsdk-launch-(\d+)-')
 _swept = []
 
@@ -1359,10 +1394,13 @@ class Client:
         self._lock, self._requests, self._close_epoch = threading.Lock(), set(), 0
         # The one native kept alive for this client (Hermes keeps a client per agent), and whether a step uses it.
         self._session, self._stepping = None, False
-        # A client Hermes drops without close() must not keep its process for the idle hour: the finalizer ends
-        # whatever this holder names once the client is collected (the holder, not the client, is what it references).
+        # A client Hermes drops without close() must not keep its process for the idle hour: the finalizer hands
+        # whatever this holder names to the reaper once the client is collected (the holder, not the client, is what
+        # it references).
         self._kept = {'native': None}
-        weakref.finalize(self, _end_orphan, self._kept)
+        _start_reaper()
+        # Not at interpreter exit, when the reaper may no longer run: _kill_draining ends every kept process there.
+        weakref.finalize(self, _end_orphan, self._kept).atexit = False
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     def cancel(self):

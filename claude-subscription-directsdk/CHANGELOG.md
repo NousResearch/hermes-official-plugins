@@ -39,6 +39,12 @@
   the client and a finalizer ends the process when the client is collected. A `close()` that lands while a step is
   finishing cannot publish a kept process on the closed client, and resuming a kept process no longer reaps it behind
   the reader thread's back.
+- Session mode: ending the process of a client dropped without `close()` no longer runs inside the garbage
+  collection that freed the client. The collection can land on any thread, one holding the `max_sessions` lock
+  included, so the end took that lock again and that thread hung. The finalizer now only queues the process, and one
+  reaper thread, started with the first client, ends it and gives its place back. At `max_sessions` an idle kept
+  process is ended only when that frees a place: with `max_sessions: 0`, or a lower cap that processes serving a step or
+  holding a parked call already meet, the step runs per-call and no other process is ended.
 - Session mode: a kept process whose own history no longer lines up with Hermes' frames (a row more or fewer, a role
   out of place) is refused before upstream and the step replays into a new process, as a request that does not extend
   the previous one is. Before, that request went upstream with native's own tool-result shape in the replayed rows. A
@@ -75,7 +81,8 @@
   until an idle hour passed, and later ones ran per-call). A parked tool call no longer counts as idle. A finished
   subagent's process ends when Hermes closes the child agent, which closes its client.
 - Session mode runs only on the Claude Code versions its tests passed on (`session_versions` in `plugin.yaml`:
-  2.1.292 and 2.1.322 to 2.1.329; maintainer review of #361, item 5). Any other version runs per-call, with one log line
+  2.1.292, 2.1.322 to 2.1.337, 2.1.339 to 2.1.341 and 2.1.345 to 2.1.347; maintainer review of #361, item 5). Any
+  other version runs per-call, with one log line
   that says why; a kept process ends at its next step when its binary changes or its version leaves the list, and one
   that reports another version than the gate allowed is not kept (`version`). The version is the
   one Claude Code reports in its own init event (`claude_code_version`), kept for the binary's files as they were when

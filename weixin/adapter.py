@@ -819,7 +819,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._poll_task: Optional[asyncio.Task] = None
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
         self._seen_message_ids: dict[str, float] = {}
-        self._seen_message_order: list[str] = []
+        self._dedup_write_lock = asyncio.Lock()
         self._dedup_state_path = Path(hermes_home) / "weixin" / "seen_message_ids.json"
         self._load_seen_message_ids()
         self._account_id = _extra_or_secret(extra, "account_id")
@@ -1011,29 +1011,28 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if isinstance(k, str) and k.strip() and isinstance(v, (int, float)) and now - float(v) < self._PERSISTENT_DEDUP_TTL
         }
         sorted_ids = sorted(valid, key=lambda k: valid[k], reverse=True)[:self._PERSISTENT_DEDUP_MAX]
-        self._seen_message_order = list(reversed(sorted_ids))
-        self._seen_message_ids = {k: valid[k] for k in sorted_ids}
+        self._seen_message_ids = {k: valid[k] for k in reversed(sorted_ids)}
 
-    def _persist_seen_message_ids(self) -> None:
+    def _persist_seen_message_ids(self, snapshot: dict[str, float]) -> None:
         path = self._dedup_state_path
         try:
             mkdir_under_hermes_home(path.parent)
-            recent = self._seen_message_order[-self._PERSISTENT_DEDUP_MAX:]
-            atomic_json_write(path, {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}, indent=None)
+            atomic_json_write(path, {"message_ids": snapshot}, indent=None)
         except OSError:
             logger.warning("[%s] Failed to persist dedup state to %s", self.name, path, exc_info=True)
 
     async def _is_duplicate_message_id(self, message_id: str) -> bool:
-        seen_ids, seen_order = self._seen_message_ids, self._seen_message_order
+        seen_ids = self._seen_message_ids
         now = time.time()
         seen_at = seen_ids.get(message_id)
         if seen_at is not None and now - seen_at < self._PERSISTENT_DEDUP_TTL:
             return True
+        seen_ids.pop(message_id, None)  # Move an expired ID to the newest position.
         seen_ids[message_id] = now
-        seen_order.append(message_id)
-        while len(seen_order) > self._PERSISTENT_DEDUP_MAX:
-            seen_ids.pop(seen_order.pop(0), None)
-        await asyncio.to_thread(self._persist_seen_message_ids)
+        while len(seen_ids) > self._PERSISTENT_DEDUP_MAX:
+            seen_ids.pop(next(iter(seen_ids)))
+        async with self._dedup_write_lock:
+            await asyncio.to_thread(self._persist_seen_message_ids, seen_ids.copy())
         return False
 
     async def _process_message(self, message: dict[str, Any]) -> None:

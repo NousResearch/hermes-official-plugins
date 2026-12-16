@@ -255,7 +255,7 @@ _RICH_BLOCK_TAGS = {
 _SKIP_TEXT_KEYS = {
     "tag", "type", "msg_type", "message_type", "chat_id", "open_chat_id", "share_chat_id", "file_key", "image_key",
     "user_id", "open_id", "union_id", "url", "href", "link", "token", "template", "locale",
-    "element_id", "background_style", "border", "i18n_content",
+    "element_id", "background_style", "border", "i18n_content", "behaviors", "value",
 }
 
 
@@ -854,7 +854,7 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
                     localized = next((item for item in i18n.values() if item), None)
                 segments.extend(_collect_text_segments(localized, in_rich_block=True))
     for key, item in value.items():
-        if key not in _SKIP_TEXT_KEYS:
+        if key not in _SKIP_TEXT_KEYS and isinstance(item, (dict, list)):
             segments.extend(_collect_text_segments(item, in_rich_block=next_in_rich_block))
     return segments
 

@@ -308,7 +308,7 @@ def cmd_register(*, force: bool) -> int:
         return 1
     user_id = _get_env("XCHAT_USER_ID")
 
-    from .api import XChatApi, XChatApiError, XChatRateLimited
+    from .api import XChatApi, XChatApiError, XChatRateLimited, persist_rotated_tokens
     from .crypto import XChatCrypto
 
     marker = _read_marker()
@@ -323,6 +323,7 @@ def cmd_register(*, force: bool) -> int:
         nonlocal user_id
         api = XChatApi(
             token,
+            on_token_refresh=persist_rotated_tokens,
             refresh_token=_get_env("XCHAT_REFRESH_TOKEN"),
             client_id=_get_env("XCHAT_CLIENT_ID"),
             client_secret=_get_env("XCHAT_CLIENT_SECRET"),

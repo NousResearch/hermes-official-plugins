@@ -61,6 +61,17 @@ class XChatRateLimited(XChatApiError):
         self.reset_epoch = reset_epoch
 
 
+async def persist_rotated_tokens(access_token: str, refresh_token: str) -> None:
+    try:
+        from hermes_cli.config import save_env_value
+
+        save_env_value("XCHAT_ACCESS_TOKEN", access_token)
+        if refresh_token:
+            save_env_value("XCHAT_REFRESH_TOKEN", refresh_token)
+    except Exception:
+        logger.warning("[xchat] failed to persist rotated OAuth tokens", exc_info=True)
+
+
 class XChatApi:
     """Async client bound to one bot account's OAuth2 user token."""
 

@@ -637,6 +637,57 @@ def test_a_lock_timeout_retries_instead_of_writing_unlocked(monkeypatch, tmp_pat
     assert "uuid-lock-retry" in xchat_adapter._load_sent_ids()
 
 
+def _deny_reads_of(monkeypatch, path, times):
+    """Make ``path.read_text`` fail ``times`` times the way Windows does while another process
+    replaces the file or a scanner holds it open."""
+    from pathlib import Path
+
+    real_read_text = Path.read_text
+    left = {"n": times}
+
+    def read_text(self, *args, **kwargs):
+        if self == path and left["n"] > 0:
+            left["n"] -= 1
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_an_unreadable_sent_id_file_is_not_replaced_with_one_id(monkeypatch, tmp_path):
+    """A file that exists but cannot be read right now is not an empty list: reading it as one made
+    the writer replace every recorded id with its own, and the self-chat poll loop then answered
+    Hermes' earlier messages."""
+    from xchat_plugin import adapter as xchat_adapter
+
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(xchat_adapter.time, "sleep", lambda _s: None)
+    xchat_adapter._remember_sent("uuid-a")
+    xchat_adapter._remember_sent("uuid-b")
+
+    _deny_reads_of(monkeypatch, xchat_adapter._sent_path(), times=100)
+    xchat_adapter._remember_sent("uuid-c")
+    monkeypatch.undo()
+
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    assert xchat_adapter._load_sent_ids() == ["uuid-a", "uuid-b"]
+
+
+def test_a_read_that_fails_once_is_retried(monkeypatch, tmp_path):
+    """A sharing violation clears within moments, so the read is retried like the replace is."""
+    from xchat_plugin import adapter as xchat_adapter
+
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(xchat_adapter.time, "sleep", lambda _s: None)
+    xchat_adapter._remember_sent("uuid-a")
+    xchat_adapter._remember_sent("uuid-b")
+
+    _deny_reads_of(monkeypatch, xchat_adapter._sent_path(), times=1)
+    xchat_adapter._remember_sent("uuid-c")
+
+    assert xchat_adapter._load_sent_ids() == ["uuid-a", "uuid-b", "uuid-c"]
+
+
 def test_a_permanently_unavailable_lock_still_records_the_id(monkeypatch, tmp_path):
     """After the retries are exhausted the id is still written - an unanswered self-chat echo is
     worse than a racy append - but it must not spin forever."""

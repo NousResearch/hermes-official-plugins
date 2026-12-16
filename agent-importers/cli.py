@@ -430,9 +430,25 @@ def import_agent_command(args) -> None:
         return {key: sum(r.get("summary", {}).get(key, 0) for _, r in reports)
                 for key in ("imported", "conflict", "skipped", "error")}
 
+    def retry_on_sync() -> None:
+        # Dry runs and non-interactive previews without --yes are read-only.
+        if agent in (GROK_BOT, OPENBOT) or args.dry_run or not (args.yes or sys.stdin.isatty()):
+            return
+        from .sync import load_sync_manifest, save_sync_manifest
+
+        try:
+            manifest = load_sync_manifest(hermes_home)
+            entry = manifest["agents"].get(agent)
+            if isinstance(entry, dict) and entry.get("source") == str(source_dir.resolve()) and "digest" in entry:
+                del entry["digest"]
+                save_sync_manifest(hermes_home, manifest)
+        except OSError as exc:
+            logger.warning("Could not update import sync manifest: %s", exc)
+
     # Phase 1: preview (always)
     preview = run_imports(False, " preview")
     if preview is None:
+        retry_on_sync()
         raise SystemExit(1)
     summary = combined(preview)
     if summary.get("imported", 0) == 0 and summary.get("conflict", 0) == 0:
@@ -442,6 +458,7 @@ def import_agent_command(args) -> None:
             _print_target_heading(target)
             print_import_report(report, dry_run=True, from_setup=from_setup)
         if summary.get("error"):  # e.g. an export refused for carrying credentials
+            retry_on_sync()
             raise SystemExit(1)
         return
     print()
@@ -469,6 +486,7 @@ def import_agent_command(args) -> None:
             return
     applied = run_imports(True, "")
     if applied is None:
+        retry_on_sync()
         raise SystemExit(1)
     for target, report in applied:
         _print_target_heading(target)

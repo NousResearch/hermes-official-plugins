@@ -85,7 +85,7 @@ async def test_image_in_topic_replies_to_cached_anchor():
     adapter, calls = _make_adapter()
     adapter._remember_thread_anchor("omt_1", "om_inbound")
 
-    response = await adapter._send_raw_message(
+    response = await adapter._feishu_send_with_retry(
         chat_id="oc_chat", msg_type="image", payload='{"image_key": "img_v3_x"}',
         reply_to=None, metadata={"thread_id": "omt_1"},
     )
@@ -104,7 +104,7 @@ async def test_uncached_topic_fetches_newest_message_before_sending():
     adapter, calls = _make_adapter(thread_items=["om_newest"])
     adapter._client.im.v1.message.list  # noqa: B018 - documents the API under test
 
-    response = await adapter._send_raw_message(
+    response = await adapter._feishu_send_with_retry(
         chat_id="oc_chat", msg_type="image", payload='{"image_key": "img_v3_x"}',
         reply_to=None, metadata={"thread_id": "omt_9"},
     )
@@ -116,8 +116,8 @@ async def test_uncached_topic_fetches_newest_message_before_sending():
     assert listed.container_id == "omt_9"
     assert listed.sort_type == "ByCreateTimeDesc", "must anchor on the newest message in the topic"
     assert calls["reply"][0].message_id == "om_newest"
-    # the fetched anchor is cached for the next send
-    assert adapter._thread_anchors["omt_9"] == "om_newest"
+    # The successful reply is now the newest message in this topic.
+    assert adapter._thread_anchors["omt_9"] == "om_replied"
 
 
 @pytest.mark.asyncio

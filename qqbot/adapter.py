@@ -43,6 +43,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, SendResult,
     cache_document_from_bytes_async, cache_image_from_bytes_async,
+    read_httpx_body_with_limit,
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
@@ -1105,10 +1106,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             raise ValueError(f"Blocked unsafe URL: {url[:80]}")
         if not self._http_client:
             return None
+        media_type = (
+            "image" if content_type.startswith("image/")
+            else "audio" if (content_type == "voice" or content_type.startswith("audio/"))
+            else "video" if content_type.startswith("video/")
+            else "document"
+        )
         try:
-            resp = await self._http_client.get(url, timeout=30.0, headers=self._qq_media_headers())
-            resp.raise_for_status()
-            data = resp.content
+            async with self._http_client.stream("GET", url, timeout=30.0, headers=self._qq_media_headers()) as resp:
+                resp.raise_for_status()
+                data = await read_httpx_body_with_limit(resp, media_type=media_type)
         except Exception as exc:
             logger.debug("[%s] Download failed for %s: %s", self._log_tag, url[:80], exc)
             return None
@@ -1166,13 +1173,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug(
                 "[%s] STT: downloading voice from %s (pre_wav=%s, headers=%s)",
                 self._log_tag, download_url[:80], is_pre_wav, bool(download_headers))
-            resp = await self._http_client.get(
-                download_url, timeout=30.0, headers=download_headers, follow_redirects=True)
-            resp.raise_for_status()
-            audio_data = resp.content
+            async with self._http_client.stream(
+                "GET", download_url, timeout=30.0, headers=download_headers, follow_redirects=True,
+            ) as resp:
+                resp.raise_for_status()
+                content_type_hdr = resp.headers.get("content-type", "unknown")
+                audio_data = await read_httpx_body_with_limit(resp, media_type="audio")
             logger.debug(
                 "[%s] STT: downloaded %d bytes, content_type=%s",
-                self._log_tag, len(audio_data), resp.headers.get("content-type", "unknown"))
+                self._log_tag, len(audio_data), content_type_hdr)
             if len(audio_data) < 10:
                 logger.warning("[%s] STT: downloaded data too small (%d bytes), skipping", self._log_tag, len(audio_data))
                 return None
@@ -1197,7 +1206,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             else:
                 logger.warning("[%s] STT: ASR returned empty transcript", self._log_tag)
             return transcript
-        except (OSError, httpx.HTTPStatusError, httpx.TransportError) as exc:
+        except (OSError, ValueError, httpx.HTTPStatusError, httpx.TransportError) as exc:
             # httpx puts the full download URL (signed query included) in the exception text.
             status = getattr(getattr(exc, "response", None), "status_code", None)
             logger.warning("[%s] STT failed for voice attachment: %s (status=%s)", self._log_tag, type(exc).__name__, status)

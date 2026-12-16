@@ -600,7 +600,7 @@ def _fill_pack(folder: Path, sources: list[Path], prompts: dict, args, ffmpeg: s
         while target.name in used:
             target = target.with_name(f"{target.stem}-x{ext}")
         used.add(target.name)
-        if ffmpeg and src.suffix.lower() != ext:
+        if args.format and ffmpeg and src.suffix.lower() != ext:
             _encode(ffmpeg, src, target, [], None)
         else:
             shutil.copyfile(src, target)

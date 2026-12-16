@@ -192,3 +192,21 @@ def test_stale_cached_anchor_reanchors_instead_of_losing_the_send():
     assert result.success
     anchors = [request.message_id for kind, request in message_api.sent if kind == "reply"]
     assert anchors == ["om_dead", "om_fresh"]  # dead anchor tried once, then the fresh one
+
+
+def test_second_lookup_target_can_be_reanchored():
+    """A miss, then a withdrawn target from the second-chance lookup, still re-anchors."""
+    api = _RecordingMessageAPI(reply_results=[_response(ok=False, code=230011), _response(ok=True)])
+    adapter = _adapter_with(api)
+    anchors = iter([None, "om_dead", "om_fresh"])
+
+    async def lookup(thread_id: str) -> Optional[str]:
+        return next(anchors)
+
+    adapter._fetch_last_message_in_thread = lookup
+    result = asyncio.run(adapter.send("oc_chat", "one", metadata={"thread_id": "omt_x"}))
+
+    assert result.success
+    assert _kind(api) == ["reply", "reply"]
+    assert [request.message_id for _, request in api.sent] == ["om_dead", "om_fresh"]
+    assert adapter._thread_anchors["omt_x"] == "om_new"

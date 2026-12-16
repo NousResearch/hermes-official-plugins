@@ -3944,19 +3944,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
         if thread_id and not effective_reply_to:
-            # receive_id_type='thread_id' is rejected with 99992402 by the create API, so a topic
-            # send must be a reply anchored on a message already inside the thread.
-            effective_reply_to = await self._thread_anchor_for(thread_id)
-            if not effective_reply_to:
-                # No retrievable anchor (empty/new topic, or the thread listing hiccuped): the
-                # create API cannot carry receive_id_type='thread_id' (99992402) and the message
-                # would be silently lost. Deliver top-level to the chat instead — worst case the
-                # content lands outside the topic, it is never dropped on the floor.
-                logger.warning(
-                    "[Feishu] Thread %s has no retrievable reply anchor; delivering %s as a "
-                    "top-level chat message so the content is not silently lost", thread_id, msg_type,
-                )
-                thread_id = None
+            # The retry helper already tried to find an anchor. Never create with thread_id:
+            # the create API rejects receive_id_type='thread_id' with 99992402 and the message
+            # would be silently lost. Deliver top-level to the chat instead — worst case the
+            # content lands outside the topic, it is never dropped on the floor.
+            logger.warning(
+                "[Feishu] Thread %s has no retrievable reply anchor; delivering %s as a "
+                "top-level chat message so the content is not silently lost", thread_id, msg_type,
+            )
+            thread_id = None
         if effective_reply_to:
             # ``reply_in_thread`` setting: thread every reply even when the trigger was a
             # top-level group message (root message creates a fresh thread on reply).
@@ -4177,6 +4173,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 (metadata or {}).get("reply_to_message_id")
                 or await self._thread_anchor_for(thread_id)
             )
+            if not active_reply_to:
+                # Give a transient listing failure one more chance before sending outside the topic.
+                active_reply_to = await self._thread_anchor_for(thread_id)
         # One idempotency key per (send, target): backoff retries reuse it, the create fallback
         # after a withdrawn reply target is a different request and gets its own.
         send_uuids: dict[Optional[str], str] = {}

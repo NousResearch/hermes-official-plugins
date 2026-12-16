@@ -326,7 +326,7 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
         {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
         {"type": "video_url", "video_url": {"url": "https://youtu.be/shorts/dQw4w9WgXcQ"}},
     ):
-        assert interactions._video_content(bad) is None, bad
+        assert interactions._content_blocks([bad]) == [], bad
 
     assert interactions._image_content(
         {"type": "input_image", "image_url": _TINY_1X1_PNG_URL}

@@ -58,13 +58,64 @@ if nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
     echo -e " ${OK} Port ${MCP_PORT} is open"
 
     # ── 5. Verify MCP endpoint responds ──
-    resp=$(curl -s --max-time 3 "$MCP_ENDPOINT" 2>/dev/null || true)
-    if [[ -n "$resp" ]]; then
-        echo -e " ${OK} MCP endpoint responded at ${MCP_ENDPOINT}"
+    # GET /mcp reports the hub and its connected TouchDesigner instances.
+    curl_rc=0
+    resp=$(curl -fs --max-time 3 --max-filesize 1048576 "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
+    if [[ "$curl_rc" -eq 0 ]]; then
+        hub_status=0
+        python3 -I -c '
+import json, sys
+try:
+    hub = json.loads(sys.stdin.buffer.read())
+except (ValueError, RecursionError):
+    sys.exit(3)
+if not isinstance(hub, dict) or hub.get("hub") is not True:
+    sys.exit(3)
+instances = hub.get("instances")
+if not isinstance(instances, dict):
+    sys.exit(3)
+sys.exit(0 if instances else 2)
+' <<< "$resp" 2>/dev/null || hub_status=$?
+    elif [[ "$curl_rc" -eq 22 || "$curl_rc" -eq 63 ]]; then
+        hub_status=3
     else
-        echo -e " ${WARN} Port open but MCP endpoint returned empty response"
-        manual_steps+=("Verify MCP is enabled in twozero settings")
+        hub_status=4
     fi
+
+    case "$hub_status" in
+        0)
+            echo -e " ${OK} MCP endpoint responded at ${MCP_ENDPOINT}"
+            ;;
+        2)
+            echo -e " ${WARN} twozero hub is running at ${MCP_ENDPOINT}, but no TouchDesigner instance is registered"
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("Open or reload a TouchDesigner project containing the twozero.tox COMP")
+            manual_steps+=("Verify MCP is enabled: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        3)
+            echo -e " ${WARN} Port ${MCP_PORT} responded at ${MCP_ENDPOINT}, but it does not look like a twozero MCP hub (another service may be using port ${MCP_PORT})"
+            manual_steps+=("Check whether another service is using port ${MCP_PORT} and free the port if needed")
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("In TD: drag twozero.tox into the network editor and click Install")
+            manual_steps+=("Enable MCP: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        4)
+            echo -e " ${WARN} Port ${MCP_PORT} is open, but ${MCP_ENDPOINT} did not return a complete HTTP response (timed out, stalled, or a non-HTTP service may be using port ${MCP_PORT})"
+            manual_steps+=("Check whether TouchDesigner / the twozero hub is stalled or a non-HTTP service is using port ${MCP_PORT}, then inspect manually: curl -fs ${MCP_ENDPOINT}")
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("Verify MCP is enabled: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        *)
+            echo -e " ${WARN} Port ${MCP_PORT} responded at ${MCP_ENDPOINT}, but could not verify the JSON payload automatically (python3 unavailable or failed)"
+            manual_steps+=("Inspect the endpoint response manually: curl -fs ${MCP_ENDPOINT}")
+            ;;
+    esac
 else
     echo -e " ${WARN} Port ${MCP_PORT} is not open"
     if [[ "$td_running" == true ]]; then

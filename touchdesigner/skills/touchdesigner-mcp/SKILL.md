@@ -73,9 +73,9 @@ bash "${HERMES_SKILL_DIR}/scripts/setup.sh"
 2. **Enable MCP:** click twozero icon → Settings → mcp → "auto start MCP" → Yes
 3. **Restart Hermes session** to pick up the new MCP server
 
-After setup, verify:
+After setup, verify the hub endpoint returns `"hub": true` with a registered TouchDesigner instance (or re-run `setup.sh`):
 ```bash
-nc -z 127.0.0.1 40404 && echo "twozero MCP: READY"
+curl -fs http://localhost:40404/mcp
 ```
 
 > Migrating from the old manual setup: earlier versions of this skill wrote a

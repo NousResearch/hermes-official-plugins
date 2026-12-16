@@ -149,6 +149,24 @@ ACCOUNT_CARD: dict[str, Any] = {
 
 
 class GoogleAccountProfile(ProviderProfile):
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+        from .usage import account_usage
+
+        return account_usage()
+
+    def account_usage_policy(self) -> dict[str, Any]:
+        # A plain dict: older cores never call this hook and need no new import.
+        return {
+            "fetch_mode": "on_demand",
+            "display_mode": "persistent",
+            "precision": 1,
+            "warn_used_percent": 80.0,
+            "danger_used_percent": 95.0,
+            "show_in_status": True,
+            "show_unavailable": True,
+            "summary_label": "Google AI Ultra monthly allowance",
+        }
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .account_client import GoogleAccountClient
 

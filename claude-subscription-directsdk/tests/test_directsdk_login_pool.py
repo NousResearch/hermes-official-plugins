@@ -75,7 +75,8 @@ def test_hermes_auth_add_and_status_track_each_logins_health(profile, tmp_path, 
     rows = {row.label: row for row in load_pool(PLUGIN_NAME).entries()}
     assert rows["home"].access_token == "claude-config-dir:" + str(home) and rows["home"].last_status != STATUS_DEAD
     assert rows["work"].last_status == STATUS_DEAD  # signed out at add time: never selected
-    assert "signed out: CLAUDE_CONFIG_DIR=" in capsys.readouterr().out
+    # The runnable sign-in as this OS's shell writes it (PowerShell sets $env: on Windows).
+    assert f"signed out: sign in with `{login_pool.sign_in_command(config_dir=str(work))}`" in capsys.readouterr().out
     (work / "signed-in").write_text("")
     assert profile.auth_handler("status", SimpleNamespace())
     assert {row.label: row.last_status for row in load_pool(PLUGIN_NAME).entries()}["work"] != STATUS_DEAD
@@ -91,8 +92,12 @@ def test_hermes_auth_add_refuses_what_is_not_a_claude_login(profile, tmp_path):
     add = lambda value: profile.auth_handler("add", SimpleNamespace(api_key=value, label=None, priority=None))
     with pytest.raises(SystemExit, match="Console API key"):
         add("sk-ant-api03-" + "x" * 40)
-    with pytest.raises(SystemExit, match="Check the path"):
-        add(str(tmp_path / "claude-wrok"))
+    missing = tmp_path / "claude-wrok"
+    with pytest.raises(SystemExit) as typo:
+        add(str(missing))
+    # Plainly a path, so the reply names it and the sign-in that creates it, runnable as shown.
+    assert f"{missing} doesn't exist" in str(typo.value)
+    assert login_pool.sign_in_command(config_dir=str(missing)) in str(typo.value)
     assert load_pool(PLUGIN_NAME).entries() == []
 
 
@@ -102,7 +107,8 @@ def test_an_invalid_login_is_refused_without_echoing_it(profile, tmp_path, value
     if not login_pool.pool_supported():
         pytest.skip("core without the external-process pool seam refuses every add")
     from agent.credential_pool import load_pool
-    raw = value if value.startswith("session-") else str(tmp_path / value)
+    # A bare word is not echoed either: it may be a mistyped paste, so only a value shaped like a path is named.
+    raw = value
     with pytest.raises(SystemExit, match="Check the path") as excinfo:
         login_pool.parse_login(raw)
     message = str(excinfo.value)
@@ -179,11 +185,17 @@ def test_hermes_auth_status_lifts_a_bench_whose_plan_limit_reopened_early(profil
 
 
 def test_a_signed_out_login_reads_as_terminal_to_the_pool(profile):
-    # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body.
+    # Core takes a row out of rotation on a 401 whose reason is terminal; it reads the reason from the error's body
+    # and only enters pool rotation when classify_api_error keeps reason=auth and should_rotate_credential=True.
     import directsdk_setup
     from agent.agent_runtime_helpers import extract_api_error_context
+    from agent.error_classifier import FailoverReason, classify_api_error
     error = directsdk_setup.ClaudeCodeLoggedOut("no login")
     assert error.status_code == 401 and extract_api_error_context(error)["reason"] == "invalid_token"
+    verdict = classify_api_error(error, provider=profile.name, model="sonnet")
+    assert (verdict.reason, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.auth, True, True
+    )
 
 
 def _status_cli(tmp_path, monkeypatch, login_pool, answer):
@@ -356,3 +368,68 @@ def test_pooled_config_dir_turn_does_not_spawn_extra_auth_status(profile, tmp_pa
     calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert ["auth", "status"] not in calls
     assert len(calls) == 1
+
+
+def test_auth_add_refuses_a_folder_that_adds_no_usable_login(profile, tmp_path, monkeypatch):
+    # A signed-out folder as the pool's only login would take over from the profile's own login and fail every
+    # request; a second folder signed in to an account already pooled shares that plan limit. Both are refused with
+    # the one sign-in command that fixes them, and the pool is unchanged.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    add = lambda path: profile.auth_handler("add", SimpleNamespace(api_key=str(path), label=None, priority=None))
+    work, twin, empty = (tmp_path / name for name in ("work", "twin", "empty"))
+    for folder in (work, twin, empty):
+        folder.mkdir()
+    for folder in (work, twin):
+        (folder / "signed-in").write_text("")
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": "acct-1", "emailAddress": "me@example.invalid"}}), encoding="utf-8")
+    with pytest.raises(SystemExit) as signed_out:
+        add(empty)
+    assert f"no Claude account is signed in to {empty}" in str(signed_out.value)
+    assert login_pool.sign_in_command(config_dir=str(empty)) in str(signed_out.value) and "<dir>" not in str(signed_out.value)
+    assert add(work)
+    with pytest.raises(SystemExit) as same:
+        add(twin)
+    assert "same Claude account (me@example.invalid) as login #1" in str(same.value)
+    assert [row.label for row in load_pool(PLUGIN_NAME).entries()] == ["work"]
+
+
+APP_STATUS = r"""
+import json, os, sys
+if sys.argv[1:3] == ['auth', 'status']:
+    login = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.environ['HOME'], '.claude')
+    signed = os.path.exists(os.path.join(login, 'signed-in'))
+    print(json.dumps({'loggedIn': signed, 'subscriptionType': 'max',
+                      'email': os.path.basename(login) + '@example.com' if signed else None}))
+"""
+
+
+def test_an_account_added_from_the_app_keeps_the_profile_login_in_use(profile, tmp_path, monkeypatch):
+    # Hermes' app adds ANOTHER account (keep_profile_login): the first pooled row would otherwise replace the
+    # profile's own signed-in login, so that login joins first. Rows carry their folder (login_dir) and the
+    # account `auth status` names, so the app can list and sign each one in again.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    from agent.credential_pool import load_pool
+    script = tmp_path / "claude.py"
+    script.write_text(APP_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Claude Code's home on Windows (Node os.homedir())
+    monkeypatch.delenv(NATIVE_DIR, raising=False)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    own, added = tmp_path / ".claude", tmp_path / "account-1"
+    for login in (own, added):
+        login.mkdir()
+        (login / "signed-in").write_text("")
+    assert profile.auth_handler("add", SimpleNamespace(api_key=str(added), label=None, priority=None,
+                                                      keep_profile_login=True))
+    rows = [(row.label, row.extra.get("login_dir")) for row in load_pool(PLUGIN_NAME).entries()]
+    assert rows == [(".claude@example.com", str(own)), ("account-1@example.com", str(added))]

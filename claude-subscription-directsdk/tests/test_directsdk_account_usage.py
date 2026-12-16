@@ -171,4 +171,6 @@ def test_a_user_exported_quiet_flag_is_kept_and_named(cli, monkeypatch):
 def test_missing_claude_code_makes_no_call(cli, monkeypatch, tmp_path):
     monkeypatch.setenv('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND', str(tmp_path / 'no-such-claude'))
     snapshot, lines = _usage()
-    assert cli.calls == [] and lines[-1].startswith('Unavailable: Claude Code is not installed')
+    # The pin that points nowhere is named, not "not installed" (#164760).
+    assert cli.calls == [] and lines[-1].startswith(
+        f"Unavailable: CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND points at {tmp_path / 'no-such-claude'}, which isn't there.")

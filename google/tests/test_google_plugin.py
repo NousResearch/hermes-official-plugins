@@ -116,8 +116,9 @@ def test_monthly_allowance_429_classification_and_retry_after_threshold():
     assert d_short.upgrade_url is None
     assert d_short.retryable is False
     assert d_short.should_rotate_credential is False
-    assert "https://antigravity.google/" in d_short.user_message
+    assert "antigravity.google" not in d_short.user_message
     assert "Use a Gemini API key" in d_short.user_message
+    assert "https://aistudio.google.com/apikey" in d_short.user_message
     assert "30 seconds" not in d_short.user_message
 
     # Retry-After >= 300s displays countdown
@@ -130,6 +131,7 @@ def test_monthly_allowance_429_classification_and_retry_after_threshold():
     assert d_long.kind == "allowance_limit"
     assert d_long.reset_after_s == 183600.0
     assert "2 days, 3 hours" in d_long.user_message
+    assert "antigravity.google" not in d_long.user_message
 
     # QuotaFailure monthly/weekly/daily IDs classify as allowance_limit
     for qid in ("TokensPerMonth", "UsagePer30Days", "RequestsPerWeek", "TokensPerDay"):

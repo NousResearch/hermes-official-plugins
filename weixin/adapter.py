@@ -184,9 +184,11 @@ def _read_json(path: Path) -> Any:
 def save_weixin_account(hermes_home: str, *, account_id: str, token: str, base_url: str, user_id: str = "") -> None:
     path = _account_dir(hermes_home) / f"{account_id}.json"
     saved_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    atomic_json_write(path, {"token": token, "base_url": base_url, "user_id": user_id, "saved_at": saved_at})
-    with contextlib.suppress(OSError):
-        path.chmod(0o600)
+    atomic_json_write(
+        path,
+        {"token": token, "base_url": base_url, "user_id": user_id, "saved_at": saved_at},
+        mode=0o600,
+    )
 
 
 def load_weixin_account(hermes_home: str, account_id: str) -> Optional[dict[str, Any]]:
@@ -239,7 +241,7 @@ class ContextTokenStore:
 
     def _persist(self, account_id: str, payload: dict[str, str]) -> None:
         try:
-            atomic_json_write(self._root / f"{account_id}.context-tokens.json", payload)
+            atomic_json_write(self._root / f"{account_id}.context-tokens.json", payload, mode=0o600)
         except Exception as exc:
             logger.warning("weixin: failed to persist context tokens for %s: %s", _safe_id(account_id), exc)
 

@@ -107,7 +107,7 @@ def save_sync_manifest(target_root: Path, manifest: dict[str, Any]) -> None:
 
 
 def update_sync_manifest(agent: str, source_root: Path, target_root: Path,
-                         overwrite: bool, report: dict[str, Any]) -> None:
+                         overwrite: bool, report: dict[str, Any], *, source_digest: str) -> None:
     """Record/refresh the sync entry for ``agent`` after a real (non-dry-run) import.
 
     ``imported_skills`` maps every skill this command ever copied for the agent to the digest of
@@ -129,7 +129,7 @@ def update_sync_manifest(agent: str, source_root: Path, target_root: Path,
     if report.get("summary", {}).get("error"):
         entry.pop("digest", None)
     else:
-        entry["digest"] = compute_source_digest(agent, Path(source_root))
+        entry["digest"] = source_digest
     agents[agent] = entry
     save_sync_manifest(target_root, manifest)
 
@@ -164,7 +164,8 @@ def sync_imported_agents(args) -> None:
         if not source_dir.is_dir():
             print_info(f"{agent_name}: source {source_dir} no longer exists — skipped")
             continue
-        if compute_source_digest(agent_name, source_dir) == entry.get("digest"):
+        source_digest = compute_source_digest(agent_name, source_dir)
+        if source_digest == entry.get("digest"):
             print_info(f"{agent_name}: unchanged since last import")
             unchanged += 1
             continue
@@ -185,7 +186,8 @@ def sync_imported_agents(args) -> None:
             failed += 1
         if not dry_run:
             try:
-                update_sync_manifest(agent_name, source_dir, hermes_home, overwrite, report)
+                update_sync_manifest(agent_name, source_dir, hermes_home, overwrite, report,
+                                     source_digest=source_digest)
             except OSError as exc:
                 logger.warning("Could not update import sync manifest: %s", exc)
         synced += 1

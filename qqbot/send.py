@@ -1,5 +1,5 @@
-"""Out-of-process QQ Bot sender (cron / CLI). Text tries guild, then C2C, then group.
-Media uploads through C2C then group; guild channels have no native media path.
+"""Out-of-process QQ Bot sender (cron / CLI). Text tries guild channel, guild DM, C2C, then group.
+Media uploads through C2C then group; guild channels and guild DMs have no native media path.
 """
 
 from __future__ import annotations
@@ -122,9 +122,10 @@ async def _qqbot_send_media_message(client, headers, chat_type, chat_id, file_in
 async def _qqbot_send_text_message(
     client, headers, chat_id, message: str, outcome=None, *, markdown_support: bool,
 ) -> dict:
-    """Try guild with plain content, then C2C and group with the configured format. ``outcome`` (a
-    ``DeliveryOutcome``) records the receipt, and every 5xx: the server may have committed the
-    message before failing, so the next endpoint's failure cannot prove nothing was sent."""
+    """Try guild channel and guild DM with plain content, then C2C and group with the configured
+    format. ``outcome`` (a ``DeliveryOutcome``) records the receipt, and every 5xx: the server may
+    have committed the message before failing, so the next endpoint's failure cannot prove nothing
+    was sent."""
     from .constants import MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
 
     content = (message or "")[:4000]
@@ -134,11 +135,12 @@ async def _qqbot_send_text_message(
     else:
         fallback_payload = {"content": content, "msg_type": MSG_TYPE_TEXT}
     endpoints = (("channel", f"https://api.sgroup.qq.com/channels/{chat_id}/messages"),
+                 ("dm", f"https://api.sgroup.qq.com/dms/{chat_id}/messages"),
                  ("c2c", f"https://api.sgroup.qq.com/v2/users/{chat_id}/messages"),
                  ("group", f"https://api.sgroup.qq.com/v2/groups/{chat_id}/messages"))
     statuses = []
     for kind, url in endpoints:
-        payload = channel_payload if kind == "channel" else fallback_payload
+        payload = channel_payload if kind in ("channel", "dm") else fallback_payload
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code in {200, 201}:
             message_id = resp.json().get("id")
@@ -191,7 +193,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
                      thread_id=None, force_document=False):
     """Send via the QQ Bot Open Platform REST API (no WebSocket needed).
 
-    Guild channels, C2C (private) chats and groups are tried in order for text.
+    Guild channels, guild DMs, C2C (private) chats and groups are tried in order for text.
     When ``media_files`` is provided, each attachment is uploaded (C2C then
     group — guild has no native media upload path) and sent as a
     ``msg_type=MEDIA`` RichMedia message (#37315). Optional ``caption`` rides on

@@ -126,6 +126,14 @@ def usage_percent(value, fraction=False):
     return value * 100.0 if fraction and value <= 1 else float(value)
 
 
+def window_percent(window):
+    """A legacy ``five_hour``-style window's ``utilization`` as a percent; one with ``utilization_precise`` is
+    already in whole percents, so 1 there means 1%, not 100%."""
+    if not isinstance(window, dict):
+        return None
+    return usage_percent(window.get("utilization"), fraction=window.get("utilization_precise") is None)
+
+
 def reserve_percent(setting):
     """The opt-in early-stop threshold as a percent in (0, 100]; unset or invalid means 100 (#398)."""
     value = setting(RESERVE_SETTING, "") if setting else ""
@@ -153,7 +161,7 @@ def observe_usage(key, limits, threshold=100.0):
     if not limits.get("limits"):
         for name in ("five_hour", "seven_day"):
             window = limits.get(name) if isinstance(limits.get(name), dict) else {}
-            if (usage_percent(window.get("utilization"), fraction=True) or 0) >= threshold:
+            if (window_percent(window) or 0) >= threshold:
                 full.append((_parse(window.get("resets_at")), name))
     # The full window that reopens last is the one that holds the account.
     resets_at, window = max(full, key=lambda pair: pair[0] or 0, default=(None, None))

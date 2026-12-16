@@ -219,3 +219,25 @@ def test_library_routes_by_kind(client):
 
 def test_library_remove_requires_ids(client):
     assert _error(spotify_tools._handle_spotify_library({"action": "remove", "kind": "albums"})) == "ids/items is required for action='remove'"
+
+
+@pytest.mark.parametrize("action,method", [("save", "PUT"), ("remove", "DELETE")])
+@pytest.mark.parametrize("key", ["uris", "ids", "items"])
+@pytest.mark.parametrize(
+    "kind,raw_value,expected_uri",
+    [
+        ("tracks", "spotify:track:4cOdK2wGLETKBW3PvgPWqT", "spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
+        ("tracks", "4cOdK2wGLETKBW3PvgPWqT", "spotify:track:4cOdK2wGLETKBW3PvgPWqT"),
+        ("albums", "spotify:album:alb123", "spotify:album:alb123"),
+        ("albums", "alb123", "spotify:album:alb123"),
+    ],
+)
+def test_library_save_and_remove_accept_all_schema_item_keys(
+    client, action, method, key, kind, raw_value, expected_uri
+):
+    out = json.loads(
+        spotify_tools._handle_spotify_library({"kind": kind, "action": action, key: [raw_value]})
+    )
+    assert "error" not in out, out
+    assert client.calls == [(method, "/me/library", {"uris": expected_uri}, None)]
+

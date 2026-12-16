@@ -373,16 +373,24 @@ _handle_spotify_albums = _dispatcher("spotify_albums", "get", {
 
 # -- spotify_library — saved tracks + saved albums, selected by `kind` ---------
 
+def _library_items(args: dict) -> list[str]:
+    for key in ("uris", "ids", "items"):
+        values = _as_list(args.get(key))
+        if values:
+            return values
+    return []
+
+
 def _lib_remove_uris(args: dict) -> str:
     item_type = args["_item_type"]
-    ids = [normalize_spotify_id(item, item_type) for item in _as_list(args.get("ids") or args.get("items"))]
+    ids = [normalize_spotify_id(item, item_type) for item in _library_items(args)]
     return ",".join(f"spotify:{item_type}:{i}" for i in _required(ids or None, "ids/items is required for action='remove'"))
 
 
 _dispatch_library = _dispatcher("spotify_library", "list", {
     "list": lambda c, a, act: tool_result(c.request("GET", f"/me/{a['kind']}", params=_page_params(a))),
     "save": lambda c, a, act: tool_result(c.request("PUT", "/me/library", params={
-        "uris": ",".join(normalize_spotify_uris(_as_list(a.get("uris") or a.get("items")), a["_item_type"]))})),
+        "uris": ",".join(normalize_spotify_uris(_library_items(a), a["_item_type"]))})),
     "remove": lambda c, a, act: tool_result(c.request("DELETE", "/me/library", params={"uris": _lib_remove_uris(a)})),
 })
 

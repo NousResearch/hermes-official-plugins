@@ -31,6 +31,7 @@ def _make_full_card_adapter() -> _adapter.FeishuAdapter:
     inst._client = SimpleNamespace(
         im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace()))
     )
+    inst._preview_msg_types = {}
     return inst
 
 
@@ -678,8 +679,8 @@ def test_long_table_continuation_keeps_header():
 
 def test_resplit_rescue_failure_preserves_partial():
     """When a resplit card fails mid-sequence AND the text rescue also fails,
-    the function should still return the last successful response (partial delivery)
-    rather than raising or returning None.
+    the function should return a failed SendResult (not raise or return None),
+    preserving partial delivery information.
     """
     inst = _make_full_card_adapter()
     call_count = {"n": 0}
@@ -717,8 +718,10 @@ def test_resplit_rescue_failure_preserves_partial():
         max_tables=2,  # force resplit with fewer tables per card
     ))
 
-    # Should return a response (partial delivery), not raise
+    # Should return a failed SendResult with partial_overflow info
     assert result is not None
+    assert not result.success, "Should report failure when rescue also fails"
+    assert result.raw_response.get("partial_overflow") is True
     assert call_count["n"] >= 2, "Should have attempted at least 2 sends"
 
 
@@ -785,3 +788,171 @@ def test_tail_overflow_card_arrives_exactly_once():
     assert len(send_payloads) == expected_overflow, (
         f"Expected {expected_overflow} overflow cards, got {len(send_payloads)}"
     )
+
+    # continuation_message_ids should follow gateway contract:
+    # message_id = LAST overflow id, continuation_message_ids = overflow IDs only
+    # (original edit target is NOT included — gateway already tracks it)
+    assert hasattr(result, "continuation_message_ids"), "Missing continuation_message_ids"
+    assert result.message_id == f"om_overflow_{expected_overflow}", (
+        f"message_id should be LAST overflow id, got {result.message_id}"
+    )
+    assert len(result.continuation_message_ids) == expected_overflow, (
+        f"Expected {expected_overflow} continuation IDs, got {len(result.continuation_message_ids)}"
+    )
+    assert "om_progress" not in result.continuation_message_ids, (
+        "Original edit target should NOT appear in continuation_message_ids"
+    )
+    assert len(set(result.continuation_message_ids)) == len(result.continuation_message_ids), (
+        "continuation_message_ids should be unique"
+    )
+
+
+# --- Two tables: second table continuation uses its own header ---
+
+
+def test_two_tables_second_keeps_own_header():
+    """When a segment contains two tables and the second is long enough to
+    split, its continuation must use the second table's header — not the first's.
+    """
+    # First table (small)
+    t1_header = "| Alpha | Beta |"
+    t1_sep = "|-------|------|"
+    t1_rows = [f"| a{i:02d}  | b{i:02d} |" for i in range(5)]
+    table1 = "\n".join([t1_header, t1_sep] + t1_rows)
+
+    # Second table (large enough to exceed _CARD_MD_ELEMENT_MAX_CHARS=3800)
+    t2_header = "| Gamma | Delta |"
+    t2_sep = "|-------|-------|"
+    t2_rows = [f"| g{i:04d} | d{i:04d} |" for i in range(250)]
+    table2 = "\n".join([t2_header, t2_sep] + t2_rows)
+
+    content = f"## First\n\n{table1}\n\n## Second\n\n{table2}"
+
+    elements = _adapter._build_markdown_card_elements(content)
+    # Find elements that are continuations of the second table
+    t2_elements = [e for e in elements if "| Gamma" in e.get("content", "")]
+    assert len(t2_elements) >= 2, (
+        f"Second table should split into 2+ elements, got {len(t2_elements)}"
+    )
+    for i, el in enumerate(t2_elements):
+        lines = el["content"].strip().split("\n")
+        if i > 0:
+            # Continuation must have the SECOND table's header, not the first's
+            assert lines[0].startswith("| Gamma"), (
+                f"Continuation {i} should start with second table header; "
+                f"starts with: {lines[0][:60]}"
+            )
+            assert lines[1].startswith("|---"), (
+                f"Continuation {i} missing separator; line 1: {lines[1][:60]}"
+            )
+            # Must NOT have the first table's header
+            assert "Alpha" not in lines[0], (
+                f"Continuation {i} has first table's header instead of second's"
+            )
+
+
+# --- Text preview → interactive final type mismatch ---
+
+
+def test_text_preview_then_interactive_final_uses_correct_endpoint():
+    """When streaming preview sends text (short content) but finalize has
+    longer markdown content that wants interactive, the final edit should
+    use the text endpoint (PUT) to match the original message type.
+    """
+    inst = _make_full_card_adapter()
+    patch_calls = []
+    update_calls = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            patch_calls.append("interactive")
+            # Reject — original message was text, can't PATCH it
+            return SimpleNamespace(success=lambda: False, code=230001,
+                                   msg="content format of the post type is incorrect")
+
+        def update(self, request):
+            update_calls.append(request.request_body.msg_type)
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # Step 1: streaming preview with short text (will go as "text")
+    short_content = "Processing..."
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        asyncio.run(inst.edit_message(
+            chat_id="oc_chat", message_id="om_msg",
+            content=short_content, finalize=False,
+        ))
+
+    # Verify preview tracked the type per message_id
+    assert inst._preview_msg_types.get("om_msg") == "text"
+    update_calls.clear()
+    patch_calls.clear()
+
+    # Step 2: finalize with long markdown (would normally want "interactive")
+    long_content = "# Results\n\n" + "Some detailed analysis. " * 50
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(inst.edit_message(
+            chat_id="oc_chat", message_id="om_msg",
+            content=long_content, finalize=True,
+        ))
+
+    # Should have used text PUT (matching preview), not interactive PATCH
+    assert len(patch_calls) == 0, f"Should not try PATCH; got {patch_calls}"
+    assert "text" in update_calls, f"Should use text PUT; got {update_calls}"
+    assert result.success
+
+
+# --- Metadata passthrough to overflow cards ---
+
+
+def test_overflow_cards_receive_metadata():
+    """When edit_message finalize sends overflow cards, the metadata
+    (e.g. thread_id) must be forwarded to each overflow send call.
+    """
+    inst = _make_full_card_adapter()
+    send_calls = []
+
+    async def _mock_send_with_retry(*, chat_id, msg_type, payload, reply_to, metadata):
+        send_calls.append({"msg_type": msg_type, "metadata": metadata})
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id=f"om_{len(send_calls)}"),
+        )
+
+    inst._feishu_send_with_retry = _mock_send_with_retry
+
+    class _PatchAPI:
+        def patch(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_PatchAPI()))
+    )
+
+    # Build content with enough tables to overflow
+    content = ""
+    for i in range(6):
+        header = f"| Col{i}A | Col{i}B |"
+        sep = "|--------|--------|"
+        rows = [f"| r{j:03d}   | d{j:03d}   |" for j in range(30)]
+        content += "\n".join([f"### Table {i}", "", header, sep] + rows) + "\n\n"
+
+    test_metadata = {"thread_id": "ot_test_thread", "topic": "test_topic"}
+
+    result = asyncio.run(inst.edit_message(
+        chat_id="oc_test", message_id="om_edit_target",
+        content=content, finalize=True, metadata=test_metadata,
+    ))
+
+    assert result.success
+    # All overflow sends should have received the metadata
+    for call in send_calls:
+        assert call["metadata"] == test_metadata, (
+            f"Overflow card missing metadata: {call}"
+        )

@@ -184,6 +184,31 @@ class TestFeishuCardQuoteContent(unittest.TestCase):
         )
         self.assertEqual(extract([{"tag": "markdown", "content": "Direct", "i18n_content": {"zh_cn": "本地化"}}]), "Direct")
 
+    def test_card_quote_omits_callback_values_and_style_strings(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "Hello", "text_align": "left", "text_size": "normal"},
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": "Approve"},
+                                "value": {"hermes_action": "approve_once"},
+                                "behaviors": [{"type": "callback", "value": {"action": "cb_payload"}}],
+                            },
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Hello\nApprove\nActions: Approve")
+
 
 class TestFeishuAdapterMessaging(unittest.TestCase):
 

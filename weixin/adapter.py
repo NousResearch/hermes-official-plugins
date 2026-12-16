@@ -1229,6 +1229,42 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             assert last_error is not None
             raise last_error
 
+    def _extract_local_files_preserving_image_tags(self, content: str) -> tuple[list[str], str]:
+        """Extract bare local file paths without dropping Markdown/HTML image URLs.
+
+        ``extract_images()`` is used only to shield image URLs from ``extract_local_files()``;
+        image tags remain in the delivered text instead of being silently stripped or fetched
+        from inside ``send()``.
+        """
+        images, image_cleaned = self.extract_images(content)
+        if not images:
+            return self.extract_local_files(content)
+        local_files, _ = self.extract_local_files(image_cleaned)
+        if not local_files:
+            return [], content
+        nonce = uuid.uuid4().hex
+        placeholders: list[tuple[str, str]] = []
+        masked = content
+        seen_urls: set[str] = set()
+        for url, _alt in images:
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            escaped = re.escape(url)
+            for pattern in (
+                re.compile(r"!\[[^\]]*\]\(" + escaped + r"\)"),
+                re.compile(r"<img\s+src=[\"']?" + escaped + r"[\"']?\s*/?>\s*(?:</img>)?", re.IGNORECASE),
+            ):
+                def _stash(match: re.Match[str]) -> str:
+                    token = f"\x00WXIMG-{nonce}-{len(placeholders)}\x00"
+                    placeholders.append((token, match.group(0)))
+                    return token
+                masked = pattern.sub(_stash, masked)
+        local_files, final_content = self.extract_local_files(masked)
+        for token, original in placeholders:
+            final_content = final_content.replace(token, original)
+        return local_files, final_content
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
@@ -1238,7 +1274,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # profile's scope: Docker MEDIA translation infers the sandbox from the active profile (#109024).
         with self._media_delivery_scope(self.build_source(chat_id=chat_id)):
             media_files, cleaned_content = self.extract_media(content)
-            local_files, final_content = self.extract_local_files(self.extract_images(cleaned_content)[1])
+            local_files, final_content = self._extract_local_files_preserving_image_tags(cleaned_content)
             deliveries = [(p, v, "media") for p, v in self.filter_media_delivery_paths(media_files)]
             deliveries += [(p, False, "local file") for p in self.filter_local_delivery_paths(local_files)]
         try:

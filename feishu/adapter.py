@@ -1447,6 +1447,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._media_batch_state = FeishuBatchState()
         self._pending_media_batches = self._media_batch_state.events
         self._pending_media_batch_tasks = self._media_batch_state.tasks
+        self._media_dispatch_tasks: set[asyncio.Task] = set()
         # Button-card state: id → {session_key, message_id, chat_id}
         self._approval_state: dict[int, dict[str, str]] = {}
         self._approval_counter = prompt_id_counter()
@@ -1677,6 +1678,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._ws_supervisor = None
         await self._cancel_pending_tasks(self._pending_text_batch_tasks)
         await self._cancel_pending_tasks(self._pending_media_batch_tasks)
+        dispatches = self._media_dispatch_tasks - {asyncio.current_task()}
+        for task in dispatches:
+            task.cancel()
+        if dispatches:
+            await asyncio.gather(*dispatches, return_exceptions=True)
         self._reset_batch_buffers()
         # ``_disable_websocket_auto_reconnect()`` nils ``_ws_client`` — capture first.
         # Send a WebSocket CLOSE frame to Feishu BEFORE tearing down the thread loop. Without this, Feishu's
@@ -2766,13 +2772,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._pending_media_batch_tasks, key, self._media_batch_delay_seconds, self._flush_media_batch_now,
         )
 
-    @staticmethod
-    async def _delayed_flush(task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
+    async def _delayed_flush(self, task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
         """Sleep ``delay`` then flush; drop our own task handle from ``task_map`` (not a successor's)."""
         current_task = asyncio.current_task()
         try:
             await asyncio.sleep(delay)
-            await flush_now(key)
+            if current_task is None or task_map.get(key) is not current_task:
+                return
+            # Only the debounce sleep is replaceable, not an in-flight dispatch.
+            task_map.pop(key)
+            self._media_dispatch_tasks.add(current_task)
+            try:
+                await flush_now(key)
+            finally:
+                self._media_dispatch_tasks.discard(current_task)
         finally:
             if task_map.get(key) is current_task:
                 task_map.pop(key, None)

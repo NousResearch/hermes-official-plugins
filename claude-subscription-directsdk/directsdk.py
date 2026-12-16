@@ -1632,10 +1632,18 @@ class Client:
             ident = hashlib.sha256(json.dumps([resolved, sorted(env.items()), upstream and [upstream.url, upstream.proxy],
                                                kwargs['model'], body, system, session_id], default=str).encode()).hexdigest()
             enabled, cap = session_settings()
-            if not enabled or (not manifest and kwargs.get('hermes_auxiliary') is not True):
-                # Session mode was turned off, or the agent's own call carries no tools: a process kept before (even one
-                # parked) cannot serve it and ends now. An auxiliary call (title, summary) leaves it alone.
-                self._end_session()
+            # max_sessions 0 keeps no process for this profile, one kept under a higher cap before included. A resume
+            # asks for no place, so the cap is read here, as session_mode is, and not only when a new process asks.
+            off = 'session_mode off' if not enabled else 'max_sessions 0' if cap == 0 else None
+            enabled = off is None
+            ends = off or (not manifest and kwargs.get('hermes_auxiliary') is not True and 'no tools')
+            if ends:
+                # Session mode is off for this profile, or the agent's own call carries no tools: a process kept before
+                # (even one parked) cannot serve it and ends now. An auxiliary call (title, summary) leaves it alone
+                # unless the profile keeps none.
+                if self._end_session():
+                    logger.debug('Claude session ended (%s): %s', ends, 'this call cannot use it' if ends == 'no tools'
+                                 else 'every step of this profile runs per-call')
             # An auxiliary call (summary, title) or a tool-less one is a single step: a one-shot, never kept.
             session = bool(enabled and manifest and kwargs.get('hermes_auxiliary') is not True)
             # Kept mode runs only on a Claude Code version the session tests passed on; any other runs per-call. The

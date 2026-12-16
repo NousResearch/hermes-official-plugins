@@ -148,3 +148,119 @@ def test_the_kept_process_registry_is_whole_when_another_profile_can_find_it(mon
     atexit.unregister(copy._kill_draining)
     assert published == [True], 'the registry was published before its set and lock'
     assert copy._live is sys.modules[key].natives and copy._live_lock is sys.modules[key].lock
+
+
+class Resumed(Exception):
+    """The step continued the kept process (stopped where it would build per-call's request to prove it)."""
+
+
+class Launched(Exception):
+    """The step launched a process: ``args`` is whether it was to be kept, and the place it holds."""
+
+
+class Kept:
+    """A process a step under ``max_sessions`` 1 kept on this client: waiting for its user, or parked on a tool call."""
+
+    def __init__(self, parked):
+        self.idle, self.idle_since = SimpleNamespace(cancel=lambda: None), None if parked else 1.0
+        self.serving, self.doubt, self.proven, self.ended = False, None, False, []
+
+    def settled(self):
+        return True
+
+    def stop_watch(self):
+        pass
+
+    def resumes(self, frames):
+        return SimpleNamespace()  # continues: any history it is shown
+
+    def kill(self):
+        self.ended.append('kill')
+
+    def release(self):
+        self.ended.append('release')
+        with directsdk._live_lock:
+            directsdk._live.discard(self)
+
+
+@pytest.fixture
+def two_turns(tmp_path, monkeypatch):
+    """One client across two steps, the profile's ``max_sessions`` read per step; a kept process from the first."""
+    setting = {'cap': 1}
+    monkeypatch.setattr(directsdk, 'apply_traffic_policy', lambda env: env)
+    monkeypatch.setattr(directsdk, 'session_settings', lambda: (True, setting['cap']))
+    monkeypatch.setattr(directsdk, 'claude_version', lambda *_: (True, min(directsdk_setup.session_versions())))
+    monkeypatch.setattr(directsdk, 'session_min_rounds', lambda: 0)
+    resume, resumed = directsdk.Client._resume, []
+
+    def matching(self, ident, frames, version):
+        kept = self._session
+        if kept is not None:
+            kept.ident, kept.version = ident, version  # launched with this step's own settings and binary
+        native, how = resume(self, ident, frames, version)
+        resumed.append(native)
+        return native, how
+
+    def per_call_request(self, *args):
+        raise Resumed()
+
+    def launch(self, *args):
+        raise Launched(args[11], args[12])
+    monkeypatch.setattr(directsdk.Client, '_resume', matching)
+    monkeypatch.setattr(directsdk.Client, '_per_call_request', per_call_request)
+    monkeypatch.setattr(directsdk.Client, '_launch', launch)
+    client = directsdk.Client(command=[sys.executable, '-I', str(Path(__file__).parent / 'fixtures/lifecycle_cli.py')], timeout=2,
+                              env={'HOME': str(tmp_path), 'PATH': '', 'ANTHROPIC_BASE_URL': 'http://127.0.0.1:9'})
+
+    def keep(parked=False):
+        kept = Kept(parked)
+        with directsdk._live_lock:
+            directsdk._live.add(kept)
+        client._session = client._kept['native'] = kept
+        return kept
+
+    def step(cap, **extra):
+        setting['cap'] = cap
+        return client.create(model='sonnet', messages=[{'role': 'user', 'content': 'go'}], tools=TOOLS, **extra)
+    yield SimpleNamespace(client=client, keep=keep, step=step, resumed=resumed)
+    client._session = client._kept['native'] = None
+    client.close()
+    with directsdk._live_lock:
+        directsdk._live.clear()
+
+
+def test_the_same_cap_continues_the_kept_process(two_turns):
+    kept = two_turns.keep()
+    with pytest.raises(Resumed):
+        two_turns.step(1)
+    assert two_turns.resumed == [kept]
+
+
+@pytest.mark.parametrize('parked', [False, True], ids=['idle', 'parked'])
+def test_max_sessions_set_to_zero_ends_the_kept_process_and_the_step_runs_per_call(two_turns, parked, caplog):
+    """README: ``max_sessions`` 0 keeps no process for the profile. A kept process from a step under 1 used to be
+    resumed: the cap was read only when a new process asked for a place."""
+    kept = two_turns.keep(parked)
+    caplog.set_level('DEBUG', logger='directsdk')
+    with pytest.raises(Launched) as launched:
+        two_turns.step(0)
+    assert launched.value.args == (False, None), 'the step must run per-call and take no place'
+    assert two_turns.resumed == []
+    assert kept.ended == ['kill', 'release'] and two_turns.client._session is None and held() == 0
+    assert [r.getMessage() for r in caplog.records if 'Claude session ended' in r.getMessage()] == [
+        'Claude session ended (max_sessions 0): every step of this profile runs per-call']
+
+
+def test_an_auxiliary_call_at_max_sessions_zero_ends_the_kept_process_too(two_turns):
+    """As with session_mode off: a title or summary call at 0 ends what the agent kept, and runs one-shot itself."""
+    kept = two_turns.keep()
+    with pytest.raises(Launched) as launched:
+        two_turns.step(0, hermes_auxiliary=True)
+    assert launched.value.args == (False, None) and kept.ended == ['kill', 'release'] and held() == 0
+
+
+def test_max_sessions_zero_never_keeps_a_process(two_turns):
+    for _ in range(2):
+        with pytest.raises(Launched) as launched:
+            two_turns.step(0)
+        assert launched.value.args == (False, None) and two_turns.client._session is None and held() == 0

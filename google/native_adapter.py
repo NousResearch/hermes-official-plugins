@@ -7,7 +7,6 @@ multi-turn tool loop (auth churn, tool-call replay, thought signatures); native 
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import logging
@@ -311,7 +310,7 @@ def _parse_data_url(url: str) -> Optional[tuple[str, str]]:
     if not isinstance(url, str) or not url.startswith("data:"):
         return None
     header, sep, encoded = url.partition(",")
-    if not sep or ";base64" not in header.lower():
+    if not sep or not header.lower().endswith(";base64"):
         return None
     mime = header[5:].split(";", 1)[0].strip().lower()
     cleaned = _clean_strict_base64(encoded)

@@ -231,9 +231,9 @@ def test_card_send_multi_card_stops_on_refusal():
 
     Verifies that:
     1. Card 1 succeeds and is delivered
-    2. Card 2 is refused (content invalid) → triggers per-card fallback to text
-    3. send_chunks stops after the failed unit — card 3 is NOT sent
-    4. The result carries partial_overflow metadata
+    2. Card 2's entire fallback chain fails (interactive → post → text all fail)
+    3. send_chunks stops — card 3 is NOT sent
+    4. The result carries partial_overflow metadata (delivered_chunks=1)
     """
     inst = _make_full_card_adapter()
     call_log = []
@@ -245,36 +245,40 @@ def test_card_send_multi_card_stops_on_refusal():
         if idx == 0:
             # Card 1 — interactive succeeds
             return SimpleNamespace(success=lambda: True, code=0, msg="success", data=SimpleNamespace(message_id="om_1"))
-        if idx == 1:
-            # Card 2 — interactive refused (triggers fallback chain in _send_single)
-            raise Exception("content format of the post type is incorrect")
-        if idx == 2:
-            # Card 2 fallback — post also refused
-            return SimpleNamespace(success=lambda: False, code=230001, msg="content format of the post type is incorrect")
-        if idx == 3:
-            # Card 2 fallback — text succeeds
-            return SimpleNamespace(success=lambda: True, code=0, msg="success", data=SimpleNamespace(message_id="om_2_text"))
-        # Card 3 should NOT be reached — if we get here, test fails
-        return SimpleNamespace(success=lambda: True, code=0, msg="success", data=SimpleNamespace(message_id="om_3"))
+        # All subsequent calls fail — card 2's interactive, post, and text
+        # all get refused, so _send_single returns a failed result and
+        # send_chunks stops before reaching card 3.
+        if msg_type == "text":
+            # text fallback also fails — entire chain exhausted
+            return SimpleNamespace(success=lambda: False, code=230001, msg="text also failed")
+        raise Exception("content format of the post type is incorrect")
 
     inst._feishu_send_with_retry = _mock_send_with_retry
     inst.format_message = lambda c: c
     inst.truncate_message = lambda c, limit: [c]
 
-    # Build content that will split into 3+ cards (each card ≈ 15KB limit)
+    # Build content that splits into 3+ cards
     long_paragraph = "This is a paragraph of text. " * 200 + "\n\n"
     content = "# Title\n\n" + long_paragraph * 25
 
     result = asyncio.run(inst.send("oc_chat", content))
 
-    # Card 1 succeeded, card 2's fallback chain also succeeded (text),
-    # so send_chunks sees two successes.  But if the content only produces
-    # 2 units, we can't test 3-card stopping.  The important assertion is:
-    # no call_log entry should correspond to card 3 being sent as interactive
-    # (i.e. after card 2's full fallback chain completes).
+    # Card 1 succeeded, card 2 failed entirely → send_chunks stops
     assert isinstance(result, _adapter.SendResult)
-    # Verify card 1 was sent
-    assert call_log[0][0] == "interactive", f"First call should be interactive, got {call_log[0]}"
+    assert not result.success, f"Should fail after card 2 refusal, got success"
+    # Card 1 was interactive
+    assert call_log[0] == ("interactive", 0), f"First call should be interactive, got {call_log[0]}"
+    # Card 2 tried interactive (idx=1), post (idx=2), text (idx=3) = 3 fallback attempts
+    # Count how many 'interactive' calls happened — should be exactly 2 (card1 + card2)
+    interactive_calls = [c for c in call_log if c[0] == "interactive"]
+    assert len(interactive_calls) <= 2, (
+        f"Card 3 should not be attempted; interactive calls: {interactive_calls}"
+    )
+    # Verify partial_overflow metadata from send_chunks
+    raw = result.raw_response
+    if isinstance(raw, dict):
+        assert raw.get("partial_overflow") is True, f"Expected partial_overflow=True, got {raw}"
+        assert raw.get("delivered_chunks") == 1, f"Expected delivered_chunks=1, got {raw}"
 
 
 def test_card_edit_fallback_card_to_post_to_text():
@@ -449,6 +453,11 @@ def test_card_edit_overflow_refusal_returns_partial():
 
     # First card update succeeded, but overflow cards were refused
     # Result should indicate partial failure
-    if send_calls:  # Only test if content actually split into multiple cards
-        assert not result.success, "Result should be failure when overflow card is refused"
-        assert "partial" in (result.error or "").lower(), f"Error should mention partial, got: {result.error}"
+    assert send_calls, "Content should split into multiple cards for this test"
+    assert not result.success, "Result should be failure when overflow card is refused"
+    assert "partial" in (result.error or "").lower(), f"Error should mention partial, got: {result.error}"
+    # Verify partial_overflow metadata
+    raw = result.raw_response
+    assert isinstance(raw, dict) and raw.get("partial_overflow") is True, (
+        f"Expected partial_overflow in raw_response, got: {raw}"
+    )

@@ -745,6 +745,21 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
     return elements
 
 
+def _card_source_from_payload(payload: str) -> str:
+    """Extract markdown source text from a card JSON payload (module-level).
+
+    Used by ``_resplit_and_send_card`` to recover the markdown content of
+    unsent cards for plain-text fallback.
+    """
+    try:
+        result = "\n".join(
+            e.get("content", "") for e in json.loads(payload)["body"]["elements"]
+        )
+        return result or payload
+    except (KeyError, json.JSONDecodeError, TypeError, AttributeError):
+        return payload
+
+
 def _build_markdown_card_payload(content: str, *, streaming: bool = False) -> "str | List[str]":
     """Build Card JSON 2.0 payload(s) for markdown content.
 
@@ -2421,7 +2436,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             # Wrap _send_single so it matches the send_chunks(chunks, send_one)
             # contract: send_one(unit) -> SendResult.  send_chunks provides
             # partial_overflow tracking that the gateway reads downstream.
-            async def _send_unit(unit: tuple) -> SendResult:
+            async def _send_unit(unit: tuple[str, str, str]) -> SendResult:
                 t, p, src = unit
                 resp = await _send_single(t, p, src)
                 return self._finalize_send_result(resp, "send failed")
@@ -2483,8 +2498,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         the caller to fall back to post/text for the whole content).
 
         When a card is refused *mid-sequence* (some cards already landed), the
-        last successful response is returned so the caller does **not** re-send
-        content that was already delivered.
+        remaining unsent cards are collected and sent as plain text so no
+        content is lost.  The last successful response is returned so the
+        caller does **not** re-send content that was already delivered.
         """
         halved = max(1, max_tables // 2)
         try:
@@ -2503,8 +2519,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         idx + 1, len(cards),
                     )
                     if last is not None:
-                        # Some cards already landed — return the last success
-                        # so the caller does NOT fallback the whole content.
+                        # Some cards already landed.  Fall back to plain text
+                        # for the unsent cards so no content is lost.
+                        unsent = cards[idx:]
+                        unsent_text = "\n".join(
+                            _card_source_from_payload(c) for c in unsent
+                        )
+                        if unsent_text.strip():
+                            try:
+                                await self._feishu_send_with_retry(
+                                    chat_id=chat_id, msg_type="text",
+                                    payload=json.dumps(
+                                        {"text": _strip_markdown_to_plain_text(unsent_text)},
+                                        ensure_ascii=False,
+                                    ),
+                                    reply_to=reply_to, metadata=metadata,
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "[Feishu] Failed to send unsent resplit content as text",
+                                    exc_info=True,
+                                )
                         return last
                     # Very first card refused — signal caller to try post/text
                     return None
@@ -2609,6 +2644,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                             success=False,
                             error=f"edit partial: overflow card {idx + 1}/{len(remaining)} refused",
                             message_id=message_id,
+                            raw_response={
+                                "partial_overflow": True,
+                                "delivered_chunks": idx,
+                                "total_chunks": len(remaining),
+                            },
                         )
                         break
 

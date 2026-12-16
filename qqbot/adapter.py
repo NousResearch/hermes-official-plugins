@@ -1533,7 +1533,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     @staticmethod
     def _rest_path(chat_type: str, target_id: str, endpoint: str) -> str:
         """``/v2/{users|groups}/{id}/{endpoint}`` for a c2c user or a group."""
-        kind = "users" if chat_type == "c2c" else "groups"
+        if chat_type == "c2c":
+            kind = "users"
+        elif chat_type == "group":
+            kind = "groups"
+        else:
+            raise ValueError(f"Unsupported QQ v2 REST chat_type: {chat_type!r}")
         return f"/v2/{kind}/{target_id}/{endpoint}"
 
     @classmethod
@@ -1563,11 +1568,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _send_group_text(self, group_openid, content, reply_to=None, keyboard=None) -> SendResult:
         return await self._send_text_to("group", group_openid, content, reply_to, keyboard)
 
-    _TEXT_SENDERS = {"c2c": "_send_c2c_text", "group": "_send_group_text", "guild": "_send_guild_text"}
+    _TEXT_SENDERS = {
+        "c2c": "_send_c2c_text",
+        "group": "_send_group_text",
+        "guild": "_send_guild_text",
+        "dm": "_send_dm_text",
+    }
 
     def _text_sender(self, chat_type: str, *, keyboard_ok: bool = False):
-        """Bound text sender for *chat_type* (None if unsupported); guild lacks keyboards."""
-        if keyboard_ok and chat_type == "guild":
+        """Bound text sender for *chat_type* (None if unsupported); guild/dm lack keyboards."""
+        if keyboard_ok and chat_type not in ("c2c", "group"):
             return None
         name = self._TEXT_SENDERS.get(chat_type)
         return getattr(self, name) if name else None
@@ -1577,6 +1587,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if reply_to:
             body["msg_id"] = reply_to
         return await self._post_message(f"/channels/{channel_id}/messages", body)
+
+    async def _send_dm_text(self, guild_id: str, content: str, reply_to: Optional[str] = None) -> SendResult:
+        body: dict[str, Any] = {"content": content[: self.MAX_MESSAGE_LENGTH]}
+        if reply_to:
+            body["msg_id"] = reply_to
+        return await self._post_message(f"/dms/{guild_id}/messages", body)
 
     # ── Message recall ──
 
@@ -1705,8 +1721,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not await self._ensure_connected():
             return self._NOT_CONNECTED
         chat_type = self._guess_chat_type(chat_id)
-        if chat_type == "guild":
-            return SendResult(success=False, error="Guild media send not supported via this path")
+        if chat_type not in ("c2c", "group"):
+            return SendResult(success=False, error=f"Native media send not supported for chat_type {chat_type!r}")
 
         try:
             if self._is_url(media_source):

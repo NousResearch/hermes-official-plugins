@@ -139,6 +139,7 @@ def _token_ok():
 
 @pytest.mark.parametrize(("endpoint", "extra", "expected"), [
     ("/channels/", {}, {"content": "**notice**"}),
+    ("/dms/", {}, {"content": "**notice**"}),
     ("/v2/users/", {}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),
     ("/v2/users/", {"markdown_support": False}, {"content": "**notice**", "msg_type": 0}),
     ("/v2/groups/", {"markdown_support": True}, {"markdown": {"content": "**notice**"}, "msg_type": 2}),

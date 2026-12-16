@@ -116,6 +116,7 @@ class TestC2CStreamFrames:
         posts, api = _record([RuntimeError("down")])
         adapter._api_request = api
         assert await adapter.send_stream_frame("hi", chat_id="openid", turn_id="dead") is False
+        assert await adapter.send_stream_frame("", chat_id="openid", turn_id="dead") is False
         assert await adapter.send_stream_frame("hi", chat_id="openid", turn_id="dead", finalize=True) is False
         assert len(posts) == 1
 
@@ -136,13 +137,31 @@ class TestC2CStreamFrames:
 
     @pytest.mark.asyncio
     async def test_long_text_is_not_cut(self):
+        """QQ shows a reply of any length in one bubble; nothing is cut or split."""
         adapter = _adapter()
         posts, api = _record([{"id": "s"}, {"id": "s"}])
         adapter._api_request = api
-        long = "word " * 1000
+        long = "字" * 6000
         await adapter.send_stream_frame(long, chat_id="openid", turn_id="t1")
         assert await adapter.send_stream_frame(long, chat_id="openid", turn_id="t1", finalize=True) is True
+        assert len(posts) == 2
         assert posts[-1]["body"]["content_raw"] == long
+
+    @pytest.mark.asyncio
+    async def test_stream_frames_use_their_own_short_timeout(self):
+        """A non-final frame blocks core's reply loop while it is on the wire, so it
+        must not sit on the 30s default API timeout."""
+        adapter = _adapter()
+        timeouts = []
+
+        async def api(method, path, body=None, timeout=30.0):
+            timeouts.append(timeout)
+            return {"id": "s"}
+
+        adapter._api_request = api
+        await adapter.send_stream_frame("Hel", chat_id="openid", turn_id="t1")
+        await adapter.send_stream_frame("Hello", chat_id="openid", turn_id="t1", finalize=True)
+        assert timeouts == [adapter._C2C_FRAME_TIMEOUT_SECONDS] * 2
 
     @pytest.mark.asyncio
     async def test_frames_closer_than_the_interval_are_held_back(self):
@@ -176,7 +195,31 @@ class TestC2CStreamFrames:
         assert await adapter.send_stream_frame(
             "Hello!", chat_id="openid", turn_id="t1", finalize=True) is True
         assert [item["body"]["content_raw"] for item in posts] == ["Hel", "Hello!"]
-        assert not adapter._c2c_flush_tasks
+        stream = adapter._c2c_streams["openid\nt1"]
+        assert stream.status == "closed" and stream._flush_task is None  # the held frame was dropped
+
+    @pytest.mark.asyncio
+    async def test_overlapping_frames_never_post_at_the_same_time(self):
+        """Two requests in flight would share an ``index``. A frame is posted only
+        after the one before it has returned, however long that request takes."""
+        adapter = _adapter()
+        entered, gate = [], asyncio.Event()
+
+        async def api(method, path, body=None, timeout=30.0):
+            entered.append(body["index"])
+            await gate.wait()
+            return {"id": "stream-9"}
+
+        adapter._api_request = api
+        first = asyncio.create_task(adapter.send_stream_frame("Hel", chat_id="openid", turn_id="t1"))
+        await asyncio.sleep(0)  # the first frame's request is on the wire
+        second = asyncio.create_task(adapter.send_stream_frame("Hello", chat_id="openid", turn_id="t1"))
+        await asyncio.sleep(0)
+        assert entered == [0]
+
+        gate.set()
+        assert [await first, await second] == [True, True]
+        assert entered == [0, 1]
 
     @pytest.mark.asyncio
     async def test_empty_seed_reopens_a_finished_turn(self):
@@ -319,15 +362,20 @@ def _run_adapter(fail_on=()):
     return adapter, posts
 
 
-async def _run_turn(adapter, feed, final=None):
-    """Drive the real core consumer as the gateway does: run(), events, finish()."""
+async def _run_turn(adapter, feed, final=None, wait=None):
+    """Drive the real core consumer as the gateway does: run(), events, finish().
+
+    ``wait`` replaces the plain ``await task`` with core's own bounded wait."""
     consumer = GatewayStreamConsumer(
         adapter, "openid", StreamConsumerConfig(chat_type="dm", cursor=""), initial_reply_to_id="in-1")
     task = asyncio.create_task(consumer.run())
     await asyncio.sleep(_SETTLE)
     await feed(consumer)
     consumer.finish(final)
-    await task
+    if wait is None:
+        await task
+    else:
+        await wait(task)
     return consumer
 
 
@@ -416,3 +464,86 @@ class TestNativeConsumerRun:
         await _run_turn(adapter, feed)
         adapter.send.assert_not_awaited()
         assert _closed_bubbles(posts) == ["Before the prompt", "After the answer"]
+
+    @pytest.mark.asyncio
+    async def test_close_waits_for_an_update_still_in_flight(self):
+        """A slow held frame is on the wire when the turn ends. Posting the close beside it
+        would send two requests with the same index."""
+        adapter, _posts = _run_adapter()
+        adapter._C2C_FRAME_INTERVAL_SECONDS = 0.6
+        accepted, inflight = [], []
+
+        async def api(method, path, body=None, timeout=30.0):
+            if inflight:
+                raise RuntimeError("index already in use")
+            inflight.append(body["index"])
+            try:
+                await asyncio.sleep(0.3)
+                accepted.append((body["index"], body["input_state"], body["content_raw"]))
+                return {"id": "stream-9"}
+            finally:
+                inflight.pop()
+
+        adapter._api_request = api
+
+        async def feed(consumer):
+            consumer.on_delta("Hel")
+            await asyncio.sleep(0.25)  # the first frame's request is still blocking core's loop
+            consumer.on_delta("lo wor")  # its frame arrives inside the interval: held back
+            await asyncio.sleep(0.45)  # the held frame's request starts 0.25s in and is now in flight
+
+        await _run_turn(adapter, feed, final="Hello world")
+        adapter.send.assert_not_awaited()
+        assert accepted == [(0, 1, "Hel"), (1, 1, "Hello wor"), (2, 10, "Hello world")]
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_close_while_it_waits_for_a_flush_stops_the_close(self):
+        """Core cancels the stream task when its wait runs out. The close must stop
+        then, not carry on and post after core has moved on."""
+        adapter = _adapter()
+        adapter._C2C_FRAME_INTERVAL_SECONDS = 0.05
+        posts, inflight, release = [], asyncio.Event(), asyncio.Event()
+
+        async def api(method, path, body=None, timeout=30.0):
+            posts.append(body)
+            if body["content_raw"] == "Hello":
+                inflight.set()
+                await release.wait()
+            return {"id": "stream-9"}
+
+        adapter._api_request = api
+        await adapter.send_stream_frame("Hel", chat_id="openid", turn_id="t1")
+        await adapter.send_stream_frame("Hello", chat_id="openid", turn_id="t1")  # held back, then in flight
+        await asyncio.wait_for(inflight.wait(), 1.0)
+        close = asyncio.create_task(adapter.send_stream_frame("Hello!", chat_id="openid", turn_id="t1", finalize=True))
+        await asyncio.sleep(0)  # the close is now waiting for the flush
+
+        close.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await close
+        assert [body["input_state"] for body in posts] == [1, 1]  # no close frame went out
+
+    @pytest.mark.asyncio
+    async def test_slow_close_leaves_time_for_core_to_send_the_answer(self):
+        """Core cancels the stream task after 5s. When every close attempt is slow and
+        rejected, the retries alone outlast that wait and the answer is never sent."""
+        from gateway.run_turn import GatewayTurnMixin
+
+        adapter, _posts = _run_adapter()
+        adapter._C2C_FINALIZE_RETRY_BASE_DELAY = type(adapter)._C2C_FINALIZE_RETRY_BASE_DELAY  # 0.5s, 1s
+        accepted = []
+
+        async def api(method, path, body=None, timeout=30.0):
+            if body["input_state"] == 10:
+                await asyncio.sleep(1.1)
+                raise RuntimeError("down")
+            accepted.append(body["content_raw"])
+            return {"id": "stream-9"}
+
+        adapter._api_request = api
+        await _run_turn(
+            adapter, lambda c: _deltas(c, "Example: "), final=_CODE, wait=GatewayTurnMixin._await_stream_task)
+        adapter.send.assert_called_once()
+        assert adapter.send.call_args.kwargs["content"] == _CODE
+        assert accepted == ["Example: "]  # the bubble kept this; the answer arrived through send()

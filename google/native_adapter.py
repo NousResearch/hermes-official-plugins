@@ -874,6 +874,7 @@ class GeminiNativeClient:
         # The next hop, or a dropped stream, resends the request with it; ``sends`` bounds a stuck token.
         resume, sends = None, 0
         while True:
+            finished = False
             try:
                 headers = {**self._headers(), "Accept": "text/event-stream"}
                 with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
@@ -887,6 +888,8 @@ class GeminiNativeClient:
                             cand = {**event["candidates"][0], "finishReason": "MAX_TOKENS"}
                             event, token = {**event, "candidates": [cand], "usageMetadata": merge_hop_usage(hop_usage)}, None
                         chunks = translate_stream_event(event, model, tool_call_indices)
+                        if any(c.choices[0].finish_reason is not None for c in chunks):
+                            finished = True
                         if token or chunks:  # a token commits its own event's chunks; a later chunk voids it
                             resume, sends = token, 0 if token else sends
                         yield from chunks
@@ -894,8 +897,10 @@ class GeminiNativeClient:
                 if not resume or sends >= _MAX_TOKEN_SENDS:  # nothing committed to resume from: retry from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", exc)
-            if not resume or sends >= _MAX_TOKEN_SENDS:
+            if finished:
                 return
+            if not resume or sends >= _MAX_TOKEN_SENDS:
+                raise GeminiAPIError("Gemini stream ended before a terminal finishReason", code="gemini_stream_error")
             body, sends = {**request, "continuationToken": resume}, sends + 1
 
 

@@ -138,9 +138,13 @@ class GeminiClient(GeminiNativeClient):
             if resume is None or sends >= _MAX_TOKEN_SENDS or (state.hop_done and state.completed_hops >= max_hops):
                 if state.hop_done:
                     yield wire.finish_ceiling(model, state)  # nothing to continue from, or the hop ceiling: cut short
-                elif dropped is not None:  # nothing committed to resume from: the turn is retried from the start
+                    return
+                if dropped is not None:  # nothing committed to resume from: the turn is retried from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {dropped}", code="gemini_stream_error") from dropped
-                return
+                raise GeminiAPIError(
+                    f"Gemini stream ended before interaction.completed (status {state.status or 'unknown'})",
+                    code="gemini_stream_error",
+                )
             if not state.hop_done:
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", dropped or "ended early")
                 state.close_dropped_hop()

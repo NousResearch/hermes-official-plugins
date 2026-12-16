@@ -900,6 +900,29 @@ class TestCliWiring:
 # ---------------------------------------------------------------------------
 
 class TestSyncManifest:
+    def test_retry_directory_failure(self, claude_tree, hermes_home):
+        skills = hermes_home / "skills"
+        (hermes_home / "config.yaml").write_text("{}", encoding="utf-8")
+        skills.touch()
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("claude-code", claude_tree)
+        skills.unlink()
+        self._run_command(None, None, sync=True)
+        assert (skills / "claude-code-imports" / "deploy-helper" / "SKILL.md").is_file()
+
+    def test_mcp_write_failure(self, codex_tree, hermes_home, monkeypatch):
+        from agent_importers_plugin import importer
+
+        def denied(path, config):
+            raise PermissionError("profile read-only")
+
+        monkeypatch.setattr(importer, "write_config_file", denied)
+        report = AgentImporter("codex", codex_tree, hermes_home, execute=True).run()
+        assert (hermes_home / "memories" / "MEMORY.md").is_file()
+        servers = [item for item in report["items"] if item["kind"] == "mcp-servers"]
+        assert [item["status"] for item in servers] == ["error"]
+        assert report["summary"]["error"] == 1
+
     def _run_command(self, agent, source, dry_run=False, sync=False):
         import types
         from agent_importers_plugin.cli import import_agent_command

@@ -208,7 +208,7 @@ Every successful import registers its source in the profile's `import-sync.json`
 
 - The change check is a digest over exactly the files the importer reads; credential files never trigger a sync.
 - Skills previously imported are refreshed in place when the source copy changes, unless you edited the imported copy (then it is a conflict and left alone).
-- A run with errors keeps the old digest, so the next sync retries.
+- A run with errors removes the stored digest, so the next sync retries.
 
 `hermes profile create <name> --clone --sync-imports` carries the manifest into a new profile, so `hermes -p <name> import-agent --sync` keeps pulling from the same trees.
 

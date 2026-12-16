@@ -478,11 +478,12 @@ class AgentImporter:
             return
 
         def write() -> Optional[str]:
-            destination.parent.mkdir(parents=True, exist_ok=True)
             # Snapshot first (``<name>.bak.<unix_ts>``, as MemoryStore does); never rewrite the
             # store when the safety net failed.
-            step = "back up existing"
+            step = "create directory for"
             try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                step = "back up existing"
                 if destination.exists():
                     backup = destination.with_suffix(f"{destination.suffix}.bak.{int(time.time())}")
                     shutil.copy2(destination, backup)
@@ -536,9 +537,13 @@ class AgentImporter:
             self.record(kind, label, destination, "skipped", "All patterns already present")
             return
 
-        def write() -> None:
+        def write() -> Optional[str]:
             parent[config_path[-1]] = merged
-            write_config_file(destination, config)
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                return f"Could not write {destination}: {exc}"
+            return None
 
         self.apply(kind, label, destination, "Would merge patterns", write,
                    {"added_patterns": added, **unmapped})
@@ -554,7 +559,7 @@ class AgentImporter:
             return
         existing = config.get("mcp_servers")
         existing = existing if isinstance(existing, dict) else {}
-        added = 0
+        pending = []
         for name, srv in servers.items():
             if not isinstance(srv, dict):
                 self.record(kind, name, None, "skipped", "Server entry is not a mapping")
@@ -569,11 +574,17 @@ class AgentImporter:
                 self.record(kind, name, None, "skipped", "Server has neither a command nor a url")
                 continue
             existing[name] = hermes_srv
-            added += 1
-            self.record(kind, name, f"config.yaml mcp_servers.{name}", "imported")
-        if added > 0 and self.execute:
+            pending.append(name)
+        error = ""
+        if pending and self.execute:
             config["mcp_servers"] = existing
-            write_config_file(destination, config)
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                error = f"Could not write {destination}: {exc}"
+        for name in pending:
+            self.record(kind, name, f"config.yaml mcp_servers.{name}",
+                        "error" if error else "imported", error)
 
     def import_skills(self, source_root: Path, recursive: bool = False) -> None:
         """skills/<name>/SKILL.md dirs → HERMES_HOME/skills/<category>/<name>.
@@ -632,11 +643,11 @@ class AgentImporter:
                 # Stage beside the destination and swap only after a complete copy: the old code
                 # deleted the installed skill first, so a failed copytree (disk full, unreadable
                 # source) destroyed a working skill and aborted the whole import.
-                destination.parent.mkdir(parents=True, exist_ok=True)
                 staging = destination.with_name(f".{destination.name}.importing")
                 previous = destination.with_name(f".{destination.name}.previous")
-                shutil.rmtree(staging, ignore_errors=True)
                 try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.rmtree(staging, ignore_errors=True)
                     shutil.copytree(skill_dir, staging)
                     if destination.exists():
                         shutil.rmtree(previous, ignore_errors=True)

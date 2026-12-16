@@ -2743,14 +2743,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def _enqueue_media_event(self, event: MessageEvent) -> None:
         key = self._media_batch_key(event)
         existing = self._pending_media_batches.get(key)
-        if existing is None:
+        if existing is None or not self._media_batch_is_compatible(existing, event):
             self._pending_media_batches[key] = event
             self._schedule_media_batch_flush(key)
-            return
-        if not self._media_batch_is_compatible(existing, event):
-            await self._flush_media_batch_now(key)
-            self._pending_media_batches[key] = event
-            self._schedule_media_batch_flush(key)
+            if existing is not None:
+                await self._handle_message_with_guards(existing)
             return
         existing.absorb_turn_input(event)
         existing.media_urls.extend(event.media_urls)
@@ -2999,26 +2996,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         chunk_len = len(event.text or "")
 
         def _start_batch() -> None:
+            # Publish the successor before dispatch can yield to another enqueue.
+            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             self._pending_text_batches[key] = event
             self._pending_text_batch_counts[key] = 1
             self._schedule_text_batch_flush(key)
 
         existing = self._pending_text_batches.get(key)
         if existing is None:
-            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             _start_batch()
             return
         if not self._text_batch_is_compatible(existing, event):
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         next_count = self._pending_text_batch_counts.get(key, 1) + 1
         appended_text = event.text or ""
         next_text = f"{existing.text}\n{appended_text}" if existing.text and appended_text else (existing.text or appended_text)
         if next_count > self._text_batch_max_messages or len(next_text) > self._text_batch_max_chars:
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         existing.text = next_text

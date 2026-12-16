@@ -28,7 +28,9 @@ collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admissio
 
 
 def _folder(path):
-    return os.path.normcase(os.path.abspath(path))
+    # Resolved, so a folder reached through a symlink is the folder it points to: on merged-/usr Linux /bin is /usr/bin,
+    # and a lookup in an env with no PATH searches os.defpath (/bin:/usr/bin).
+    return os.path.normcase(os.path.realpath(path))
 
 
 def _is_claude(path):

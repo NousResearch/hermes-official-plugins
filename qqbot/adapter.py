@@ -193,7 +193,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._chat_type_map: dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
         self._seen_message_ids: dict[str, float] = {}  # inbound message_id → seen_at (time.time())
-        self._seen_message_order: list[str] = []
+        self._dedup_write_lock = asyncio.Lock()
         self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
         self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
@@ -668,28 +668,27 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                    if isinstance(k, str) and k.strip() and isinstance(v, (int, float))
                    and now - float(v) < DEDUP_WINDOW_SECONDS}
         sorted_ids = sorted(entries, key=lambda k: entries[k], reverse=True)[:DEDUP_MAX_SIZE]
-        self._seen_message_order = list(reversed(sorted_ids))
-        self._seen_message_ids = {k: entries[k] for k in sorted_ids}
+        self._seen_message_ids = {k: entries[k] for k in reversed(sorted_ids)}
 
-    def _persist_seen_message_ids(self) -> None:
-        recent = self._seen_message_order[-DEDUP_MAX_SIZE:]
-        payload = {"message_ids": {k: self._seen_message_ids[k] for k in recent if k in self._seen_message_ids}}
+    def _persist_seen_message_ids(self, snapshot: dict[str, float]) -> None:
         try:
-            atomic_json_write(self._dedup_state_path, payload, indent=None)
+            atomic_json_write(self._dedup_state_path, {"message_ids": snapshot}, indent=None)
         except OSError:
             logger.warning("[%s] Failed to persist dedup state to %s", self._log_tag, self._dedup_state_path, exc_info=True)
 
     async def _is_duplicate_message(self, msg_id: str) -> bool:
         """True for an id seen within DEDUP_WINDOW_SECONDS, also across restarts (Resume replays, #119848)."""
         now = time.time()
-        seen_at = self._seen_message_ids.get(msg_id)
+        seen_ids = self._seen_message_ids
+        seen_at = seen_ids.get(msg_id)
         if seen_at is not None and now - seen_at < DEDUP_WINDOW_SECONDS:
             return True
-        self._seen_message_ids[msg_id] = now
-        self._seen_message_order.append(msg_id)
-        while len(self._seen_message_order) > DEDUP_MAX_SIZE:
-            self._seen_message_ids.pop(self._seen_message_order.pop(0), None)
-        await asyncio.to_thread(self._persist_seen_message_ids)
+        seen_ids.pop(msg_id, None)  # Move an expired ID to the newest position.
+        seen_ids[msg_id] = now
+        while len(seen_ids) > DEDUP_MAX_SIZE:
+            seen_ids.pop(next(iter(seen_ids)))
+        async with self._dedup_write_lock:
+            await asyncio.to_thread(self._persist_seen_message_ids, seen_ids.copy())
         return False
 
     async def _on_message(self, event_type: str, d: Any) -> None:

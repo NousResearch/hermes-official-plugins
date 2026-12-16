@@ -248,6 +248,74 @@ class TestFeishuCardQuoteContent(unittest.TestCase):
 
         self.assertEqual(normalized.text_content, "Hello")
 
+    def test_select_static_quote_keeps_option_labels_only(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        options = [
+            {"text": {"tag": "plain_text", "content": f"Color {i}"}, "value": f"opt_{i}"}
+            for i in range(1, 7)
+        ]
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "Hello"},
+                            {
+                                "tag": "select_static",
+                                "name": "color_id",
+                                "placeholder": {"tag": "plain_text", "content": "Choose"},
+                                "options": options,
+                            },
+                            {"tag": "markdown", "content": "After"},
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertIn("Color 1", normalized.text_content)
+        self.assertIn("After", normalized.text_content)
+        self.assertNotIn("opt_", normalized.text_content)
+        self.assertNotIn("color_id", normalized.text_content)
+        self.assertIn("Actions: Choose", normalized.text_content)
+        self.assertEqual(normalized.metadata["actions"], ["Choose"])
+
+    def test_select_static_action_label_uses_text_or_placeholder(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {
+                                "tag": "select_static",
+                                "name": "first_id",
+                                "text": {"tag": "plain_text", "content": "Pick one"},
+                                "options": [{"text": {"tag": "plain_text", "content": "A"}, "value": "a_value"}],
+                            },
+                            {
+                                "tag": "select_static",
+                                "name": "second_id",
+                                "placeholder": {"tag": "plain_text", "content": "Pick two"},
+                                "options": [{"text": {"tag": "plain_text", "content": "B"}, "value": "b_value"}],
+                            },
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.metadata["actions"], ["Pick one", "Pick two"])
+        self.assertNotIn("first_id", normalized.text_content)
+        self.assertNotIn("a_value", normalized.text_content)
+        self.assertNotIn("b_value", normalized.text_content)
+
 
 class TestFeishuAdapterMessaging(unittest.TestCase):
 

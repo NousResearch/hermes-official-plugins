@@ -766,13 +766,35 @@ def _card_display_fields(node: Any) -> Any:
         return [_card_display_fields(item) for item in node]
     if not isinstance(node, dict):
         return node
-    button = str(node.get("tag") or node.get("type") or "").strip().lower() == "button"
-    return {
-        key: _card_display_fields(item) for key, item in node.items()
-        if key != "behaviors"
-        and not (key == "value" and (button or isinstance(item, (dict, list))))
-        and not (button and key == "name")
-    }
+    tag = str(node.get("tag") or node.get("type") or "").strip().lower()
+    button = tag == "button"
+    select_static = tag == "select_static"
+    cleaned: dict[str, Any] = {}
+    for key, item in node.items():
+        if key == "behaviors":
+            continue
+        if select_static and key in {"name", "value"}:
+            continue
+        if select_static and key == "options" and isinstance(item, list):
+            cleaned[key] = [
+                {"text": option["text"]} if isinstance(option, dict) and "text" in option else {}
+                for option in item
+            ]
+            continue
+        if key == "value" and (button or isinstance(item, (dict, list))):
+            continue
+        if button and key == "name":
+            continue
+        cleaned[key] = _card_display_fields(item)
+    return cleaned
+
+
+def _card_text_value(value: Any) -> str:
+    if isinstance(value, str):
+        return _normalize_feishu_text(value)
+    if isinstance(value, dict):
+        return _first_non_empty_text(value.get("content"), value.get("text"))
+    return ""
 
 
 def _normalize_interactive_message(message_type: str, payload: dict[str, Any]) -> FeishuNormalizedMessage:
@@ -840,6 +862,8 @@ def _collect_action_labels(payload: Any) -> list[str]:
             continue
         if tag == "button":
             label = _first_non_empty_text(*_collect_text_segments(item.get("text"), in_rich_block=True))
+        elif tag == "select_static":
+            label = _first_non_empty_text(_card_text_value(item.get("text")), _card_text_value(item.get("placeholder")))
         else:
             label = _first_text_field(item, "text", "name", "value", deep=("text", "content", "name", "value"))
         if label:

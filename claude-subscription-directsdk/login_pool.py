@@ -21,14 +21,14 @@ try:
                                   apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                   powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
-    from .extra_usage import usage_percent
+    from .extra_usage import usage_percent, window_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
-    from extra_usage import usage_percent
+    from extra_usage import usage_percent, window_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -288,7 +288,7 @@ def _account_windows_open(limits):
     used = [usage_percent(entry.get("percent")) for entry in limits.get("limits") or ()
             if isinstance(entry, dict) and entry.get("kind") in ("session", "weekly_all")]
     if not limits.get("limits"):
-        used = [usage_percent(limits[name].get("utilization"), fraction=True) for name in ("five_hour", "seven_day")
+        used = [window_percent(limits[name]) for name in ("five_hour", "seven_day")
                 if isinstance(limits.get(name), dict)]
     return bool(used) and all(percent is not None and percent < 100 for percent in used)
 

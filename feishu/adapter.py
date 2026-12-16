@@ -761,8 +761,23 @@ def _normalize_share_chat_message(payload: dict[str, Any]) -> FeishuNormalizedMe
     )
 
 
+def _card_display_fields(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_card_display_fields(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    button = str(node.get("tag") or node.get("type") or "").strip().lower() == "button"
+    return {
+        key: _card_display_fields(item) for key, item in node.items()
+        if key != "behaviors"
+        and not (key == "value" and (button or isinstance(item, (dict, list))))
+        and not (button and key == "name")
+    }
+
+
 def _normalize_interactive_message(message_type: str, payload: dict[str, Any]) -> FeishuNormalizedMessage:
     card_payload = payload.get("card") if isinstance(payload.get("card"), dict) else payload
+    card_payload = _card_display_fields(card_payload)
     title = _first_non_empty_text(
         _find_header_title(card_payload), payload.get("title"),
         _find_first_text(card_payload, keys=("title", "summary", "subtitle")),
@@ -823,7 +838,10 @@ def _collect_action_labels(payload: Any) -> list[str]:
         tag = str(item.get("tag", "") or item.get("type", "")).strip().lower()
         if tag not in {"button", "select_static", "overflow", "date_picker", "picker"}:
             continue
-        label = _first_text_field(item, "text", "name", "value", deep=("text", "content", "name", "value"))
+        if tag == "button":
+            label = _first_non_empty_text(*_collect_text_segments(item.get("text"), in_rich_block=True))
+        else:
+            label = _first_text_field(item, "text", "name", "value", deep=("text", "content", "name", "value"))
         if label:
             labels.append(label)
     return _unique_lines(labels)
@@ -849,10 +867,11 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
         if not direct_text:
             i18n = value.get("i18n_content")
             if isinstance(i18n, dict):
-                localized = next((i18n[loc] for loc in _PREFERRED_LOCALES if i18n.get(loc)), None)
-                if localized is None:
-                    localized = next((item for item in i18n.values() if item), None)
-                segments.extend(_collect_text_segments(localized, in_rich_block=True))
+                for loc in dict.fromkeys((*_PREFERRED_LOCALES, *i18n)):
+                    lines = _collect_text_segments(i18n.get(loc), in_rich_block=True)
+                    if any(lines):
+                        segments.extend(lines)
+                        break
     for key, item in value.items():
         if key not in _SKIP_TEXT_KEYS and isinstance(item, (dict, list)):
             segments.extend(_collect_text_segments(item, in_rich_block=next_in_rich_block))

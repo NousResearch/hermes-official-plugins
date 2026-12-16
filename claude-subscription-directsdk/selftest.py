@@ -63,13 +63,27 @@ if sys.modules.setdefault(_KEY, _state) is _state:
 _state = sys.modules[_KEY]
 
 
-def plugin_version():
+def _read_plugin_version():
     try:
         text = (_PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
     except OSError:
         return "unknown"
     match = re.search(r"^version:\s*(\S+)", text, re.M)
     return match.group(1).strip("'\"") if match else "unknown"
+
+
+# Read once, at import: a temp cleaner can delete core's frozen copy of the plugin while Hermes runs (#406), and the
+# verdicts are kept under this version.
+_PLUGIN_VERSION = _read_plugin_version()
+
+
+def plugin_version():
+    return _PLUGIN_VERSION
+
+
+def _source_gone():
+    """The import copy this module ran from was deleted (#406): the child starts from this file, so no test can run."""
+    return not Path(__file__).is_file()
 
 
 def _binary_id(command):
@@ -148,6 +162,8 @@ def request(command, version):
     blocks: until a verdict exists, calls run per-call."""
     if not version or verdict(version, command) is not None:
         return
+    if _source_gone():
+        return  # no test can run, and its missing verdict would not be the binary's fail: calls run per-call
     with _state.lock:
         if _state.running or verdict(version, command) is not None:
             return
@@ -379,6 +395,8 @@ def _test(command, version):
             passed, reason, seconds = _run_once_more_on_fail(command, version)
         except Exception as error:  # a test that cannot run is a fail
             passed, reason, seconds = False, f"the test could not run: {error}", 0.0
+        if not passed and _source_gone():
+            return  # the copy went while the test ran: the fail is not the binary's, and nothing is kept
         if _binary_id(command) != tested:
             # The binary was replaced while it was tested: the verdict is not this one's. The next call tests it.
             _logger.info("claude-subscription-directsdk: Claude Code %s changed during its self-test; testing it again",

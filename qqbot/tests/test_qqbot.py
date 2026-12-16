@@ -127,13 +127,13 @@ class TestVoiceAttachmentTempCleanup:
         return QQAdapter(_make_config(**extra))
 
     def _setup_download_mocks(self, adapter, content=b"RIFFmock-wav-audio-data"):
-        response = mock.Mock()
-        response.content = content
-        response.headers = {"content-type": "audio/wav"}
-        response.raise_for_status = mock.Mock()
-
-        adapter._http_client = mock.AsyncMock()
-        adapter._http_client.get = mock.AsyncMock(return_value=response)
+        adapter._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, content=content, headers={"content-type": "audio/wav"}, request=request
+                )
+            )
+        )
 
     def test_temp_wav_cleaned_up_on_stt_failure(self):
         adapter = self._make_adapter(app_id="a", client_secret="b")

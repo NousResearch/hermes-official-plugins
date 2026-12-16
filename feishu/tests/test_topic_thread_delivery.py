@@ -142,3 +142,53 @@ def test_plain_text_fallback_strips_markdown_and_chunks_instead_of_rebuilding_po
         assert request.request_body.msg_type == "text"
         text = json.loads(request.request_body.content)["text"]
         assert "**" not in text and "](" not in text  # markdown stripped
+
+
+def test_failed_thread_lookup_is_not_cached_as_the_topic_anchor():
+    """A top-level fallback must never become the topic's anchor (regression).
+
+    It used to be cached, so the next anchorless send replied to it with
+    ``reply_in_thread=True`` and opened a new topic in the parent chat. Now the
+    failed lookup caches nothing, and the next send re-anchors on the first live
+    message found in the topic and replies in-thread."""
+    message_api = _RecordingMessageAPI()
+    adapter = _adapter_with(message_api)
+    lookup_result: dict[str, Optional[str]] = {"value": None}
+
+    async def _lookup(thread_id: str) -> Optional[str]:
+        return lookup_result["value"]
+
+    adapter._fetch_last_message_in_thread = _lookup
+
+    first = asyncio.run(adapter.send("oc_chat", "one", metadata={"thread_id": "omt_x"}))
+
+    assert first.success  # no anchor → top-level delivery, content kept
+    assert _kind(message_api) == ["create"]
+    assert "omt_x" not in adapter._thread_anchors  # the fallback was NOT cached
+
+    lookup_result["value"] = "om_live"
+    second = asyncio.run(adapter.send("oc_chat", "two", metadata={"thread_id": "omt_x"}))
+
+    assert second.success
+    assert _kind(message_api) == ["create", "reply"]  # re-anchored in the topic, not top-level
+    assert message_api.sent[1][1].message_id == "om_live"
+
+
+def test_stale_cached_anchor_reanchors_instead_of_losing_the_send():
+    """A withdrawn cached anchor must re-anchor on the fresh thread message, not drop."""
+    message_api = _RecordingMessageAPI(
+        reply_results=[_response(ok=False, code=230011, msg="withdrawn"), _response(ok=True)],
+    )
+    adapter = _adapter_with(message_api)
+    adapter._remember_thread_anchor("omt_s", "om_dead")
+
+    async def _fresh(thread_id: str) -> Optional[str]:
+        return "om_fresh"
+
+    adapter._fetch_last_message_in_thread = _fresh
+
+    result = asyncio.run(adapter.send("oc_chat", "topic reply", metadata={"thread_id": "omt_s"}))
+
+    assert result.success
+    anchors = [request.message_id for kind, request in message_api.sent if kind == "reply"]
+    assert anchors == ["om_dead", "om_fresh"]  # dead anchor tried once, then the fresh one

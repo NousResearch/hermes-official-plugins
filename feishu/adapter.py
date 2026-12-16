@@ -2004,7 +2004,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
             if thread_metadata:
                 state["thread_metadata"] = thread_metadata
-                self._remember_thread_anchor(thread_metadata.get("thread_id"), result.message_id)
             state_map[state_id] = state
         return result
 
@@ -4169,6 +4168,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> Any:
         last_error: Optional[Exception] = None
         active_reply_to = reply_to
+        thread_id = (metadata or {}).get("thread_id")
+        if thread_id and not active_reply_to:
+            # Resolve the topic anchor here (not inside _send_raw_message) so a withdrawn
+            # cached anchor flows through the re-anchor path below instead of being re-picked
+            # by the plain-text fallback and lost a second time.
+            active_reply_to = (
+                (metadata or {}).get("reply_to_message_id")
+                or await self._thread_anchor_for(thread_id)
+            )
         # One idempotency key per (send, target): backoff retries reuse it, the create fallback
         # after a withdrawn reply target is a different request and gets its own.
         send_uuids: dict[Optional[str], str] = {}
@@ -4184,7 +4192,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 response = await _raw(active_reply_to)
                 # receive_id_type='thread_id' is not valid (99992402): a topic send whose create
                 # path was still attempted has to be re-sent as a reply anchored in the thread.
-                thread_id = (metadata or {}).get("thread_id")
                 if (not self._response_succeeded(response)
                         and getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE):
                     if thread_id:
@@ -4236,8 +4243,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         active_reply_to = None
                         response = await _raw(None)
-                if self._response_succeeded(response) and thread_id:
+                if self._response_succeeded(response) and thread_id and active_reply_to:
                     # Keep the anchor fresh: the next send in this topic replies to this message.
+                    # Only a reply may be cached — a top-level fallback (active_reply_to None)
+                    # must never become the topic's anchor, or later topic sends would reply to
+                    # it with reply_in_thread and open a new topic in the parent chat.
                     self._remember_thread_anchor(thread_id, self._extract_response_field(response, "message_id"))
                 return response
             except Exception as exc:

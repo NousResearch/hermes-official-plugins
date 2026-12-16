@@ -373,10 +373,11 @@ class XChatApi:
         max_bytes = get_inbound_media_max_bytes()
         await self.ensure_token()
         url = f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}"
-        headers = {"Authorization": f"Bearer {self._access_token}"}
+        token_used = self._access_token
+        headers = {"Authorization": f"Bearer {token_used}"}
         async with self._http().stream("GET", url, headers=headers) as resp:
             if resp.status_code == 401 and self.can_refresh:
-                await self._refresh_access_token()
+                await self._refresh_access_token(token_used)
                 headers = {"Authorization": f"Bearer {self._access_token}"}
                 async with self._http().stream("GET", url, headers=headers) as retry:
                     if retry.status_code >= 300:

@@ -59,5 +59,6 @@ config_schema:
     default: ""
     label: Slack channel ID
     description: >-
-      Add this ID to the metadata of Slack turns and any subagents they spawn. Use only on a
-      profile dedicated to one Slack channel with a C-prefixed ID. Leave blank on shared profiles.
+      Add this ID to the metadata of Slack turns and the subagents they spawn in the same
+      profile. Use a C-prefixed ID on a profile dedicated to one Slack channel. Leave blank
+      on shared profiles.

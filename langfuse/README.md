@@ -89,8 +89,8 @@ turn for the profile the turn runs for, so no restart is needed.
 
 For a profile dedicated to one Slack channel, set
 `plugins.entries.langfuse.settings.slack_channel_id` to its C-prefixed Slack ID. It appears as
-`slack_channel_id` in the metadata of the Slack turn and any subagents it spawns. Leave it unset
-for shared profiles.
+`slack_channel_id` in the metadata of the Slack turn and the subagents it spawns in the same
+profile. Leave it unset for shared profiles.
 
 ### End-user attribution (opt-in)
 

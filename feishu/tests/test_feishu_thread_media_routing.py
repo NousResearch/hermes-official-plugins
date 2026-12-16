@@ -144,7 +144,7 @@ async def test_explicit_reply_anchor_wins_over_cache():
 ])
 @pytest.mark.asyncio
 async def test_thread_id_rejection_is_retried_through_the_reply_api(msg_type, payload):
-    """A create that still reaches the dead thread_id path recovers for every msg_type."""
+    """A cached anchor is used up front for every msg_type — no create round-trip at all."""
     adapter = object.__new__(FeishuAdapter)
     adapter._thread_anchors = collections.OrderedDict()
     seen: list = []
@@ -167,7 +167,7 @@ async def test_thread_id_rejection_is_retried_through_the_reply_api(msg_type, pa
     )
 
     assert response.success()
-    assert seen == [None, "om_anchor"]
+    assert seen == ["om_anchor"]
 
 
 @pytest.mark.asyncio
@@ -243,7 +243,9 @@ async def test_approval_expired_notice_stays_in_the_topic():
 
 @pytest.mark.asyncio
 async def test_interactive_card_remembers_its_topic_anchor():
-    adapter, calls = _make_adapter(reply_response=_ok("om_card"))
+    # Seed the topic with a live message: the card replies to it (never a top-level create),
+    # and the retry helper caches the successful reply as the topic's fresh anchor.
+    adapter, calls = _make_adapter(reply_response=_ok("om_card"), thread_items=["om_root"])
     adapter.config = SimpleNamespace(extra={})
     state_map: dict = {}
 
@@ -253,6 +255,8 @@ async def test_interactive_card_remembers_its_topic_anchor():
     )
 
     assert result.success
+    assert not calls["create"]
+    assert calls["reply"][0].message_id == "om_root"
     assert state_map[7]["thread_metadata"] == {"thread_id": "omt_5"}
     assert adapter._thread_anchors["omt_5"] == result.message_id
 

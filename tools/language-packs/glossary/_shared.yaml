@@ -1,0 +1,32 @@
+# Rules every language follows. Per-language terms live in glossary/<lang>.yaml.
+rules:
+  - These are user interface strings for Hermes, an AI agent that runs in a terminal (TUI), a desktop app and messaging platforms.
+  - Keep every placeholder exactly as written, with the same names and count, e.g. {name}, {count}, {0}, {1}. Never translate, add, drop or re-space a placeholder.
+  - Keep everything inside `backticks` exactly as written (commands, flags, file paths, config keys).
+  - Keep slash commands (/model, /new, /reload-mcp), environment variable names, URLs and file paths as written.
+  - Keep leading spaces, line breaks, emoji and symbols (⚠️, ↩, •, ✓, →) where the English has them.
+  - Keep keyboard hints such as [o]nce / [s]ession, Ctrl+C, Esc, Enter in their English form unless the glossary says otherwise.
+  - Use plain, friendly wording for a non-technical user. Prefer natural phrasing over a literal translation.
+  - Use one translation per concept across the whole language; reuse the wording of the reference translations when they fit.
+  - Keep strings about as long as the English; labels and buttons must stay short.
+do_not_translate:
+  - Hermes
+  - Hermes Agent
+  - Nous Research
+  - Nous Portal
+  - MCP
+  - TUI
+  - CLI
+  - API
+  - OAuth
+  - GitHub
+  - Telegram
+  - Discord
+  - Slack
+  - WhatsApp
+  - Signal
+  - OpenRouter
+  - Anthropic
+  - OpenAI
+  - Claude
+  - Codex

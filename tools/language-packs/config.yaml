@@ -1,0 +1,30 @@
+# What the sync translates and with which models. The pipeline lives in scripts/sync.py.
+core_repo: https://github.com/NousResearch/hermes-agent
+core_ref: main
+
+translator_model: "~deepseek/deepseek-flash-latest"
+# A different vendor than the translator: a model grading its own output tends to pass it.
+judge_model: "anthropic/claude-sonnet-5.5"
+max_retries: 2
+batch_size: 40
+
+# Translated first, then shown to every other language as context for the same key.
+reference_languages: [de, fr, es]
+
+languages:
+  de: {name: German}
+  fr: {name: French}
+  es: {name: Spanish}
+  it: {name: Italian}
+  pt: {name: Portuguese}
+  ru: {name: Russian}
+  uk: {name: Ukrainian}
+  tr: {name: Turkish}
+  hu: {name: Hungarian}
+  ga: {name: Irish}
+  af: {name: Afrikaans}
+  ar: {name: Arabic}
+  ja: {name: Japanese}
+  ko: {name: Korean}
+  zh: {name: Simplified Chinese}
+  zh-hant: {name: Traditional Chinese}

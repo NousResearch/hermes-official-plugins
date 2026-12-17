@@ -1,0 +1,100 @@
+# Keeps hermes-language-packs in step with hermes-agent's English, then opens the pin PR that ships it.
+#
+# NOT RUN ON GITHUB YET. The pipeline it calls (sync, checks, judge, pin PR) is unit-tested and the sync was
+# run locally against real models; this file and the App token wiring have not executed in Actions.
+#
+# Off until a maintainer sets, on this repo:
+#   variable  LANGUAGE_PACKS_SYNC = on
+#   secret    I18N_LLM_API_KEY    a dedicated, spend-capped inference key (translator and judge)
+#   variable  APP_CLIENT_ID + secret APP_PRIVATE_KEY   the GitHub App hermes-agent's workflows already use,
+#             installed on BOTH hermes-official-plugins and hermes-agent. hermes-agent's get-app-token action
+#             asks that these come from a protected, main-only environment: this job only runs on main
+#             (schedule / manual), but add `environment:` here if the App secret lives in one.
+name: language-packs-sync
+
+on:
+  schedule:
+    - cron: "23 */8 * * *"
+  workflow_dispatch:
+    inputs:
+      langs:
+        description: "Space-separated language ids (empty = every language)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: language-packs-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'NousResearch/hermes-official-plugins' && vars.LANGUAGE_PACKS_SYNC == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0 (the pin hermes-agent's own get-app-token uses)
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: NousResearch
+          repositories: hermes-official-plugins,hermes-agent
+      - uses: actions/checkout@v4
+        with:
+          path: pantheon
+          token: ${{ steps.app-token.outputs.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          path: hermes-agent
+          fetch-depth: 0            # sync.py reads English at .source-sha and at main
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install Hermes (for the validator) and the sync's one dependency
+        run: |
+          python -m pip install uv
+          python -c 'import sys,tomllib; print("\n".join(tomllib.load(open(sys.argv[1], "rb")).get("tool", {}).get("uv", {}).get("override-dependencies", [])))' hermes-agent/pyproject.toml > "$RUNNER_TEMP/core-overrides.txt"
+          python -m uv pip install --python "$(python -c 'import sys; print(sys.executable)')" --override "$RUNNER_TEMP/core-overrides.txt" -e ./hermes-agent pyyaml
+      - name: Translate what changed
+        working-directory: pantheon/tools/language-packs
+        env:
+          I18N_LLM_API_KEY: ${{ secrets.I18N_LLM_API_KEY }}
+          LANGS: ${{ inputs.langs }}
+        run: python scripts/sync.py --core ../../../hermes-agent --ref origin/main ${LANGS:+--langs $LANGS}
+      - name: Validate the pack with Hermes' own validator
+        env:
+          HERMES_HOME: ${{ runner.temp }}/hermes-home
+          PYTHONPATH: ${{ github.workspace }}/hermes-agent
+        run: python -m hermes_cli.main plugins validate pantheon/hermes-language-packs
+      - name: Commit to main
+        id: commit
+        working-directory: pantheon
+        run: |
+          git config user.name "hermes-language-packs[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add hermes-language-packs tools/language-packs/.source-sha
+          if git diff --cached --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git commit -F tools/language-packs/report/commit-message.txt
+          git push origin HEAD:main
+          {
+            echo "changed=true"
+            echo "version=$(sed -n 's/^version: \"\(.*\)\"$/\1/p' hermes-language-packs/plugin.yaml)"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Open or update the pin PR on hermes-agent
+        if: steps.commit.outputs.changed == 'true'
+        working-directory: pantheon/tools/language-packs
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: python scripts/open_pin_pr.py --sha "${{ steps.commit.outputs.sha }}" --version "${{ steps.commit.outputs.version }}" --summary report/summary.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: language-packs-report
+          path: pantheon/tools/language-packs/report/
+          if-no-files-found: ignore

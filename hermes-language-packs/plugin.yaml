@@ -1,0 +1,23 @@
+name: hermes-language-packs
+label: Hermes Language Packs
+version: "0.1.0"
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+description: "Every Hermes language other than English: core messages and the terminal UI. Translations are written and checked automatically and kept in step with Hermes."
+provides_locales:
+  - de
+  - fr
+  - es
+  - it
+  - pt
+  - ru
+  - uk
+  - tr
+  - hu
+  - ga
+  - af
+  - ar
+  - ja
+  - ko
+  - zh
+  - zh-hant

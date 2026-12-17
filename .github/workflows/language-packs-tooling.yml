@@ -1,0 +1,26 @@
+name: language-packs-tooling
+
+# Tests for the sync tooling in tools/language-packs (the plugin itself is validated by tests.yml).
+on:
+  pull_request:
+    paths:
+      - "tools/language-packs/**"
+      - ".github/workflows/language-packs-*.yml"
+  push:
+    branches: [main]
+    paths:
+      - "tools/language-packs/**"
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install pytest pyyaml
+      - run: python -m pytest -q tools/language-packs/tests

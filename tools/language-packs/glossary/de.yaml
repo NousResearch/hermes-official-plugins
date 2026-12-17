@@ -1,0 +1,7 @@
+tone: Use the formal "Sie" consistently, matching the existing German catalog; never "du".
+terms:
+  session: Sitzung
+  gateway: Gateway
+  profile: Profil
+  skill: Skill
+  tool: Tool

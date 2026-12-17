@@ -2478,12 +2478,44 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             # Wrap _send_single so it matches the send_chunks(chunks, send_one)
             # contract: send_one(unit) -> SendResult.  send_chunks provides
             # partial_overflow tracking that the gateway reads downstream.
+            if (metadata or {}).get("expect_edits") and units:
+                # The gateway will replace this one message with the whole answer.
+                kind, payload, source = units[0]
+                choices = [(kind, payload)]
+                if kind == "interactive":
+                    choices.extend([
+                        ("post", _build_markdown_post_payload(source)),
+                        ("text", json.dumps({"text": _strip_markdown_to_plain_text(source)}, ensure_ascii=False)),
+                    ])
+                for wire_type, body in choices:
+                    try:
+                        resp = await self._feishu_send_with_retry(
+                            chat_id=chat_id, msg_type=wire_type, payload=body,
+                            reply_to=reply_to, metadata=metadata,
+                        )
+                    except Exception as exc:
+                        if wire_type == "text" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
+                            raise
+                        continue
+                    sent = self._finalize_send_result(resp, "preview failed")
+                    if sent.success:
+                        if sent.message_id:
+                            self._remember_preview(sent.message_id, wire_type)
+                        return sent
+                    if not _POST_CONTENT_INVALID_RE.search(sent.error or ""):
+                        return sent
+                return sent  # type: ignore[possibly-undefined]  # choices always yields ≥1 non-raise iteration
+
             async def _send_unit(unit: tuple[str, str, str]) -> SendResult:
-                t, p, src = unit
-                resp = await _send_single(t, p, src)
+                resp = await _send_single(*unit)
+                if isinstance(resp, SendResult):
+                    return resp
                 return self._finalize_send_result(resp, "send failed")
 
-            return await send_chunks(units, _send_unit)
+            sent = await send_chunks(units, _send_unit)
+            if sent.success and sent.message_id and len(units) > 1 and (metadata or {}).get("notify"):
+                self._remember_preview(sent.message_id, "split:" + hashlib.sha256(formatted.encode()).hexdigest())
+            return sent
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
@@ -2528,6 +2560,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
         return self._finalize_send_result(last_response, "plain-text fallback failed")
 
+    def _remember_preview(self, mid: str, kind: str) -> None:
+        self._preview_msg_types.pop(mid, None)
+        self._preview_msg_types[mid] = kind
+        if len(self._preview_msg_types) > 1024:
+            del self._preview_msg_types[next(iter(self._preview_msg_types))]
+
     async def _resplit_and_send_card(
         self, content: str, *, chat_id: str,
         reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
@@ -2535,9 +2573,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     ) -> Any:
         """Resplit card with halved table limit and resend.
 
-        Returns the last *successful* response when at least one card was
-        delivered, or ``None`` when the very first card is refused (signalling
-        the caller to fall back to post/text for the whole content).
+        Return None only before delivery, the last SDK response on success,
+        or a partial SendResult when the unsent suffix could not be rescued.
 
         When a card is refused *mid-sequence* (some cards already landed), the
         remaining unsent cards are collected and sent as plain text so no
@@ -2584,28 +2621,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                                     ),
                                     reply_to=reply_to, metadata=metadata,
                                 )
-                                if not self._response_succeeded(rescue_resp):
-                                    logger.warning(
-                                        "[Feishu] Text rescue for unsent resplit content also failed"
-                                    )
-                                    # Propagate partial failure — caller should know
-                                    # some content was lost.
-                                    return SendResult(
-                                        success=False,
-                                        error="resplit partial: text rescue for unsent cards failed",
-                                        message_id=getattr(getattr(last, "data", None), "message_id", None),
-                                        raw_response={
-                                            "partial_overflow": True,
-                                            "delivered_chunks": idx,
-                                            "total_chunks": len(cards),
-                                        },
-                                    )
+                                if self._response_succeeded(rescue_resp):
+                                    return rescue_resp
                             except Exception:
-                                logger.warning(
-                                    "[Feishu] Failed to send unsent resplit content as text",
-                                    exc_info=True,
-                                )
-                        return last
+                                logger.warning("[Feishu] Text rescue failed", exc_info=True)
+                        return SendResult(
+                            success=False,
+                            error="resplit partial: text rescue for unsent cards failed",
+                            message_id=self._extract_response_field(last, "message_id"),
+                            raw_response={
+                                "partial_overflow": True,
+                                "delivered_chunks": idx,
+                                "total_chunks": len(cards),
+                            },
+                        )
                     # Very first card refused — signal caller to try post/text
                     return None
                 last = resp
@@ -2675,84 +2704,49 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         streaming = not finalize
 
         try:
-            build_result = self._build_outbound_payload(content, streaming=streaming)
-            if isinstance(build_result, list):
-                first_type, first_payload = build_result[0]
-                remaining = build_result[1:] if finalize else []
+            original = self._preview_msg_types.get(message_id)
+            if finalize and original == "split:" + hashlib.sha256(content.encode()).hexdigest():
+                return SendResult(success=True, message_id=message_id)
+
+            def text_parts(text: str) -> list[tuple[str, str]]:
+                parts: list[tuple[str, str]] = []
+                data = text.encode("utf-8")
+                while data or not parts:
+                    part = data[:4000].decode("utf-8", errors="ignore")
+                    parts.append(("text", json.dumps({"text": part}, ensure_ascii=False)))
+                    if not finalize or not data:
+                        break
+                    data = data[len(part.encode("utf-8")):]
+                return parts
+
+            if original == "text":
+                parts = text_parts(_strip_markdown_to_plain_text(content) if _wants_card(content) else content)
+            elif original == "post":
+                parts = [("post", _build_markdown_post_payload(content))]
             else:
-                first_type, first_payload = build_result
-                remaining = []
-
-            # Choose endpoint based on the actual message type on the wire.
-            # During streaming (finalize=False), record the type we sent so that
-            # the final edit uses the same endpoint.  Without this, a short text
-            # preview followed by a long markdown final would try PATCH on a
-            # text-type message, which Feishu rejects.
-            # Keyed by message_id so concurrent streaming sessions don't collide.
-            if not finalize:
-                self._preview_msg_types[message_id] = first_type
-            elif message_id in self._preview_msg_types:
-                # Final edit: use the preview's type for the endpoint decision
-                # so we don't mismatch PATCH/PUT.  Rebuild the payload in that
-                # type if needed.
-                preview_type = self._preview_msg_types.pop(message_id)
-                if preview_type != first_type:
-                    logger.info(
-                        "[Feishu] Preview was %s but final content wants %s; "
-                        "using %s endpoint to match the original message",
-                        preview_type, first_type, preview_type,
-                    )
-                    # Rebuild payload in the preview's type
-                    if preview_type == "text":
-                        first_type = "text"
-                        plain = _strip_markdown_to_plain_text(content)
-                        # Feishu text messages are limited to ~4096 bytes
-                        encoded = plain.encode("utf-8")
-                        if len(encoded) > 4000:
-                            plain = encoded[:4000].decode("utf-8", errors="ignore") + "…"
-                        first_payload = json.dumps(
-                            {"text": plain}, ensure_ascii=False,
-                        )
-                        remaining = []  # text carries entire content
-                    elif preview_type == "interactive":
-                        # Preview was card, final wants text — rebuild as card
-                        # to match the original message type for PATCH success.
-                        build_as_card = self._build_outbound_payload(content, streaming=False)
-                        if isinstance(build_as_card, list):
-                            first_type, first_payload = build_as_card[0]
-                            remaining = build_as_card[1:]
-                        else:
-                            first_type, first_payload = build_as_card
-                            remaining = []
+                built = self._build_outbound_payload(
+                    content, streaming=streaming, prefer_card=original == "interactive",
+                )
+                parts = built if isinstance(built, list) else [built]
+            first_type, first_payload = parts[0]
+            remaining = parts[1:]
             result = await _update(first_type, first_payload)
-            fell_back_to_full = False  # True when fallback sent the WHOLE content
-            if not result.success and first_type in ("interactive", "post") and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+            if (not original and not result.success and first_type in ("interactive", "post")
+                    and _POST_CONTENT_INVALID_RE.search(result.error or "")):
                 if first_type == "interactive":
-                    # Try post fallback first
-                    logger.warning("[Feishu] Interactive card edit rejected; falling back to post format")
+                    first_type = "post"
                     result = await _update("post", _build_markdown_post_payload(content))
-                    if result.success:
-                        fell_back_to_full = True  # post carries the whole content
+                    remaining = []
                 if not result.success:
-                    logger.warning("[Feishu] Post/card edit payload rejected by API; falling back to plain text")
-                    plain_fb = _strip_markdown_to_plain_text(content)
-                    encoded_fb = plain_fb.encode("utf-8")
-                    if len(encoded_fb) > 4000:
-                        plain_fb = encoded_fb[:4000].decode("utf-8", errors="ignore") + "…"
-                    result = await _update(
-                        "text", json.dumps({"text": plain_fb}, ensure_ascii=False),
-                    )
-                    if result.success:
-                        fell_back_to_full = True  # text carries the whole content
+                    parts = text_parts(_strip_markdown_to_plain_text(content))
+                    first_type, first_payload = parts[0]
+                    result = await _update(first_type, first_payload)
+                    remaining = parts[1:]
+            if result.success and (original or not finalize):
+                self._remember_preview(message_id, first_type)
 
-            # On finalize, send remaining cards as new messages so no content
-            # is dropped.  The edit API can only update one message; overflow
-            # cards must be delivered separately.
-            # SKIP overflow when the first edit fell back to post/text — those
-            # formats already carry the entire content, so sending overflow
-            # cards would duplicate it.
-            continuation_ids: list = []
-            if finalize and remaining and result.success and not fell_back_to_full:
+            continuation_ids: list[str] = []
+            if finalize and remaining and result.success:
                 for idx, (extra_type, extra_payload) in enumerate(remaining):
                     resp = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type=extra_type, payload=extra_payload,

@@ -2,7 +2,10 @@
 
 import asyncio
 import base64
+import hashlib
+import io
 import json
+import tempfile
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -408,6 +411,80 @@ class TestWeixinOutboundMedia:
         media = payload["msg"]["item_list"][0]["image_item"]["media"]
         assert media["encrypt_query_param"] == "enc-param"
         assert media["aes_key"] == expected_aes_key
+
+
+    @pytest.mark.parametrize("chunk_size", [7, 64, 4096])
+    def test_encrypt_file_to_fd_matches_in_memory_encryption(self, tmp_path, chunk_size):
+        """Chunked encryption must be byte-identical to the whole-buffer path for any size and chunk split."""
+        key = bytes(range(16))
+        for size in (0, 1, 15, 16, 17, 63, 64, 65, 5000):
+            plaintext = bytes(i % 251 for i in range(size))
+            src = tmp_path / f"src-{size}.bin"
+            src.write_bytes(plaintext)
+            dest = io.BytesIO()
+
+            rawsize, md5hex, ciphertext_size = weixin._encrypt_file_to_fd(str(src), dest, key, chunk_size=chunk_size)
+
+            ciphertext = dest.getvalue()
+            assert rawsize == size
+            assert md5hex == hashlib.md5(plaintext).hexdigest()
+            assert ciphertext == weixin._aes128_ecb_encrypt(plaintext, key)
+            assert ciphertext_size == len(ciphertext) == ((size + 16) // 16) * 16
+
+    def test_send_file_streams_encrypted_upload_from_disk(self, tmp_path, monkeypatch):
+        """Regression: _send_file must not read the whole attachment into bytes; it encrypts to a temp file and
+        hands that file to the CDN upload, then removes it (a 386 MB in-memory encrypt OOM-killed a 2 GB host)."""
+        captured = {}
+
+        class _UploadResponse:
+            status = 200
+            headers = {"x-encrypted-param": "enc-param"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def read(self):
+                return b""
+
+            async def text(self):
+                return ""
+
+        class _StreamingSession:
+            def post(self, url, **kwargs):
+                data = kwargs["data"]
+                captured["data_type"] = type(data)
+                captured["data"] = data.read()
+                return _UploadResponse()
+
+        src = tmp_path / "attachment.bin"
+        plaintext = bytes(i % 251 for i in range(5000))
+        src.write_bytes(plaintext)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        aes_key = bytes(range(16))
+
+        adapter = _make_adapter()
+        adapter._session = _StreamingSession()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._token_store.get = lambda account_id, chat_id: None
+
+        with patch("weixin_plugin.adapter._get_upload_url", new=AsyncMock(return_value={"upload_full_url": "https://upload.example.com/media"})) as get_upload_url, \
+             patch("weixin_plugin.adapter._api_post", new_callable=AsyncMock) as api_post_mock, \
+             patch("weixin_plugin.adapter.secrets.token_hex", return_value="filekey-123"), \
+             patch("weixin_plugin.adapter.secrets.token_bytes", return_value=aes_key):
+            asyncio.run(adapter._send_file("wxid_test123", str(src), ""))
+
+        assert captured["data_type"] is not bytes
+        assert captured["data"] == weixin._aes128_ecb_encrypt(plaintext, aes_key)
+        assert get_upload_url.await_args.kwargs["filesize"] == len(captured["data"])
+        payload = api_post_mock.await_args.kwargs["payload"]
+        file_item = payload["msg"]["item_list"][0]["file_item"]
+        assert file_item["len"] == str(len(plaintext))
+        assert file_item["media"]["encrypt_query_param"] == "enc-param"
+        assert list(tmp_path.glob("weixin-upload-*")) == []
 
 
 class TestWeixinRemoteMediaSafety:

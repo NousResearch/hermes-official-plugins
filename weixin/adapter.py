@@ -149,6 +149,45 @@ def _aes128_ecb_encrypt(plaintext: bytes, key: bytes) -> bytes:
     return encryptor.update(_pkcs7_pad(plaintext)) + encryptor.finalize()
 
 
+_AES_BLOCK_SIZE = 16
+_UPLOAD_CRYPT_CHUNK_BYTES = 1 << 20  # 1 MiB, a multiple of the AES block size
+_UPLOAD_MIN_BYTES_PER_SECOND = 256 * 1024  # floor used to scale the upload timeout with the payload size
+
+
+def _encrypt_file_to_fd(src_path: str, dest: Any, key: bytes, chunk_size: int = _UPLOAD_CRYPT_CHUNK_BYTES) -> Tuple[int, str, int]:
+    """AES-128-ECB + PKCS#7 encrypt ``src_path`` into the open binary ``dest`` one chunk at a time.
+
+    Returns ``(plaintext_size, plaintext_md5_hex, ciphertext_size)``. Streaming keeps peak memory at about one
+    chunk: encrypting the whole file in RAM cost ~4 copies of the payload (read_bytes + pad + update + concat),
+    which OOM-killed a 2 GB host on a 386 MB attachment.
+    """
+    encryptor = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend()).encryptor()
+    digest = hashlib.md5()
+    rawsize = 0
+    ciphertext_size = 0
+    pending = b""
+    with open(src_path, "rb") as src:
+        while True:
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            rawsize += len(chunk)
+            digest.update(chunk)
+            # ECB encrypts every block independently; carry any sub-block remainder to the next read.
+            buffered = pending + chunk
+            whole = len(buffered) - (len(buffered) % _AES_BLOCK_SIZE)
+            if whole:
+                encrypted = encryptor.update(buffered[:whole])
+                dest.write(encrypted)
+                ciphertext_size += len(encrypted)
+            pending = buffered[whole:]
+    pad_len = _AES_BLOCK_SIZE - len(pending)
+    tail = encryptor.update(pending + bytes([pad_len]) * pad_len) + encryptor.finalize()
+    dest.write(tail)
+    ciphertext_size += len(tail)
+    return rawsize, digest.hexdigest(), ciphertext_size
+
+
 def _aes128_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
     """Decrypt and strip PKCS#7 padding when it is well-formed (else return the raw block output)."""
     decryptor = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend()).decryptor()
@@ -351,16 +390,32 @@ async def _get_upload_url(
     return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPLOAD_URL, payload=payload, token=token, timeout_ms=API_TIMEOUT_MS)
 
 
-async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
+async def _upload_ciphertext(
+    session: aiohttp.ClientSession, *, ciphertext: Optional[bytes] = None, ciphertext_file: Optional[Any] = None,
+    ciphertext_size: Optional[int] = None, upload_url: str,
+) -> str:
+    """POST the encrypted payload to the CDN. Pass ``ciphertext`` (bytes) or ``ciphertext_file`` (an open binary
+    file, streamed by aiohttp) so large attachments never need to sit in memory."""
+    if (ciphertext is None) == (ciphertext_file is None):
+        raise ValueError("_upload_ciphertext needs exactly one of ciphertext / ciphertext_file")
+    if ciphertext is not None:
+        payload: Any = ciphertext
+        size = len(ciphertext)
+    else:
+        payload = ciphertext_file
+        size = ciphertext_size or 0
+    # A size-proportional floor keeps large uploads from timing out while idle/small ones keep the 120 s cap.
+    timeout = max(120.0, size / _UPLOAD_MIN_BYTES_PER_SECOND)
+
     async def _do() -> str:
-        async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
+        async with session.post(upload_url, data=payload, headers={"Content-Type": "application/octet-stream"}) as response:
             encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
             if encrypted_param:
                 await response.read()
                 return encrypted_param
             raw = (await response.text())[:200]
             raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}" if response.status == 200 else f"CDN upload HTTP {response.status}: {raw}")
-    return await asyncio.wait_for(_do(), timeout=120)
+    return await asyncio.wait_for(_do(), timeout=timeout)
 
 
 async def _download_bytes(session: aiohttp.ClientSession, *, url: str, timeout_seconds: float = 60.0) -> bytes:
@@ -1340,26 +1395,34 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _send_file(self, chat_id: str, path: str, caption: str, force_file_attachment: bool = False) -> str:
         assert self._send_session is not None and self._token is not None
-        plaintext = Path(path).read_bytes()
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey, aes_key = secrets.token_hex(16), secrets.token_bytes(16)
-        rawsize, rawfilemd5 = len(plaintext), hashlib.md5(plaintext).hexdigest()
-        upload_response = await _get_upload_url(
-            self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
-            rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
-        upload_param = str(upload_response.get("upload_param") or "")
-        ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
-        # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
-        upload_url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
-            f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
-        if not upload_url:
-            raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
-        encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext=ciphertext, upload_url=upload_url)
+        # Encrypt chunk-by-chunk into a temp file and stream the upload from disk. Loading the whole attachment
+        # (plus pad copy, update copy and concatenation) into RAM OOM-killed a 2 GB host on a 386 MB file.
+        with tempfile.NamedTemporaryFile(prefix="weixin-upload-", suffix=".bin", delete=False) as cipher_out:
+            ciphertext_path = cipher_out.name
+            rawsize, rawfilemd5, ciphertext_size = _encrypt_file_to_fd(path, cipher_out, aes_key)
+        try:
+            upload_response = await _get_upload_url(
+                self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
+                rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=ciphertext_size, aeskey_hex=aes_key.hex())
+            upload_param = str(upload_response.get("upload_param") or "")
+            # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
+            upload_url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
+                f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
+            if not upload_url:
+                raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
+            with open(ciphertext_path, "rb") as cipher_in:
+                encrypted_query_param = await _upload_ciphertext(
+                    self._send_session, ciphertext_file=cipher_in, ciphertext_size=ciphertext_size, upload_url=upload_url)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(ciphertext_path)
         context_token = self._token_store.get(self._account_id, chat_id)
         # iLink expects aes_key as base64(hex_string), not base64(raw_bytes) — otherwise images render as grey boxes.
         item_kwargs = {
             "encrypt_query_param": encrypted_query_param, "aes_key_for_api": base64.b64encode(aes_key.hex().encode("ascii")).decode("ascii"),
-            "ciphertext_size": len(ciphertext), "plaintext_size": rawsize, "filename": Path(path).name, "rawfilemd5": rawfilemd5}
+            "ciphertext_size": ciphertext_size, "plaintext_size": rawsize, "filename": Path(path).name, "rawfilemd5": rawfilemd5}
         if media_type == MEDIA_VOICE and path.endswith(".silk"):
             item_kwargs.update(encode_type=6, sample_rate=24000, bits_per_sample=16)
         item_lists: list[list[dict[str, Any]]] = [[item_builder(**item_kwargs)]]

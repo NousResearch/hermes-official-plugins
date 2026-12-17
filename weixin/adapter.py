@@ -793,6 +793,21 @@ _INBOUND_MEDIA: dict[int, tuple[str, float, Callable[[bytes, str], Awaitable[str
     ITEM_VOICE: ("voice_item", 60.0, lambda data, _name: cache_audio_from_bytes_async(data, ".silk"), "audio/silk", "voice"),
 }
 
+
+def _inbound_media_spec(item: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    spec = _INBOUND_MEDIA.get(item.get("type"))
+    if not spec:
+        return None
+    if item.get("type") == ITEM_VOICE:
+        voice_item = item.get("voice_item") or {}
+        if not voice_item.get("media") and voice_item.get("text"):
+            return None
+    return spec
+
+
+def _has_new_inbound_media(item_list: list[dict[str, Any]]) -> bool:
+    return any(_inbound_media_spec(item) for item in item_list)
+
 # Outbound local-file dispatch by extension: (extensions, sender method, path kwarg); default = send_document.
 _OUTBOUND_BY_EXT: tuple[tuple[frozenset, str, str], ...] = (
     (frozenset({".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"}), "send_voice", "audio_path"),  # no .m2a, unlike base
@@ -1052,14 +1067,20 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # unavailable, the delivery-ID check above is the only dedup for these commands.
         created_at = message.get("create_time_ms") if is_approval_command else None
         has_creation_time = type(created_at) is int and created_at > 0
-        if text and (not is_approval_command or has_creation_time):
-            fingerprint = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
-            if has_creation_time:
-                fingerprint = f"{fingerprint}:{created_at}"
+        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
+        has_new_media = _has_new_inbound_media(item_list)
+        should_content_dedup = is_approval_command and has_creation_time or not is_approval_command and not has_new_media
+        if text and should_content_dedup:
+            dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
+            dedup_material = json.dumps(
+                [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            fingerprint = f"content:v2:{hashlib.md5(dedup_material.encode()).hexdigest()}"
             if self._dedup.is_duplicate(fingerprint):
                 logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
                 return
-        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
                 return
@@ -1100,14 +1121,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
         """Download one media item and return labels for failed downloads."""
-        spec = _INBOUND_MEDIA.get(item.get("type"))
+        spec = _inbound_media_spec(item)
         if not spec:
             return []
-        if item.get("type") == ITEM_VOICE:
-            voice_item = item.get("voice_item") or {}
-            if not voice_item.get("media") and voice_item.get("text"):
-                # iLink supplied only a transcript; there is no attachment to fetch.
-                return []
         path, mime = await self._download_media(item, spec)
         if path:
             media_paths.append(path)

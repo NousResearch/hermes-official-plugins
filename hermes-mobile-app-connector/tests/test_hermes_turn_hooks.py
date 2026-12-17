@@ -176,6 +176,19 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertEqual(self.cron_notifications("local"), ["delivery"])
 
     @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
+    def test_a_cron_run_delivered_to_the_inbox_does_not_also_push(self):
+        # The Inbox item is the delivery: the run is filed unread in the Desktop
+        # Inbox, so a push with the same text is a second notification.
+        self.assertEqual(self.cron_notifications("inbox"), [])
+        # A job that delivers to the Inbox and somewhere else still notifies for the other target.
+        with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_HOME_CHANNEL": "42"}):
+            from cron.scheduler_delivery import _resolve_delivery_targets
+            from cron.jobs import create_job
+            platforms = [t["platform"] for t in _resolve_delivery_targets(create_job("x", "every 1h", deliver="inbox,telegram"))]
+            if "telegram" in platforms:
+                self.assertEqual(self.cron_notifications("inbox,telegram"), ["delivery"])
+
+    @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
     def test_a_cron_run_that_cron_delivers_to_push_by_a_routing_token_notifies_once(self):
         from cron.scheduler_delivery import _resolve_delivery_targets
         # "all" reaches every platform with a home channel, and push always has one; "origin"

@@ -666,10 +666,16 @@ def _notification_kind(content, metadata):
     if explicit:
         return explicit
     text = str(content).strip().lower()
+    # zh-CN locale strings for the same gateway lifecycle notices (the gateway's
+    # locales/zh.yaml gateway.shutdown.notice_* / gateway.startup.* keys): without
+    # these the Chinese notices fall through to "delivery" and each one spawns a
+    # new push_delivery session in the apps instead of a system notification.
     if text.startswith(("⚠️ gateway ", "gateway shutting down", "gateway restarting",
-                        "⚠️ hermes is shutting down", "⚠️ hermes is restarting")):
+                        "⚠️ hermes is shutting down", "⚠️ hermes is restarting",
+                        "⚠️ hermes 正在关闭", "⚠️ hermes 正在重启")):
         return "system"
-    if text.startswith(("♻️ gateway ", "♻ gateway ", "gateway online", "gateway restarted")):
+    if text.startswith(("♻️ gateway ", "♻ gateway ", "gateway online", "gateway restarted",
+                        "♻️ 网关已上线", "♻ 网关已上线", "♻️ 网关已成功重启", "♻ 网关已成功重启")):
         return "system"
     return "delivery"
 

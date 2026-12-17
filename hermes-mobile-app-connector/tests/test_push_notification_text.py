@@ -84,10 +84,24 @@ class AddressedKindTests(unittest.TestCase):
 
     def test_gateway_shutdown_and_restart_notices_are_system_and_sealed_as_such(self):
         for text in ("⚠️ Hermes is shutting down — your current task will be interrupted.",
-                     "⚠️ Hermes is restarting — your current task will be interrupted."):
+                     "⚠️ Hermes is restarting — your current task will be interrupted.",
+                     "⚠️ Hermes 正在关闭——你当前的任务将被中断。恢复上线后，发送任意消息，我会尝试从中断处继续。",
+                     "⚠️ Hermes 正在重启——你当前的任务将被中断。重启后发送任意消息，我会尝试从你离开的地方继续。"):
             payload = self.adapter._build_payload(text, chat_id="push", metadata={"_interim_send": True})
             self.assertEqual(payload["kind"], "system")
             self.assertEqual(payload["hermes"]["kind"], "system")
+
+    def test_zh_cn_gateway_startup_notices_are_system_not_deliveries(self):
+        """The zh-CN startup notices must not fall through to "delivery": each one
+        would otherwise spawn a new push_delivery session in the apps."""
+        stored = []
+        self.adapter._store_delivery = lambda content, meta: stored.append(content) or \
+            {"session_id": "push_delivery_x", "source": "push"}
+        for text in ("♻️ 网关已上线——Hermes 已恢复就绪。",
+                     "♻ 网关已成功重启。你的会话继续有效。"):
+            payload = self.adapter._build_payload(text, chat_id="push")
+            self.assertEqual(payload["kind"], "system")
+        self.assertEqual(stored, [])
 
     def test_deliveries_carry_their_kind_and_no_internal_markers(self):
         payload = self.adapter._build_payload("Report ready.", metadata={"_interim_send": True, "job_name": "Digest"})

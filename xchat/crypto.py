@@ -108,12 +108,14 @@ class XChatCrypto:
         (``hermes xchat setup``). Raises on a malformed blob.
         """
         blob = base64.b64decode(private_keys_b64.strip())
-        self.chat.import_keys(blob, version=signing_key_version)
+        self.chat.import_keys(
+            _load_chat_xdk().ImportKeysParams(blob, signing_key_version=str(signing_key_version))
+        )
         self.signing_key_version = str(signing_key_version)
 
     def set_identity(self, user_id: str) -> None:
         """Set the session identity — every later encrypt call signs as this user."""
-        self.chat.set_identity(str(user_id), self.signing_key_version)
+        self.chat.set_identity(_load_chat_xdk().SetIdentityParams(str(user_id), self.signing_key_version))
         self._identity_set = True
 
     def set_cache_keys(self, enabled: bool = True) -> None:
@@ -132,7 +134,9 @@ class XChatCrypto:
         Used by ``hermes xchat setup`` only — the adapter never generates keys.
         """
         reg = self.chat.generate_keypairs()
-        version = str(reg.version) if getattr(reg, "version", None) is not None else "1"
+        # X assigns the signing version on registration. Keep the setup marker
+        # placeholder local; it is not part of the public-key request.
+        version = "1"
         body = {
             "public_key": {
                 "public_key": reg.public_key.public_key,
@@ -140,9 +144,8 @@ class XChatCrypto:
                 "identity_public_key_signature": reg.public_key.identity_public_key_signature,
                 "signing_public_key_signature": reg.public_key.signing_public_key_signature,
                 "registration_method": reg.public_key.registration_method,
+                "public_key_fingerprint": reg.public_key.public_key_fingerprint,
             },
-            "version": version,
-            "generate_version": bool(getattr(reg, "generate_version", False)),
         }
         exported = self.chat.export_keys()
         blob_b64 = base64.b64encode(bytes(exported)).decode("ascii") if exported else ""
@@ -188,36 +191,19 @@ class XChatCrypto:
         ``{"body": {...}, "conversation_key": bytes,
           "conversation_key_version": str}``
         """
-        prepared = _as_dict(
-            self.chat.prepare_conversation_key_change(
-                public_keys, conversation_id=conversation_id
-            )
+        participants = [
+            {
+                "user_id": record["user_id"],
+                "identity_public_key": record["public_key"],
+                "public_key_version": record["key_version"],
+            }
+            for record in public_keys
+        ]
+        prepared = self.chat.prepare_conversation_key_change(
+            _load_chat_xdk().ConversationKeyChangeParams(participants, conversation_id=conversation_id)
         )
-        body = {
-            "conversation_key_version": prepared["conversation_key_version"],
-            "conversation_participant_keys": [
-                {
-                    "user_id": pk["user_id"],
-                    "encrypted_conversation_key": pk["encrypted_key"],
-                    "public_key_version": pk["public_key_version"],
-                }
-                for pk in (prepared.get("participant_keys") or [])
-            ],
-            "action_signatures": [
-                {
-                    "message_id": sig["message_id"],
-                    "encoded_message_event_detail": sig["encoded_message_event_detail"],
-                    "message_event_signature": {
-                        "signature": sig["signature"],
-                        "public_key_version": sig["public_key_version"],
-                        "signature_version": sig["signature_version"],
-                    },
-                }
-                for sig in (prepared.get("action_signatures") or [])
-            ],
-        }
         return {
-            "body": body,
+            "body": prepared["request_body"],
             "conversation_key": prepared.get("conversation_key"),
             "conversation_key_version": str(prepared["conversation_key_version"]),
         }
@@ -236,10 +222,10 @@ class XChatCrypto:
         ``meta.conversation_key_events`` — callers must prepend those to the
         batch or no conversation key is ever extracted.
         """
-        result = self.chat.decrypt_events(events_b64, None)
+        result = self.chat.decrypt_events(_load_chat_xdk().DecryptEventsParams(events_b64))
         messages = [
             {"event": _as_dict(m.get("event") if isinstance(m, dict) else m)}
-            for m in (result.get("messages") or [])
+            for m in (result.get("events") or [])
         ]
         conv_keys = result.get("conversation_keys") or {}
         return {
@@ -257,7 +243,8 @@ class XChatCrypto:
         self, event_b64: str, conversation_keys: Optional[dict[str, bytes]] = None
     ) -> dict[str, Any]:
         """Single-event path — per-poll decryption with cached conversation keys."""
-        return _as_dict(self.chat.decrypt_event(event_b64, conversation_keys, None))
+        params = _load_chat_xdk().DecryptEventParams(event_b64, conversation_keys)
+        return _as_dict(self.chat.decrypt_event(params))
 
     # -- Encryption ----------------------------------------------------------
 
@@ -278,18 +265,11 @@ class XChatCrypto:
         after key initiation, before any KeyChange event has been polled).
         Raises ``ValueError`` when no verified key is available.
         """
-        kwargs: dict[str, Any] = {}
-        if attachments:
-            kwargs["attachments"] = attachments
-        if conversation_key is not None:
-            kwargs["conversation_key"] = conversation_key
-            kwargs["conversation_key_version"] = conversation_key_version
-        payload = self.chat.encrypt_message(str(conversation_id), text, **kwargs)
-        return {
-            "message_id": payload.message_id,
-            "encoded_message_create_event": payload.encrypted_content,
-            "encoded_message_event_signature": payload.encoded_event_signature,
-        }
+        params = _load_chat_xdk().EncryptMessageParams(
+            str(conversation_id), text, attachments=attachments or None,
+            conversation_key=conversation_key, conversation_key_version=conversation_key_version,
+        )
+        return self.chat.encrypt_message(params).request_body
 
     def encrypt_reply(
         self,
@@ -305,23 +285,17 @@ class XChatCrypto:
         replied to, as the events endpoint served it; the SDK verifies it and
         derives the reply preview from it.
         """
-        kwargs: dict[str, Any] = {}
-        if attachments:
-            kwargs["attachments"] = attachments
-        payload = self.chat.encrypt_reply(
-            str(conversation_id), text, reply_to_event=reply_to_event, **kwargs
+        params = _load_chat_xdk().EncryptReplyParams(
+            str(conversation_id), text, reply_to_event=reply_to_event, attachments=attachments or None,
         )
-        return {
-            "message_id": payload.message_id,
-            "encoded_message_create_event": payload.encrypted_content,
-            "encoded_message_event_signature": payload.encoded_event_signature,
-        }
+        return self.chat.encrypt_reply(params).request_body
 
     # -- Media (stream cipher under the conversation key) ---------------------
 
     def encrypt_media(self, plaintext: bytes, conversation_key: bytes) -> bytes:
         """Encrypt attachment bytes for upload (whole payload in memory)."""
-        return bytes(self.chat.encrypt_stream(bytes(plaintext), conversation_key))
+        params = _load_chat_xdk().EncryptFileWithKeyParams(bytes(plaintext), conversation_key)
+        return self.chat.encrypt_file_with_key(params)
 
     def decrypt_media(self, ciphertext: bytes, conversation_key: bytes) -> bytes:
         """Decrypt a downloaded attachment blob.
@@ -329,7 +303,8 @@ class XChatCrypto:
         The key MUST be the conversation key for the *event's* key version —
         after a rotation, the latest key cannot decrypt older media.
         """
-        return bytes(self.chat.decrypt_stream(bytes(ciphertext), conversation_key))
+        params = _load_chat_xdk().DecryptFileWithKeyParams(bytes(ciphertext), conversation_key)
+        return self.chat.decrypt_file_with_key(params)
 
 
 def message_text(event: dict[str, Any]) -> Optional[str]:

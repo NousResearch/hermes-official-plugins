@@ -786,60 +786,66 @@ async def test_get_chat_info_types(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Crypto wrapper (fake Chat object — no native SDK)
+# Crypto wrapper: real, ephemeral identities; no network or persisted keys.
 
 
-class _FakePayload:
-    message_id = "m1"
-    encrypted_content = "ENC"
-    encoded_event_signature = "SIG"
-
-
-class _FakeChat:
-    def __init__(self) -> None:
-        self.identity = None
-        self.cache = None
-        self.imported = None
-
-    def import_keys(self, blob, version=None):
-        self.imported = (blob, version)
-
-    def set_identity(self, user_id, version):
-        self.identity = (user_id, version)
-
-    def set_cache_keys(self, enabled):
-        self.cache = enabled
-
-    def set_signing_keys(self, keys):
-        self.signing = keys
-
-    def encrypt_message(self, conversation_id, text):
-        return _FakePayload()
-
-    def decrypt_event(self, event_b64, conversation_keys, signing_keys):
-        return {"type": "Message", "content": {"text": "plain"}}
-
-    def decrypt_events(self, events, signing_keys):
-        return {"messages": [{"event": {"type": "Message"}}], "conversation_keys": {}, "errors": {}}
-
-
-def test_crypto_load_keys_and_identity():
-    crypto = XChatCrypto(chat=_FakeChat())
-    crypto.load_keys("YmxvYg==", "7")  # b64("blob")
-    assert crypto.chat.imported == (b"blob", "7")
-    assert crypto.signing_key_version == "7"
-    crypto.set_identity("42")
-    assert crypto.chat.identity == ("42", "7")
-
-
-def test_crypto_encrypt_shapes_send_body():
-    crypto = XChatCrypto(chat=_FakeChat())
-    body = crypto.encrypt_text("1:2", "hello")
-    assert body == {
-        "message_id": "m1",
-        "encoded_message_create_event": "ENC",
-        "encoded_message_event_signature": "SIG",
+def _identity(user_id, version):
+    pytest.importorskip("chat_xdk")
+    registration = XChatCrypto().generate_and_register_payload()
+    assert set(registration["registration"]) == {"public_key"}
+    assert registration["registration"]["public_key"]["public_key_fingerprint"]
+    crypto = XChatCrypto()
+    crypto.load_keys(registration["private_keys_b64"], version)
+    crypto.set_identity(user_id)
+    crypto.set_cache_keys(True)
+    pub = registration["registration"]["public_key"]
+    return crypto, {
+        "user_id": user_id,
+        "public_key_version": version,
+        "public_key": pub["signing_public_key"],
+        "identity_public_key": pub["public_key"],
+        "identity_public_key_signature": pub["identity_public_key_signature"],
     }
+
+
+def test_crypto_decrypt_peer_message_in_batch_and_poll():
+    bot, own = _identity("42", "7")
+    peer, other = _identity("99", "8")
+    import chat_xdk
+
+    bot.set_signing_keys([own, other])
+    prepared = bot.prepare_conversation_key_change([
+        {"user_id": k["user_id"], "public_key": k["identity_public_key"],
+         "key_version": k["public_key_version"]} for k in (own, other)
+    ])
+    key = prepared["conversation_key"]
+    version = prepared["conversation_key_version"]
+    incoming = peer.chat.encrypt_message(chat_xdk.EncryptMessageParams(
+        "42:99", "hello 🐱", conversation_key=key, conversation_key_version=version,
+    )).event_b64
+    batch = bot.decrypt_batch([incoming])
+    assert not batch["errors"]
+    assert message_text(batch["messages"][0]["event"]) == "hello 🐱"
+    event = bot.decrypt_one(incoming, {version: key})
+    assert event["verified"] and event["sender_id"] == "99"
+    assert message_text(event) == "hello 🐱"
+    body = bot.encrypt_text("42:99", "hello")
+    assert body["message_id"]
+    assert body["encoded_message_create_event"]
+    assert body["encoded_message_event_signature"]
+    # A local event has no server sequence id. Don't forge a reply preview.
+    with pytest.raises(chat_xdk.InvalidInputError, match="sequence_id"):
+        bot.encrypt_reply("42:99", "reply", incoming)
+
+
+def test_crypto_media_round_trip():
+    bot, _ = _identity("42", "7")
+    key = bytes(range(32))
+    encrypted = bot.encrypt_media(b"attachment", key)
+    assert encrypted != b"attachment"
+    assert bot.decrypt_media(encrypted, key) == b"attachment"
+    with pytest.raises(ValueError):
+        bot.decrypt_media(encrypted, bytes(32))
 
 
 def test_message_text_extraction():

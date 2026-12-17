@@ -95,6 +95,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
+from .adapter_model_picker import FeishuModelPickerMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
@@ -1564,8 +1565,12 @@ def _sdk_build(request_cls: Any, **fields: Any) -> Any:
     return builder.build()
 
 
-class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
+class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
     """Feishu/Lark bot adapter."""
+    _CARD_ACTION_ROUTES = (
+        ("hermes_model_picker_action", "_handle_model_picker_card_action"),
+        *FeishuChoiceCardsMixin._CARD_ACTION_ROUTES,
+    )
     # Answers /p/<profile>/... on the default listener for a served secondary (shared_ingress).
     serves_profile_prefix: bool = True
 
@@ -1635,6 +1640,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._update_prompt_counter = prompt_id_counter()
         self._slash_confirm_state: dict[str, dict[str, str]] = {}
         self._init_choice_card_state()
+        self._init_model_picker_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
         self._load_seen_message_ids()

@@ -337,6 +337,12 @@ Card action events are dispatched with `MessageType.COMMAND`, so they flow throu
 
 **Finite-choice slash commands** (`/reasoning`, `/fast`) send a card picker: one tap applies the setting, the card settles with the selection, and the command's confirmation follows in the chat.
 
+**`/model`** (without arguments) sends an interactive model picker card. Choose a provider, then a model; both stages support pagination. Tapping a model shows a short toast and updates the card in place with core's switch result. Scope follows core's switch rules: a plain `/model` pick normally changes only the current session, but core settings such as `model.persist_switch_by_default: true` (or an unconfigured default model on a fresh install) can make core persist it globally.
+
+To explicitly change the global default, send **`/model --global`** without a model name. This opens the same card, and core's callback saves the selected model to `config.yaml` as the global default (dropping this session's override, while channel overrides still take precedence where configured). The card displays the result text returned by core, including any write warning. To switch globally without opening a card, use `/model --global <model> --provider <provider>` instead.
+
+The card has no separate Session / Global toggle, matching model pickers on platforms such as Telegram. Only the user who opened the card (or an admin) can operate it, and stale buttons from an earlier page or provider cannot select a model from the current page.
+
 This is also how **command approval** works — when the agent needs to run a dangerous command, it sends an interactive card with Allow Once / Session / Always / Deny buttons. The user clicks a button, and the card action callback delivers the approval decision back to the agent.
 
 #### Required Feishu App Configuration

@@ -41,7 +41,7 @@ Use `["-p", "<profile>", "mcp-serve"]` to serve another profile's conversations;
 | `conversation_get` | One conversation's details |
 | `messages_read` | Recent messages of a conversation |
 | `attachments_fetch` | Images, media and other non-text parts of one message |
-| `events_poll` / `events_wait` | New messages since a cursor; `events_wait` long-polls |
+| `events_poll` / `events_wait` | New messages since a cursor, which survives a restart; `events_wait` long-polls |
 | `messages_send` | Send to `platform:chat_id` (or a channel name), through Hermes' own send path |
 | `channels_list` | Targets you can send to |
 | `permissions_list_open` / `permissions_respond` | Approval requests seen during this session |

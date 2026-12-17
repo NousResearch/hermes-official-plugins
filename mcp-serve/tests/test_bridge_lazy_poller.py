@@ -26,6 +26,9 @@ class _Ver:
         self.n += 1
         return self.n
 
+    def latest_message_id(self):
+        return None
+
     def close(self):
         pass
 

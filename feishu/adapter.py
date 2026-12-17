@@ -2504,7 +2504,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         return sent
                     if not _POST_CONTENT_INVALID_RE.search(sent.error or ""):
                         return sent
-                return sent  # type: ignore[possibly-undefined]  # choices always yields ≥1 non-raise iteration
+                # All choices exhausted (interactive/post both format-rejected;
+                # text always raises or returns above, so this is unreachable
+                # unless choices was [(post, ...)] and post was format-rejected).
+                return sent if "sent" in dir() else SendResult(  # type: ignore[possibly-undefined]
+                    success=False, error="all preview formats rejected",
+                )
 
             async def _send_unit(unit: tuple[str, str, str]) -> SendResult:
                 resp = await _send_single(*unit)
@@ -2713,10 +2718,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 data = text.encode("utf-8")
                 while data or not parts:
                     part = data[:4000].decode("utf-8", errors="ignore")
+                    consumed = len(part.encode("utf-8"))
+                    if not consumed and data:
+                        # Safety: skip one invalid byte to guarantee progress
+                        data = data[1:]
+                        continue
                     parts.append(("text", json.dumps({"text": part}, ensure_ascii=False)))
                     if not finalize or not data:
                         break
-                    data = data[len(part.encode("utf-8")):]
+                    data = data[consumed:]
                 return parts
 
             if original == "text":

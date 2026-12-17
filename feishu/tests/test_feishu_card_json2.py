@@ -956,3 +956,136 @@ def test_overflow_cards_receive_metadata():
         assert call["metadata"] == test_metadata, (
             f"Overflow card missing metadata: {call}"
         )
+
+
+# --- send() expect_edits editable preview path ---
+
+
+def test_send_expect_edits_interactive_success():
+    """send() with expect_edits=True sends single editable preview and records type."""
+    inst = _make_full_card_adapter()
+
+    async def _mock_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id="om_preview"),
+        )
+
+    inst._feishu_send_with_retry = _mock_send
+    inst.format_message = lambda c: c
+    inst.truncate_message = lambda c, limit: [c]
+
+    result = asyncio.run(inst.send(
+        "oc_chat", "# Hello\n\nWorld", metadata={"expect_edits": True},
+    ))
+    assert result.success
+    assert result.message_id == "om_preview"
+    assert inst._preview_msg_types.get("om_preview") == "interactive"
+
+
+def test_send_expect_edits_fallback_to_text():
+    """send() expect_edits: interactive+post rejected → text succeeds."""
+    inst = _make_full_card_adapter()
+    call_log = []
+
+    async def _mock_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        call_log.append(msg_type)
+        if msg_type in ("interactive", "post"):
+            raise Exception("content format of the post type is incorrect")
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id="om_txt"),
+        )
+
+    inst._feishu_send_with_retry = _mock_send
+    inst.format_message = lambda c: c
+    inst.truncate_message = lambda c, limit: [c]
+
+    result = asyncio.run(inst.send(
+        "oc_chat", "# Hello\n\nWorld", metadata={"expect_edits": True},
+    ))
+    assert result.success
+    assert "text" in call_log
+    assert inst._preview_msg_types.get("om_txt") == "text"
+
+
+# --- text_parts continuation in edit_message ---
+
+
+def test_edit_text_original_long_content_continuation():
+    """edit_message with original=text and long content sends continuation parts."""
+    inst = _make_full_card_adapter()
+    inst._preview_msg_types["om_msg"] = "text"
+    update_calls = []
+    send_calls = []
+
+    class _MessageAPI:
+        def update(self, request):
+            update_calls.append(request.request_body.msg_type)
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI())),
+    )
+
+    async def _mock_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        send_calls.append(msg_type)
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id=f"om_cont_{len(send_calls)}"),
+        )
+
+    inst._feishu_send_with_retry = _mock_send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    # 10000 ASCII bytes → ceil(10000/4000) = 3 parts
+    content = "x" * 10000
+
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(inst.edit_message(
+            chat_id="oc_chat", message_id="om_msg",
+            content=content, finalize=True,
+        ))
+
+    assert result.success
+    # First part via update, rest via send
+    assert len(update_calls) == 1
+    assert update_calls[0] == "text"
+    # 10000 bytes / 4000 = 2.5 → 3 parts → 2 continuations
+    assert len(send_calls) == 2, f"Expected 2 continuation sends, got {len(send_calls)}"
+
+
+# --- split hash dedup ---
+
+
+def test_split_hash_dedup_skips_edit():
+    """edit_message with matching split hash returns success without API call."""
+    import hashlib as _hashlib
+    inst = _make_full_card_adapter()
+
+    content = "some content that was sent as split"
+    h = _hashlib.sha256(inst.format_message(content).encode()).hexdigest()
+    inst._preview_msg_types["om_msg"] = "split:" + h
+
+    # No mock — any API call would error
+    result = asyncio.run(inst.edit_message(
+        chat_id="oc_chat", message_id="om_msg",
+        content=content, finalize=True,
+    ))
+    assert result.success
+    assert result.message_id == "om_msg"
+
+
+# --- _remember_preview eviction ---
+
+
+def test_remember_preview_evicts_at_1024():
+    """_remember_preview evicts oldest entry when exceeding 1024."""
+    inst = _make_full_card_adapter()
+    for i in range(1025):
+        inst._remember_preview(f"mid_{i}", "text")
+    assert len(inst._preview_msg_types) == 1024
+    assert "mid_0" not in inst._preview_msg_types
+    assert "mid_1024" in inst._preview_msg_types

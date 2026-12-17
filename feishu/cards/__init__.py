@@ -9,7 +9,10 @@ from .authz import (
     cached_chat_type,
     is_operator_authorized,
     map_chat_type,
+    operator_actor_ids,
     pop_validated_prompt_state,
+    resolve_operator_refusal,
+    resolve_operator_source_user_id,
     resolve_source_chat_type,
     validate_card_action,
 )
@@ -18,7 +21,10 @@ __all__ = [
     "cached_chat_type",
     "is_operator_authorized",
     "map_chat_type",
+    "operator_actor_ids",
     "pop_validated_prompt_state",
+    "resolve_operator_refusal",
+    "resolve_operator_source_user_id",
     "resolve_source_chat_type",
     "validate_card_action",
 ]

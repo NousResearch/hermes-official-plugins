@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.platforms.event import MessageEvent, MessageType
 
-from .cards import resolve_source_chat_type
+from .cards import resolve_operator_source_user_id, resolve_source_chat_type
 
 if TYPE_CHECKING:
     from .adapter import RejectReason
@@ -146,11 +146,21 @@ class FeishuSyntheticEventsMixin:
         """Wrap a reaction/card click as a MessageEvent and run it through the guarded pipeline."""
         sender_profile = await self._resolve_sender_profile(sender_id)
         chat_info = await self.get_chat_info(chat_id)
+        source_chat_type = resolve_source_chat_type(chat_info=chat_info, event_chat_type=event_chat_type)
+        resolved_user_id = resolve_operator_source_user_id(
+            self,
+            open_id=str(getattr(sender_id, "open_id", "") or ""),
+            user_id=str(getattr(sender_id, "user_id", "") or ""),
+            union_id=str(getattr(sender_id, "union_id", "") or ""),
+            chat_id=chat_id,
+            chat_type=source_chat_type,
+            fallback=sender_profile["user_id"] or "",
+        )
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_info.get("name") or chat_id or "Feishu Chat",
-            chat_type=resolve_source_chat_type(chat_info=chat_info, event_chat_type=event_chat_type),
-            user_id=sender_profile["user_id"],
+            chat_type=source_chat_type,
+            user_id=resolved_user_id or None,
             user_name=sender_profile["user_name"],
             thread_id=None,
             user_id_alt=sender_profile["user_id_alt"],

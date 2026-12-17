@@ -17,7 +17,7 @@ from ._i18n import t
 from gateway.platforms.helpers import prompt_id_counter
 from gateway.platforms.base import SendResult, describe_proxy_error, env_proxy_for_redaction
 
-from .cards import validate_card_action
+from .cards import resolve_operator_refusal, validate_card_action
 
 logger = logging.getLogger(__name__)
 
@@ -104,10 +104,14 @@ class FeishuChoiceCardsMixin:
         checked = validate_card_action(self, event=event, state=state, label="clarify", ident=clarify_id)
         if checked is None:
             return self._card_response()
-        open_id, _chat_id, user_name, user_id, _union_id = checked
+        open_id, _chat_id, user_name, user_id, union_id = checked
         from gateway.approval_actor import clarify_refusal, refusal_text
-        # SessionSource.user_id is the tenant user_id when the app can see it, else the open_id.
-        if requester := clarify_refusal(clarify_id, user_id or open_id, extra=self.config.extra):
+        # SessionSource.user_id falls back to open_id without employee_id scope while card callbacks still include tenant user_id.
+        requester, matched_actor_id = resolve_operator_refusal(
+            lambda actor_id: clarify_refusal(clarify_id, actor_id, extra=self.config.extra),
+            open_id=open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         from tools import clarify_gateway
 
@@ -132,7 +136,8 @@ class FeishuChoiceCardsMixin:
         answer = str(choices[int(token)])
         if not clarify_gateway.resolve_gateway_clarify(clarify_id, answer):
             return self._card_response(self._settled_clarify_card(state, t("gateway.clarify.expired"), "grey"))
-        logger.info("Feishu clarify button resolved (id=%s, choice_index=%s, user=%s)", clarify_id, token, user_id or open_id)
+        logger.info("Feishu clarify button resolved (id=%s, choice_index=%s, user=%s)",
+                    clarify_id, token, matched_actor_id or user_id or open_id)
         logger.debug("Feishu clarify choice text (id=%s): %.100r", clarify_id, answer)
         return self._card_response(self._settled_clarify_card(state, f"**{user_name}:** {answer}", "green"))
 
@@ -202,7 +207,12 @@ class FeishuChoiceCardsMixin:
         if checked is None:
             return self._card_response()
         from gateway.approval_actor import picker_refusal, refusal_text
-        if requester := picker_refusal(state["on_choice_selected"], checked[3] or checked[0], extra=self.config.extra):
+        on_selected = state["on_choice_selected"]
+        requester, _ = resolve_operator_refusal(
+            lambda actor_id: picker_refusal(on_selected, actor_id, extra=self.config.extra),
+            open_id=checked[0], user_id=checked[3], union_id=checked[4],
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # another member's tap: only they see it, card stays open
         token = str(action_value.get("hermes_choice_picker_action") or "")
         choices = state["choices"]

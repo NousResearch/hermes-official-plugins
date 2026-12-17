@@ -460,3 +460,143 @@ class TestIdFormFallback:
         assert response.card is None
         submit.assert_not_called()
         assert 1 in adapter._approval_state
+
+    def test_narrowed_approvers_and_update_prompt_accept_open_id_when_callback_has_tenant_user_id(
+        self, tmp_path, monkeypatch,
+    ):
+        """Approval (approvers=[]) and /update cards opened under open_id must accept the opener
+        even when the card callback also presents a tenant user_id."""
+        import json
+        from approval.gateway_wait import _ApprovalEntry
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from tools import approval
+
+        class _Toast:
+            type = content = None
+
+        monkeypatch.setattr(feishu_module, "CallBackToast", _Toast)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / ".update_pending.json").write_text(json.dumps({
+            "authority": {"requester_id": "ou_requester", "requester_name": "Test User", "chat_type": "dm", "approvers": []},
+        }), encoding="utf-8")
+
+        approval._gateway_queues.clear()
+        tokens = set_session_vars(platform="feishu", user_id="ou_requester", user_name="Test User", session_key="sess-1")
+        try:
+            entry = _ApprovalEntry({"command": "echo ok"})
+            entry.authority["approvers"] = []
+            entry.card_deny_only = False
+            approval._gateway_queues["sess-1"] = [entry]
+        finally:
+            clear_session_vars(tokens)
+
+        adapter = _make_adapter(allowed={"ou_requester"})
+        adapter._approval_state[1]["request_id"] = entry.data["request_id"]
+
+        def _submit(coro, _loop):
+            asyncio.run(coro)
+            return SimpleNamespace(add_done_callback=lambda *_a, **_k: None)
+
+        with patch("asyncio.run_coroutine_threadsafe", side_effect=_submit):
+            app_resp = adapter._on_card_action_trigger(_approval_click("ou_requester", user_id="u_tenant_01"))
+        assert app_resp.card is not None and entry.event.is_set() and entry.result == "once"
+
+        with patch("asyncio.run_coroutine_threadsafe", side_effect=_submit):
+            upd_resp = adapter._on_card_action_trigger(SimpleNamespace(event=SimpleNamespace(
+                token="tok2", context=SimpleNamespace(open_chat_id="oc_group"),
+                operator=SimpleNamespace(open_id="ou_requester", user_id="u_tenant_01", union_id=""),
+                action=SimpleNamespace(tag="button", value={"hermes_update_prompt_action": "y", "update_prompt_id": 2}),
+            )))
+        assert upd_resp.card is not None and 2 not in adapter._update_prompt_state
+        approval._gateway_queues.clear()
+
+    @pytest.mark.asyncio
+    async def test_synthetic_card_action_uses_gateway_admitted_open_id(self):
+        adapter = _make_adapter()
+        adapter._default_group_policy = "open"
+        adapter.set_authorization_check(_gateway_check({"ou_paired"}))
+        data = SimpleNamespace(event=SimpleNamespace(
+            token="tok_syn", context=SimpleNamespace(open_chat_id="oc_group"),
+            operator=SimpleNamespace(open_id="ou_paired", user_id="u_tenant_01", union_id="on_u"),
+            action=SimpleNamespace(tag="button", value={"custom_action": "x"}),
+        ))
+        with (
+            patch.object(adapter, "_resolve_sender_profile", new_callable=AsyncMock,
+                         return_value={"user_id": "u_tenant_01", "user_name": "Test User", "user_id_alt": "on_u"}),
+            patch.object(adapter, "get_chat_info", new_callable=AsyncMock, return_value={"name": "Chat"}),
+            patch.object(adapter, "_handle_message_with_guards", new_callable=AsyncMock) as handle,
+        ):
+            await adapter._handle_card_action_event(data)
+
+        handle.assert_called_once()
+        assert handle.call_args[0][0].source.user_id == "ou_paired"
+
+
+class TestResolveOperatorSourceUserId:
+    def test_slash_policy_prefers_permitted_tenant_user_id_over_preferred_open_id(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"allow_admin_from": ["u_admin"]}
+        adapter.set_authorization_check(_gateway_check({"ou_admin", "u_admin"}))
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_dm", chat_type="dm",
+            preferred_id="ou_admin", command="model", fallback="ou_admin",
+        ) == "u_admin"
+
+    def test_slash_policy_prefers_permitted_open_id_over_preferred_tenant_user_id(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"group_allow_admin_from": ["ou_admin"]}
+        adapter.set_authorization_check(_gateway_check({"ou_admin", "u_admin"}))
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_group", chat_type="group",
+            preferred_id="u_admin", command="model", fallback="u_admin",
+        ) == "ou_admin"
+
+    def test_slash_policy_keeps_preferred_when_already_permitted(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"allow_admin_from": ["ou_admin", "u_admin"]}
+        adapter.set_authorization_check(_gateway_check({"ou_admin", "u_admin"}))
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_dm", chat_type="dm",
+            preferred_id="ou_admin", command="model", fallback="ou_admin",
+        ) == "ou_admin"
+
+    def test_ungated_scope_keeps_preferred_id_form(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"allow_admin_from": ["u_admin"]}
+        adapter.set_authorization_check(_gateway_check({"ou_admin", "u_admin"}))
+        # "model" is not gated in forum scope, so the opener's preferred form still wins.
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_forum", chat_type="forum",
+            preferred_id="ou_admin", command="model", fallback="ou_admin",
+        ) == "ou_admin"
+
+    def test_slash_policy_unpermitted_falls_back_to_admitted_preferred_for_core_denial(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"allow_admin_from": ["u_someone_else"]}
+        adapter.set_authorization_check(_gateway_check({"ou_admin", "u_admin"}))
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_dm", chat_type="dm",
+            preferred_id="ou_admin", command="model", fallback="ou_admin",
+        ) == "ou_admin"
+
+    def test_slash_policy_skips_unadmitted_candidate(self):
+        from feishu_plugin.cards.authz import resolve_operator_source_user_id
+
+        adapter = _make_adapter()
+        adapter.config.extra = {"allow_admin_from": ["u_admin"]}
+        # u_admin has slash permission but is not admitted by gateway auth; never select it.
+        adapter.set_authorization_check(_gateway_check({"ou_admin"}))
+        assert resolve_operator_source_user_id(
+            adapter, open_id="ou_admin", user_id="u_admin", chat_id="oc_dm", chat_type="dm",
+            preferred_id="ou_admin", command="model", fallback="ou_admin",
+        ) == "ou_admin"

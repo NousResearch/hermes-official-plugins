@@ -53,22 +53,34 @@ WeChat groups usually cannot invite it, so DMs are the reliable channel.
 
 ## Quoted replies
 
-When someone replies to an earlier message, iLink delivers the reply-to as `ref_msg` and the adapter
-prefixes the inbound message text so the agent can tell the message was a reply:
+The adapter uses structured reply fields only for a single iLink `ref_msg` with a server-side
+reference ID and usable text. It puts the body, title, or indexed excerpt (up to 200 characters)
+in `MessageEvent.reply_to_text` and the ID in `reply_to_message_id`. `reply_to_is_own_message`
+is true only when the quoted author explicitly matches the bot account. The new message stays
+separate so the gateway can identify quoted cron reports as past deliveries.
 
-| `ref_msg` contents | prefix |
+A quote without an ID stays inline. Only the first text item is read; if multiple items have
+quotes, the first text item’s quote stays inline. Cores missing any of the three fields also receive
+inline quotes such as `[引用: 「<excerpt>」]`.
+
+| `ref_msg` without usable text | inline fallback |
 |---|---|
-| quoted body inline, as text | `[引用: <title \| body>]` |
-| quoted media | `[引用媒体: <title>]` |
-| `title` only, no body | `[引用: <title>]` |
-| an id only (`message_item.msg_id` or `ref_msg.svr_id`) | `[引用: msg <id>]` |
-| a `ref_msg` with nothing usable | `[引用: 内容不可用]` |
+| quoted media without a title | `[引用媒体]` |
+| an id only, indexed local attachment | `[引用媒体: 图片 photo.jpg]` |
+| an id only (`message_item.msg_id` or `ref_msg.svr_id`), no match | `[引用: msg <id>]` |
+| an unrecognized nonempty `message_item` without an ID or title | `[引用: 内容不可用]` |
 
-The id-only rows are a deliberate degradation, not a missing feature: iLink exposes no endpoint
-(`getupdates`, `sendmessage`, `sendtyping`) that resolves a `msg_id` back to the quoted body, so the
-marker names the quote instead of restating it. Only the first `ITEM_TEXT` item's `ref_msg` is
-inspected. The degraded path never logs the quoted title or body — one debug line records the shape
-(`item_type`, whether an id and a title exist) and nothing else.
+Inline content takes precedence. For id-only replies, the adapter checks the gateway's shared
+`rich_sent_store` under `weixin:<chat_id>` without requesting chat history. It stores accepted inbound
+bodies, successful outbound chunks, and local attachment paths and MIME types on disk in
+`rich_sent_index.json`, keyed by chat and server ID. Inbound pairing DMs require gateway authorization. Outbound DMs skip indexing when
+explicitly denied. Standalone senders without an authorization callback can still index cron
+reports. If neither text nor a local file is available, the adapter keeps the ID marker.
+
+For successful chunked text, explicit file sends, and standalone sends,
+`message_id` is the last chunk's server ID or `None` if the server omitted a valid ID.
+`continuation_message_ids` contains earlier server IDs in send order so cron can tag each chunk.
+The adapter never indexes text or media by client ID.
 
 ## Troubleshooting
 

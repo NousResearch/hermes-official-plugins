@@ -5,7 +5,9 @@ On this route Claude Code places the cache markers and picks their tier; Hermes 
 granted in ``usage.cache_creation`` (``ephemeral_5m_input_tokens`` / ``ephemeral_1h_input_tokens``) and core reads
 that split from a response's top-level ``usage.cache_creation`` (``usage_pricing.cache_write_tiers``). This route kept
 it only inside ``native_usage``, so with no marker and no split core's prompt-cache clock filed the route as OpenAI
-spec and assumed a 30-minute window (``'30m'``, ``declared``) whatever native was granted.
+spec and assumed a 30-minute window (``'30m'``, ``declared``) whatever native was granted. The profile also declares
+the spec native's markers follow (``prompt_cache_spec``): without it a marker-less route is OpenAI spec, and the
+``process://`` URL reads as a local host whose window never ends.
 
 Each test drives the fake CLI and reads the usage Hermes receives through core's own normalizer.
 """
@@ -72,14 +74,19 @@ def test_each_reported_tier_reaches_core_as_counted(tmp_path, split, tiers):
 @pytest.mark.parametrize("split, tier, seconds, confidence", [
     ({"ephemeral_5m_input_tokens": 11, "ephemeral_1h_input_tokens": 0}, "5m", 300, "proven"),
     ({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 11}, "1h", 3600, "proven"),
-    (None, "30m", 1800, "declared"),  # native reports no split: core's OpenAI-spec assumption, as before
+    (None, None, None, "unknown"),  # native reports no split: no tier is guessed, so no window is promised
 ])
 def test_the_clock_holds_the_tier_native_was_granted(profile, tmp_path, split, tier, seconds, confidence):
-    """Hermes sends this route no cache marker (a temporary HERMES_HOME, the real route ceiling and route store), so
-    the clock files it as OpenAI spec; before the split reached core every write was the 30m assumption."""
+    """Hermes sends this route no cache marker (a temporary HERMES_HOME, the real route ceiling and route store); the
+    profile declares the spec native's markers follow, so the clock files the route as Anthropic spec and the granted
+    tier ends on the clock, although ``process://`` reads as a local host (whose cache has no end)."""
     import agent.prompt_cache_clock as clock
     from agent.agent_runtime_helpers import anthropic_prompt_cache_policy
     from agent.usage_pricing import normalize_usage
+    try:
+        from agent.prompt_caching import declared_cache_spec
+    except ImportError:
+        pytest.skip("core without prompt_caching.declared_cache_spec files this route as OpenAI spec")
 
     # The private attributes are ones core reads off a real agent here: the clock treats its store as already restored,
     # there is no session DB, and the cache policy finds no custom providers. A core rename would need them updated.
@@ -87,6 +94,7 @@ def test_the_clock_holds_the_tier_native_was_granted(profile, tmp_path, split, t
                             api_mode="chat_completions", session_id="s1", _session_db=None, _custom_providers=None,
                             _prompt_cache_clock_restored=True, context_compressor=SimpleNamespace(compression_count=0))
     assert anthropic_prompt_cache_policy(agent) == (False, False)  # core adds no marker on this route
+    assert declared_cache_spec(agent.provider, agent.base_url) == "anthropic_spec"  # the profile's, through discovery
     clock.record_attempt_sent(agent, {"model": "sonnet", "tools": TOOLS, "messages": [
         {"role": "system", "content": "sys"}, {"role": "user", "content": "go"}]})
     usage = _usage(tmp_path, {} if split is None else {"cache_creation": split})
@@ -94,8 +102,9 @@ def test_the_clock_holds_the_tier_native_was_granted(profile, tmp_path, split, t
                                         model=agent.model, provider=agent.provider, base_url=agent.base_url,
                                         api_mode=agent.api_mode)
     assert (event.route_class, event.requested_ttl, event.tier, event.confidence) == (
-        "openai_spec", None, tier, confidence)
-    assert event.guaranteed_until - event.sent_at == pytest.approx(seconds)
+        "anthropic_spec", None, tier, confidence)
+    end = None if seconds is None else event.sent_at + seconds
+    assert (event.guaranteed_until, event.estimated_until) == (end, end)
 
 
 def test_a_split_native_does_not_report_stays_unknown(tmp_path):

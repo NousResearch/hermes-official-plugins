@@ -236,7 +236,9 @@ def test_a_repeated_route_name_is_asked_again(terminal, capsys, home):
     terminal.type("fast", "deep", "Careful work.")
     terminal.menu(DOWN, ENTER)                 # provider -> Anthropic
     terminal.menu(ENTER)                       # model -> claude-opus-5
-    terminal.menu(*[UP] * 5, ENTER)            # reasoning: "Inherit parent" -> high
+    from hermes_constants import VALID_REASONING_EFFORTS
+    ups_to_high = len(VALID_REASONING_EFFORTS) + 1 - VALID_REASONING_EFFORTS.index("high")
+    terminal.menu(*[UP] * ups_to_high, ENTER)  # reasoning: "Inherit parent" -> high
     terminal.menu(DOWN, ENTER)                 # speed tier -> Fast
     terminal.menu(QUIT)                        # leave the editor
     _run("config")

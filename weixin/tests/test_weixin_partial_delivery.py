@@ -91,7 +91,7 @@ def test_uncertain_chunk_is_never_resent_only_the_unattempted_tail_resumes(send_
 def test_core_retry_resumes_from_the_failed_chunk_without_resending_the_head(send_message_mock, _sleep):
     """End to end through core's ``_send_with_retry``: a transient (rate-limited) refusal of chunk 2 is retried
     from chunk 2, under its original client_id, in order; chunk 1 is never sent twice."""
-    send_message_mock.side_effect = [OK, RATE_LIMITED, OK, OK]
+    send_message_mock.side_effect = [{"message_id": 11}, RATE_LIMITED, OK, {"message_id": 13}]
 
     result = asyncio.run(_connected_adapter()._send_with_retry(CHAT, CONTENT, max_retries=2, base_delay=0))
 
@@ -99,7 +99,8 @@ def test_core_retry_resumes_from_the_failed_chunk_without_resending_the_head(sen
     assert result.success is True
     assert [text for text, _ in sent] == ["first", "second", "second", "third"]
     assert sent[1][1] == sent[2][1]
-    assert result.message_id == sent[3][1]
+    assert result.message_id == "13"
+    assert result.continuation_message_ids == ("11",)
 
 
 @patch("weixin_plugin.adapter.asyncio.sleep", new_callable=AsyncMock)
@@ -131,4 +132,5 @@ def test_core_retry_resumes_after_real_client_connector_error(send_message_mock,
     assert result.success is True
     assert [text for text, _ in sent] == ["first", "second", "second", "third"]
     assert sent[1][1] == sent[2][1]
-    assert result.message_id == sent[3][1]
+    assert result.message_id is None
+    assert result.continuation_message_ids == ()

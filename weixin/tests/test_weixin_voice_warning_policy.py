@@ -28,7 +28,8 @@ async def test_real_voice_file_send_filters_only_generated_caption(tmp_path, mon
     monkeypatch.setattr(wx, "_upload_ciphertext", upload)
     monkeypatch.setattr(wx, "_api_post", post)
     result = await adapter.send_voice("recipient", str(audio), caption=caption)
-    assert result.success and result.message_id
+    assert result.success and result.message_id is None
+    assert result.continuation_message_ids == ()
     upload.assert_awaited_once()
     items = [item for payload in posts for item in payload["msg"]["item_list"]]
     text = [item["text_item"]["text"] for item in items if "text_item" in item]

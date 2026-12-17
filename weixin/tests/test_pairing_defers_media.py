@@ -48,10 +48,12 @@ async def test_unapproved_sender_gets_no_media_work_and_the_pairing_reply_keeps_
 
     async def _chunk(**kw):
         sent.append(kw["context_token"])
+        return kw["context_token"], None
 
     adapter._send_session, adapter._token = object(), "test-token"
     adapter._send_text_chunk = _chunk
-    await adapter.send("stranger", "Your pairing code is 123456")
+    result = await adapter.send("stranger", "Your pairing code is 123456")
+    assert result.success
     assert sent == ["ctx-1"]
 
 

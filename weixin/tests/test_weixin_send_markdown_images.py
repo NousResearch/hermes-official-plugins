@@ -90,7 +90,7 @@ async def test_failed_native_image_keeps_the_tag_as_text(monkeypatch):
         result = await adapter.send("wxid_user1", f"![Chart]({URL})")
 
     assert result.success is True
-    assert result.message_id is not None
+    assert result.message_id is None
     assert send_msg.await_count == 1
     assert URL in send_msg.await_args.kwargs["text"]
 
@@ -104,7 +104,7 @@ async def test_send_weixin_direct_downloads_and_uploads_image(monkeypatch, messa
 
     async def fake_send_items(_session, **kwargs):
         sent_items.append(kwargs["item_list"])
-        return {"ret": 0}
+        return {"ret": 0, "message_id": 32}
 
     async def fake_download(_session, **kwargs):
         downloads.append(kwargs.get("url", ""))
@@ -112,7 +112,7 @@ async def test_send_weixin_direct_downloads_and_uploads_image(monkeypatch, messa
 
     async def fake_send_file(self, chat_id, path, caption, **_kw):
         uploaded.append((path, caption))
-        return "file-msg-1"
+        return weixin.SendResult(success=True, message_id="31")
 
     monkeypatch.setattr(weixin, "_send_items", fake_send_items)
     monkeypatch.setattr(weixin, "_download_bytes", fake_download)
@@ -124,7 +124,7 @@ async def test_send_weixin_direct_downloads_and_uploads_image(monkeypatch, messa
     )
 
     assert res["success"] is True
-    assert res["message_id"] is not None
+    assert res["message_id"] == ("32" if sent_items else "31")
     assert downloads == [URL]
     assert len(uploaded) == 1 and uploaded[0][1] == "Chart"
     texts = [item["text_item"]["text"] for items in sent_items for item in items if "text_item" in item]

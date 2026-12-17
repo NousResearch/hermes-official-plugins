@@ -89,11 +89,13 @@ class _UploadSession:
     def __init__(self, *responses: _UploadResponse):
         self.responses = list(responses)
         self.calls = 0
+        self.post_urls: list[str] = []
         self.post_kwargs: list[dict] = []
 
-    def post(self, _url, **kwargs):
+    def post(self, url, **kwargs):
         if self.calls and self.responses[self.calls - 1]._exc is None:
             assert self.responses[self.calls - 1].closed
+        self.post_urls.append(url)
         self.post_kwargs.append(kwargs)
         resp = self.responses[self.calls]
         self.calls += 1
@@ -1241,3 +1243,225 @@ async def test_real_aiohttp_external_cancellation_propagates_cleanly(
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert len(session.connector._acquired) == 0
+
+
+@pytest.mark.asyncio
+async def test_send_file_refreshes_upload_grant_on_retry_and_sends_once(
+    tmp_path, monkeypatch
+):
+    from gateway.config import PlatformConfig
+
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(weixin.asyncio, "sleep", fake_sleep)
+
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-payload")
+
+    grant_calls: list[dict] = []
+
+    async def fake_get_upload_url(session, **kwargs):
+        grant_calls.append(kwargs)
+        idx = len(grant_calls)
+        return {"upload_full_url": f"https://cdn.example.invalid/upload?grant={idx}"}
+
+    monkeypatch.setattr(weixin, "_get_upload_url", fake_get_upload_url)
+
+    send_items_calls: list[dict] = []
+
+    async def fake_send_items(session, **kwargs):
+        send_items_calls.append(kwargs)
+        return {"ret": 0}
+
+    monkeypatch.setattr(weixin, "_send_items", fake_send_items)
+
+    session = _UploadSession(
+        _UploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _UploadResponse(200, headers={"x-encrypted-param": "fresh-grant-param"}),
+    )
+
+    adapter = weixin.WeixinAdapter(
+        PlatformConfig(token="tok", extra={"account_id": "acct"})
+    )
+    adapter._send_session = session
+    adapter._token = "tok"
+
+    msg_id = await adapter._send_file("wxid_user", str(img), "")
+
+    assert msg_id.startswith("hermes-weixin-")
+    assert sleep_delays == [weixin.MEDIA_UPLOAD_RETRY_DELAY_SECONDS]
+    assert len(grant_calls) == 2
+    assert grant_calls[0] == grant_calls[1]
+    assert session.post_urls == [
+        "https://cdn.example.invalid/upload?grant=1",
+        "https://cdn.example.invalid/upload?grant=2",
+    ]
+    assert session.post_kwargs[0]["data"] == session.post_kwargs[1]["data"]
+    assert len(send_items_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_file_refreshes_grant_each_attempt_and_never_sends_on_exhaustion(
+    tmp_path, monkeypatch
+):
+    from gateway.config import PlatformConfig
+
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(weixin.asyncio, "sleep", fake_sleep)
+
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-payload")
+
+    grant_count = 0
+
+    async def fake_get_upload_url(session, **kwargs):
+        nonlocal grant_count
+        grant_count += 1
+        return {
+            "upload_full_url": f"https://cdn.example.invalid/upload?grant={grant_count}"
+        }
+
+    send_items_calls: list[dict] = []
+
+    async def fake_send_items(session, **kwargs):
+        send_items_calls.append(kwargs)
+        return {"ret": 0}
+
+    monkeypatch.setattr(weixin, "_get_upload_url", fake_get_upload_url)
+    monkeypatch.setattr(weixin, "_send_items", fake_send_items)
+
+    session = _UploadSession(
+        _UploadResponse(503, body="busy-1"),
+        _UploadResponse(503, body="busy-2"),
+        _UploadResponse(503, body="busy-3"),
+    )
+    adapter = weixin.WeixinAdapter(
+        PlatformConfig(token="tok", extra={"account_id": "acct"})
+    )
+    adapter._send_session = session
+    adapter._token = "tok"
+
+    with pytest.raises(weixin._RetryableCDNUploadError):
+        await adapter._send_file("wxid_user", str(img), "")
+
+    assert grant_count == weixin.MEDIA_UPLOAD_RETRY_COUNT + 1
+    assert session.post_urls == [
+        "https://cdn.example.invalid/upload?grant=1",
+        "https://cdn.example.invalid/upload?grant=2",
+        "https://cdn.example.invalid/upload?grant=3",
+    ]
+    assert send_items_calls == []
+
+
+@pytest.mark.asyncio
+async def test_send_file_does_not_refresh_grant_on_non_retryable_failure(
+    tmp_path, monkeypatch
+):
+    from gateway.config import PlatformConfig
+
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-image-payload")
+
+    grant_count = 0
+
+    async def fake_get_upload_url(session, **kwargs):
+        nonlocal grant_count
+        grant_count += 1
+        return {
+            "upload_full_url": f"https://cdn.example.invalid/upload?grant={grant_count}"
+        }
+
+    send_items_calls: list[dict] = []
+
+    async def fake_send_items(session, **kwargs):
+        send_items_calls.append(kwargs)
+        return {"ret": 0}
+
+    monkeypatch.setattr(weixin, "_get_upload_url", fake_get_upload_url)
+    monkeypatch.setattr(weixin, "_send_items", fake_send_items)
+
+    session = _UploadSession(
+        _UploadResponse(500, headers={"x-error-code": "-5102031"}, body="invalid")
+    )
+    adapter = weixin.WeixinAdapter(
+        PlatformConfig(token="tok", extra={"account_id": "acct"})
+    )
+    adapter._send_session = session
+    adapter._token = "tok"
+
+    with pytest.raises(RuntimeError, match="-5102031"):
+        await adapter._send_file("wxid_user", str(img), "")
+
+    assert grant_count == 1
+    assert session.calls == 1
+    assert send_items_calls == []
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_refresh_errors_handled_cleanly(monkeypatch, caplog):
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(weixin.asyncio, "sleep", fake_sleep)
+
+    # 1. Transient refresh TimeoutError is retried and logs only type name.
+    refresh_attempts = 0
+
+    async def flaky_refresh() -> str:
+        nonlocal refresh_attempts
+        refresh_attempts += 1
+        if refresh_attempts == 1:
+            raise TimeoutError("secret-token-should-not-leak")
+        return "https://cdn.example.invalid/upload?grant=recovered"
+
+    session = _UploadSession(
+        _UploadResponse(500, headers={"x-error-code": "-5104001"}, body=""),
+        _UploadResponse(200, headers={"x-encrypted-param": "ok-after-refresh"}),
+    )
+    with caplog.at_level("WARNING", logger=weixin.__name__):
+        result = await weixin._upload_ciphertext(
+            session,
+            ciphertext=b"cipher",
+            upload_url="https://cdn.example.invalid/upload?grant=1",
+            refresh_upload_url=flaky_refresh,
+        )
+    assert result == "ok-after-refresh"
+    assert refresh_attempts == 2
+    assert session.post_urls == [
+        "https://cdn.example.invalid/upload?grant=1",
+        "https://cdn.example.invalid/upload?grant=recovered",
+    ]
+    assert "secret-token-should-not-leak" not in caplog.text
+
+    # 2. Non-retryable RuntimeError or empty URL from refresh fails fast.
+    async def bad_refresh() -> str:
+        return "   "
+
+    session2 = _UploadSession(_UploadResponse(503, body="busy"))
+    with pytest.raises(RuntimeError, match="empty upload URL"):
+        await weixin._upload_ciphertext(
+            session2,
+            ciphertext=b"cipher",
+            upload_url="https://cdn.example.invalid/upload?grant=1",
+            refresh_upload_url=bad_refresh,
+        )
+    assert session2.calls == 1
+
+    # 3. CancelledError during refresh propagates immediately without retry.
+    async def cancel_refresh() -> str:
+        raise asyncio.CancelledError()
+
+    session3 = _UploadSession(_UploadResponse(503, body="busy"))
+    with pytest.raises(asyncio.CancelledError):
+        await weixin._upload_ciphertext(
+            session3,
+            ciphertext=b"cipher",
+            upload_url="https://cdn.example.invalid/upload?grant=1",
+            refresh_upload_url=cancel_refresh,
+        )
+    assert session3.calls == 1

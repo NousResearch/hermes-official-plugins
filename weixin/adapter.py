@@ -543,12 +543,18 @@ async def _read_error_snippet(
     return _sanitize_header_token(str(raw_text or ""), max_len=max_chars)
 
 
-async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
+async def _upload_ciphertext(
+    session: aiohttp.ClientSession,
+    *,
+    ciphertext: bytes,
+    upload_url: str,
+    refresh_upload_url: Callable[[], Awaitable[str]] | None = None,
+) -> str:
     """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors."""
 
-    async def _do(attempt_state: dict[str, Any]) -> str:
+    async def _do(target_url: str, attempt_state: dict[str, Any]) -> str:
         async with session.post(
-            upload_url,
+            target_url,
             data=ciphertext,
             headers={"Content-Type": "application/octet-stream"},
             allow_redirects=False,
@@ -584,11 +590,20 @@ async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: byte
                 raise _RetryableCDNUploadError(msg, status=status, error_code=error_code)
             raise RuntimeError(msg)
 
+    current_upload_url = upload_url
     retries = 0
     while True:
         attempt_state: dict[str, Any] = {}
         try:
-            return await asyncio.wait_for(_do(attempt_state), timeout=_CDN_UPLOAD_TIMEOUT_SECONDS)
+            if retries > 0 and refresh_upload_url is not None:
+                refreshed = await refresh_upload_url()
+                if not isinstance(refreshed, str) or not refreshed.strip():
+                    raise RuntimeError("CDN upload refresh returned an empty upload URL")
+                current_upload_url = refreshed
+            return await asyncio.wait_for(
+                _do(current_upload_url, attempt_state),
+                timeout=_CDN_UPLOAD_TIMEOUT_SECONDS,
+            )
         except (_RetryableCDNUploadError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError, OSError) as exc:
             replaced = False
             if isinstance(exc, TimeoutError):
@@ -1606,17 +1621,23 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey, aes_key = secrets.token_hex(16), secrets.token_bytes(16)
         rawsize, rawfilemd5 = len(plaintext), hashlib.md5(plaintext).hexdigest()
-        upload_response = await _get_upload_url(
-            self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
-            rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
-        upload_param = str(upload_response.get("upload_param") or "")
         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
-        # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
-        upload_url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
-            f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
-        if not upload_url:
-            raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
-        encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext=ciphertext, upload_url=upload_url)
+
+        async def _fetch_upload_url() -> str:
+            upload_response = await _get_upload_url(
+                self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
+                rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
+            upload_param = str(upload_response.get("upload_param") or "")
+            # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
+            url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
+                f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
+            if not url:
+                raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
+            return url
+
+        upload_url = await _fetch_upload_url()
+        encrypted_query_param = await _upload_ciphertext(
+            self._send_session, ciphertext=ciphertext, upload_url=upload_url, refresh_upload_url=_fetch_upload_url)
         context_token = self._token_store.get(self._account_id, chat_id)
         # iLink expects aes_key as base64(hex_string), not base64(raw_bytes) — otherwise images render as grey boxes.
         item_kwargs = {

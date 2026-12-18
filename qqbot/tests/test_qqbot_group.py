@@ -172,3 +172,23 @@ class TestGroupReplyGate:
         event = adapter.handle_message.await_args.args[0]
         assert event.text == "go on"
         assert "earlier line" in event.channel_context
+
+
+class TestAtEventAfterGatedFullEvent:
+    """Full-scope bots get one message twice (same id). The @-event must win even when the
+    full event came first and its @ was not recognised (no ``is_you``, tag id != app id)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("limit", [20, 0])
+    async def test_at_event_is_answered_after_the_full_event_was_gated(self, limit):
+        adapter = _adapter(group_history_limit=limit)
+        await adapter._on_message("GROUP_MESSAGE_CREATE", _group("<@!other-id> help", msg_id="7"))
+        adapter.handle_message.assert_not_awaited()
+
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("help", msg_id="7"))
+        event = adapter.handle_message.await_args.args[0]
+        assert event.text == "help"
+        assert event.channel_context is None  # the line is not also replayed as its own context
+
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("help", msg_id="7"))
+        assert adapter.handle_message.await_count == 1  # a replay is still a duplicate

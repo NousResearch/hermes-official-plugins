@@ -22,6 +22,7 @@ import mimetypes
 import os
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -189,6 +190,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_require_mention = config_flag(extra.get("group_require_mention"), True)
         self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
         self._group_mode_runtime_overrides: dict[str, bool] = {}
+        self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
         self._group_context = GroupContextBuffer(limit=history_limit(extra.get("group_history_limit", 20)))
 
         self._session: Optional[aiohttp.ClientSession] = None
@@ -709,7 +711,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not isinstance(d, dict):
             return
         msg_id = str(d.get("id", ""))
-        if not msg_id or await self._is_duplicate_message(msg_id):
+        # Full-scope bots get an @ twice under one id. When the full event came first and
+        # was gated as a non-@, the @-event must still start the turn, not count as a duplicate.
+        gated = event_type == GROUP_AT_MESSAGE_CREATE and self._gated_group_ids.pop(msg_id, None)
+        if not msg_id or (not gated and await self._is_duplicate_message(msg_id)):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
             return
         handler = self._INBOUND_HANDLERS.get(event_type)
@@ -927,6 +932,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             per_group=self._group_mode_overrides,
             runtime_overrides=self._group_mode_runtime_overrides)
         if require_mention and not mentioned:
+            self._gated_group_ids[msg_id] = group_openid
+            while len(self._gated_group_ids) > DEDUP_MAX_SIZE:
+                self._gated_group_ids.popitem(last=False)
             self._group_context.record(
                 group_openid, sender=member, text=content, msg_id=msg_id,
                 attachment_tag=summarize_attachments(d.get("attachments")))
@@ -934,6 +942,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 "[%s] Group %s: buffered non-mention message (event=%s)",
                 self._log_tag, group_openid, event_type)
             return
+        self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
         text = self._strip_at_mention(content, self._app_id, d) if mentioned else content
         # A slash command is answered by core without a model turn, so buffered lines
         # would be dropped with it. Keep them for the next @ that starts a turn.

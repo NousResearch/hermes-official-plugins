@@ -692,7 +692,8 @@ class GrokBotImporter(AgentImporter):
                   if _slug(str(a.get("name"))) not in servers and str(a.get("name") or "").strip()]
         if others:
             self.record("apps", source, None, "skipped",
-                        f"Connect these in Hermes yourself (their logins stay in {self.PRODUCT}): " + ", ".join(others))
+                        f"Connect these in Hermes yourself (their logins stay in {self.PRODUCT}): " + ", ".join(others),
+                        apps=others)
 
 
 def _is_seeded_soul(text: str) -> bool:

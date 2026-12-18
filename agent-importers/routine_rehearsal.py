@@ -14,6 +14,7 @@ import inspect
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def rehearse(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -24,7 +25,6 @@ def rehearse(report: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     from cron import jobs as cron_jobs
 
-    accounts = _unconnected_accounts(items)
     target = Path(report.get("target") or ".")
     rows = []
     with cron_jobs.use_cron_store(target):
@@ -38,7 +38,7 @@ def rehearse(report: dict[str, Any]) -> list[dict[str, Any]]:
                 "next": _next_occurrence(cron_jobs, job),
                 "deliver": str(job.get("deliver") or "local"),
                 "output": str(target / "cron" / "output" / str(item["job_id"])),
-                "accounts": accounts,
+                "accounts": _unconnected_accounts(items, str(item.get("source") or "")),
                 "missing_skills": list(item.get("missing_skills") or []),
             })
     return rows
@@ -52,17 +52,20 @@ def _next_occurrence(cron_jobs: Any, job: dict[str, Any]) -> Optional[datetime]:
     kwargs = {"timezone": job.get("timezone")} if "timezone" in inspect.signature(
         cron_jobs.compute_next_run).parameters else {}
     value = cron_jobs.compute_next_run(schedule, None, **kwargs)
-    return datetime.fromisoformat(value) if value else None
+    if not value:
+        return None
+    # An interval or a one-shot comes back in the profile's zone, not the pinned one it is labelled with.
+    nxt, zone = datetime.fromisoformat(value), job.get("timezone")
+    try:
+        return nxt.astimezone(ZoneInfo(zone)) if zone else nxt
+    except (ZoneInfoNotFoundError, ValueError):
+        return nxt
 
 
-def _unconnected_accounts(items: list[dict[str, Any]]) -> list[str]:
-    """Apps the import left behind because their login lives in the source product."""
-    names: list[str] = []
-    for item in items:
-        if item.get("kind") == "apps" and item.get("status") == "skipped":
-            _, _, listed = str(item.get("reason") or "").partition("): ")
-            names += [n.strip() for n in listed.split(",") if n.strip()]
-    return names
+def _unconnected_accounts(items: list[dict[str, Any]], routine_source: str) -> list[str]:
+    """Apps the routine's own Bot left behind because their login lives in the source product."""
+    return [name for i in items if i.get("kind") == "apps" and i.get("status") == "skipped"
+            and routine_source.startswith(f"{i.get('source')} /") for name in i.get("apps") or []]
 
 
 def format_rows(rows: list[dict[str, Any]]) -> list[str]:

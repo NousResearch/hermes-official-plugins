@@ -86,7 +86,7 @@ class TestReplyTargetIsAFeishuMessageId(unittest.TestCase):
         """Dropping the anchor must not let a topic reply escape to the parent chat.
 
         The anchor actually used is what matters: the bad id must be replaced by a real message
-        inside the topic, not merely fall through to a reply that happens to be threaded.
+        inside the topic before any request is sent, not after a rejected 99992354 round trip.
         """
         adapter = self._adapter()
         captured = self._capture(adapter)
@@ -95,12 +95,12 @@ class TestReplyTargetIsAFeishuMessageId(unittest.TestCase):
 
         with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=lambda fn, *a, **kw: fn(*a, **kw)):
             asyncio.run(
-                adapter._send_raw_message(
+                adapter._feishu_send_with_retry(
                     chat_id="oc_chat",
                     msg_type="text",
                     payload='{"text": "hello"}',
                     reply_to=_LOCAL_ADMISSION_ID,
-                    metadata={"thread_id": "omt_topic"},
+                    metadata={"thread_id": "omt_topic", "reply_to_message_id": _LOCAL_ADMISSION_ID},
                 )
             )
 
@@ -113,7 +113,6 @@ class TestReplyTargetIsAFeishuMessageId(unittest.TestCase):
             captured["request"].request_body.reply_in_thread,
             "a topic send must stay a threaded reply",
         )
-
 
 if __name__ == "__main__":
     unittest.main()

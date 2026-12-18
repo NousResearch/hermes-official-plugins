@@ -1,6 +1,7 @@
 """Real profile-local workbench HTTP acceptance; no live Hermes required."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -417,6 +418,55 @@ def test_git_failing_to_run_is_a_500_not_a_refused_target(api, tmp_path, monkeyp
     assert response.status_code == 500, response.text
     assert response.json()['error']['code'] == 'internal_error'
     assert 'Git operation unavailable' in caplog.text and 'refused its target' not in caplog.text
+
+
+_NO_PERMISSIONS = os.name == 'nt' or (hasattr(os, 'geteuid') and os.geteuid() == 0)
+
+
+@pytest.mark.skipif(_NO_PERMISSIONS, reason='needs POSIX permissions that bind the test user')
+def test_unreadable_git_metadata_is_a_500_not_a_refused_target(api, tmp_path, caplog):
+    # Git reports a repository whose metadata it cannot read as "not a git repository"; that
+    # is a server-side permission fault, not a folder the user picked wrong.
+    import subprocess
+    module, client = api
+    root = tmp_path / 'repo'; root.mkdir()
+    def git(*args):
+        subprocess.run(['git', '-c', 'user.name=Local test', '-c', 'user.email=test@example.invalid', '-C', str(root), *args], check=True)
+    git('init', '-q')
+    for n in (1, 2):
+        (root / 'app.py').write_text(f'print({n})\n')
+        git('add', '.'); git('commit', '-qm', str(n))
+    head = root / '.git' / 'HEAD'
+    head.chmod(0)
+    try:
+        with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+            response = client.post(PREFIX + '/scans', json={'path': str(root), 'mode': 'diff'})
+    finally:
+        head.chmod(0o644)
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'refused its target' not in caplog.text
+    # The log names the fault, never the target's path or a traceback.
+    assert 'TargetError: Git operation unavailable' in caplog.text
+    assert str(tmp_path) not in caplog.text and 'Traceback' not in caplog.text
+
+
+@pytest.mark.skipif(_NO_PERMISSIONS, reason='needs POSIX permissions that bind the test user')
+def test_a_folder_the_server_cannot_reach_is_a_500_not_a_refused_target(api, tmp_path, caplog):
+    module, client = api
+    parent = tmp_path / 'locked'; target = parent / 'project'
+    target.mkdir(parents=True)
+    parent.chmod(0)
+    try:
+        with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+            response = client.post(PREFIX + '/scans', json={'path': str(target)})
+    finally:
+        parent.chmod(0o755)
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'refused its target' not in caplog.text
+    assert 'TargetError: Target cannot be inspected (caused by PermissionError)' in caplog.text
+    assert str(tmp_path) not in caplog.text and 'Traceback' not in caplog.text
 
 
 def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):

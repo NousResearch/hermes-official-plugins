@@ -131,9 +131,8 @@
   feeds the window as the process last reported it.
 - Session mode: a later user turn that opens with one of Claude Code's command names (/help, /cost, /skills) reaches
   Claude from a kept process too, as main's #550 made it do per-call: the turn's frame carries Claude Code's
-  `text_not_typed` mark. Before, the kept process ran the line as a local command and the step failed. The process is
-  not kept past that step: per-call replays the turn unmarked on its later steps, and Claude Code 2.1.336 then sends
-  the command's local output with it, so the next step replays as per-call does.
+  `text_not_typed` mark. Before, the kept process ran the line as a local command and the step failed. Since per-call
+  marks every frame it replays (#996), the turn's later steps send it as Hermes wrote it, so the process is kept past it.
 - Session mode: a kept process serves a step only in the folder that step's per-call process runs in (main's #385:
   the serving profile's own folder, which a multiplexed gateway binds per call). Claude Code names its folder in every
   request, so a kept process launched in another profile's folder sent that one; the step now starts a new process.

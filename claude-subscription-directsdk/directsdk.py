@@ -1511,21 +1511,6 @@ def _queried(frame):
     return {**frame, 'text_not_typed': True}
 
 
-def _opens_with_command(frame):
-    """A user turn with a text block that opens with '/'. Per-call replays such a turn unmarked on the turn's later
-    steps, and Claude Code 2.1.336 then runs it as a local command (it reads the turn's last block) and sends that
-    command's output upstream with it, where a kept process holds the turn as Hermes wrote it: the two would differ
-    from that step on. Any text block counts, so a release that reads another block is covered too."""
-    if frame.get('type') != 'user':
-        return False
-    content = frame['message']['content']
-    if isinstance(content, str):
-        return content.lstrip().startswith('/')
-    if any(b.get('type') == 'tool_result' for b in content):
-        return False
-    return any(b.get('type') == 'text' and b.get('text', '').lstrip().startswith('/') for b in content)
-
-
 class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -2269,10 +2254,11 @@ class Client:
         # Fast return removes these per-request files while native drains: safe on POSIX;
         # ignore_cleanup_errors already tolerates files still held open on Windows.
         # Kept only when native holds exactly the history Hermes will send next: a clean step through the relay, every
-        # call parked on Hermes, nothing native answered itself (a call whose arguments only parse leniently, #538), and
-        # no turn that opens with '/', which per-call's later steps replay as Claude Code reads it (_opens_with_command).
+        # call parked on Hermes, and nothing native answered itself (a call whose arguments only parse leniently, #538).
+        # A turn that opens with '/' is kept too: per-call marks every frame it replays (#996), so its later steps send
+        # the turn as Hermes wrote it, as the kept process holds it.
         clean = (session and admission.used and not admission.denied and not native_error and not refused and not unparsed
-                 and not admission.capture.native_answers and not _opens_with_command(frames[-1])
+                 and not admission.capture.native_answers
                  and (routed if parked else final.get('subtype') == 'success' and not calls) and native.doubt is None)
         if session and native.doubt is not None:
             native.end_doubted()

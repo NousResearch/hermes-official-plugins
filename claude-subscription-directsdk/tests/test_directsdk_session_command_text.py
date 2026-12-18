@@ -5,9 +5,9 @@ Per-call marks the queried frame ``text_not_typed`` (Claude Code's own SDK field
 a kept process gets each new user turn on its stdin, so that frame carries the mark as well. Unmarked, Claude Code
 ran the line as a local command and sent no model request, so the kept step failed where per-call's passed.
 
-Per-call replays that turn unmarked on the turn's later steps, and Claude Code 2.1.336 then runs it and sends the
-command's output with it (``<local-command-stdout>``). A kept process held the turn as Hermes wrote it, so from that
-step on its requests were not per-call's: it is not kept past such a turn, and the next step replays as per-call's.
+Per-call marks every frame it replays too (#996), so the turn's later steps carry it as Hermes wrote it, as the kept
+process holds it: the process is kept past such a turn. Before #996, per-call replayed it unmarked, Claude Code 2.1.336
+ran it and sent the command's output (``<local-command-stdout>``), and the kept process was ended after the turn.
 A Claude Code that does not honour the mark at all (2.1.292) fails the turn per-call, and the kept step the same way.
 """
 import pytest
@@ -28,8 +28,7 @@ def run(c, turns, on_step=None):
     return None
 
 
-# A turn of two text blocks: Claude Code 2.1.336 runs the last one as a command; the first is not one there, yet the
-# process still is not kept past it (any text block that opens with '/' ends it: the same bytes, one replay more).
+# A turn of two text blocks, the command name last or first: unmarked, Claude Code 2.1.336 ran the last one.
 TWO_BLOCKS = [[{'type': 'text', 'text': 'Please explain this command'}, {'type': 'text', 'text': '/help'}],
               [{'type': 'text', 'text': '/help'}, {'type': 'text', 'text': 'Please explain this command'}]]
 
@@ -50,5 +49,6 @@ def test_a_kept_turn_opening_with_a_command_name_reaches_claude_as_per_call(home
     assert kept_error is None and len(expected) == 2 * FIRST_TURN
     assert upstream.bodies == expected
     assert all(t.encode() in upstream.bodies[FIRST_TURN] for t in ([text] if isinstance(text, str) else [b['text'] for b in text]))
-    # One process through the opening turn and the command turn's first step; the next step replays.
-    assert len(set().union(*pids[:FIRST_TURN + 1])) == 1 and len(set().union(*pids)) == 2
+    # Nothing Claude Code ran itself, and one process for the whole conversation.
+    assert not any(b'local-command-stdout' in b for b in expected)
+    assert len(set().union(*pids)) == 1

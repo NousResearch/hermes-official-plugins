@@ -51,7 +51,7 @@ def _qqbot_media_file_type(media_path: str, is_voice: bool) -> int:
 
 async def _qqbot_api_json(client, headers: dict, method: str, path: str,
                           body: dict | None = None, *, timeout: float = 30.0) -> dict:
-    """POST/GET JSON against ``API_BASE``; raise RuntimeError on failure."""
+    """POST/GET JSON against ``api.sgroup.qq.com``; raise RuntimeError on failure."""
     from .constants import API_BASE
 
     resp = await client.request(method, f"{API_BASE}{path}", json=body, headers=headers, timeout=timeout)
@@ -125,7 +125,7 @@ async def _qqbot_send_text_message(
     """Try guild with plain content, then C2C and group with the configured format. ``outcome`` (a
     ``DeliveryOutcome``) records the receipt, and every 5xx: the server may have committed the
     message before failing, so the next endpoint's failure cannot prove nothing was sent."""
-    from .constants import API_BASE, MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
+    from .constants import MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
 
     content = (message or "")[:4000]
     channel_payload = {"content": content}
@@ -133,9 +133,9 @@ async def _qqbot_send_text_message(
         fallback_payload = {"markdown": {"content": content}, "msg_type": MSG_TYPE_MARKDOWN}
     else:
         fallback_payload = {"content": content, "msg_type": MSG_TYPE_TEXT}
-    endpoints = (("channel", f"{API_BASE}/channels/{chat_id}/messages"),
-                 ("c2c", f"{API_BASE}/v2/users/{chat_id}/messages"),
-                 ("group", f"{API_BASE}/v2/groups/{chat_id}/messages"))
+    endpoints = (("channel", f"https://api.sgroup.qq.com/channels/{chat_id}/messages"),
+                 ("c2c", f"https://api.sgroup.qq.com/v2/users/{chat_id}/messages"),
+                 ("group", f"https://api.sgroup.qq.com/v2/groups/{chat_id}/messages"))
     statuses = []
     for kind, url in endpoints:
         payload = channel_payload if kind == "channel" else fallback_payload
@@ -179,7 +179,7 @@ async def _qqbot_deliver_one_media(client, headers, chat_id, media_path, is_voic
                 client, headers, chat_type, chat_id, file_info, caption=caption)
             return _success("qqbot", chat_id, message_id=send_data.get("id"), chat_type=chat_type)
         except Exception as exc:
-            errors.append(f"{chat_type}: {describe_proxy_error(exc, env_proxy_for_redaction('https://api.bot.qq.com/app/getAppAccessToken', 'https://api.bot.qq.com')) or exc}")
+            errors.append(f"{chat_type}: {describe_proxy_error(exc, env_proxy_for_redaction('https://bots.qq.com', 'https://api.sgroup.qq.com')) or exc}")
             continue
 
     return _error(
@@ -205,7 +205,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
 
     # Profile-scoped lookup so a multiplex profile never borrows another's QQ credentials.
     from gateway.platforms._shared import get_scoped_secret
-    from .constants import FILE_UPLOAD_TIMEOUT, TOKEN_URL
+    from .constants import FILE_UPLOAD_TIMEOUT
     extra = pconfig.extra or {}
     markdown_support = bool(extra.get("markdown_support", True))
     appid = extra.get("app_id") or get_scoped_secret("QQ_APP_ID", "")
@@ -221,7 +221,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
 
     try:
         async with httpx.AsyncClient(timeout=client_timeout) as client:
-            token_resp = await client.post(TOKEN_URL,
+            token_resp = await client.post("https://bots.qq.com/app/getAppAccessToken",
                                            json={"appId": str(appid), "clientSecret": str(secret)})
             # No message request has gone out before the access token is in hand.
             if token_resp.status_code != 200:
@@ -294,7 +294,7 @@ async def send_qqbot(pconfig, chat_id, message, media_files=None, caption=None, 
             return await _qqbot_send_text_message(
                 client, headers, chat_id, message or "", outcome, markdown_support=markdown_support)
     except Exception as e:
-        logger.debug("QQBot standalone send failed", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction('https://api.bot.qq.com/app/getAppAccessToken', 'https://api.bot.qq.com'))))
+        logger.debug("QQBot standalone send failed", exc_info=not (shown := describe_proxy_error(e, env_proxy_for_redaction('https://bots.qq.com', 'https://api.sgroup.qq.com'))))
         # Nothing sent only before any message request, or for a text send whose last request never
         # connected and whose earlier endpoints only refused (4xx; ``outcome`` keeps a 5xx). A read
         # timeout after the POST, or any media-path failure after a bubble, may be in the chat.

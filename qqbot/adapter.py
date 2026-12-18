@@ -1,5 +1,5 @@
 """QQ Bot platform adapter (Official QQ Bot API v2): WebSocket gateway for inbound
-events, REST (``api.bot.qq.com``) for outbound messages and media uploads.
+events, REST (``api.sgroup.qq.com``) for outbound messages and media uploads.
 
 config.yaml ``platforms.qq.extra``: app_id / client_secret (or QQ_APP_ID /
 QQ_CLIENT_SECRET), markdown_support, dm_policy + allow_from, group_policy +

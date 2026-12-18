@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -18,7 +19,14 @@ try:
     import msvcrt as _msvcrt  # type: ignore
 
     def _acquire_fd_lock(fd: int) -> None:
-        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+        # LK_LOCK gives up with EDEADLOCK after ~10 s; keep waiting like flock does.
+        while True:
+            try:
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EDEADLOCK:
+                    raise
 
     def _release_fd_lock(fd: int) -> None:
         try:

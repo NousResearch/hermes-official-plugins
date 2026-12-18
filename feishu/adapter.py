@@ -789,6 +789,41 @@ def _card_source_from_payload(payload: str) -> str:
         return payload
 
 
+def _wire_source_from_payload(msg_type: str, payload: str) -> str:
+    """Recover the visible text of one delivered wire payload.
+
+    Card rendering is lossy (exploded tables repeat their header, long code
+    blocks get a synthetic closing/reopening fence), so callers must treat this
+    as an upper bound and clamp it against the original source.
+    """
+    if msg_type == "interactive":
+        return _card_source_from_payload(payload)
+    if msg_type == "text":
+        try:
+            return json.loads(payload).get("text", "")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            return ""
+    return ""
+
+
+def _verified_prefix(content: str, sources: list[str]) -> str:
+    """Longest prefix of ``content`` that the confirmed wire sources provably show.
+
+    The gateway resumes a failed finalize with ``content[len(prefix):]`` and
+    only accepts the prefix when ``content.startswith(prefix)``.  Card sources
+    are element texts joined by ``"\\n"``, which is NOT always a literal slice
+    of the original markdown, so clamp to the longest common prefix: reporting
+    less is safe (the tail is re-sent, never lost), reporting more would drop
+    characters.
+    """
+    joined = "\n".join(s for s in sources if s)
+    limit = min(len(joined), len(content))
+    i = 0
+    while i < limit and joined[i] == content[i]:
+        i += 1
+    return content[:i]
+
+
 def _build_markdown_card_payload(content: str, *, streaming: bool = False) -> "str | List[str]":
     """Build Card JSON 2.0 payload(s) for markdown content.
 
@@ -1968,6 +2003,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # Per-message preview type tracking for edit PATCH/PUT endpoint selection.
         # Keyed by message_id so concurrent streaming sessions don't collide.
         self._preview_msg_types: dict[str, str] = {}
+        # Per-message "this content was already delivered" signatures.  Kept
+        # SEPARATE from _preview_msg_types so a dedup token can never clobber
+        # the real wire type that edit_message() dispatches on.
+        self._preview_send_sigs: dict[str, str] = {}
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
@@ -2415,16 +2454,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                             chunk, chat_id=chat_id, reply_to=reply_to, metadata=metadata,
                         )
                         if resplit is not None:
+                            delivered_types.append("interactive")
                             return resplit
                     # Fall back to post format
                     logger.warning("[Feishu] Interactive card rejected by API; falling back to post format")
                     try:
                         post_response = await _send_post_fallback(chunk)
                         if self._response_succeeded(post_response):
+                            delivered_types.append("post")
                             return post_response
                     except Exception:
                         logger.debug("[Feishu] Post fallback exception in send (exception path)", exc_info=True)
                 logger.warning("[Feishu] Post/card payload rejected by API; falling back to plain text")
+                delivered_types.append("text")
                 return await _send_plain(chunk)
 
             if (
@@ -2439,17 +2481,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         chunk, chat_id=chat_id, reply_to=reply_to, metadata=metadata,
                     )
                     if resplit is not None:
+                        delivered_types.append("interactive")
                         return resplit
                 if msg_type == "interactive":
                     logger.warning("[Feishu] Interactive card rejected in response; falling back to post")
                     try:
                         post_response = await _send_post_fallback(chunk)
                         if self._response_succeeded(post_response):
+                            delivered_types.append("post")
                             return post_response
                     except Exception:
                         logger.debug("[Feishu] Post fallback exception in send (response path)", exc_info=True)
                 logger.warning("[Feishu] Post/card payload rejected in response; falling back to plain text")
+                delivered_types.append("text")
                 return await _send_plain(chunk)
+            delivered_types.append(msg_type)
             return response
 
         def _card_source(payload: str) -> str:
@@ -2465,6 +2511,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             # each card carries its own source for fallback — not the whole
             # chunk.  This avoids re-sending card 1's content when card 2
             # falls back, and lets send_chunks stop on the first refusal.
+            # Wire type actually used per unit (fallback chain can change it).
+            delivered_types: list[str] = []
             units: list[tuple[str, str, str]] = []
             for chunk in chunks:
                 result = self._build_outbound_payload(chunk, prefer_card=prefer_card)
@@ -2518,8 +2566,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 return self._finalize_send_result(resp, "send failed")
 
             sent = await send_chunks(units, _send_unit)
-            if sent.success and sent.message_id and len(units) > 1 and (metadata or {}).get("notify"):
-                self._remember_preview(sent.message_id, "split:" + hashlib.sha256(formatted.encode()).hexdigest())
+            # One planned unit can become several messages (table-limit retry),
+            # so `len(units)` is NOT the delivery count.  Record the success
+            # whenever the whole content actually landed and nothing fell back
+            # to a lossy format — the gateway's finalize edit for identical
+            # content would otherwise re-PATCH the last card and repeat tables.
+            if sent.success and sent.message_id and (metadata or {}).get("notify"):
+                planned = [t for t, _, _ in units]
+                if delivered_types == planned:
+                    self._remember_send_sig(sent.message_id, self._split_digest(formatted))
             return sent
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
@@ -2570,6 +2625,24 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._preview_msg_types[mid] = kind
         if len(self._preview_msg_types) > 1024:
             del self._preview_msg_types[next(iter(self._preview_msg_types))]
+
+    def _split_digest(self, content: str) -> str:
+        """Signature for "this exact content was already delivered".
+
+        Always computed over ``format_message`` so send() and edit_message()
+        hash the same string (``format_message`` is ``content.strip()``).
+        """
+        return "split:" + hashlib.sha256(self.format_message(content).encode()).hexdigest()
+
+    def _remember_send_sig(self, mid: str, sig: str) -> None:
+        """Record a delivery signature for ``mid`` (bounded, LRU-ish)."""
+        sigs = getattr(self, "_preview_send_sigs", None)
+        if sigs is None:
+            sigs = self._preview_send_sigs = {}
+        sigs.pop(mid, None)
+        sigs[mid] = sig
+        if len(sigs) > 1024:
+            del sigs[next(iter(sigs))]
 
     async def _resplit_and_send_card(
         self, content: str, *, chat_id: str,
@@ -2710,8 +2783,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
         try:
             original = self._preview_msg_types.get(message_id)
-            if finalize and original == "split:" + hashlib.sha256(content.encode()).hexdigest():
-                return SendResult(success=True, message_id=message_id)
+            if finalize:
+                # A delivery signature lives in its own map so that the wire
+                # type above stays intact; legacy 'split:' values stored in
+                # _preview_msg_types are still honoured.
+                sig = (getattr(self, "_preview_send_sigs", None) or {}).get(message_id)
+                if sig is None and isinstance(original, str) and original.startswith("split:"):
+                    sig = original
+                if sig == self._split_digest(content):
+                    return SendResult(success=True, message_id=message_id)
 
             def text_parts(text: str) -> list[tuple[str, str]]:
                 parts: list[tuple[str, str]] = []
@@ -2756,7 +2836,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 self._remember_preview(message_id, first_type)
 
             continuation_ids: list[str] = []
+            # Sources of the parts whose delivery the API confirmed: the edited
+            # card plus every overflow card that landed.  Used to tell the
+            # gateway how much of the original markdown is already on screen.
+            confirmed_sources: list[str] = []
             if finalize and remaining and result.success:
+                confirmed_sources.append(_wire_source_from_payload(first_type, first_payload))
                 for idx, (extra_type, extra_payload) in enumerate(remaining):
                     resp = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
@@ -2766,23 +2851,34 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         cid = getattr(getattr(resp, "data", None), "message_id", None)
                         if cid:
                             continuation_ids.append(cid)
+                        confirmed_sources.append(
+                            _wire_source_from_payload(extra_type, extra_payload),
+                        )
                     else:
                         logger.warning(
                             "[Feishu] Overflow card %d/%d refused after edit finalize; "
                             "marking result as partial",
                             idx + 1, len(remaining),
                         )
+                        # Exact source prefix the gateway can resume from.  Only
+                        # reported when it is literally a prefix of `content` —
+                        # card rendering can reformat (repeated table headers,
+                        # re-closed code fences), and a guess would drop text.
+                        prefix = _verified_prefix(content, confirmed_sources)
+                        raw: dict[str, Any] = {
+                            "partial_overflow": True,
+                            "delivered_chunks": idx,
+                            "total_chunks": len(remaining),
+                        }
+                        if prefix:
+                            raw["delivered_prefix"] = prefix
                         # Mark the result as partial — first card updated but
                         # overflow cards were not fully delivered.
                         result = SendResult(
                             success=False,
                             error=f"edit partial: overflow card {idx + 1}/{len(remaining)} refused",
                             message_id=message_id,
-                            raw_response={
-                                "partial_overflow": True,
-                                "delivered_chunks": idx,
-                                "total_chunks": len(remaining),
-                            },
+                            raw_response=raw,
                         )
                         break
 
@@ -2798,6 +2894,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     result.message_id = continuation_ids[-1]
                 else:
                     result.message_id = message_id
+                if finalize:
+                    # The content is now on screen in its final form: the
+                    # delivery signature has served its purpose.
+                    sigs = getattr(self, "_preview_send_sigs", None)
+                    if sigs:
+                        sigs.pop(message_id, None)
             return result
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)

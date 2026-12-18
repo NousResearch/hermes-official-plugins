@@ -32,6 +32,7 @@ def _make_full_card_adapter() -> _adapter.FeishuAdapter:
         im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace()))
     )
     inst._preview_msg_types = {}
+    inst._preview_send_sigs = {}
     return inst
 
 
@@ -1089,3 +1090,349 @@ def test_remember_preview_evicts_at_1024():
     assert len(inst._preview_msg_types) == 1024
     assert "mid_0" not in inst._preview_msg_types
     assert "mid_1024" in inst._preview_msg_types
+
+
+# --- R6: delivered_prefix on partial overflow (review item A) ---
+
+
+def _multi_card_prose() -> str:
+    """Prose-only content that splits into 2+ cards (round-trips exactly)."""
+    paragraphs = []
+    for i in range(30):
+        paragraphs.append(f"Paragraph {i}: " + f"Unique content block number {i}. " * 60 + "\n\n")
+    return "# Title\n\n" + "".join(paragraphs)
+
+
+def _six_table_markdown() -> str:
+    """Six markdown tables: card 1 holds tables 1-5, overflow card holds table 6."""
+    blocks = []
+    for i in range(1, 7):
+        blocks.append(
+            f"## Table {i}\n\n"
+            f"| Key {i} | Value {i} |\n"
+            f"|---------|----------|\n"
+            f"| a{i} | {i} |\n"
+        )
+    return "Intro paragraph.\n\n" + "\n".join(blocks)
+
+
+def test_edit_partial_overflow_reports_delivered_prefix():
+    """Refused overflow card → raw_response carries an exact content prefix."""
+    inst = _make_full_card_adapter()
+    patch_calls = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            patch_calls.append(request)
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _refusing_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        return SimpleNamespace(success=lambda: False, code=230001, msg="refused")
+
+    inst._feishu_send_with_retry = _refusing_send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = _multi_card_prose()
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat", message_id="om_progress",
+                content=content, finalize=True,
+            )
+        )
+
+    assert len(patch_calls) == 1
+    raw = result.raw_response
+    assert isinstance(raw, dict) and raw.get("partial_overflow") is True
+    prefix = raw.get("delivered_prefix")
+    assert prefix, f"Expected a delivered_prefix, got: {raw}"
+    assert content.startswith(prefix), "delivered_prefix must be an exact prefix of content"
+
+    # It must equal what the edited (first) card actually shows.
+    elements = _adapter._build_markdown_card_elements(content)
+    cards = _adapter._split_elements_into_cards(elements, streaming=False)
+    first_card = cards[0][1] if isinstance(cards[0], tuple) else cards[0]
+    expected_first = _adapter._card_source_from_payload(first_card)
+    assert prefix == expected_first
+
+
+def test_edit_partial_delivered_prefix_is_never_a_wrong_prefix():
+    """Six-table content (reformatted) → prefix clamped, never a bogus slice."""
+    inst = _make_full_card_adapter()
+
+    class _MessageAPI:
+        def patch(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _refusing_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        return SimpleNamespace(success=lambda: False, code=230001, msg="refused")
+
+    inst._feishu_send_with_retry = _refusing_send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = _six_table_markdown()
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat", message_id="om_progress",
+                content=content, finalize=True,
+            )
+        )
+
+    raw = result.raw_response
+    assert isinstance(raw, dict) and raw.get("partial_overflow") is True
+    prefix = raw.get("delivered_prefix")
+    if prefix:  # absent or clamped — never a slice that is not a prefix
+        assert content.startswith(prefix)
+
+
+def test_edit_partial_no_prefix_when_first_update_fails():
+    """Nothing delivered → no partial marker and no delivered_prefix."""
+    inst = _make_full_card_adapter()
+
+    class _MessageAPI:
+        def patch(self, request):
+            return SimpleNamespace(success=lambda: False, code=230001, msg="bad format")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: False, code=230001, msg="bad format")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _send(*, chat_id, msg_type, payload, reply_to, metadata):
+        return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._feishu_send_with_retry = _send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = _multi_card_prose()
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat", message_id="om_progress",
+                content=content, finalize=True,
+            )
+        )
+
+    assert not result.success
+    raw = result.raw_response
+    assert not (isinstance(raw, dict) and raw.get("partial_overflow"))
+
+
+def test_edit_partial_text_original_prefix_is_plain_text():
+    """original == 'text' overflow → prefix is the wire text, never raw JSON."""
+    inst = _make_full_card_adapter()
+    inst._preview_msg_types["om_msg"] = "text"
+    sent_texts = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _send(*, chat_id, msg_type, payload, reply_to, metadata):
+        sent_texts.append(payload)
+        # First continuation succeeds, second is refused
+        ok = len(sent_texts) == 1
+        return SimpleNamespace(
+            success=lambda: ok, code=0 if ok else 230001, msg="ok" if ok else "refused",
+            data=SimpleNamespace(message_id="om_cont_1"),
+        )
+
+    inst._feishu_send_with_retry = _send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = "A" * 10000  # 3 text parts at 4000 UTF-8 bytes each
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(
+            inst.edit_message(
+                chat_id="oc_chat", message_id="om_msg",
+                content=content, finalize=True,
+            )
+        )
+
+    assert len(sent_texts) == 2, "Expected 2 continuation sends (1 ok + 1 refused)"
+    raw = result.raw_response
+    assert isinstance(raw, dict) and raw.get("partial_overflow") is True
+    prefix = raw.get("delivered_prefix")
+    assert prefix, f"Expected a delivered_prefix, got: {raw}"
+    assert not prefix.lstrip().startswith('{"text"'), "prefix must not be raw JSON"
+    assert content.startswith(prefix)
+    assert prefix == content[:4000]
+
+
+# --- R6: split dedup recorded for any successful notify send (review item B) ---
+
+
+def _notify_adapter(send_results):
+    """Adapter whose card send succeeds via a scripted _feishu_send_with_retry."""
+    inst = _make_full_card_adapter()
+    inst._preview_send_sigs = {}
+    calls = []
+
+    class _MessageAPI:
+        def patch(self, request):
+            calls.append(("patch", request))
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            calls.append(("update", request))
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(
+        im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI()))
+    )
+
+    async def _send(*, chat_id, msg_type, payload, reply_to, metadata):
+        calls.append(("send", msg_type))
+        nxt = send_results.pop(0) if send_results else {"ok": True}
+        if isinstance(nxt, Exception):
+            raise nxt
+        if nxt.get("ok"):
+            return SimpleNamespace(
+                success=lambda: True, code=0, msg="ok",
+                data=SimpleNamespace(
+                    message_id=nxt.get("message_id", f"om_sent_{len(calls)}"),
+                ),
+            )
+        return SimpleNamespace(
+            success=lambda: False, code=nxt.get("code", 230001), msg=nxt.get("msg", "refused"),
+        )
+
+    inst._feishu_send_with_retry = _send
+    return inst, calls
+
+
+def test_notify_single_unit_records_signature_and_skips_repeat_finalize():
+    """Single planned unit + notify → hash recorded; identical finalize is a no-op."""
+    inst, calls = _notify_adapter([{"ok": True, "message_id": "om_1"}])
+    content = "| Name | Value |\n|------|-------|\n| A | 1 |\n"
+
+    sent = asyncio.run(inst.send("oc_chat", content, metadata={"notify": True}))
+    assert sent.success and sent.message_id == "om_1"
+
+    sigs = inst._preview_send_sigs
+    assert "om_1" in sigs, f"Expected a recorded send signature, got: {sigs}"
+    # The wire-type map must NOT be clobbered with a split sentinel.
+    assert inst._preview_msg_types.get("om_1") != sigs["om_1"]
+    assert "split:" not in (inst._preview_msg_types.get("om_1") or "")
+
+    calls.clear()
+    result = asyncio.run(inst.edit_message(
+        chat_id="oc_chat", message_id="om_1", content=content, finalize=True,
+    ))
+    assert result.success
+    assert result.message_id == "om_1"
+    assert calls == [], f"Expected no API call on repeat finalize, got: {calls}"
+
+
+def test_notify_signature_miss_still_edits():
+    """Changed content → hash misses → the edit is performed."""
+    inst, calls = _notify_adapter([{"ok": True, "message_id": "om_1"}])
+    content = "| Name | Value |\n|------|-------|\n| A | 1 |\n"
+
+    asyncio.run(inst.send("oc_chat", content, metadata={"notify": True}))
+    calls.clear()
+
+    result = asyncio.run(inst.edit_message(
+        chat_id="oc_chat", message_id="om_1",
+        content=content + "\n| B | 2 |\n", finalize=True,
+    ))
+    assert result.success
+    assert any(c[0] == "patch" for c in calls), f"Expected a PATCH, got: {calls}"
+
+
+def test_send_without_notify_records_no_signature():
+    """No notify metadata → nothing recorded, later edit still hits the API."""
+    inst, calls = _notify_adapter([{"ok": True, "message_id": "om_1"}])
+    content = "| Name | Value |\n|------|-------|\n| A | 1 |\n"
+
+    asyncio.run(inst.send("oc_chat", content))
+    assert not inst._preview_send_sigs
+
+    calls.clear()
+    asyncio.run(inst.edit_message(
+        chat_id="oc_chat", message_id="om_1", content=content, finalize=True,
+    ))
+    assert any(c[0] == "patch" for c in calls)
+
+
+def test_send_fallback_to_text_records_no_signature():
+    """A lossy post/text fallback must not arm the dedup skip."""
+    inst, calls = _notify_adapter([
+        Exception("content format of the post type is incorrect"),
+        {"ok": True, "message_id": "om_text"},
+    ])
+    content = "| Name | Value |\n|------|-------|\n| A | 9 |\n"
+
+    sent = asyncio.run(inst.send("oc_chat", content, metadata={"notify": True}))
+    assert sent.success
+    assert not inst._preview_send_sigs, (
+        f"A lossy fallback must not record a dedup signature, got: {inst._preview_send_sigs}"
+    )
+
+
+def test_single_unit_resplit_records_signature():
+    """One planned unit resplit into several cards still gets a signature."""
+    inst, calls = _notify_adapter([
+        Exception("card table 6 over limit"),
+        {"ok": True, "message_id": "om_r1"},
+        {"ok": True, "message_id": "om_r2"},
+        {"ok": True, "message_id": "om_r3"},
+    ])
+    content = _six_table_markdown()
+
+    sent = asyncio.run(inst.send("oc_chat", content, metadata={"notify": True}))
+    assert sent.success
+    assert inst._preview_send_sigs, "Resplit delivery must record a signature"
+
+    mid = sent.message_id or ""
+    assert mid in inst._preview_send_sigs
+
+    calls.clear()
+    result = asyncio.run(inst.edit_message(
+        chat_id="oc_chat", message_id=mid, content=content, finalize=True,
+    ))
+    assert result.success
+    assert calls == [], f"Repeat finalize after resplit must be a no-op, got: {calls}"
+
+
+def test_remember_send_sig_evicts_at_1024():
+    """The signature cache is bounded like the preview-type cache."""
+    inst = _make_full_card_adapter()
+    inst._preview_send_sigs = {}
+    for i in range(1025):
+        inst._remember_send_sig(f"mid_{i}", f"split:{i}")
+    assert len(inst._preview_send_sigs) == 1024
+    assert "mid_0" not in inst._preview_send_sigs
+    assert "mid_1024" in inst._preview_send_sigs

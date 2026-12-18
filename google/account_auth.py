@@ -507,6 +507,15 @@ def _stored_grant(record: GoogleAccountRecord, now_fn: Callable[[], float]) -> d
     }
 
 
+def _grant_after_lost_swap(store: GoogleAccountStore, sub: str, now_fn: Callable[[], float]) -> dict[str, Any]:
+    """A guarded write found the grant changed mid-refresh: use a newer sign-in, or ask for one after a sign-out."""
+    newer = store.get_account(sub)
+    if newer is None or not newer.access_token:
+        raise _err("No signed-in Google AI Ultra account found. Sign in with Google first.",
+                   "google_not_signed_in", relogin=True)
+    return _stored_grant(newer, now_fn)
+
+
 def exchange_authorization_code(
     *,
     code: str,
@@ -865,9 +874,7 @@ def refresh_access_token(
                     expected_refresh_token=real_refresh_token,
                 )
                 if saved is None:
-                    newer = owning_store.get_account(latest.sub)
-                    if newer is not None:
-                        return _stored_grant(newer, now_fn)
+                    return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                 return {
                     "access_token": access_token,
                     "refresh_token": rotated_rt,
@@ -885,7 +892,9 @@ def refresh_access_token(
             if _is_use_dpop_nonce_error(response.status_code, body, response) and response_nonce and not retried_nonce:
                 retried_nonce = True
                 current_nonce = response_nonce
-                owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
+                if owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce,
+                                              expected_refresh_token=real_refresh_token) is None:
+                    return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                 continue
 
             if _is_invalid_dpop_proof_error(response.status_code, body, response) and not retried_skew:
@@ -895,7 +904,9 @@ def refresh_access_token(
                     clock_offset = offset
                     if response_nonce:
                         current_nonce = response_nonce
-                        owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
+                        if owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce,
+                                                      expected_refresh_token=real_refresh_token) is None:
+                            return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                     continue
 
             err_code = str(body.get("error") or "").strip()

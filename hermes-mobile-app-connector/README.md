@@ -60,7 +60,7 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_alarm_cancel` | Alarms | Cancellation of one alarm or timer |
 | `mobile_request_result` | Current profile | Status and result of an earlier request |
 
-A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
+A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; a subagent (`delegate_task`) never schedules one, including a cron job's subagent, which Hermes does not mark as a cron run. Otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
 
 ## Setup from the app
 

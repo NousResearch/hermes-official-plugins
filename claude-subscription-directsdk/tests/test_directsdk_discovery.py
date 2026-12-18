@@ -46,7 +46,7 @@ def test_missing_claude_is_reported_on_every_path(profile, tmp_path, caplog, no_
     the install hint instead of a Popen traceback, and plugin load logged a warning."""
     env = {"PATH": str(tmp_path / "empty-bin"), "HOME": str(tmp_path)}
     status = profile.setup_status(env=env)
-    assert status["available"] is False and "npm install -g @anthropic-ai/claude-code" in status["detail"]
+    assert status["available"] is False and "https://claude.ai/install" in status["detail"]
     assert profile.discover_models(env=env) is None
     assert profile.fetch_models(env=env) is None
 
@@ -102,8 +102,9 @@ def test_system_install_prefix_remains_a_fallback_not_an_explicit_command_overri
         assert module._resolve(None, env) == [str(binary)]
         assert module._resolve(["claude", "--verbose"], env) == [str(binary), "--verbose"]
         assert module._resolve([str(tmp_path / "missing-claude")], env) is None
+        # A pin that points nowhere falls back to `claude` like core's launch does (C#164760).
         assert module._resolve(None, {**env, "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND":
-                                      str(tmp_path / "missing-override")}) is None
+                                      str(tmp_path / "missing-override")}) == [str(binary)]
 
 
 def test_native_alias_metadata_is_bounded_and_never_claims_subscription_invoice(profile):

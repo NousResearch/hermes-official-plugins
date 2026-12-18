@@ -49,9 +49,11 @@ except ImportError:  # a core without per-profile secret scopes never raises it
     class UnscopedSecretError(RuntimeError):
         pass
 
-INSTALL_HINT = ("Claude Code is not installed (no `claude` on PATH or in the usual install directories). Install it with "
-                "`npm install -g @anthropic-ai/claude-code` or set CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND to the binary.")
-LOGIN_HINT = "Claude Code is installed but not logged in. Run `claude auth login`, then select this provider again."
+# The vendor's recommended install (code.claude.com/docs/en/setup): the native installer, which also keeps it updated.
+INSTALL_COMMAND = "irm https://claude.ai/install.ps1 | iex" if os.name == "nt" else "curl -fsSL https://claude.ai/install.sh | bash"
+INSTALL_STEP = f"Install Claude Code{' in PowerShell' if os.name == 'nt' else ''} with `{INSTALL_COMMAND}`, then try again."
+INSTALL_HINT = ("Claude Code is not installed where Hermes runs. " + INSTALL_STEP[:-1]
+                + " (if it is installed somewhere else, set CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND to its full path).")
 # How `auth status` says native would authenticate, for logins that bill API usage rather than the subscription.
 _METERED_AUTH = {"api_key": "an Anthropic API key", "api_key_helper": "an API key helper", "third_party": "a third-party cloud login"}
 METERED_HINT = ("Claude Code would sign in with {0}, which bills API usage instead of your Claude subscription. Run `claude auth login` "
@@ -59,15 +61,113 @@ METERED_HINT = ("Claude Code would sign in with {0}, which bills API usage inste
                 "this provider again.")
 CONSOLE_KEY_HINT = ("That is an Anthropic Console API key, not a Claude subscription login. Add a `claude "
                     "setup-token` token (sk-ant-oat…) or a Claude config directory you are signed in to.")
-LOGGED_OUT_HINT = ("Claude Code is installed but has no usable login in the environment Hermes runs it in. Run `claude auth login` "
-                   "as the user Hermes runs as, set CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) in Hermes' environment, "
-                   "or point the claude_config_dir plugin setting (or CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR) "
-                   "at a logged-in config directory, then try again.")
+# The lead of every "no login where native runs" refusal; the exact sign-in command for that login follows it.
+LOGGED_OUT_HINT = "Claude Code isn't signed in where Hermes runs it."
+OVERRIDE_ENV = "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND"
+
+
+def missing_hint(command, env):
+    """Why no Claude Code resolves: a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere is named (the CLI
+    moved between installs, #164760; the pin is never second-guessed while it resolves), with the install step."""
+    pinned = (env.get(OVERRIDE_ENV) or "").strip() if not command else ""
+    if pinned:
+        # Only reached when `claude` does not resolve either (``_resolve`` falls back to it past a dead pin).
+        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Claude Code is not installed where Hermes "
+                f"runs either: remove it from {_hermes_env_file()} (or point it at the new path), or "
+                f"{INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
+    return INSTALL_HINT
+
+
+def cli_word(path):
+    """How the user's shell runs the Claude Code at ``path``: bare ``claude`` when PATH finds that same binary,
+    else its full path (a service or GUI launch can find it where the user's PATH does not)."""
+    found = shutil.which("claude")
+    return "claude" if found and os.path.realpath(found) == os.path.realpath(path) else path
+
+
+_PS_BARE = re.compile(r"[\w.:\\/-]+")
+
+
+def _ps_literal(value):
+    # PowerShell also closes a literal on the typographic single quotes, so double those too.
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(value)) + "'"
+
+
+def powershell_word(word):
+    """One PowerShell argument: bare when nothing in it is special, else a single-quoted literal."""
+    word = str(word)
+    return word if _PS_BARE.fullmatch(word) else _ps_literal(word)
+
+
+def shell_line(argv, env=None, *, windows=None):
+    """``argv`` after ``env`` assignments as one line the user can paste: POSIX shells, PowerShell on Windows
+    (``windows`` defaults to this host). PowerShell runs a quoted path only behind ``&``."""
+    if os.name == "nt" if windows is None else windows:
+        # Single-quoted literals: PowerShell expands `$` and backticks inside double quotes.
+        prefix = "".join(f"$env:{name}={_ps_literal(value)}; " for name, value in (env or {}).items())
+        words = [powershell_word(word) for word in argv]
+        return prefix + ("& " if words[0].startswith("'") else "") + " ".join(words)
+    import shlex
+    return "".join(f"{name}={shlex.quote(str(value))} " for name, value in (env or {}).items()) + shlex.join(argv)
+
+
+def sign_in_command(cli=None, config_dir=None):
+    """The exact ``claude auth login`` for one login: its binary as the user's shell runs it, and its config directory
+    when that is not Claude Code's default."""
+    if cli is None:
+        cli = (_resolve(None, dict(os.environ)) or ["claude"])[0]
+    return shell_line([cli_word(cli), "auth", "login"], {"CLAUDE_CONFIG_DIR": config_dir} if config_dir else None)
+
+
+def profile_login_dir(env=None):
+    """The config directory this profile's own (unpooled) Claude login lives in, or None for Claude Code's default.
+    Read through the profile's scope (``apply_profile_credential``): a served profile never names the launch
+    profile's folder. One that must have a login of its own but has none gets the folder its sign-in hint names."""
+    child = apply_config_dir(dict(os.environ if env is None else env))
+    try:
+        apply_profile_credential(child)
+    except (ClaudeCodeLoggedOut, UnscopedSecretError):
+        return str(_own_login_dir(child))
+    return child.get("CLAUDE_CONFIG_DIR")
+
+
+def _auth_command(verb):
+    try:
+        from hermes_constants import profile_cli_selector
+        selector = profile_cli_selector()
+    except ImportError:
+        selector = ""
+    return f"hermes {selector}auth {verb} {PLUGIN_ID}"
+
+
+def _hermes_env_file():
+    try:
+        from hermes_constants import display_hermes_home
+        return f"{display_hermes_home()}/.env"
+    except ImportError:
+        return "~/.hermes/.env"
+
+
+# A LaunchAgent in the Background launchd domain can't read the login keychain where Claude Code keeps its macOS
+# login, so native reads as signed out there while Terminal says signed in (#147655).
+_MAC_KEYCHAIN_NOTE = (" If `claude auth status` already says you are signed in, the Hermes background service can't read "
+                      "your macOS login keychain: run `claude setup-token`, save the token it prints as "
+                      "CLAUDE_CODE_OAUTH_TOKEN in {0}, and restart the gateway with `hermes gateway restart`.")
+
+
+def logged_out_message(cli=None, config_dir=None, pooled=False):
+    """The user's next step when native found no login: one sign-in command, plus the macOS keychain case. A pooled
+    login has left rotation, so its step also puts it back (`hermes auth reset`)."""
+    back = f"run `{_auth_command('reset')}`, " if pooled else ""
+    message = f"{LOGGED_OUT_HINT} Sign in with `{sign_in_command(cli, config_dir)}`, then {back}send your message again."
+    return message + (_MAC_KEYCHAIN_NOTE.format(_hermes_env_file()) if sys.platform == "darwin" else "")
 
 
 # Install prefixes probed after PATH, as core's anthropic_adapter does: a service or GUI launch (macOS
 # LaunchAgent, Desktop-spawned backend) inherits a bare PATH that carries none of them.
-_HOME_PREFIXES = (".local/bin", ".claude/local", "bin", ".npm-global/bin", ".bun/bin", ".volta/bin")
+# Version managers' shim dirs last: a systemd unit's fixed PATH replaces the user manager's, which carries them (#150427).
+_HOME_PREFIXES = (".local/bin", ".claude/local", "bin", ".npm-global/bin", ".bun/bin", ".volta/bin",
+                  ".local/share/mise/command-wrappers/bin", ".local/share/mise/shims", ".asdf/shims", ".nix-profile/bin")
 _SYSTEM_PREFIXES = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
@@ -107,7 +207,12 @@ def _cli_version(exe, env):
 
 
 def _resolve(command, env):
-    command = list(command) if command else [env.get("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND") or "claude"]
+    pinned = "" if command else (env.get(OVERRIDE_ENV) or "").strip()
+    if pinned:
+        # A pin that resolves is the user's choice; one that points nowhere (the CLI moved between installs)
+        # falls back to `claude`, as core's launch does (#164760), so setup and the turn agree on the binary.
+        return _resolve([pinned], env) or _resolve(["claude"], env)
+    command = list(command) if command else ["claude"]
     head = command[0]
     exe = head if os.path.isabs(head) and os.access(head, os.X_OK) else shutil.which(head, path=env.get("PATH") or os.defpath)
     # Only the default bare name is second-guessed: an explicit command or override is the user's
@@ -132,7 +237,7 @@ def _resolve(command, env):
 # config.yaml (plugin.yaml `config_schema`; Desktop → Capabilities → Plugins, or `hermes config set`).
 PLUGIN_ID = "claude-subscription-directsdk-experimental"
 POOL_OUT_HINT = (f"Every Claude login in this profile's pool is rate-limited or signed out (`hermes auth list "
-                 f"{PLUGIN_ID}`), and Hermes does not fall back to another account.")
+                 f"{PLUGIN_ID}`).")
 TELEMETRY_SETTING = "claude_code_telemetry"
 CONFIG_DIR_SETTING = "claude_config_dir"
 # The install owner's switch (#481): on, a served profile with no Claude login of its own is refused instead of
@@ -295,9 +400,9 @@ def apply_config_dir(env):
 
 
 def _select_config_dir(env, config):
-    """Point ``env`` at the login in ``config`` (``~`` expanded), leaving Claude Code's default unexported."""
+    """Point ``env`` at the login in ``config`` (``~`` expanded against ``env``'s home), leaving Claude Code's default unexported."""
     env.pop("CLAUDE_CONFIG_DIR", None)
-    path = os.path.expanduser(config)
+    path = _expand_config_dir(config, env)
     if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(_config_dir(env))):
         env["CLAUDE_CONFIG_DIR"] = path
 
@@ -490,20 +595,49 @@ def _scoped(get_secret, name):
 
 
 class ClaudeCodeLoggedOut(RuntimeError):
-    """Claude Code refused before any upstream request because it has no usable login where Hermes runs it."""
+    """Claude Code refused before any upstream request because it has no usable login where Hermes runs it.
+    ``user_message`` is what the chat shows (the next step alone); ``str()`` may add diagnostics for the log."""
     status_code = 401
     # Core reads the reason from ``body``: a terminal one takes a pooled login out of rotation (`hermes auth list`
     # shows it signed out) instead of benching it for an hour and failing it again (#37).
     body = {"type": "invalid_token"}
+
+    def __init__(self, message, user_message=None):
+        super().__init__(message)
+        self.user_message = user_message or message
 
 
 PROFILE_LOGIN_HINT = (f"This profile has no Claude login of its own, and this Hermes install is set to isolate profile "
                       f"logins ({ISOLATE_LOGINS_SETTING}), so it may not use the login of the profile this Hermes process "
                       f"was started for. Give it one: put {{0}} (from `claude setup-token`) in this profile's .env, or set "
                       f"this profile's {CONFIG_DIR_SETTING} plugin setting to a directory logged in with "
-                      f"`CLAUDE_CONFIG_DIR=<dir> claude auth login`. To let profiles share that login, turn "
+                      f"`{{1}}`. To let profiles share that login, turn "
                       f"{ISOLATE_LOGINS_SETTING} off in the install's default profile and the profile Hermes was started for "
                       f"(and update any managed setting).")
+SHARED_LOGIN_DIR_HINT = (f"This profile's Claude config directory points to the shared native login (or is relative), "
+                         f"and this Hermes install is set to isolate profile logins ({ISOLATE_LOGINS_SETTING}), so it may "
+                         f"not use the login of the profile this Hermes process was started for. Give it its own login: put "
+                         f"{{0}} (from `claude setup-token`) in this profile's .env, or set this profile's "
+                         f"{CONFIG_DIR_SETTING} plugin setting to an absolute directory outside the shared login logged in "
+                         f"with `{{1}}`. To let profiles share that login, turn "
+                         f"{ISOLATE_LOGINS_SETTING} off in the install's default profile and the profile Hermes was started "
+                         f"for (and update any managed setting).")
+
+
+def _own_login_dir(env):
+    """The folder a profile that needs a login of its own signs in to, named after it (``~/.claude-<profile>``)."""
+    try:
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        name = home.name if home.parent.name == "profiles" else "hermes"
+    except ImportError:
+        name = "hermes"
+    return _env_home(env) / f".claude-{name}"
+
+
+def _own_login_command(env):
+    """The sign-in for a profile that needs a login of its own, into the folder named after it."""
+    return sign_in_command(config_dir=str(_own_login_dir(env)))
 
 
 def apply_profile_credential(env):
@@ -516,7 +650,8 @@ def apply_profile_credential(env):
     ``claude_config_dir`` setting also drops an inherited token so the selected login is used. A served
     profile with neither its own token nor its own directory shares the login this process inherited (one person's
     profiles on one subscription), without the launch profile's gateway headers. When the install owner turns
-    ``isolate_profile_logins`` on, such a profile is refused instead (``ClaudeCodeLoggedOut``), except the profile
+    ``isolate_profile_logins`` on, such a profile (or one whose configured directory is relative or resolves to the
+    shared native login, #729) is refused instead (``ClaudeCodeLoggedOut``), except the profile
     this process was started for (its unstamped launch turns, or a scope stamped with the process home outside
     core's restart-safe cron worker), whose inherited login is its own. With no scope bound,
     ``UnscopedSecretError`` propagates: no child starts on a guess. ``os.environ`` is never changed and no value
@@ -534,12 +669,14 @@ def apply_profile_credential(env):
     selected = setting.strip() if isinstance(setting, str) else ""
     if selected and not (get_secret and _scoped(get_secret, OAUTH_TOKEN_ENV)):
         env.pop(OAUTH_TOKEN_ENV, None)
+    configured_dir = selected
     if routed and not selected:
         if get_secret is None:
             raise UnscopedSecretError(OAUTH_TOKEN_ENV)
         # apply_config_dir read the launch environment; only this profile's own .env may choose.
         own = next(filter(None, (_scoped(get_secret, name) for name in _CONFIG_DIR_ENV)), None)
         if own:
+            configured_dir = own
             _select_config_dir(env, own)
         elif env.get(OAUTH_TOKEN_ENV):
             env.pop("CLAUDE_CONFIG_DIR", None)
@@ -552,8 +689,38 @@ def apply_profile_credential(env):
             if inherited[OAUTH_TOKEN_ENV]:
                 env[OAUTH_TOKEN_ENV] = inherited[OAUTH_TOKEN_ENV]
         else:
-            raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV))
+            raise ClaudeCodeLoggedOut(PROFILE_LOGIN_HINT.format(OAUTH_TOKEN_ENV, _own_login_command(env)))
+    if routed and configured_dir and not env.get(OAUTH_TOKEN_ENV) and _must_isolate_served_profile():
+        if _resolves_to_shared_native_login(configured_dir, env):
+            raise ClaudeCodeLoggedOut(SHARED_LOGIN_DIR_HINT.format(OAUTH_TOKEN_ENV, _own_login_command(env)))
     return env
+
+
+def login_evidence(env=None):
+    """``(True, source)`` when this profile has a Claude subscription login, read without starting Claude Code, else
+    ``(False, None)``: a setup-token in the child's env, or the ``oauthAccount`` Claude Code writes to its
+    ``.claude.json`` at sign-in and removes at sign-out (on every OS: the macOS Keychain holds only the token).
+    Account metadata only; no token is read. A profile running on pooled logins answers for the pool: core serves
+    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says."""
+    try:
+        from agent.credential_pool_plugin import external_process_pool_key
+    except ImportError:  # a core without the external-process pool seam
+        external_process_pool_key = None
+    if external_process_pool_key is not None and external_process_pool_key(PLUGIN_ID):
+        return True, "pooled Claude login"
+    try:
+        child = apply_login(apply_config_dir(dict(os.environ if env is None else env)))
+    except (ClaudeCodeLoggedOut, UnscopedSecretError):
+        return False, None
+    if child.get(OAUTH_TOKEN_ENV):
+        return True, OAUTH_TOKEN_ENV
+    folder = Path(_expand_config_dir(child["CLAUDE_CONFIG_DIR"], child)) if child.get("CLAUDE_CONFIG_DIR") else None
+    state = (folder or _env_home(child)) / ".claude.json"
+    try:
+        account = json.loads(state.read_text(encoding="utf-8")).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return False, None
+    return (True, f"Claude login in {folder or _config_dir(child)}") if isinstance(account, dict) and account else (False, None)
 
 
 def apply_traffic_policy(env, telemetry=None):
@@ -592,13 +759,77 @@ def _child_env(env, *, flag_fetch=False, login=None):
 _REFRESH_LOCK_STALE_S = 60
 
 
+def _env_home(env):
+    home = (env.get("USERPROFILE") or env.get("HOME")) if os.name == "nt" else env.get("HOME")
+    return Path(home) if home else Path.home()
+
+
+def _expand_config_dir(config_dir, env):
+    """Expand a leading ``~`` against ``env``'s home (matching ``os.path.expanduser``'s platform separators)."""
+    raw = config_dir.strip()
+    seps = ("~/", "~\\") if os.name == "nt" else ("~/",)
+    if raw == "~":
+        return str(_env_home(env))
+    if raw.startswith(seps):
+        return str(_env_home(env)) + raw[1:]
+    return os.path.expanduser(raw)
+
+
+def _same_location(path_a, path_b):
+    """Whether two resolved paths name the same directory (symlinks, Windows case/separators, macOS APFS
+    case-insensitivity, and bind mounts when both paths exist)."""
+    if os.path.normcase(path_a) == os.path.normcase(path_b):
+        return True
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def _must_isolate_served_profile():
+    return isolate_profile_logins() and not (_serves_launch_profile() or _scope_is_process_profile())
+
+
+def _shared_login_locations(env):
+    """Resolved locations of the shared native login: ``~/.claude`` under ``env``'s home plus any
+    config directory inherited by a multiplexed launch process. Inside core's restart-safe cron worker
+    ``load_hermes_dotenv`` loads the fired profile's own ``.env`` into ``os.environ``, so ``os.environ``
+    cannot distinguish the launch process's dir from the fired profile's own."""
+    locations = [os.path.realpath(str(_env_home(env) / ".claude"))]
+    if not _in_cron_worker():
+        for name in _CONFIG_DIR_ENV:
+            inherited = (os.environ.get(name) or "").strip()
+            if inherited:
+                locations.append(os.path.realpath(_expand_config_dir(inherited, os.environ)))
+    return locations
+
+
+def _resolves_to_shared_native_login(config_dir, env):
+    """Whether ``config_dir`` is relative (whose target depends on the child's cwd) or resolves (including
+    symlinks, ``..`` segments, and case-insensitive paths) to the shared native login (#729)."""
+    if not isinstance(config_dir, str) or not config_dir.strip():
+        return False
+    expanded = _expand_config_dir(config_dir, env)
+    parsed = Path(expanded)
+    if not parsed.root:
+        return True
+    candidate = os.path.realpath(expanded)
+    for shared in _shared_login_locations(env):
+        if _same_location(candidate, shared):
+            return True
+        if os.name == "nt" and not parsed.drive:
+            shared_drive = Path(shared).drive
+            if shared_drive and _same_location(os.path.realpath(shared_drive + expanded), shared):
+                return True
+    return False
+
+
 def _config_dir(env):
     """Claude Code's config dir for a child env: CLAUDE_CONFIG_DIR, else ``~/.claude`` by Node's ``os.homedir()``
     (%USERPROFILE% on Windows even when a Git Bash shell sets HOME elsewhere)."""
     if env.get("CLAUDE_CONFIG_DIR"):
-        return Path(env["CLAUDE_CONFIG_DIR"]).expanduser()
-    home = (env.get("USERPROFILE") or env.get("HOME")) if os.name == "nt" else env.get("HOME")
-    return (Path(home) if home else Path.home()) / ".claude"
+        return Path(_expand_config_dir(env["CLAUDE_CONFIG_DIR"], env))
+    return _env_home(env) / ".claude"
 
 
 def reap_orphaned_refresh_lock(env):
@@ -694,7 +925,7 @@ def setup_status(command=None, env=None, timeout=20):
     env = dict(env if env is not None else os.environ)
     resolved = _resolve(command, env)
     if resolved is None:
-        return {"available": False, "logged_in": False, "plan": "", "detail": INSTALL_HINT, "login_command": None}
+        return {"available": False, "logged_in": False, "plan": "", "detail": missing_hint(command, env), "login_command": None}
     login_command = resolved + ["auth", "login"]
     try:
         child = _child_env(env)
@@ -702,7 +933,8 @@ def setup_status(command=None, env=None, timeout=20):
     except (UnscopedSecretError, ClaudeCodeLoggedOut, ClaudeUpstreamConfigError) as error:
         return {"available": True, "logged_in": False, "plan": "", "detail": str(error), "login_command": login_command}
     logged_in, plan, metered = subscription_verdict(read_auth_status(resolved, child, timeout) or {})
-    detail = "" if logged_in else LOGIN_HINT
+    detail = "" if logged_in else (f"Claude Code isn't signed in. Sign in with "
+                                   f"`{sign_in_command(resolved[0], child.get('CLAUDE_CONFIG_DIR'))}`, then try again.")
     if metered:
         # No login_command: Hermes setup would run `claude auth login` and print only "Login failed" when an
         # environment switch keeps the metered backend, so setup shows the whole instruction instead.
@@ -733,6 +965,42 @@ def subscription_verdict(auth):
     metered = _METERED_AUTH.get(auth.get("authMethod")) or (f"the {provider} backend" if provider != "firstParty" else None)
     metered = metered if logged_in else None
     return logged_in and not metered, str(auth.get("subscriptionType") or ""), metered
+
+
+def _signed_out(resolved, env, timeout=10):
+    """True only when Claude Code's offline ``auth status`` explicitly reports no login (a token login is never
+    read as signed out: the CLI cannot check it offline)."""
+    if env.get(OAUTH_TOKEN_ENV):
+        return False
+    auth = read_auth_status(resolved, env, timeout)
+    return isinstance(auth, dict) and auth.get("loggedIn") is False
+
+
+def login_confirmed_signed_in(resolved, env, timeout=10):
+    """True only when a config-dir login's offline ``auth status`` explicitly reports a non-metered login.
+
+    Setup-token (``CLAUDE_CODE_OAUTH_TOKEN``) rows cannot be checked offline, so they always return False.
+    """
+    if env.get(OAUTH_TOKEN_ENV):
+        return False
+    probe_env = dict(env)
+    probe_env.pop("ANTHROPIC_BASE_URL", None)
+    auth = read_auth_status(resolved, probe_env, timeout)
+    if auth is None:
+        return False
+    logged_in, _, metered = subscription_verdict(auth)
+    return bool(logged_in and not metered)
+
+
+def pool_has_another_login(login):
+    """Whether this profile's pool holds a login other than ``login`` that is still in rotation: somewhere for core to
+    rotate to. A benched row counts (its bench lifts by itself); a signed-out (DEAD) one does not."""
+    try:
+        from agent.credential_pool import STATUS_DEAD, load_pool
+    except ImportError:
+        return False
+    return any(entry.last_status != STATUS_DEAD and pool_login(entry.access_token) not in (None, login)
+               for entry in load_pool(PLUGIN_ID).entries())
 
 
 def _first_party(env):
@@ -861,7 +1129,7 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
     env = dict(env if env is not None else os.environ)
     resolved = _resolve(command, env)
     if resolved is None:
-        return None, INSTALL_HINT
+        return None, missing_hint(command, env)
     try:
         child = _child_env(env, login=login)
         upstream = resolve_upstream()
@@ -905,7 +1173,7 @@ def _ask_usage(resolved, child, exported, upstream, timeout):
     if isinstance(limits, dict):
         return limits, None
     if not body.get("rate_limits_available"):
-        return None, "no Claude subscription login found (run `claude` and log in)"
+        return None, NO_LOGIN_USAGE
     if child.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         # Measured on 2.1.302: with nonessential traffic off the CLI answers rate_limits: null.
         return None, "Claude Code skips the usage fetch with nonessential traffic off (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is exported)"
@@ -1063,13 +1331,21 @@ def relay(upstream, timeout, **kwargs):
     return Admission(upstream.url, timeout, proxy=upstream.proxy, context=upstream.context, **kwargs)
 
 
+# What the usage probe says when Claude Code reports no plan limits for the login; a token login answers the same.
+NO_LOGIN_USAGE = "no Claude subscription login found (run `claude` and log in)"
+
+
 def check_extra_usage(resolved, env, upstream, timeout=8):
     """Refuse before spawning when the account draws paid extra usage and the profile's ``extra_usage``
     setting is ``ask`` or ``stop`` (``extra_usage.ClaudeExtraUsageBlocked``). ``env`` is the turn's child env
     with its login applied and before the quiet-traffic flags; the probe runs on a copy of it, so it asks about
     the account the turn would bill, and it goes to the turn's ``upstream``."""
     def probe():
-        return _ask_usage(resolved, apply_traffic_policy(dict(env)), env, upstream, timeout)
+        limits, reason = _ask_usage(resolved, apply_traffic_policy(dict(env)), env, upstream, timeout)
+        if limits is None and reason == NO_LOGIN_USAGE and _signed_out(resolved, env):
+            # Not unknown usage: there is no login (#835). Say so, so Hermes offers the sign-in, not billing.
+            raise ClaudeCodeLoggedOut(logged_out_message(resolved[0], env.get("CLAUDE_CONFIG_DIR"), pooled=bool(current_pool_login())))
+        return limits, reason
     extra_usage.admit(extra_usage.account_key(env), _setting, probe)
 
 

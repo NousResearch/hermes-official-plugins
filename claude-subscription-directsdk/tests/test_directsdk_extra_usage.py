@@ -62,6 +62,15 @@ def native(profile, tmp_path, monkeypatch):
     extra_usage.reset()
 
 
+def _switch_notice(error, verdict):
+    """The detail core's "Provider fallback" line shows for this error (its handler stashes it, the switch quotes it)."""
+    from agent.api_error_summary import ApiErrorSummaryMixin
+    from agent.fallback_notice import fallback_trigger_text, record_fallback_trigger
+    agent = SimpleNamespace(api_key=None, _anthropic_api_key=None)
+    record_fallback_trigger(agent, verdict.reason, ApiErrorSummaryMixin._summarize_api_error(error))
+    return fallback_trigger_text(agent, verdict.reason)
+
+
 @pytest.mark.parametrize("mode", ["notify", "stop", "ask", "stpo"])
 def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog):
     """notify (the default) warns once per window; stop and ask refuse the next request before it is billed; an
@@ -84,8 +93,13 @@ def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog)
     message = str(raised.value)
     assert time.strftime("%Y-%m-%dT%H:%M", time.gmtime(RESETS)) in message
     verdict = classify_api_error(raised.value, provider=PLUGIN_NAME, model="sonnet")
-    assert verdict.reason == FailoverReason.billing and not verdict.retryable and not verdict.should_fallback
+    # Teknium's ruling: a plan limit moves to the next pooled login, then the user's fallback_providers, with a notice.
+    assert (verdict.reason, verdict.retryable, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.billing, False, True, True)
+    assert not verdict.error_context.get("usage_window")  # core's "never switch providers" mark
     assert verdict.error_context["display_message"] == message
+    assert _switch_notice(raised.value, verdict).startswith(
+        f"billing or quota exhausted: HTTP 429: Claude plan limit reached (resets at {time.strftime('%Y-%m-%dT%H:%M', time.gmtime(RESETS))}")
     if mode == "ask":
         assert "extra_usage_allowed_until" in message
         _settings(extra_usage="ask", extra_usage_allowed_until=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(RESETS)))
@@ -118,6 +132,26 @@ def test_a_fresh_process_under_stop_asks_claude_code_before_the_first_turn(nativ
         native()
         native()
     assert native.spawns() == (0 if refused else 2) and len(probes) == 1
+
+
+@pytest.mark.parametrize("logged_in", [False, None], ids=["signed-out", "status-unknown"])
+def test_a_missing_login_under_stop_is_a_sign_in_not_used_up_usage(native, monkeypatch, logged_in):
+    # #835: Claude Code answers get_usage without plan limits when it has no login. That is no extra-usage
+    # verdict: refuse as signed out (Hermes offers the sign-in), not as a plan limit (it offered billing).
+    # Only an explicit loggedIn false says so; an unreadable status keeps the fail-closed usage refusal.
+    import directsdk_setup
+    from extra_usage import ClaudeExtraUsageBlocked
+    _settings(extra_usage="stop")
+    _usage_probe(monkeypatch, json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "hermes-usage", "response": {"rate_limits_available": False}}}) + "\n")
+    monkeypatch.setattr(directsdk_setup, "read_auth_status",
+                        lambda *_: None if logged_in is None else {"loggedIn": logged_in})
+    expected = directsdk_setup.ClaudeCodeLoggedOut if logged_in is False else ClaudeExtraUsageBlocked
+    with pytest.raises(expected) as raised:
+        native()
+    assert type(raised.value) is expected and native.spawns() == 0
+    if logged_in is False:  # with no fallback this is the whole reply: it names the sign-in, not just the problem
+        assert "auth login`" in str(raised.value)
 
 
 def _usage_probe(monkeypatch, answer):

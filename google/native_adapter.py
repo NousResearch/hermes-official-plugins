@@ -86,8 +86,8 @@ _STUDIO_KEY_ON_EXPRESS_GUIDANCE = (
 # the request alternation-valid while the user's message stays a turn of its own
 # (mirrors gemini-cli's placeholder repair).
 _INTERRUPTED_RESPONSE_PLACEHOLDER = "[The previous response was interrupted before it completed.]"
-# Opens the request when history trimming or compaction left a model function call first; Gemini
-# rejects a function call that does not follow a user turn or a function response (HTTP 400).
+# Opens the contents when history trimming or compaction left a model functionCall first; Gemini
+# 400s a function call that does not follow a user turn or a function response.
 _TRIMMED_HISTORY_PLACEHOLDER = "[Earlier turns of this conversation are not shown.]"
 # Cross-provider tool_calls (e.g. fallback from xAI/Anthropic) carry no Gemini thoughtSignature;
 # without this sentinel Gemini 3 thinking models reject replayed history with 400 INVALID_ARGUMENT.

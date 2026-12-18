@@ -286,20 +286,24 @@ def test_account_store_roundtrip_and_sub_isolation(tmp_path):
     assert acct_store.get_account() is None
 
 
-def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_path, monkeypatch, capsys):
-    from types import SimpleNamespace
-    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+@pytest.fixture
+def account_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = load_plugin_module("account_store")
+    path = tmp_path / "credentials" / "google_accounts.json"
+    return store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
 
+
+def test_google_account_status_empty_store_and_pool(account_store):
     auth = load_plugin_module("account_auth")
+    assert auth.google_account_status(store=account_store) == {"logged_in": False, "source": None}
+
+
+@pytest.fixture
+def signed_in_store(account_store):
     store = load_plugin_module("account_store")
     dpop = load_plugin_module("dpop")
-
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    path = tmp_path / "credentials" / "google_accounts.json"
-    acct_store = store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
-
-    # 1. Active account with elapsed 7-day refresh_token_expires_at reports logged_in=False for Desktop
-    acct_store.save_account(
+    account_store.save_account(
         store.GoogleAccountRecord(
             sub="100000000000000000002",
             email="expired@example.com",
@@ -311,19 +315,32 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
         ),
         set_active=True,
     )
-    status_expired = auth.google_account_status(store=acct_store, now=1_700_001_000)
+    return account_store
+
+
+def test_google_account_status_expired_7day_grant(signed_in_store):
+    auth = load_plugin_module("account_auth")
+    status_expired = auth.google_account_status(store=signed_in_store, now=1_700_001_000)
     assert status_expired["logged_in"] is False
     assert status_expired["expired"] is True
     assert status_expired["email"] == "expired@example.com"
 
-    # Active before expiry reports logged_in=True and refresh_token_expires_at
-    status_active = auth.google_account_status(store=acct_store, now=1_699_500_000)
+
+def test_google_account_status_active_ignores_expired_pool(signed_in_store, monkeypatch):
+    auth = load_plugin_module("account_auth")
+    monkeypatch.setattr(auth, "_expired_pool_session_label", lambda provider: "stale@example.com")
+    status_active = auth.google_account_status(store=signed_in_store, now=1_699_500_000)
     assert status_active["logged_in"] is True
+    assert status_active["email"] == "expired@example.com"
     assert status_active["refresh_token_expires_at"] is not None
 
-    # 2. CLI status after invalid_grant cleared google_accounts.json but left a dead pool row
-    # must say "session expired", NOT "legacy pilot session detected"
-    acct_store.delete_account("100000000000000000002")
+
+def test_google_account_status_after_invalid_grant_deleted_account(signed_in_store, capsys):
+    from types import SimpleNamespace
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+
+    auth = load_plugin_module("account_auth")
+    assert signed_in_store.delete_account("100000000000000000002")
     pool = load_pool("google-ai-ultra")
     pool.add_entry(
         PooledCredential(
@@ -340,7 +357,14 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
             extra={"google_sub": "100000000000000000002", "email": "expired@example.com"},
         )
     )
-    handler = auth.google_auth_handler(store=acct_store)
+    assert auth.google_account_status(store=signed_in_store) == {
+        "logged_in": False,
+        "source": None,
+        "expired": True,
+        "email": "expired@example.com",
+        "account_email": "expired@example.com",
+    }
+    handler = auth.google_auth_handler(store=signed_in_store)
     assert handler("status", SimpleNamespace(provider="google-ai-ultra")) is True
     out = capsys.readouterr().out
     assert "session expired for expired@example.com" in out

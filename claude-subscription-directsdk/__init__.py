@@ -10,7 +10,7 @@ from providers.base import ProviderProfile
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
     from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
-    from .directsdk_setup import INSTALL_HINT, _resolve
+    from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
     # and a lazy relative import inside a method then fails as "No module named 'directsdk'".
@@ -19,7 +19,7 @@ try:
     from . import login_pool as _login_pool
 except ImportError:
     from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
-    from directsdk_setup import INSTALL_HINT, _resolve
+    from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent
     import directsdk as _directsdk
     import directsdk_setup as _directsdk_setup
@@ -173,6 +173,18 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     def setup_status(self, **kwargs):
         return _directsdk_setup.setup_status(**kwargs)
 
+    # Read by cores that have these seams; older ones never call them. All three stay subprocess-free: sign-in hints
+    # and picker rows are built on the gateway's event loop.
+    def missing_command_hint(self):
+        return _directsdk_setup.INSTALL_STEP
+
+    def login_env(self):
+        config_dir = _directsdk_setup.profile_login_dir()
+        return {'CLAUDE_CONFIG_DIR': config_dir} if config_dir else {}
+
+    def external_auth_evidence(self):
+        return _directsdk_setup.login_evidence()
+
     def discover_models(self, **kwargs):
         return _directsdk_setup.discover_models(**kwargs)
 
@@ -207,10 +219,12 @@ THIRD_PARTY_EXTRA_USAGE = 'third-party apps now draw from'
 
 
 def _plan_limit(message):
-    # usage_window keeps core from switching providers on a plan limit and shows the message verbatim;
-    # no fallback: the next provider in the chain may be paid API usage.
-    return {'reason': 'billing', 'retryable': False, 'should_fallback': False,
-            'error_context': {'usage_window': True, 'display_message': message}}
+    # A plan limit is per login: core rotates to the next pooled login first (billing benches this one until the
+    # error's reset), then the user's fallback_providers serve the turn with core's "Provider fallback" notice, whose
+    # detail is this message (reset time first, so the notice's cut keeps it). No usage_window flag: core reads it as
+    # "never switch providers". With no fallback configured the reply is this message.
+    return {'reason': 'billing', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': True,
+            'error_context': {'display_message': message}}
 
 
 def classify_api_error(error, **_):
@@ -238,6 +252,21 @@ def classify_api_error(error, **_):
         return {'reason': 'model_not_found', 'retryable': False, 'should_fallback': True}
     if type(error).__name__ == 'RequestRejected':
         return {'reason': 'format_error', 'retryable': False, 'should_fallback': True}
+    # No Claude Code or no login where native runs: a retry cannot fix it. The user's configured fallback_providers
+    # (and first the next pooled login) stay available: core switches with a visible "Provider fallback" notice, and
+    # with no fallback configured the turn ends on the install/sign-in sentence. Matched by name: the Hermes loader
+    # and the flat test path import directsdk as two different modules. `display_message` is the chat's whole reply
+    # on a core that shows a provider's own sentence: the exact command for this profile's login.
+    if type(error).__name__ == 'ClaudeCodeLoggedOut':
+        # reason=auth + rotation: a pooled login that is signed out (or a Console key, #658) leaves rotation and the
+        # next healthy login serves the turn (#441/#37); with none left, the fallback chain does.
+        return {'reason': 'auth', 'retryable': False, 'should_rotate_credential': True, 'should_fallback': True,
+                'error_context': {'display_message': getattr(error, 'user_message', None) or str(error)}}
+    if type(error).__name__ == 'ClaudeCodeMissing':
+        # Host-wide: no retry and no pooled login's health touched; the fallback chain may serve the turn.
+        return {'reason': 'auth_permanent', 'retryable': False, 'should_rotate_credential': False,
+                'should_fallback': True, 'error_context': {'display_message': str(error)}}
+
     return None
 
 
@@ -245,7 +274,8 @@ profile = ClaudeOAuthDirectSDKProfile(
     name='claude-subscription-directsdk-experimental',
     # Short on purpose (#699): pickers render "<label> · <model>" and a narrow one cuts the model id off.
     display_name='Claude Code (subscription)',
-    description='Claude Subscription DirectSDK, experimental (Claude Pro/Max subscription via your Claude Code login; Hermes owns tools)',
+    # Picker line: leads with display_name so it matches every sign-in and error message.
+    description='Claude Code (subscription), experimental — your Claude Pro/Max plan through your Claude Code login',
     api_mode='chat_completions',
     auth_type='external_process',
     supports_health_check=False,
@@ -270,12 +300,26 @@ profile = ClaudeOAuthDirectSDKProfile(
 profile.supports_streaming = True
 # Schema-less json_object is refused (only json_schema maps to native structured output); Hermes drops it up front.
 profile.unsupported_response_formats = ('json_object',)
+# Sign-in hints (chat replies, cron notices, Desktop's sign-in card) name `<claude> auth login` instead of `hermes auth add`.
+profile.login_args = ('auth', 'login')
 # `hermes auth add/status` for several Claude logins in this profile's credential pool (#441). A plain attribute
 # like the two above; on a core without the external-process pool seam, `add` refuses with what to update.
 profile.auth_handler = _login_pool.auth_handler
+# Hermes' app runs `claude auth login` (login_args, above) for the user, and adds more accounts by running it with
+# this variable set to a fresh folder; `auth_handler("add")` then pools that folder (the `hermes auth add` row).
+profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
+# This provider serves Claude Code's login, so Hermes' built-in `anthropic` provider stops borrowing it while the
+# plugin is enabled: no second "Claude" entry signed in through it, no requests billed to its extra usage.
+profile.serves_cli_logins = ("claude_code",)
+# Native places this route's cache markers and picks their 5m/1h tier, so Hermes' payload carries none. Declaring the
+# spec they follow puts the process:// route on core's Anthropic clock (a read restarts the tier, the window ends)
+# instead of an assumed OpenAI 30-minute renewal on a local host that never ends (hermes-agent#163323). A plain
+# attribute like those above: a core that predates it ignores it.
+profile.prompt_cache_spec = 'anthropic_spec'
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the
 # install hint; the request path (`directsdk.Client`) refuses with the same message.
 if _found is None:
-    logger.warning("%s: %s", profile.display_name, INSTALL_HINT)
+    # Names a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere, like setup and the refusal do.
+    logger.warning("%s: %s", profile.display_name, missing_hint(None, os.environ))

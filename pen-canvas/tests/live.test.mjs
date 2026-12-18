@@ -49,7 +49,22 @@ test('a failed save keeps the canvas live through a switch, a new canvas and clo
   assert.equal(made[0].disposed, true)
 
   saves.push(false)
-  await canvas.close(true) // plugin teardown goes regardless
+  await canvas.teardown(10) // plugin teardown goes regardless
   assert.equal(canvas.current, null)
   assert.equal(made[1].disposed, true)
+})
+
+test('an edit made while a new canvas is being created is saved before the old editor goes', async () => {
+  const saved = []
+  let edits = 0
+  const canvas = new LiveCanvas(live => ({
+    dispose: () => undefined,
+    save: async () => (saved.push(`${live.doc.name}@${edits}`), true)
+  }))
+
+  await canvas.open('s1', doc('Poster'))
+  await canvas.open('s1', async () => (edits++, doc('Untitled'))) // an edit lands during /create
+
+  assert.equal(saved.at(-1), 'Poster@1')
+  assert.equal(canvas.current.doc.name, 'Untitled')
 })

@@ -86,7 +86,8 @@ function createCanvas(ctx: PluginContext) {
     next => new PenBridge(next.doc, penHost(() => next.doc), themeNow),
     message => host.notify({ kind: 'error', message })
   )
-  let frame: HTMLIFrameElement | null = null
+  // The editor frame on screen and the canvas epoch it was rendered for.
+  let frame: { epoch: number; node: HTMLIFrameElement } | null = null
   let closeWorkspace: (() => void) | null = null
   const listeners = new Set<Listener>()
   const emit = () => listeners.forEach(fn => fn())
@@ -218,12 +219,12 @@ function createCanvas(ctx: PluginContext) {
   async function openDoc(sessionId: null | string, doc: PenDoc | (() => Promise<PenDoc>)): Promise<Live> {
     const current = await canvas.open(sessionId, doc)
 
+    showWorkspace()
+    emit()
+
     if (sessionId) {
       await rest('/tie', { path: current.doc.path, session: sessionId }).catch(() => undefined)
     }
-
-    showWorkspace()
-    emit()
 
     return current
   }
@@ -233,7 +234,7 @@ function createCanvas(ctx: PluginContext) {
    * it open and throws, unless `force` (plugin teardown).
    */
   async function saveAndClose(force = false) {
-    await canvas.close(force, force ? TEARDOWN_SAVE_MS : undefined)
+    await (force ? canvas.teardown(TEARDOWN_SAVE_MS) : canvas.close())
     frame = null
     closeWorkspace?.()
     emit()
@@ -379,15 +380,21 @@ function createCanvas(ctx: PluginContext) {
     }
   }
 
-  function attachFrame(node: HTMLIFrameElement | null) {
-    frame = node
+  function attachFrame(epoch: number, node: HTMLIFrameElement | null) {
+    if (node) {
+      frame = { epoch, node }
+    } else if (frame?.epoch === epoch) {
+      frame = null
+    }
   }
 
   function onWindowMessage(event: MessageEvent) {
     const data = event.data as { type?: unknown } | null
     const live = canvas.current
 
-    if (!live || !frame || event.source !== frame.contentWindow || data?.type !== 'pen:ready') {
+    // Only the frame rendered for the live canvas: an old frame still on screen during a switch must not
+    // load the new document.
+    if (!live || frame?.epoch !== live.epoch || event.source !== frame.node.contentWindow || data?.type !== 'pen:ready') {
       return
     }
 
@@ -459,7 +466,7 @@ function CanvasWorkspace({ canvas }: { canvas: CanvasApi }) {
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <sdk.SandboxedFrame
         key={live.epoch}
-        ref={canvas.attachFrame}
+        ref={node => canvas.attachFrame(live.epoch, node)}
         sandbox="allow-scripts allow-forms allow-downloads allow-pointer-lock"
         siteOrigin
         src={EDITOR_URL}

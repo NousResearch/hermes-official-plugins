@@ -25,6 +25,7 @@ export interface Live<B> {
 export class LiveCanvas<B extends SavingBridge> {
   private live: Live<B> | null = null
   private epoch = 0
+  private generation = 0
   private queue: Promise<unknown> = Promise.resolve()
   private readonly makeBridge: (live: Live<B>) => B
   private readonly onSaveFailed: (message: string) => void
@@ -40,10 +41,12 @@ export class LiveCanvas<B extends SavingBridge> {
 
   /**
    * Make a canvas live for `sessionId`: `doc`, or the one `make()` returns (a new canvas). The live
-   * canvas is saved first, before `make()` runs, so a refused switch creates nothing.
+   * canvas is saved first, before `make()` runs, so a refused switch creates nothing, and again right
+   * before its editor goes, so an edit made while `make()` ran is kept too.
    */
   open(sessionId: null | string, doc: PenDoc | (() => Promise<PenDoc>)): Promise<Live<B>> {
     return this.serial(async () => {
+      const generation = this.generation
       const reuse = (target: PenDoc) => {
         const live = this.live
 
@@ -63,7 +66,15 @@ export class LiveCanvas<B extends SavingBridge> {
       }
 
       await this.flush()
-      const target = typeof doc === 'function' ? await doc() : doc
+      this.ensure(generation)
+      let target = doc as PenDoc
+
+      if (typeof doc === 'function') {
+        target = await doc()
+        this.ensure(generation)
+        await this.flush()
+      }
+
       const kept = reuse(target)
 
       if (kept) {
@@ -80,11 +91,8 @@ export class LiveCanvas<B extends SavingBridge> {
     })
   }
 
-  /**
-   * Save the live canvas, then let it go. A failed save throws and keeps it live, unless `force`
-   * (plugin teardown: one bounded save attempt, then it goes regardless).
-   */
-  close(force = false, saveTimeoutMs?: number): Promise<void> {
+  /** Save the live canvas, then let it go. A failed save throws and keeps it live. */
+  close(saveTimeoutMs?: number): Promise<void> {
     return this.serial(async () => {
       const live = this.live
 
@@ -92,16 +100,27 @@ export class LiveCanvas<B extends SavingBridge> {
         return
       }
 
-      if (force) {
-        await live.bridge.save(saveTimeoutMs)
-      } else {
-        await this.flush(saveTimeoutMs)
-      }
+      await this.flush(saveTimeoutMs)
 
       if (this.live === live) {
         this.drop()
       }
     })
+  }
+
+  /**
+   * Plugin teardown: one bounded save attempt, then the canvas goes regardless. It does not wait behind
+   * a switch in progress; that switch is abandoned instead.
+   */
+  async teardown(saveTimeoutMs: number): Promise<void> {
+    this.generation += 1
+    const live = this.live
+
+    if (live) {
+      await live.bridge.save(saveTimeoutMs)
+    }
+
+    this.drop()
   }
 
   /** Let the live canvas go now, unsaved (its tab is already gone). */
@@ -110,6 +129,13 @@ export class LiveCanvas<B extends SavingBridge> {
 
     this.live = null
     live?.bridge.dispose()
+  }
+
+  /** Refuse to go on with a switch that teardown abandoned. */
+  private ensure(generation: number): void {
+    if (generation !== this.generation) {
+      throw new Error('The canvas closed.')
+    }
   }
 
   private async flush(timeoutMs?: number): Promise<void> {

@@ -208,22 +208,25 @@ def _serve(page: _Page, request: dict) -> None:
 def _serve_eval(page: _Page, rid: int, code: str) -> None:
     result = page.call("Runtime.evaluate", {"expression": code, "awaitPromise": True, "returnByValue": False,
                                             "userGesture": True}, timeout=60.0)
-    if result.get("exceptionDetails"):
-        page.call_in_page(f"function (m) {{ {GLOBAL}.fail({rid}, m) }}", {"value": _exception_text(result)})
-        return
     remote = result.get("result") or {}
-    if remote.get("objectId"):
-        argument: dict = {"objectId": remote["objectId"]}
-    elif "unserializableValue" in remote:
-        argument = {"unserializableValue": remote["unserializableValue"]}
-    elif "value" in remote:
-        argument = {"value": remote["value"]}
-    else:
-        argument = {}
+    thrown = (result.get("exceptionDetails") or {}).get("exception") or {}
     try:
+        if result.get("exceptionDetails"):
+            page.call_in_page(f"function (m) {{ {GLOBAL}.fail({rid}, m) }}", {"value": _exception_text(result)})
+            return
+        if remote.get("objectId"):
+            argument: dict = {"objectId": remote["objectId"]}
+        elif "unserializableValue" in remote:
+            argument = {"unserializableValue": remote["unserializableValue"]}
+        elif "value" in remote:
+            argument = {"value": remote["value"]}
+        else:
+            argument = {}
         page.call_in_page(f"function (v) {{ {GLOBAL}.settle({rid}, v) }}", argument, timeout=60.0)
     finally:
-        page.release(remote.get("objectId"))  # the capture holds the value now; CDP's handle can go
+        # The capture holds the value now (or the failure text); CDP's handles on it can go.
+        page.release(remote.get("objectId"))
+        page.release(thrown.get("objectId"))
 
 
 def _fetch(url: str, method: str) -> dict:

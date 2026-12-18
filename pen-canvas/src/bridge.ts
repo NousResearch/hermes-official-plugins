@@ -70,6 +70,8 @@ export class PenBridge {
   private counter = 0
   private readyWaiters = new Set<Pending>()
   private isReady = false
+  // The editor loaded this document at least once: from then on it may hold edits only it has.
+  private wasReady = false
   private disposed = false
   toolNames: string[] = []
   selection: PenSelectionNode[] = []
@@ -93,8 +95,10 @@ export class PenBridge {
     // Requests sent over the old channel get no answer on the new one: fail them now, not at their timeout.
     this.closePort('The canvas reloaded; try again.')
     this.isReady = false
-    this.port = channel.port1 as unknown as PortLike
-    this.port.onmessage = event => void this.receive(event.data)
+    const port = channel.port1 as unknown as PortLike
+
+    this.port = port
+    port.onmessage = event => void this.receive(event.data, port)
     // The page is app.pen.dev; '*' because the frame may still be on a redirect when it posts ready,
     // and the port, not the window message, carries everything after this.
     target.postMessage(
@@ -176,7 +180,9 @@ export class PenBridge {
   /** Flush pending edits (they arrive as a storage-write). False when nothing could be saved. */
   async save(timeoutMs = SAVE_TIMEOUT_MS): Promise<boolean> {
     if (!this.isReady) {
-      return true
+      // Never loaded: nothing to lose. Loaded once and now reloading or in error: it may hold unsaved
+      // edits it cannot hand over yet, so that is not a successful save.
+      return !this.wasReady
     }
 
     try {
@@ -206,12 +212,13 @@ export class PenBridge {
     }
   }
 
-  private async receive(message: unknown): Promise<void> {
+  private async receive(message: unknown, port: PortLike): Promise<void> {
     const msg = message as { error?: { message?: string }; id?: string; kind?: string; method?: string; payload?: unknown }
 
     switch (msg?.kind) {
       case 'ready':
         this.isReady = true
+        this.wasReady = true
 
         for (const waiter of this.readyWaiters) {
           clearTimeout(waiter.timer)
@@ -242,7 +249,7 @@ export class PenBridge {
 
         return
       case 'request':
-        await this.answer(String(msg.id), String(msg.method), msg.payload)
+        await this.answer(port, String(msg.id), String(msg.method), msg.payload)
 
         return
       case 'error':
@@ -252,15 +259,18 @@ export class PenBridge {
     }
   }
 
-  private async answer(id: string, method: string, payload: unknown): Promise<void> {
+  /** Answer on the channel the request came in on; a reply that outlives its channel is dropped. */
+  private async answer(port: PortLike, id: string, method: string, payload: unknown): Promise<void> {
+    let reply: Record<string, unknown>
+
     try {
-      this.port?.postMessage({ id, kind: 'response', payload: await this.handle(method, payload) })
+      reply = { id, kind: 'response', payload: await this.handle(method, payload) }
     } catch (error) {
-      this.port?.postMessage({
-        error: { code: 'ERROR', message: error instanceof Error ? error.message : String(error) },
-        id,
-        kind: 'response'
-      })
+      reply = { error: { code: 'ERROR', message: error instanceof Error ? error.message : String(error) }, id, kind: 'response' }
+    }
+
+    if (this.port === port) {
+      port.postMessage(reply)
     }
   }
 

@@ -1462,3 +1462,61 @@ def test_single_line_longer_than_card_limit_is_split_under_the_byte_budget():
         for e in json.loads(c)["body"]["elements"]:
             assert len(e["content"]) <= _adapter._CARD_MD_ELEMENT_MAX_CHARS
             assert e["content"].startswith("```python") and e["content"].endswith("```")
+
+
+def test_raised_overflow_send_after_edit_reports_the_partial_delivery():
+    """An overflow card send that RAISES after the edit landed is a partial result.
+
+    The edited card is on screen, so the result must carry its message id and
+    the exact delivered prefix (the gateway then sends only the tail), never a
+    bare failure that makes the gateway re-send the whole answer.
+    """
+    inst = _make_full_card_adapter()
+
+    class _MessageAPI:
+        def patch(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+        def update(self, request):
+            return SimpleNamespace(success=lambda: True, code=0, msg="ok")
+
+    inst._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=_MessageAPI())))
+
+    async def _raising_send(*, chat_id, msg_type, payload, reply_to, metadata):
+        raise ConnectionError("connection reset by peer")
+
+    inst._feishu_send_with_retry = _raising_send
+
+    async def _direct(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    content = _multi_card_prose()
+    with patch("feishu_plugin.adapter.asyncio.to_thread", side_effect=_direct):
+        result = asyncio.run(inst.edit_message(
+            chat_id="oc_chat", message_id="om_progress", content=content, finalize=True,
+        ))
+
+    assert not result.success
+    assert result.message_id == "om_progress"
+    raw = result.raw_response
+    assert isinstance(raw, dict) and raw.get("partial_overflow") is True, raw
+    cards = _adapter._split_elements_into_cards(_adapter._build_markdown_card_elements(content))
+    assert raw.get("delivered_prefix") == _adapter._card_source_from_payload(cards[0])
+
+    # send(): a card raising after card 1 landed is finished through the plain-text
+    # path, not reported as a bare failure that retry answers by re-sending card 1.
+    calls = []
+
+    async def _second_raises(*, chat_id, msg_type, payload, reply_to, metadata):
+        calls.append(msg_type)
+        if len(calls) == 2:
+            raise ConnectionError("connection reset by peer")
+        return SimpleNamespace(success=lambda: True, code=0, msg="ok",
+                               data=SimpleNamespace(message_id=f"om_{len(calls)}"))
+
+    inst._feishu_send_with_retry = _second_raises
+    inst.truncate_message = lambda c, limit: [c]
+    sent = asyncio.run(inst.send("oc_chat", content))
+    assert sent.success, sent.error
+    assert calls[:3] == ["interactive", "interactive", "text"], calls
+    assert calls.count("interactive") == len(cards), f"card 1 re-sent: {calls}"

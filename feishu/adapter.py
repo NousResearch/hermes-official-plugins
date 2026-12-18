@@ -2568,7 +2568,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 )
 
             async def _send_unit(unit: tuple[str, str, str]) -> SendResult:
-                resp = await _send_single(*unit)
+                # A raised send finishes this unit through the plain-text path, like a
+                # refused one; if that raises too it is a refusal, so send_chunks marks the
+                # cards already shown as a partial delivery instead of the outer handler
+                # reporting a bare failure (which retry/fallback answer by re-sending them).
+                try:
+                    resp = await _send_single(*unit)
+                except Exception:
+                    logger.warning("[Feishu] Card send raised; sending this part as plain text", exc_info=True)
+                    try:
+                        resp = await _send_plain(unit[2])
+                        delivered_types.append("text")
+                    except Exception as exc:
+                        shown = describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))
+                        logger.error("[Feishu] Send error: %s", shown or exc, exc_info=not shown)
+                        return SendResult(success=False, error=shown or str(exc))
                 if isinstance(resp, SendResult):
                     return resp
                 return self._finalize_send_result(resp, "send failed")
@@ -2851,11 +2865,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             if finalize and remaining and result.success:
                 confirmed_sources.append(_wire_source_from_payload(first_type, first_payload))
                 for idx, (extra_type, extra_payload) in enumerate(remaining):
-                    resp = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
-                        reply_to=None, metadata=metadata,
-                    )
-                    if self._response_succeeded(resp):
+                    try:
+                        resp = await self._feishu_send_with_retry(
+                            chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
+                            reply_to=None, metadata=metadata,
+                        )
+                    except Exception:
+                        # The edited card is already on screen: a raised send is a
+                        # refusal (partial result below), never a bare failure that
+                        # makes the gateway re-send the whole answer.
+                        logger.warning("[Feishu] Overflow card %d/%d raised after edit finalize",
+                                       idx + 1, len(remaining), exc_info=True)
+                        resp = None
+                    if resp is not None and self._response_succeeded(resp):
                         cid = getattr(getattr(resp, "data", None), "message_id", None)
                         if cid:
                             continuation_ids.append(cid)

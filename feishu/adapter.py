@@ -93,7 +93,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
-from .cards import map_chat_type, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
+from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from gateway.status import acquire_scoped_lock
@@ -2688,9 +2688,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        # SessionSource.user_id is the tenant user_id when the app can see it, else the open_id.
-        if requester := approval_refusal(state["session_key"], user_id or open_id, extra=self.config.extra,
-                                         request_id=state.get("request_id"), choice=choice):
+        if requester := operator_refusal(
+            lambda actor: approval_refusal(state["session_key"], actor, extra=self.config.extra,
+                                           request_id=state.get("request_id"), choice=choice),
+            open_id, user_id=user_id, union_id=union_id,
+        ):
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         if not self._submit_on_loop(loop, self._resolve_approval(
                 approval_id=approval_id, choice=choice, user_name=user_name, open_id=open_id, chat_id=chat_id,
@@ -2716,7 +2718,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := update_prompt_refusal(user_id or open_id, extra=self.config.extra):
+        if requester := operator_refusal(
+            lambda actor: update_prompt_refusal(actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        ):
             return self._card_toast(refusal_text(requester))  # not the /update sender or an admin: card stays open
         coro = self._resolve_update_prompt(prompt_id, answer, user_name, open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id)
         if not self._submit_on_loop(loop, coro):

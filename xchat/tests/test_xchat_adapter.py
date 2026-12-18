@@ -688,6 +688,20 @@ def test_a_read_that_fails_once_is_retried(monkeypatch, tmp_path):
     assert xchat_adapter._load_sent_ids() == ["uuid-a", "uuid-b", "uuid-c"]
 
 
+def test_an_unreadable_sent_id_file_keeps_the_ids_the_gateway_holds(monkeypatch, tmp_path):
+    """The self-chat check re-reads the file for cron sends; a read that fails must not wipe the
+    ids this process already holds, or the echo of Hermes' own reply is answered as the owner."""
+    adapter = _make_adapter(monkeypatch)
+    _wire(adapter)
+    monkeypatch.setattr(xchat_adapter, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(xchat_adapter.time, "sleep", lambda _s: None)
+    adapter._record_sent("uuid-own-reply")
+
+    _deny_reads_of(monkeypatch, xchat_adapter._sent_path(), times=100)
+    assert adapter._is_owner_self_chat_message("999-999", {"id": "uuid-owner"}) is True
+    assert adapter._is_owner_self_chat_message("999-999", {"id": "uuid-own-reply"}) is False
+
+
 def test_a_permanently_unavailable_lock_still_records_the_id(monkeypatch, tmp_path):
     """After the retries are exhausted the id is still written - an unanswered self-chat echo is
     worse than a racy append - but it must not spin forever."""

@@ -653,6 +653,12 @@ def _create_project_profiles(targets: list[Optional[_BotTarget]],
         if target is None or target.profile not in new:
             created.append(target)
             continue
+        if (home := _profile_home(target.profile)) is not None:
+            # Made since the preview, so not a clone this import may overwrite: import into it as an
+            # existing profile (``new`` is the set the importers read ``fresh`` from).
+            new.discard(target.profile)
+            created.append(target._replace(home=home))
+            continue
         made = _create_bot_profile(target.profile, keep_soul=True)
         if made is None:
             print_info("Nothing more was imported; re-run once the profile above can be created.")

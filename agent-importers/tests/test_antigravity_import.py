@@ -109,3 +109,31 @@ def test_a_new_project_profile_takes_the_project_values_over_what_it_cloned(tmp_
     assert "deploy-acme.sh" in (profile / "skills" / "antigravity-imports" / "deploy" / "SKILL.md").read_text()
     assert sorted(p.name for p in (home / "profiles").iterdir()) == ["antigravity-api"]
     assert load_config_file(home / "config.yaml")["mcp_servers"]["db"]["command"] == "old-db"  # untouched
+
+
+def test_a_profile_made_while_the_preview_was_open_is_not_overwritten(tmp_path, monkeypatch):
+    """``antigravity-api`` appears (made by the user for another folder) between the preview and the
+    yes: the import still goes there, but as an existing profile, so its terminal.cwd stays."""
+    from agent_importers_plugin import cli
+
+    home = tmp_path / ".hermes"
+    folder = _project(tmp_path, "acme")
+    other = str(tmp_path / "other-project")
+
+    def answer_yes_after_creating_the_profile(*_args, **_kwargs):
+        cli._profile_cli("create", "antigravity-api", "--clone", "--no-alias")
+        profile = home / "profiles" / "antigravity-api"
+        config = load_config_file(profile / "config.yaml")
+        config["terminal"] = {"cwd": other}
+        (profile / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+        return True
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("hermes_cli.cli_output.prompt_yes_no", answer_yes_after_creating_the_profile)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command").add_parser("import-agent")
+    setup_cli(sub)
+    handle_cli(parser.parse_args(["import-agent", "antigravity", "--source", str(tmp_path / "no-gemini"),
+                                  "--project", str(folder)]))
+
+    assert load_config_file(home / "profiles" / "antigravity-api" / "config.yaml")["terminal"]["cwd"] == other

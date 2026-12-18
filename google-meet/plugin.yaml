@@ -1,6 +1,6 @@
 name: google-meet
 label: Google Meet
-version: 0.4.1
+version: 0.5.0
 manifest_version: 2
 author: NousResearch
 kind: standalone
@@ -30,3 +30,8 @@ config_schema:
     default: ""
     label: Caption language
     description: Exact language name in Meet's English caption settings. Blank uses Meet's default.
+  guest_name:
+    type: str
+    default: ""
+    label: Guest name
+    description: Display name when joining as a guest. Blank uses Hermes Agent.

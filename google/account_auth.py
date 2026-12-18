@@ -16,10 +16,12 @@ Security boundaries:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -488,6 +490,32 @@ def _pool_refresh_pointer(record: GoogleAccountRecord) -> Optional[str]:
     return record.refresh_token
 
 
+def _stored_grant(record: GoogleAccountRecord, now_fn: Callable[[], float]) -> dict[str, Any]:
+    """The refresh result for a grant already in the store (a sign-in that won a race)."""
+    return {
+        "access_token": record.access_token,
+        "refresh_token": record.refresh_token,
+        "pool_refresh_token": _pool_refresh_pointer(record),
+        "expires_in": max(1, int((record.expires_at or 0) - now_fn())),
+        "expires_at": record.expires_at,
+        "refresh_token_expires_at": record.refresh_token_expires_at,
+        "token_type": "Bearer",
+        "sub": record.sub,
+        "email": record.email,
+        "dpop_nonce": record.dpop_nonce,
+        "storage_backend": record.storage_backend,
+    }
+
+
+def _grant_after_lost_swap(store: GoogleAccountStore, sub: str, now_fn: Callable[[], float]) -> dict[str, Any]:
+    """A guarded write found the grant changed mid-refresh: use a newer sign-in, or ask for one after a sign-out."""
+    newer = store.get_account(sub)
+    if newer is None or not newer.access_token:
+        raise _err("No signed-in Google AI Ultra account found. Sign in with Google first.",
+                   "google_not_signed_in", relogin=True)
+    return _stored_grant(newer, now_fn)
+
+
 def exchange_authorization_code(
     *,
     code: str,
@@ -637,6 +665,17 @@ def exchange_authorization_code(
     }
 
 
+def _check_keychain(record: Optional[GoogleAccountRecord]) -> None:
+    if record is not None and record.keychain_unavailable:
+        raise _err(
+            "The OS keychain is locked or unreachable from this session. Unlock it or retry "
+            "from your logged-in desktop session. Your Google AI Ultra sign-in is kept.",
+            "google_account_keychain_unavailable",
+            relogin=False,
+            retryable=True,
+        )
+
+
 def _legacy_reauth_error() -> AuthError:
     return _err(
         "This saved Google AI Ultra sign-in was created with a legacy broker and has no device DPoP key. "
@@ -644,6 +683,40 @@ def _legacy_reauth_error() -> AuthError:
         "google_legacy_credential_reauth_required",
         relogin=True,
     )
+
+
+def _store_unreadable_error(stores: Iterable[GoogleAccountStore]) -> Optional[AuthError]:
+    """A non-terminal error when a store file exists but cannot be opened, else ``None``.
+
+    An unreadable store reads as empty, which must not be reported as a legacy credential: that
+    error asks for a new sign-in and the credential pool retires the grant, although the saved
+    sign-in is intact and only this process lacks access to it (e.g. a store written by an
+    elevated Windows process, read by a non-elevated one).
+    """
+    seen: set[Path] = set()
+    for candidate in stores:
+        path = Path(candidate.store_path)
+        if path in seen:
+            continue
+        seen.add(path)
+        exc = candidate.unreadable_error()
+        if exc is None:
+            continue
+        if os.name == "nt":
+            remedy = f'from an elevated prompt run: icacls "{path.parent}" /reset /t'
+        else:
+            remedy = f'run: sudo chown -R "$(id -un)" "{path.parent}"'
+        logger.warning("Google account store at %s is not readable by this process: %s", path, exc)
+        return _err(
+            f"The saved Google AI Ultra sign-in at {path} exists but this process cannot read it "
+            f"({exc.__class__.__name__}). The sign-in is kept; to restore access, {remedy}.",
+            "google_account_store_unreadable",
+            relogin=False,
+            # Not a login problem: the grant is intact and works once access is restored, so the
+            # turn surface must not tell the user to sign in again (agent/primary_auth_fallback.py).
+            retryable=True,
+        )
+    return None
 
 
 def refresh_access_token(
@@ -672,13 +745,23 @@ def refresh_access_token(
     """
     account_store = store or GoogleAccountStore()
     record, owning_store = _locate_account_with_store(account_store, sub=sub, refresh_token=refresh_token)
+    _check_keychain(record)
     if record is None or not record.dpop_jwk_private:
+        unreadable = _store_unreadable_error(
+            [account_store, owning_store, *filter(None, [account_store.inherited_root_store()])]
+        )
+        if unreadable is not None:
+            raise unreadable
         raise _legacy_reauth_error()
 
-    with _refresh_lock_for(record.sub):
+    with _refresh_lock_for(record.sub), owning_store.refresh_lock():
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
         latest = owning_store.get_account(record.sub)
+        _check_keychain(latest)
         if latest is None or not latest.dpop_jwk_private:
+            unreadable = _store_unreadable_error([owning_store])
+            if unreadable is not None:
+                raise unreadable
             raise _legacy_reauth_error()
         caller_tok = str(caller_access_token or "").strip()
         same_as_caller = bool(caller_tok and latest.access_token and latest.access_token == caller_tok)
@@ -779,6 +862,8 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
+                # Compare-and-swap under the store lock (#719): a sign-in that replaced the grant while
+                # this request was in flight is kept, never overwritten with the old grant's tokens.
                 saved = owning_store.update_tokens(
                     latest.sub,
                     access_token=access_token,
@@ -786,7 +871,10 @@ def refresh_access_token(
                     refresh_token=rotated_rt,
                     refresh_token_expires_at=rt_expires_at,
                     dpop_nonce=persisted_nonce,
+                    expected_refresh_token=real_refresh_token,
                 )
+                if saved is None:
+                    return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                 return {
                     "access_token": access_token,
                     "refresh_token": rotated_rt,
@@ -804,7 +892,9 @@ def refresh_access_token(
             if _is_use_dpop_nonce_error(response.status_code, body, response) and response_nonce and not retried_nonce:
                 retried_nonce = True
                 current_nonce = response_nonce
-                owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
+                if owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce,
+                                              expected_refresh_token=real_refresh_token) is None:
+                    return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                 continue
 
             if _is_invalid_dpop_proof_error(response.status_code, body, response) and not retried_skew:
@@ -814,7 +904,9 @@ def refresh_access_token(
                     clock_offset = offset
                     if response_nonce:
                         current_nonce = response_nonce
-                        owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce)
+                        if owning_store.update_tokens(latest.sub, dpop_nonce=current_nonce,
+                                                      expected_refresh_token=real_refresh_token) is None:
+                            return _grant_after_lost_swap(owning_store, latest.sub, now_fn)
                     continue
 
             err_code = str(body.get("error") or "").strip()
@@ -833,7 +925,12 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                owning_store.delete_account(latest.sub)
+                # Delete only while the account still holds the revoked grant (#719); a newer sign-in
+                # stored meanwhile is kept and used instead of asking the user to sign in again.
+                if not owning_store.delete_account(latest.sub, expected_refresh_token=real_refresh_token):
+                    newer = owning_store.get_account(latest.sub)
+                    if newer is not None and newer.access_token and newer.refresh_token != real_refresh_token:
+                        return _stored_grant(newer, now_fn)
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",
@@ -1290,7 +1387,7 @@ def _has_legacy_pilot_credentials(provider: str, account_store: GoogleAccountSto
         if not entry_sub:
             return True
         acct = account_store.get_account(entry_sub)
-        if acct is None or not acct.dpop_jwk_private:
+        if acct is None or (not acct.keychain_unavailable and not acct.dpop_jwk_private):
             return True
     return False
 

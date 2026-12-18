@@ -61,7 +61,7 @@ MEET_JOIN_SCHEMA = _schema(
               "description": ("transcribe (default): listen-only, scrape captions. "
                               "realtime: also enable agent speech via meet_say "
                               "(requires OpenAI Realtime key + platform audio bridge).")},
-     "guest_name": _str("Display name to use when joining as guest. Defaults to 'Hermes Agent'."),
+     "guest_name": _str("Display name to use when joining as guest. Omit to use the configured default."),
      "duration": _str("Optional max duration before auto-leave (e.g. '30m', "
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
      "headed": {"type": "boolean",
@@ -151,8 +151,9 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     node = args.get("node")
     if use_saved_auth and node:
         return _err("use_saved_auth is not supported with remote nodes yet — omit `node` to join locally")
+    guest_name = str(args.get("guest_name") or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"
     common: dict[str, Any] = dict(
-        url=url, guest_name=str(args.get("guest_name") or "Hermes Agent"),
+        url=url, guest_name=guest_name,
         duration=str(args.get("duration")) if args.get("duration") else None,
         headed=bool(args.get("headed", False)), mode=mode)
 

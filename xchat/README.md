@@ -34,7 +34,7 @@ hermes plugins install NousResearch/hermes-official-plugins#xchat
 ```
 
 The install asks once before preparing the plugin's Python dependencies: `chatxdk` (X's official
-Chat XDK, a native E2EE binding, pinned to `0.4.1`) and `httpx`. Needs Hermes Agent `0.21.5` or newer.
+Chat XDK, a native E2EE binding, pinned to `0.8.3`) and `httpx`. Needs Hermes Agent `0.21.5` or newer.
 
 Then run `hermes xchat setup` for a guided walk-through, or pick **X Chat** in `hermes gateway setup`.
 

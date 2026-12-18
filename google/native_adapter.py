@@ -16,6 +16,7 @@ import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -146,6 +147,26 @@ def is_free_tier_quota_error(error_message: str) -> bool:
     return bool(error_message) and "free_tier" in error_message.lower()
 
 
+_GEMINI_STUDIO_HOST = "generativelanguage.googleapis.com"
+
+
+def _base_url_hostname(base_url: Any) -> str:
+    """Lowercased URL hostname without the trailing dot, or ``""`` if absent.
+
+    Substring checks on the whole URL accepted lookalikes such as
+    ``generativelanguage.googleapis.com.evil.example``. ``urlparse`` ignores credentials and
+    ports; the scheme-less form is common for configured host roots.
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw if "://" in raw else f"//{raw}")
+        return (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:  # malformed bracketed host or authority
+        return ""
+
+
 def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) -> str:
     """Guidance text for the 403 PERMISSION_DENIED key/host mismatches Google's AQ. rollout created.
 
@@ -157,10 +178,10 @@ def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) 
     neither."""
     if (err_status or "").strip().upper() != "PERMISSION_DENIED":
         return ""
-    normalized = str(base_url or "").strip().lower()
-    if is_vertex_express_base_url(normalized):
+    # Core's helper parses the host (core v1.0.7+) and also accepts regional ``{region}-aiplatform`` hosts.
+    if is_vertex_express_base_url(str(base_url or "")):
         return _STUDIO_KEY_ON_EXPRESS_GUIDANCE
-    if "generativelanguage.googleapis.com" in normalized and str(api_key or "").strip().upper().startswith("AQ."):
+    if _base_url_hostname(base_url) == _GEMINI_STUDIO_HOST and str(api_key or "").strip().upper().startswith("AQ."):
         return _EXPRESS_KEY_ON_STUDIO_GUIDANCE
     return ""
 
@@ -212,10 +233,17 @@ def _coerce_content_to_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+_DATA_URL_MEDIA_TYPES = frozenset({"image_url", "video_url"})
+
+
 def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``inlineData`` part for an ``image_url`` item carrying a ``data:`` URL; None otherwise."""
-    url = (item.get("image_url") or {}).get("url") or ""
-    if item.get("type") != "image_url" or not isinstance(url, str) or not url.startswith("data:"):
+    """``inlineData`` part for an ``image_url``/``video_url`` item carrying a ``data:`` URL; None otherwise."""
+    kind = item.get("type")
+    if kind not in _DATA_URL_MEDIA_TYPES:
+        return None
+    media = item.get(kind)
+    url = media.get("url") if isinstance(media, dict) else ""
+    if not isinstance(url, str) or not url.startswith("data:"):
         return None
     try:
         header, encoded = url.split(",", 1)
@@ -225,10 +253,40 @@ def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
 
 
+_GEMINI_AUDIO_MIMES = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "m4a": "audio/m4a",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "webm": "audio/webm",
+}
+
+
+def _audio_inline_data_part(item: dict[str, Any]) -> dict[str, Any]:
+    """``inlineData`` part for an ``input_audio`` item; raises ValueError on invalid input."""
+    audio = item.get("input_audio")
+    if not isinstance(audio, dict):
+        raise ValueError("input_audio must contain data and format")
+    fmt = audio.get("format")
+    mime = _GEMINI_AUDIO_MIMES.get(fmt.strip().lower()) if isinstance(fmt, str) else None
+    raw_data = audio.get("data")
+    data = "".join(raw_data.split()) if isinstance(raw_data, str) else ""
+    if not mime or not data:
+        raise ValueError("input_audio requires nonempty base64 data and a supported audio format")
+    # Refuse malformed audio rather than silently sending only the accompanying question.
+    if not base64.b64decode(data, validate=True):
+        raise ValueError("input_audio requires nonempty base64 data and a supported audio format")
+    return {"inlineData": {"mimeType": mime, "data": data}}
+
+
 def _multimodal_part(item: Any) -> Optional[dict[str, Any]]:
     text = _text_of(item)
     if text or isinstance(item, str):
         return {"text": text}
+    if isinstance(item, dict) and item.get("type") == "input_audio":
+        return _audio_inline_data_part(item)
     return _inline_data_part(item) if isinstance(item, dict) else None
 
 
@@ -801,7 +859,12 @@ class GeminiNativeClient:
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
         # read=1200: Gemini 4 hops can think for minutes; Google asks for a >=20 min read timeout (its
         # stream limit), and a shorter one cuts long-decode hops off mid-think.
-        self._http = http_client or httpx.Client(timeout=timeout or httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0))
+        # Kept per request as well as on our own httpx client: an injected keepalive client brings
+        # its own default (typically read=None), so omitting per-call timeout must still enforce this.
+        self._request_timeout = (
+            httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0) if timeout is None else timeout
+        )
+        self._http = http_client or httpx.Client(timeout=self._request_timeout)
 
     def close(self) -> None:
         self.is_closed = True
@@ -867,7 +930,8 @@ class GeminiNativeClient:
         return translate_gemini_response(merge_hop_responses(hops) if len(hops) > 1 else hops[0], model=model)
 
     def _generate(self, url: str, request: dict[str, Any], timeout: Any) -> dict[str, Any]:
-        response = self._http.post(url, json=request, headers=self._headers(), timeout=timeout)
+        req_timeout = self._request_timeout if timeout is None else timeout
+        response = self._http.post(url, json=request, headers=self._headers(), timeout=req_timeout)
         if response.status_code != 200:
             raise self._http_error(response)
         try:
@@ -886,9 +950,11 @@ class GeminiNativeClient:
         # The next hop, or a dropped stream, resends the request with it; ``sends`` bounds a stuck token.
         resume, sends = None, 0
         while True:
+            finished = False
             try:
                 headers = {**self._headers(), "Accept": "text/event-stream"}
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
+                req_timeout = self._request_timeout if timeout is None else timeout
+                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in _iter_sse_events(response):
@@ -899,6 +965,8 @@ class GeminiNativeClient:
                             cand = {**event["candidates"][0], "finishReason": "MAX_TOKENS"}
                             event, token = {**event, "candidates": [cand], "usageMetadata": merge_hop_usage(hop_usage)}, None
                         chunks = translate_stream_event(event, model, tool_call_indices)
+                        if any(c.choices[0].finish_reason is not None for c in chunks):
+                            finished = True
                         if token or chunks:  # a token commits its own event's chunks; a later chunk voids it
                             resume, sends = token, 0 if token else sends
                         yield from chunks
@@ -906,8 +974,10 @@ class GeminiNativeClient:
                 if not resume or sends >= _MAX_TOKEN_SENDS:  # nothing committed to resume from: retry from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", exc)
-            if not resume or sends >= _MAX_TOKEN_SENDS:
+            if finished:
                 return
+            if not resume or sends >= _MAX_TOKEN_SENDS:
+                raise GeminiAPIError("Gemini stream ended before a terminal finishReason", code="gemini_stream_error")
             body, sends = {**request, "continuationToken": resume}, sends + 1
 
 

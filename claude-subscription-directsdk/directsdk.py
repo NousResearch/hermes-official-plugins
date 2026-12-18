@@ -1074,10 +1074,14 @@ class Native:
         """Hand native the history before the newest frame, one acknowledged frame at a time, then the newest."""
         for index, frame in enumerate(frames):
             frame = copy.deepcopy(frame)
-            if frame['type'] == 'user' and index < len(frames) - 1:
-                frame['shouldQuery'] = False
-            elif frame['type'] == 'user':
+            if frame['type'] == 'user':
+                # Every user frame is Hermes' text, never a line typed at native's prompt; native's own SDK mark says
+                # so. Unmarked, native runs a turn that opens with a built-in name (/skills, /help, /cost) as a local
+                # command even under --disable-slash-commands (#550), on replay too, and notes "The user @-mentioned
+                # X" for any @word in a replayed turn, including memory recall Hermes injected (#852).
                 frame = _queried(frame)
+                if index < len(frames) - 1:
+                    frame['shouldQuery'] = False
             self.send(request, frame, timeout)
             while frame.get('shouldQuery') is False:
                 ack = self.receive(request, timeout)
@@ -1501,8 +1505,9 @@ def process_workdir():
 def _queried(frame):
     """A copy of the user frame native answers, marked as Hermes' text, never a command line: native runs a turn that
     opens with one of its built-in names (/skills, /help, /cost) as a local command even under --disable-slash-commands,
-    and answers with no model request (#550). Native's own SDK mark for such a message; the text it sends is unchanged.
-    A replayed frame (shouldQuery false) goes as it is."""
+    and answers with no model request (#550), and notes "The user @-mentioned X" for any @word (#852). Native's own SDK
+    mark for such a message; the text it sends is unchanged. Every user frame native is handed carries it, replayed
+    ones (shouldQuery false) too."""
     return {**frame, 'text_not_typed': True}
 
 

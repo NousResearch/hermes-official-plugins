@@ -77,11 +77,34 @@ def test_limits_come_from_claude_code_get_usage(cli):
     assert call.env['ANTHROPIC_BASE_URL'].startswith('http://127.0.0.1:')
 
 
+def test_a_model_only_limit_is_scoped_to_the_model_not_the_login(cli):
+    """#985: core reads an `account` window at 100% as the whole login used up (pool state, recovery time), so a
+    limit that caps one model family is `model`, in every shape get_usage sends it."""
+    def scopes():
+        snapshot, _ = _usage()
+        return {w.label: w.scope for w in snapshot.windows}
+    assert scopes() == {'Current session': 'account', 'Current week': 'account', 'Fable week': 'model',
+                        'something_new': 'account', "['odd']": 'account'}
+    cli.reply = _answer({'limits': LIMITS['limits'][:2], 'model_scoped': [{'display_name': 'Opus', 'utilization': 100}]})
+    assert scopes()['Opus week'] == 'model'
+    cli.reply = _answer({**LEGACY, 'seven_day_opus': {'utilization': 100}, 'seven_day_sonnet': {'utilization': 3}})
+    assert scopes() == {'Current session': 'account', 'Current week': 'account', 'Opus week': 'model',
+                        'Sonnet week': 'model'}
+
+
 def test_a_body_without_limits_reads_the_legacy_windows(cli):
     cli.reply = _answer(LEGACY)
     snapshot, _ = _usage()
     assert [(w.label, w.used_percent) for w in snapshot.windows] == [('Current session', 40.0), ('Current week', 12.0)]
     assert snapshot.details == ('Extra usage: 1.50 / 10.00 EUR',)
+
+
+def test_a_percent_window_at_one_percent_is_not_read_as_full(cli):
+    # Real get_usage bodies send whole percents beside utilization_precise: 1 there is 1%, not 100%.
+    cli.reply = _answer({'five_hour': {'utilization': 1, 'utilization_precise': 1, 'resets_at': '2026-12-17T02:00:00+00:00'},
+                         'seven_day': {'utilization': 64, 'utilization_precise': 64.2}})
+    snapshot, _ = _usage()
+    assert [(w.label, w.used_percent) for w in snapshot.windows] == [('Current session', 1.0), ('Current week', 64.0)]
 
 
 # The detail get_usage carries beside `limits` on Claude Code 2.1.319 (Max, trimmed from a real answer).

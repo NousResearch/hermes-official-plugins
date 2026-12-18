@@ -900,6 +900,134 @@ class TestCliWiring:
 # ---------------------------------------------------------------------------
 
 class TestSyncManifest:
+    def test_retry_manual_preview_error(self, tmp_path, hermes_home, capsys):
+        from agent_importers_plugin.sync import load_sync_manifest
+
+        source = tmp_path / "codex"
+        source.mkdir()
+        (source / "config.toml").write_text('[mcp_servers.demo]\ncommand = "demo"\n', encoding="utf-8")
+        self._run_command("codex", source)
+        clean = load_sync_manifest(hermes_home)["agents"]["codex"]
+        assert clean["digest"]
+        config = hermes_home / "config.yaml"
+        config.write_text("broken: [", encoding="utf-8")
+        capsys.readouterr()
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("codex", source, dry_run=True)
+        assert load_sync_manifest(hermes_home)["agents"]["codex"] == clean
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("codex", source)
+        assert "Nothing to import" in capsys.readouterr().out
+        config.write_text("{}", encoding="utf-8")
+        self._run_command(None, None, sync=True)
+        assert yaml.safe_load(config.read_text(encoding="utf-8"))["mcp_servers"]["demo"]["command"] == "demo"
+
+    def test_retry_manual_execute_exception(self, claude_tree, hermes_home, monkeypatch):
+        import shutil
+
+        self._run_command("claude-code", claude_tree)
+        skill = hermes_home / "skills" / "claude-code-imports" / "deploy-helper"
+        shutil.rmtree(skill)
+        run = AgentImporter.run
+
+        def fail_execute(importer):
+            if importer.execute:
+                raise OSError("disk full")
+            return run(importer)
+
+        with monkeypatch.context() as m:
+            m.setattr(AgentImporter, "run", fail_execute)
+            with pytest.raises(SystemExit, match="1"):
+                self._run_command("claude-code", claude_tree)
+        self._run_command(None, None, sync=True)
+        assert (skill / "SKILL.md").is_file()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_retry_manual_copy_error(self, claude_tree, hermes_home, monkeypatch, existing):
+        import shutil
+
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper"
+        if existing:
+            self._run_command("claude-code", claude_tree)
+            shutil.rmtree(installed)
+
+        def fail_copy(*args, **kwargs):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as m:
+            m.setattr(shutil, "copytree", fail_copy)
+            with pytest.raises(SystemExit, match="1"):
+                self._run_command("claude-code", claude_tree)
+        assert not installed.exists()
+        self._run_command(None, None, sync=True)
+        assert (installed / "SKILL.md").is_file()
+
+    def test_retry_directory_failure(self, claude_tree, hermes_home):
+        skills = hermes_home / "skills"
+        (hermes_home / "config.yaml").write_text("{}", encoding="utf-8")
+        skills.touch()
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("claude-code", claude_tree)
+        skills.unlink()
+        self._run_command(None, None, sync=True)
+        assert (skills / "claude-code-imports" / "deploy-helper" / "SKILL.md").is_file()
+
+    def test_mcp_write_failure(self, codex_tree, hermes_home, monkeypatch):
+        from agent_importers_plugin import importer
+
+        def denied(path, config):
+            raise PermissionError("profile read-only")
+
+        monkeypatch.setattr(importer, "write_config_file", denied)
+        report = AgentImporter("codex", codex_tree, hermes_home, execute=True).run()
+        assert (hermes_home / "memories" / "MEMORY.md").is_file()
+        servers = [item for item in report["items"] if item["kind"] == "mcp-servers"]
+        assert [item["status"] for item in servers] == ["error"]
+        assert report["summary"]["error"] == 1
+
+    def test_digest_permission_error(self, claude_tree, hermes_home, monkeypatch, caplog):
+        from agent_importers_plugin import sync
+
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        attempts = []
+
+        def denied(agent, source):
+            attempts.append(installed.exists())
+            raise PermissionError("locked directory")
+
+        monkeypatch.setattr(sync, "compute_source_digest", denied)
+        self._run_command("claude-code", claude_tree)
+        assert installed.is_file()
+        assert "Could not update import sync manifest" in caplog.text
+        assert "claude-code" not in sync.load_sync_manifest(hermes_home)["agents"]
+        assert attempts == [False]  # Once before copying, never after.
+
+    @pytest.mark.parametrize("sync", [False, True])
+    def test_edit_during_import(self, claude_tree, hermes_home, monkeypatch, sync):
+        skill = claude_tree / "skills" / "deploy-helper" / "SKILL.md"
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        if sync:
+            self._run_command("claude-code", claude_tree)
+            skill.write_text(skill.read_text(encoding="utf-8") + " v2", encoding="utf-8")
+        before = skill.read_text(encoding="utf-8")
+        run = AgentImporter.run
+
+        def edit_after_copy(importer):
+            report = run(importer)
+            if importer.execute:
+                skill.write_text(before + " edited", encoding="utf-8")
+            return report
+
+        with monkeypatch.context() as m:
+            m.setattr(AgentImporter, "run", edit_after_copy)
+            if sync:
+                self._run_command(None, None, sync=True)
+            else:
+                self._run_command("claude-code", claude_tree)
+        assert installed.read_text(encoding="utf-8") == before
+        self._run_command(None, None, sync=True)
+        assert installed.read_text(encoding="utf-8") == before + " edited"
+
     def _run_command(self, agent, source, dry_run=False, sync=False):
         import types
         from agent_importers_plugin.cli import import_agent_command

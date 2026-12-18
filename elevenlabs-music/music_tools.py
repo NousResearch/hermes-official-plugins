@@ -18,6 +18,8 @@ import re
 import unicodedata
 import uuid
 import zipfile
+import zlib
+from tempfile import TemporaryFile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -71,7 +73,7 @@ def _slug(text: str) -> str:
     """Filename-safe label in any script: letters, digits and their combining marks kept, every
     other run of characters one dash."""
     text = unicodedata.normalize("NFC", (text or "").lower())
-    kept = "".join(ch if ch.isalnum() or unicodedata.category(ch).startswith("M") else "-" for ch in text)
+    kept = "".join(ch if _provenance.is_slug_char(ch) else "-" for ch in text)
     return re.sub(r"-+", "-", kept).strip("-")[:48] or "track"
 
 
@@ -393,31 +395,46 @@ def _legacy_format(settings: Settings) -> str:
 def _extract_zip(blob: bytes, prefix: str, label: str, base: dict[str, Any], output_format: str,
                  session_id: str) -> list[dict[str, Any]]:
     """Save every audio member of a ZIP answer as its own track; returns one entry per file."""
-    try:
-        archive = zipfile.ZipFile(io.BytesIO(blob))
-    except zipfile.BadZipFile:
-        raise ToolFailure(f"ElevenLabs returned a damaged ZIP archive. {NO_RETRY}") from None
-    members = [m for m in archive.infolist() if not m.is_dir()
-               and m.filename.rsplit(".", 1)[-1].lower() in _STEM_EXTS]
-    if not members:
-        raise ToolFailure(f"ElevenLabs' ZIP archive held no audio files (the request was billed). {NO_RETRY}")
-    if sum(m.file_size for m in members) > _MAX_STEM_TOTAL:
-        raise ToolFailure(f"ElevenLabs' ZIP archive unpacks to more than {_MAX_STEM_TOTAL // (1024 * 1024)} MB "
-                          f"(the request was billed). {NO_RETRY}")
-    out = []
-    for member in members:
-        stem = _slug(Path(member.filename).stem)[:24]
-        ext = member.filename.rsplit(".", 1)[-1].lower()
-        audio = archive.read(member)
-        track_id = uuid.uuid4().hex[:12]
-        path = _save(audio, prefix, f"{stem}-{label}", ext, track_id)
-        length = _audio_length.audio_seconds(audio, ext)
-        _provenance.record({**base, "id": track_id, "stem": stem, "length_seconds": length,
-                            "output_format": output_format, "file_name": path.name, "bytes": len(audio),
-                            "session_id": session_id or None})
-        out.append({"track_id": track_id, "stem": stem, "file_path": str(path), "media_tag": f"MEDIA:{path}",
-                    "length_seconds": length, "bytes": len(audio)})
-    return out
+    # Validate the whole response before publishing tracks or recording provenance.
+    with TemporaryFile() as staged:
+        sizes = []
+        limit_error = (f"ElevenLabs' ZIP archive unpacks to more than {_MAX_STEM_TOTAL // (1024 * 1024)} MB "
+                       f"(the request was billed). {NO_RETRY}")
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                members = [m for m in archive.infolist() if not m.is_dir()
+                           and m.filename.rsplit(".", 1)[-1].lower() in _STEM_EXTS]
+                if sum(m.file_size for m in members) > _MAX_STEM_TOTAL:
+                    raise ToolFailure(limit_error)
+                for member in members:
+                    if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or member.flag_bits & 1:
+                        raise zipfile.BadZipFile("Unsupported audio member")
+                    start = staged.tell()
+                    with archive.open(member) as stream:
+                        while chunk := stream.read(64 * 1024):
+                            if staged.tell() + len(chunk) > _MAX_STEM_TOTAL:
+                                raise ToolFailure(limit_error)
+                            staged.write(chunk)
+                    sizes.append(staged.tell() - start)
+        except (zipfile.BadZipFile, EOFError, zlib.error, NotImplementedError, ValueError):
+            raise ToolFailure(f"ElevenLabs returned a damaged ZIP archive. {NO_RETRY}") from None
+        if not members:
+            raise ToolFailure(f"ElevenLabs' ZIP archive held no audio files (the request was billed). {NO_RETRY}")
+        staged.seek(0)
+        out = []
+        for member, size in zip(members, sizes):
+            stem = _slug(Path(member.filename).stem)[:24]
+            ext = member.filename.rsplit(".", 1)[-1].lower()
+            audio = staged.read(size)
+            track_id = uuid.uuid4().hex[:12]
+            path = _save(audio, prefix, f"{stem}-{label}", ext, track_id)
+            length = _audio_length.audio_seconds(audio, ext)
+            _provenance.record({**base, "id": track_id, "stem": stem, "length_seconds": length,
+                                "output_format": output_format, "file_name": path.name, "bytes": len(audio),
+                                "session_id": session_id or None})
+            out.append({"track_id": track_id, "stem": stem, "file_path": str(path), "media_tag": f"MEDIA:{path}",
+                        "length_seconds": length, "bytes": len(audio)})
+        return out
 
 
 @_guarded

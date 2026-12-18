@@ -2,7 +2,10 @@
 
 import asyncio
 import base64
+import hashlib
+import io
 import json
+import tempfile
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -410,6 +413,155 @@ class TestWeixinOutboundMedia:
         assert media["aes_key"] == expected_aes_key
 
 
+    @pytest.mark.parametrize("chunk_size", [7, 64, 4096])
+    def test_encrypt_file_to_fd_matches_in_memory_encryption(self, tmp_path, chunk_size):
+        """Chunked encryption must be byte-identical to the whole-buffer path for any size and chunk split."""
+        key = bytes(range(16))
+        for size in (0, 1, 15, 16, 17, 63, 64, 65, 5000):
+            plaintext = bytes(i % 251 for i in range(size))
+            src = tmp_path / f"src-{size}.bin"
+            src.write_bytes(plaintext)
+            dest = io.BytesIO()
+
+            rawsize, md5hex, ciphertext_size = weixin._encrypt_file_to_fd(str(src), dest, key, chunk_size=chunk_size)
+
+            ciphertext = dest.getvalue()
+            assert rawsize == size
+            assert md5hex == hashlib.md5(plaintext).hexdigest()
+            assert ciphertext == weixin._aes128_ecb_encrypt(plaintext, key)
+            assert ciphertext_size == len(ciphertext) == ((size + 16) // 16) * 16
+
+    def test_send_file_streams_encrypted_upload_from_disk(self, tmp_path, monkeypatch):
+        """Regression: _send_file must not read the whole attachment into bytes; it encrypts to a temp file and
+        hands that file to the CDN upload, then removes it (a 386 MB in-memory encrypt OOM-killed a 2 GB host)."""
+        captured = {}
+
+        class _UploadResponse:
+            status = 200
+            headers = {"x-encrypted-param": "enc-param"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def read(self):
+                return b""
+
+            async def text(self):
+                return ""
+
+        class _StreamingSession:
+            def post(self, url, **kwargs):
+                data = kwargs["data"]
+                captured["data_type"] = type(data)
+                captured["data"] = data.read()
+                return _UploadResponse()
+
+        src = tmp_path / "attachment.bin"
+        plaintext = bytes(i % 251 for i in range(5000))
+        src.write_bytes(plaintext)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        aes_key = bytes(range(16))
+
+        adapter = _make_adapter()
+        adapter._session = _StreamingSession()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._token_store.get = lambda account_id, chat_id: None
+
+        with patch("weixin_plugin.adapter._get_upload_url", new=AsyncMock(return_value={"upload_full_url": "https://upload.example.com/media"})) as get_upload_url, \
+             patch("weixin_plugin.adapter._api_post", new_callable=AsyncMock) as api_post_mock, \
+             patch("weixin_plugin.adapter.secrets.token_hex", return_value="filekey-123"), \
+             patch("weixin_plugin.adapter.secrets.token_bytes", return_value=aes_key):
+            asyncio.run(adapter._send_file("wxid_test123", str(src), ""))
+
+        assert captured["data_type"] is not bytes
+        assert captured["data"] == weixin._aes128_ecb_encrypt(plaintext, aes_key)
+        assert get_upload_url.await_args.kwargs["filesize"] == len(captured["data"])
+        payload = api_post_mock.await_args.kwargs["payload"]
+        file_item = payload["msg"]["item_list"][0]["file_item"]
+        assert file_item["len"] == str(len(plaintext))
+        assert file_item["media"]["encrypt_query_param"] == "enc-param"
+        assert list(tmp_path.glob("weixin-upload-*")) == []
+
+    def test_send_file_unreadable_source_leaves_no_temp_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        adapter = _make_adapter()
+        adapter._send_session = adapter._session = object()
+        adapter._token = "test-token"
+
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(adapter._send_file("wxid_test123", str(tmp_path / "missing.bin"), ""))
+
+        assert list(tmp_path.glob("weixin-upload-*")) == []
+
+    def test_upload_ciphertext_streams_file_over_real_aiohttp_and_can_post_it_again(self, tmp_path):
+        """aiohttp closes a file body after sending it, so each POST must open the ciphertext file afresh
+        (a retry that reused the first handle would fail with 'seek of closed file')."""
+        from aiohttp import ClientSession, web
+
+        lengths = []
+
+        async def upload(request):
+            lengths.append(len(await request.read()))
+            return web.Response(status=200, headers={"x-encrypted-param": "enc"})
+
+        async def run():
+            app = web.Application()
+            app.router.add_post("/upload", upload)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/upload"
+            try:
+                async with ClientSession() as session:
+                    for _ in range(2):
+                        assert await weixin._upload_ciphertext(session, ciphertext_path=str(src), upload_url=url) == "enc"
+            finally:
+                await runner.cleanup()
+
+        src = tmp_path / "cipher.bin"
+        src.write_bytes(b"x" * 4096)
+        asyncio.run(run())
+        assert lengths == [4096, 4096]
+
+    def test_standalone_send_upload_is_bounded_by_its_size_scaled_wait_not_aiohttp_default(self, monkeypatch):
+        """Out-of-process sends (cron, `hermes send`) open their own session. aiohttp's default 300 s total
+        timeout (shrunk here to 0.5 s) must not cut an upload short of _upload_ciphertext's size-scaled wait."""
+        import aiohttp.client
+        from aiohttp import ClientTimeout, web
+
+        monkeypatch.setattr(aiohttp.client, "DEFAULT_TIMEOUT", ClientTimeout(total=0.5))
+
+        async def upload(request):
+            await request.read()
+            await asyncio.sleep(2.0)
+            return web.Response(status=200, headers={"x-encrypted-param": "enc"})
+
+        async def run():
+            app = web.Application()
+            app.router.add_post("/upload", upload)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/upload"
+
+            async def deliver(adapter, *_a):
+                return {"success": True, "param": await weixin._upload_ciphertext(adapter._send_session, ciphertext=b"x" * 4096, upload_url=url)}
+
+            monkeypatch.setattr(weixin, "_deliver_direct", deliver)
+            try:
+                return await weixin.send_weixin_direct(extra={"account_id": "acct"}, token="tok", chat_id="wxid_1", message="hi")
+            finally:
+                await runner.cleanup()
+
+        assert asyncio.run(run()) == {"success": True, "param": "enc"}
+
+
 class TestWeixinRemoteMediaSafety:
     def test_download_remote_media_blocks_unsafe_urls(self):
         adapter = _make_adapter()
@@ -484,6 +636,45 @@ class TestWeixinMediaBuilder:
         )
         assert item["type"] == weixin.ITEM_FILE
         assert item["file_item"]["file_name"] == "note.mp3"
+
+    @pytest.mark.parametrize("name", ["chart.png", "photo.jpg", "photo.JPEG", "anim.gif", "pic.webp", "scan.bmp"])
+    def test_raster_images_use_image_media_type(self, name):
+        media_type, builder = _make_adapter()._outbound_media_builder(name)
+        assert (media_type, builder) == (weixin.MEDIA_IMAGE, weixin._image_item)
+
+    @pytest.mark.parametrize("name", ["diagram.svg", "favicon.ico", "scan.tiff", "scan.tif", "photo.heic"])
+    def test_non_raster_images_ship_as_file_attachments(self, name):
+        # #826: image/svg+xml & co. in the MEDIA_IMAGE slot make the CDN upload fail with HTTP 500.
+        media_type, builder = _make_adapter()._outbound_media_builder(name)
+        assert (media_type, builder) == (weixin.MEDIA_FILE, weixin._file_item)
+
+    def test_video_and_silk_keep_their_media_types(self):
+        adapter = _make_adapter()
+        assert adapter._outbound_media_builder("clip.mp4") == (weixin.MEDIA_VIDEO, weixin._video_item)
+        assert adapter._outbound_media_builder("voice.silk") == (weixin.MEDIA_VOICE, weixin._voice_item)
+
+    @pytest.mark.parametrize("name", ["chart.png", "clip.mp4", "voice.silk", "note.mp3"])
+    def test_force_file_attachment_always_ships_a_file(self, name):
+        media_type, builder = _make_adapter()._outbound_media_builder(name, force_file_attachment=True)
+        assert (media_type, builder) == (weixin.MEDIA_FILE, weixin._file_item)
+
+    @patch.object(weixin, "_api_post", new_callable=AsyncMock, return_value={"ret": 0})
+    @patch.object(weixin, "_upload_ciphertext", new_callable=AsyncMock, return_value="enc-q")
+    @patch.object(weixin, "_get_upload_url", new_callable=AsyncMock, return_value={"upload_full_url": "https://cdn.example.com/upload"})
+    def test_send_document_svg_requests_file_upload_slot(self, get_upload_url_mock, upload_ciphertext_mock, api_post_mock, tmp_path):
+        svg = tmp_path / "diagram.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+        adapter = _make_adapter()
+        adapter._send_session = object()
+        adapter._token_store.get = lambda account_id, chat_id: None
+
+        result = asyncio.run(adapter.send_document("wxid_test123", str(svg)))
+
+        assert result.success is True
+        assert get_upload_url_mock.await_args.kwargs["media_type"] == weixin.MEDIA_FILE
+        item = api_post_mock.await_args.kwargs["payload"]["msg"]["item_list"][0]
+        assert item["type"] == weixin.ITEM_FILE
+        assert item["file_item"]["file_name"] == "diagram.svg"
 
 
 class TestWeixinSendImageFileParameterName:

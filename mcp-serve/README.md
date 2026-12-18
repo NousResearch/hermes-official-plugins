@@ -41,7 +41,7 @@ Use `["-p", "<profile>", "mcp-serve"]` to serve another profile's conversations;
 | `conversation_get` | One conversation's details |
 | `messages_read` | Recent messages of a conversation |
 | `attachments_fetch` | Images, media and other non-text parts of one message |
-| `events_poll` / `events_wait` | New messages since a cursor; `events_wait` long-polls |
+| `events_poll` / `events_wait` | New messages since a cursor, which survives a restart; `events_wait` long-polls |
 | `messages_send` | Send to `platform:chat_id` (or a channel name), through Hermes' own send path |
 | `channels_list` | Targets you can send to |
 | `permissions_list_open` / `permissions_respond` | Approval requests seen during this session |
@@ -88,7 +88,7 @@ Adds these Hermes tools next to the bridge, using this profile's configured prov
 
 - **Off by default.** Without `--tools` the server exposes only the conversation bridge.
 - **A fixed allowlist.** Terminal, file, code execution, process, kanban and delegation tools are never exposed, whatever the profile enables: they would hand the client a shell on your machine outside Hermes' approval prompts (kanban tasks run as full agents).
-- **No local files.** `web_extract` takes only web URLs (no `file:`), `vision_analyze` only `http(s):` or `data:` images (no local paths, including bare names such as `shot.png`), and `text_to_speech` writes only into Hermes' own cache (its `output_path` is not offered). Web URLs include local-network addresses such as `localhost:3000`, as they do for the Hermes model.
+- **No local files.** `web_extract` takes only web URLs (no `file:`), `vision_analyze` and `image_generate` take only `http(s):` or `data:` images (no local paths, including bare names such as `shot.png`), and `text_to_speech` writes only into Hermes' own cache (its `output_path` is not offered). Web URLs include local-network addresses such as `localhost:3000`, as they do for the Hermes model.
 - **Your profile's choices apply.** Only toolsets enabled for the CLI in `hermes tools` are offered, and a tool whose backend is not configured (no web provider, no image key) is left out, the same availability rules the Hermes model sees.
 - **Your hooks still apply.** Shell hooks and plugin `pre_tool_call` hooks run around every call; `--accept-hooks` skips the first-use consent check for shell hooks, as it does for the gateway.
 - Tool output is secret-redacted (`HERMES_REDACT_SECRETS`), and calls cost whatever the configured provider charges.

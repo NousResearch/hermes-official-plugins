@@ -596,7 +596,7 @@ A group can keep its main chat mention-gated while letting its **topic threads**
           thread_require_mention: false  # every topic in it, including ones created later
 ```
 
-`thread_require_mention` is independent of `require_mention`, and it also exists at platform level (`platforms.feishu.extra.thread_require_mention`, or `FEISHU_THREAD_REQUIRE_MENTION`; when unset, topics follow the global `require_mention`). For one inbound message the gate is resolved in this order: a `group_rules` entry keyed by the topic's own `omt_` id → the group's `thread_require_mention` → the group's `require_mention` → the platform `thread_require_mention` → the global `require_mention`. Only the mention gate is thread-scoped; `policy`, `allowlist` and `blacklist` stay keyed by the group `oc_` id.
+`thread_require_mention` is independent of `require_mention`, and it also exists at platform level (`platforms.feishu.extra.thread_require_mention` in config.yaml; when unset, topics follow the global `require_mention`). For one inbound message the gate is resolved in this order: a `group_rules` entry keyed by the topic's own `omt_` id → the group's `thread_require_mention` → the group's `require_mention` → the platform `thread_require_mention` → the global `require_mention`. Only the mention gate is thread-scoped; `policy`, `allowlist` and `blacklist` stay keyed by the group `oc_` id.
 
 Groups not listed in `group_rules` fall back to `default_group_policy` (defaults to the value of `FEISHU_GROUP_POLICY`).
 

@@ -1564,7 +1564,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
             thread_require_mention=(
-                _to_boolean(thread_raw) if (thread_raw := extra.get("thread_require_mention", _get_scoped_secret("FEISHU_THREAD_REQUIRE_MENTION", ""))) not in (None, "") else None
+                _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
         )
 

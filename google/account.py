@@ -46,11 +46,15 @@ GOOGLE_PICKER_GROUP = ("google", "Google", "Google AI Ultra plan or Gemini API k
 FALLBACK_MODELS = RELEASE_MODELS
 
 # (allowed ``thinkingLevel`` values weakest first, default) per listed model. The levels differ
-# per model and any other one is an HTTP 400: Gemini 4 rejects ``minimal``, Carbon and Flash-Lite
-# reject ``xhigh``. Kept here, not in the shared Gemini helpers, which the gemini and vertex profiles use.
+# per model and any other one is an HTTP 400: Hydrogen/Neon/Carbon reject ``minimal`` (Helium allows
+# it), and Carbon and Flash-Lite reject ``xhigh``. Kept here, not in the shared Gemini helpers, which
+# the gemini and vertex profiles use.
+_HELIUM_LEVELS = (("minimal", "low", "medium", "high", "xhigh"), "high")
 _FLASH_LITE_LEVELS = (("minimal", "low", "medium", "high"), "low")
 _THINKING_LEVELS: dict[str, tuple[tuple[str, ...], str]] = {
     "gemini-4-hydrogen": (("low", "medium", "high", "xhigh"), "high"),
+    "gemini-helium": _HELIUM_LEVELS,
+    "gemini-4-helium": _HELIUM_LEVELS,
     "gemini-4-neon": (("low", "medium", "high", "xhigh"), "high"),
     "gemini-4-carbon": (("low", "medium", "high"), "medium"),
     "gemini-3.5-flash-lite": _FLASH_LITE_LEVELS,

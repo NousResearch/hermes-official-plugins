@@ -40,6 +40,7 @@ FLASH_LITE_POOL = SHARED_ALLOWANCE_POOL  # Backward-compatible alias; all releas
 
 RELEASE_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-3.5-flash-lite",
@@ -50,6 +51,8 @@ MODEL_DISPLAY_NAMES: dict[str, str] = {
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-helium": "Gemini Helium",
+    "gemini-4-helium": "Gemini Helium",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
     "gemini-flash-lite-latest": "Gemini Flash-Lite (Latest)",
 }

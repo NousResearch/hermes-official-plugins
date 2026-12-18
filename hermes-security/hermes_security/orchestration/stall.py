@@ -5,8 +5,14 @@ stalled when the agent has work it should be doing but nothing has moved for a
 while, when the agent reported it could not go on, or when the next step is
 blocked. Workers still running ("wait") are never stalled; a worker silent past
 the dispatch limit turns the step back into "dispatch" and so counts here.
+
+``derive`` needs the scan's next step; ``derive_idle`` answers the same question
+for a page of rows from stored facts only, since a next step rebuilds the whole
+packet plan.
 """
 from datetime import datetime, timezone
+
+from .next_step import STALE_DISPATCH_SECONDS
 
 STALL_SECONDS = 15 * 60
 OPEN = {'created', 'running', 'awaiting_analysis', 'finalizing'}
@@ -23,6 +29,39 @@ def _parse(stamp):
         return datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
+
+
+def live_dispatch(dispatches, now):
+    """True while a dispatched worker could still answer (the rule ``next_step`` uses)."""
+    for row in dispatches:
+        if row.get('status') != 'running':
+            continue
+        started = _parse(row.get('dispatched_at'))
+        if started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS:
+            return True
+    return False
+
+
+def derive_idle(scan, last_event, dispatches, now):
+    """``derive``'s verdict from stored facts alone, for a page of rows.
+
+    ``derive`` needs the scan's next step, which rebuilds the packet plan from the
+    target's whole inventory: tens of seconds per open scan on a large repository, and
+    the workbench list asks for every row. The step only picks the wording here: a scan
+    with a live worker is waiting, and any other open scan that has not moved for
+    ``STALL_SECONDS`` is stalled either way.
+    """
+    if scan.get('sealed_at') or scan.get('status') not in OPEN or (scan.get('reason') or '').startswith('paused:'):
+        return None
+    since = (last_event or {}).get('created_at')
+    if last_event and last_event.get('kind') == 'scan.blocked':
+        return {'since': since, 'why': last_event.get('message') or 'The agent could not continue.'}
+    if live_dispatch(dispatches, now):
+        return None
+    started = _parse(since)
+    if started and (now - started).total_seconds() >= STALL_SECONDS:
+        return {'since': since, 'why': WAITING_ON['dispatch']}
+    return None
 
 
 def derive(scan, next_step, last_event, now):

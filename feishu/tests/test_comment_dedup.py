@@ -2,43 +2,61 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
-
-
-def _extract_dedup():
-    path = Path(__file__).resolve().parents[1] / "feishu_comment.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    nodes = []
-    for n in tree.body:
-        if isinstance(n, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id in ("_COMMENT_EVENT_DEDUP_MAX", "_COMMENT_EVENT_DEDUP_TTL_SECONDS")
-            for t in n.targets
-        ):
-            nodes.append(n)
-        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == "_SEEN_COMMENT_EVENTS":
-            nodes.append(n)
-        elif isinstance(n, ast.FunctionDef) and n.name == "_is_duplicate_comment_event":
-            nodes.append(n)
-    ns: dict = {}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
-    return ns["_is_duplicate_comment_event"], ns["_SEEN_COMMENT_EVENTS"]
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 
 def test_duplicate_comment_callback_is_suppressed_until_ttl():
-    is_dup, seen = _extract_dedup()
-    key = ("docx", "tok1", "c1", "r1")
-    assert is_dup(key, now=100.0, ttl=60.0) is False
-    assert is_dup(key, now=120.0, ttl=60.0) is True
+    from feishu_plugin import feishu_comment as fc
+
+    key = ("ou_bot", "docx", "tok1", "c1", "r1")
+    assert fc._is_duplicate_comment_event(key, now=100.0, ttl=60.0) is False
+    assert fc._is_duplicate_comment_event(key, now=120.0, ttl=60.0) is True
     # After TTL expires, the key is evicted and accepted again
-    assert is_dup(key, now=200.0, ttl=60.0) is False
-    assert len(seen) == 1
+    assert fc._is_duplicate_comment_event(key, now=200.0, ttl=60.0) is False
+    assert len(fc._SEEN_COMMENT_EVENTS) == 1
 
 
 def test_comment_dedup_cache_stays_bounded():
-    is_dup, seen = _extract_dedup()
+    from feishu_plugin import feishu_comment as fc
+
     for i in range(10):
-        assert is_dup(("docx", "tok", f"c{i}", ""), now=float(i), ttl=1000.0, max_entries=4) is False
-    assert len(seen) == 4
+        assert fc._is_duplicate_comment_event(("ou_bot", "docx", "tok", f"c{i}", ""), now=float(i), ttl=1000.0, max_entries=4) is False
+    assert len(fc._SEEN_COMMENT_EVENTS) == 4
     # Most recent 4 remain cached
-    assert is_dup(("docx", "tok", "c9", ""), now=11.0, ttl=1000.0, max_entries=4) is True
+    assert fc._is_duplicate_comment_event(("ou_bot", "docx", "tok", "c9", ""), now=11.0, ttl=1000.0, max_entries=4) is True
+
+
+def test_each_recipient_runs_once_for_the_same_reply():
+    """A replayed callback runs no second turn; a second bot addressed by the same reply still runs."""
+    from feishu_plugin import feishu_comment as fc
+    from feishu_plugin import feishu_comment_rules as rules
+
+    turns = []
+
+    def _fake_agent(prompt, client, session_key=""):
+        turns.append(client)
+        return "NO_REPLY"
+
+    def _event(bot):
+        return SimpleNamespace(event={
+            "comment_id": "c1", "reply_id": "r1",
+            "notice_meta": {"file_token": "docx_t", "file_type": "docx", "notice_type": "add_reply",
+                            "from_user_id": {"open_id": "ou_user"}, "to_user_id": {"open_id": bot}},
+        })
+
+    rule = rules.ResolvedCommentRule(True, "allowlist", frozenset(), "top")
+    with patch.object(rules, "load_config", return_value=object()), \
+         patch.object(rules, "resolve_rule", return_value=rule), \
+         patch.object(rules, "has_wiki_keys", return_value=False), \
+         patch.object(rules, "is_user_allowed", return_value=True), \
+         patch.object(fc, "update_comment_reaction", AsyncMock(return_value=True)), \
+         patch.object(fc, "query_document_meta", AsyncMock(return_value={})), \
+         patch.object(fc, "batch_query_comment", AsyncMock(return_value={})), \
+         patch.object(fc, "_local_comment_prompt", AsyncMock(return_value="prompt")), \
+         patch.object(fc, "_run_comment_agent", _fake_agent):
+        for bot in ("ou_a", "ou_b", "ou_a", "ou_b"):
+            asyncio.run(fc._handle_drive_comment_event(bot, _event(bot), self_open_id=bot))
+
+    assert turns == ["ou_a", "ou_b"]

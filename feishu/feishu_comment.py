@@ -627,7 +627,8 @@ async def _handle_drive_comment_event(client: Any, data: Any, *, self_open_id: s
     if not is_user_allowed(rule, from_open_id):
         return logger.info("[Feishu-Comment] User %s denied (policy=%s, rule=%s)", from_open_id, rule.policy, rule.match_source)
     logger.info("[Feishu-Comment] Access granted: user=%s policy=%s rule=%s", from_open_id, rule.policy, rule.match_source)
-    dedup_key = (file_type, file_token, comment_id, reply_id or "")
+    # Keyed per recipient: one reply addressing two bots in a multiplexed gateway reaches each once.
+    dedup_key = (to_open_id, file_type, file_token, comment_id, reply_id or "")
     if _is_duplicate_comment_event(dedup_key):
         return logger.info("[Feishu-Comment] Duplicate callback ignored: %s", dedup_key)
     reaction_kwargs = dict(file_token=file_token, file_type=file_type, reply_id=reply_id, reaction_type="OK")
@@ -666,20 +667,18 @@ async def _handle_drive_comment_event(client: Any, data: Any, *, self_open_id: s
 
 _COMMENT_EVENT_DEDUP_MAX = 1024
 _COMMENT_EVENT_DEDUP_TTL_SECONDS = 3600.0
-_SEEN_COMMENT_EVENTS: dict[tuple[str, str, str, str], float] = {}
+_SEEN_COMMENT_EVENTS: dict[tuple[str, ...], float] = {}
 
 
 def _is_duplicate_comment_event(
-    key: tuple[str, str, str, str],
+    key: tuple[str, ...],
     *,
     now: float | None = None,
     ttl: float = _COMMENT_EVENT_DEDUP_TTL_SECONDS,
     max_entries: int = _COMMENT_EVENT_DEDUP_MAX,
 ) -> bool:
     """Return True if ``key`` was already seen within ``ttl``; evict expired/oldest entries to stay bounded (#716)."""
-    import time as _time
-
-    ts = _time.monotonic() if now is None else now
+    ts = time.monotonic() if now is None else now
     cutoff = ts - ttl
     expired = [k for k, seen_at in _SEEN_COMMENT_EVENTS.items() if seen_at < cutoff]
     for k in expired:

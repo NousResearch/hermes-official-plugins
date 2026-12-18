@@ -1628,6 +1628,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             # send each natively (send_image falls back to the URL as text), and keep the tag as text
             # when that fails, so the image is never silently lost. Their ids seed the text chunks' delivered list.
             delivered: list[str] = []
+            delivered_count = 0
             for url, alt in images.items():
                 try:
                     result = await self.send_image(chat_id, url, alt, metadata=metadata)
@@ -1635,6 +1636,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.warning("[%s] image delivery failed for %s: %s", self.name, url, exc)
                     continue
                 if result.success:
+                    delivered_count += 1 + len(result.continuation_message_ids)
                     delivered.extend(result.continuation_message_ids)
                     if result.message_id:
                         delivered.append(result.message_id)
@@ -1646,33 +1648,35 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return self._send_failure("send", chat_id, exc)
         # One client_id per chunk, fixed up front: a resumed tail re-sends its chunks under the same ids.
         pending = [(chunk, f"hermes-weixin-{uuid.uuid4().hex}") for chunk in chunks]
-        return await self._send_text_chunks(chat_id, context_token, pending, delivered)
+        return await self._send_text_chunks(chat_id, context_token, pending, delivered, delivered_count, delivered_count + len(pending))
 
     async def _send_text_chunks(
         self, chat_id: str, context_token: Optional[str], pending: list[tuple[str, str]], delivered: list[str],
+        delivered_count: int, total_chunks: int,
     ) -> SendResult:
         """Send ``(chunk, client_id)`` pairs in order, appending each landed id to ``delivered`` (pre-seeded with the
         head's ids on resume). The first failure stops the loop and returns :meth:`_with_partial_send`'s result."""
+        last_id = delivered[-1] if delivered else None
         for idx, (chunk, client_id) in enumerate(pending):
             try:
                 context_token, server_id = await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
             except Exception as exc:
                 retryable = aiohttp is not None and isinstance(exc, aiohttp.ClientConnectorError)
                 failure = self._send_failure("send", chat_id, exc, retryable=retryable)
-                return self._with_partial_send(failure, pending[idx:], delivered)
-            delivered.append(server_id or client_id)
+                return self._with_partial_send(failure, pending[idx:], delivered, delivered_count + idx, total_chunks)
+            last_id = server_id
+            if server_id:
+                delivered.append(server_id)
             if server_id and self._can_index_outbound(chat_id):
                 await _record_message(chat_id, server_id, chunk)
             if idx < len(pending) - 1 and self._send_chunk_delay_seconds > 0:
                 await asyncio.sleep(self._send_chunk_delay_seconds)
-        last_id = delivered[-1] if delivered else None
-        return SendResult(
-            success=True, message_id=None if last_id and last_id.startswith("hermes-weixin-") else last_id,
-            continuation_message_ids=tuple(mid for mid in delivered[:-1] if not mid.startswith("hermes-weixin-")),
-        )
+        return SendResult(success=True, message_id=last_id, continuation_message_ids=tuple(delivered[:-1] if last_id else delivered))
 
     @staticmethod
-    def _with_partial_send(result: SendResult, remaining: list[tuple[str, str]], delivered: list[str]) -> SendResult:
+    def _with_partial_send(
+        result: SendResult, remaining: list[tuple[str, str]], delivered: list[str], delivered_count: int, total_chunks: int,
+    ) -> SendResult:
         """Mark a split-send failure with core's partial-delivery contract (the keys Telegram sets): after earlier
         chunks landed it is ``partial_overflow``, so no caller re-sends the visible head. ``remaining`` starts at the
         chunk that failed. iLink refused it: it and the rest are ``undelivered_chunks``. Its delivery is unknown
@@ -1683,10 +1687,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         resumable = remaining[1:] if uncertain else remaining
         if uncertain and resumable:
             raw["unattempted_chunks"] = tuple(chunk for chunk, _ in resumable)
-        if delivered:
+        if delivered_count:
             raw.update({
-                "partial_overflow": True, "delivered_chunks": len(delivered), "total_chunks": len(delivered) + len(remaining),
-                "last_message_id": delivered[-1], "delivered_message_ids": tuple(delivered)})
+                "partial_overflow": True, "delivered_chunks": delivered_count, "total_chunks": total_chunks,
+                "last_message_id": delivered[-1] if delivered else None, "delivered_message_ids": tuple(delivered)})
             if not uncertain:
                 raw["undelivered_chunks"] = tuple(chunk for chunk, _ in resumable)
         if raw.get("undelivered_chunks") or raw.get("unattempted_chunks"):
@@ -1706,7 +1710,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return None
         return await self._send_text_chunks(
             chat_id, self._token_store.get(self._account_id, chat_id), list(zip(chunks, client_ids)),
-            list(raw.get("delivered_message_ids") or ()))
+            list(raw.get("delivered_message_ids") or ()), raw.get("delivered_chunks", 0), raw.get("total_chunks", len(chunks)))
 
     async def _ensure_typing_ticket(self, chat_id: str) -> Optional[str]:
         """Return a valid typing ticket, refreshing via getConfig once the 600s TTL evicts it —
@@ -1893,19 +1897,26 @@ async def _deliver_direct(
         last_result = await adapter.send(chat_id, cleaned)
         if not last_result.success:
             return {"error": f"Weixin send failed: {last_result.error}"}
+    result: dict[str, Any] = {"success": True, "platform": "weixin", "chat_id": chat_id, "context_token_used": bool(context_token)}
     for media_path, _is_voice in media_files or []:
+        sender = adapter.send_image_file if Path(media_path).suffix.lower() in _DIRECT_IMAGE_EXTS else adapter.send_document
+        media_result = await sender(chat_id, media_path)
+        if not media_result.success:
+            result = {"error": f"Weixin media send failed: {media_result.error}"}
+            break
         if last_result:
             earlier_ids.extend(last_result.continuation_message_ids)
-            if last_result.message_id and not last_result.message_id.startswith("hermes-weixin-"):
+            if last_result.message_id:
                 earlier_ids.append(last_result.message_id)
-        sender = adapter.send_image_file if Path(media_path).suffix.lower() in _DIRECT_IMAGE_EXTS else adapter.send_document
-        last_result = await sender(chat_id, media_path)
-        if not last_result.success:
-            return {"error": f"Weixin media send failed: {last_result.error}"}
+        last_result = media_result
     message_id = last_result.message_id if last_result else None
-    result = {"success": True, "platform": "weixin", "chat_id": chat_id, "message_id": message_id, "context_token_used": bool(context_token)}
+    if message_id and message_id.startswith("hermes-weixin-"):
+        message_id = None
+    if message_id or "error" not in result:
+        result["message_id"] = message_id
     if last_result:
         earlier_ids.extend(last_result.continuation_message_ids)
+    earlier_ids = [mid for mid in earlier_ids if mid and not mid.startswith("hermes-weixin-")]
     if earlier_ids:
         result["continuation_message_ids"] = tuple(earlier_ids)
     return result

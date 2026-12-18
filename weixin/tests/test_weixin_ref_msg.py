@@ -327,6 +327,23 @@ async def test_direct_cron_preserves_text_ids_before_attachment():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_attachment_landed", [False, True])
+async def test_direct_media_failure_preserves_delivered_ids(first_attachment_landed):
+    adapter = _adapter()
+    adapter.send = AsyncMock(return_value=weixin.SendResult(
+        success=True, message_id="12", continuation_message_ids=("11", "hermes-weixin-client")))
+    failure = weixin.SendResult(success=False, error="refused")
+    landed = weixin.SendResult(success=True, message_id="13")
+    adapter.send_document = AsyncMock(side_effect=[landed, failure] if first_attachment_landed else [failure])
+    result = await weixin._deliver_direct(adapter, "peer", "report", [("one.txt", False), ("two.txt", False)], None)
+    assert result == {
+        "error": "Weixin media send failed: refused",
+        "message_id": "13" if first_attachment_landed else "12",
+        "continuation_message_ids": ("11", "12") if first_attachment_landed else ("11",),
+    }
+
+
+@pytest.mark.asyncio
 async def test_retry_then_self_quote(monkeypatch, caplog):
     adapter = _adapter()
     send = AsyncMock(side_effect=[{"ret": 9, "message_id": 11, "errmsg": "retry"}, {"data": {"message_id": 12}}])

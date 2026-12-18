@@ -23,24 +23,49 @@ def _sign_in(store_mod, store, tag):
         dpop_jwk_private=dpop.generate_dpop_keypair()))
 
 
-@pytest.mark.parametrize("status,body", [
-    (200, {"access_token": "at-stale", "expires_in": 3600}),
-    (400, {"error": "invalid_grant"}),
+_NONCE_CHALLENGE = httpx.Response(400, json={"error": "use_dpop_nonce"}, headers={"DPoP-Nonce": "old-grant-nonce"})
+
+
+@pytest.mark.parametrize("responses", [
+    [httpx.Response(200, json={"access_token": "at-stale", "expires_in": 3600})],
+    [httpx.Response(400, json={"error": "invalid_grant"})],
+    [_NONCE_CHALLENGE, httpx.Response(400, json={"error": "invalid_grant"})],
 ])
-def test_sign_in_during_refresh_survives(tmp_path, status, body):
+def test_sign_in_during_refresh_survives(tmp_path, responses):
+    auth = load_plugin_module("account_auth")
+    store_mod, store = _store(tmp_path)
+    _sign_in(store_mod, store, "old")
+    replies = iter(responses)
+
+    def post(*_args, **_kwargs):
+        if store.get_account("1").refresh_token == "rt-old":
+            _sign_in(store_mod, store, "new")  # the user signs in again while the first request is in flight
+        return next(replies)
+
+    result = auth.refresh_access_token(sub="1", client_id="cid", client_secret="s", store=store, http_post=post)
+
+    kept = store.get_account("1")
+    assert (kept.refresh_token, kept.access_token, kept.dpop_nonce) == ("rt-new", "at-new", None)
+    assert result["access_token"] == "at-new"
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json={"access_token": "at-stale", "expires_in": 3600}),
+    _NONCE_CHALLENGE,
+])
+def test_sign_out_during_refresh_asks_for_a_new_sign_in(tmp_path, response):
     auth = load_plugin_module("account_auth")
     store_mod, store = _store(tmp_path)
     _sign_in(store_mod, store, "old")
 
     def post(*_args, **_kwargs):
-        _sign_in(store_mod, store, "new")
-        return httpx.Response(status, json=body)
+        store.delete_account("1")
+        return response
 
-    result = auth.refresh_access_token(sub="1", client_id="cid", client_secret="s", store=store, http_post=post)
-
-    kept = store.get_account("1")
-    assert (kept.refresh_token, kept.access_token) == ("rt-new", "at-new")
-    assert result["access_token"] == "at-new"
+    with pytest.raises(auth.AuthError) as exc:
+        auth.refresh_access_token(sub="1", client_id="cid", client_secret="s", store=store, http_post=post)
+    assert exc.value.relogin_required is True
+    assert store.get_account("1") is None
 
 
 def test_store_writes_refuse_a_replaced_grant(tmp_path):

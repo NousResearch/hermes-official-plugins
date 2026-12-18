@@ -1227,10 +1227,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             await self.handle_message(event)
 
     def _is_dm_sender_approved(self, sender_id: str, chat_id: str) -> bool:
-        """False only when the gateway's own authorization check (allowlists, allow-all, the profile's pairing
-        store) refuses the sender under pairing policy: their media and context work waits for approval (#718).
-        No registered check (None) keeps today's behaviour."""
-        return self._dm_policy != "pairing" or self._is_sender_authorized(sender_id, "dm", chat_id) is not False
+        """Under pairing policy, True only when the gateway's own authorization check (allowlists, allow-all, the
+        profile's pairing store) approves the sender; a refusal or a check that raised (core reports both as not
+        True) defers their media and context work until approval (#718). No registered check keeps today's
+        behaviour."""
+        return (self._dm_policy != "pairing" or self._authorization_check is None
+                or self._is_sender_authorized(sender_id, "dm", chat_id) is True)
 
     async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
         """Download one media item and return labels for failed downloads."""

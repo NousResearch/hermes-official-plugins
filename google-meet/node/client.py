@@ -7,6 +7,10 @@ from typing import Any, Dict, Optional
 
 from . import protocol as _proto
 
+# The node's stop() waits up to 10 s for SIGTERM and 2 s after SIGKILL; a 10 s reply wait would
+# report a timeout for a stop that is still finishing (#720).
+_STOP_REPLY_TIMEOUT = 20.0
+
 
 class NodeClient:
     """Thin synchronous WS client matching the server's request surface."""
@@ -20,7 +24,7 @@ class NodeClient:
         self.token = token
         self.timeout = float(timeout)
 
-    def _rpc(self, type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _rpc(self, type: str, payload: dict[str, Any], reply_timeout: Optional[float] = None) -> dict[str, Any]:
         """Send one request, return its payload dict; RuntimeError on error envelope / id mismatch."""
         try:
             from websockets.sync.client import connect  # type: ignore
@@ -30,7 +34,7 @@ class NodeClient:
         req = _proto.make_request(type, self.token, payload)
         with connect(self.url, open_timeout=self.timeout, close_timeout=self.timeout) as ws:
             ws.send(_proto.encode(req))
-            resp = _proto.decode(ws.recv(timeout=self.timeout))
+            resp = _proto.decode(ws.recv(timeout=max(self.timeout, reply_timeout or 0.0)))
         if resp.get("type") == "error":
             raise RuntimeError(f"node error: {resp.get('error', '<unknown>')}")
         if resp.get("id") != req["id"]:
@@ -45,10 +49,10 @@ class NodeClient:
         payload: dict[str, Any] = {"url": url, "guest_name": guest_name, "headed": bool(headed), "mode": mode}
         if duration is not None:
             payload["duration"] = duration
-        return self._rpc("start_bot", payload)
+        return self._rpc("start_bot", payload, reply_timeout=_STOP_REPLY_TIMEOUT)  # replaces a running bot first
 
     def stop(self) -> dict[str, Any]:
-        return self._rpc("stop", {})
+        return self._rpc("stop", {}, reply_timeout=_STOP_REPLY_TIMEOUT)
 
     def status(self) -> dict[str, Any]:
         return self._rpc("status", {})

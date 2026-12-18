@@ -78,7 +78,9 @@ file; if `skills.template_vars` is off, use the `skill_dir` that `skill_view` re
 descriptions and `provider:model@effort[+tier][+daybreak]` (never keys or URL credentials) in
 `routes.json` beside the ledger. Use `--from FILE` to read saved output of either command (UTF-8,
 or UTF-16 with a BOM), `--hermes PATH` when `hermes` is not on PATH. Malformed routes are skipped
-with a warning.
+with a warning. A route that runs on a `model_aliases` entry is read from `--show`, which prints the
+entry's current provider and model. Pointing the entry at another provider or model changes the route's
+fingerprint, so model-caused failures recorded on the old target stop counting toward a promotion.
 
 ## Quick Reference
 

@@ -179,3 +179,65 @@ def test_validate_route_names_each_daybreak_problem(catalog, change, problem):
 def test_route_summary_marks_daybreak():
     assert store.route_summary(DAYBREAK) == "openai-codex · gpt-6-sol · daybreak"
     assert "daybreak" not in store.route_summary({**DAYBREAK, "daybreak": False})
+
+
+def test_validate_route_accepts_a_route_whose_model_names_an_alias_and_refuses_one_that_does_not(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"name": "coder", "description": "Writes code.", "model": "coder"}
+    assert store.validate_route(route, others=[]) == []
+    problems = store.validate_route({**route, "model": "codr"}, others=[])
+    assert problems == ["A route needs a provider or a base_url, unless its model names a model_aliases entry "
+                        "('codr' is not one)."]
+
+
+def test_route_summary_shows_the_alias_current_provider_and_model(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert store.route_summary({"model": "coder", "reasoning_effort": "high"}) == "openrouter · some/model · reasoning high"
+    assert store.route_summary({"model": "codr", "reasoning_effort": "high"}) == "codr"  # no alias, no route
+
+
+def test_route_summary_shows_a_mapped_endpoints_provider_not_its_url(home):
+    _write(home, "model_aliases:\n  local:\n    model: m\n    provider: custom\n"
+                 "    base_url: http://user:secret@localhost:8080/v1?token=t\n    api_key: k\n")
+    assert store.route_summary({"model": "local"}) == "custom · m"
+
+
+def test_a_preset_fallback_needs_its_own_provider_even_when_its_model_names_an_alias(home):
+    # Core hands a fallback entry to its provider as written, so an alias name there would never be expanded.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"name": "coder", "description": "Writes code.", "model": "coder"}
+    store._snapshot({"options": [route], "default": ""}, runtime=True)
+    with pytest.raises(ValueError, match="A fallback route needs its own provider or base_url"):
+        store._snapshot({"options": [{**route, "fallback_providers": [{"model": "coder"}]}], "default": ""},
+                        runtime=True)
+    # A route with its own provider keeps the existing rule: its fallbacks are checked merged with it.
+    explicit = {**route, "provider": "openrouter", "fallback_providers": [{"model": "backup"}]}
+    store._snapshot({"options": [explicit], "default": ""}, runtime=True)
+
+
+def test_route_summary_drops_daybreak_when_the_alias_moves_off_openai_codex(home):
+    # delegate_task refuses the option in that state, so the ledger must not list it as a route.
+    _write(home, "model_aliases:\n  sol:\n    model: gpt-6-sol\n    provider: openrouter\n")
+    assert store.route_summary({"model": "sol", "daybreak": True}) == "gpt-6-sol"
+
+
+def test_route_summary_drops_an_alias_route_whose_fallback_has_no_provider(home):
+    # delegate_task refuses the option: core hands each fallback to its provider as written.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    route = {"model": "coder", "fallback_providers": [{"model": "backup"}]}
+    assert store.route_summary(route) == "some/model"
+    assert "openrouter" in store.route_summary({"model": "coder", "fallback_providers": [{"provider": "openrouter", "model": "backup"}]})
+
+
+def test_route_summary_drops_an_alias_route_with_a_non_boolean_daybreak(home):
+    # A quoted YAML value such as daybreak: "false" is a string; delegate_task refuses it.
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert store.route_summary({"model": "coder", "daybreak": "false"}) == "some/model"
+    assert "openrouter" in store.route_summary({"model": "coder", "daybreak": False})
+
+
+def test_route_summary_keeps_an_alias_route_with_no_daybreak_key_and_drops_a_numeric_one(home):
+    _write(home, "model_aliases:\n  coder:\n    model: some/model\n    provider: openrouter\n")
+    assert "openrouter" in store.route_summary({"model": "coder"})              # absent, as delegate_task treats it
+    assert "openrouter" in store.route_summary({"model": "coder", "daybreak": None})
+    assert store.route_summary({"model": "coder", "daybreak": 1}) == "some/model"  # 1 == True, but not a boolean

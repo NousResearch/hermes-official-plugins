@@ -77,7 +77,8 @@ def _ready(mode: str, section: Mapping[str, Any]) -> list[str]:
     """Names the mode would route to; empty for a mode with nothing configured (``default``: [""])."""
     if mode == "model_map":
         from .model_map import configured_options
-        return list(configured_options(_settings(section, mode)))
+        options, _ = configured_options(_settings(section, mode))
+        return list(options)
     if mode == "profile_routes":
         from .profile_routes import configured_profiles
         return [name for name, _ in configured_profiles(_settings(section, mode))]

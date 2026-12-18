@@ -84,7 +84,7 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
         {"name": "a", "provider": "openrouter", "model": "m"},                    # no description
         {"description": "d", "provider": "openrouter", "model": "m"},             # no name
         {"name": "b", "description": "d", "provider": "openrouter"},              # no model
-        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url
+        {"name": "c", "description": "d", "model": "m"},                          # no provider/base_url/alias
         {"name": "ok", "description": "d", "provider": "openrouter", "model": "m"},
         {"name": "ok", "description": "again", "base_url": "http://x/v1", "model": "m2"},  # duplicate
     ])
@@ -94,7 +94,8 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
     assert params["option"]["enum"] == ["ok"]
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 6  # one per skipped entry, not repeated by the later route_task
-    assert "delegation.backends.model_map.options[4] needs a provider or a base_url; skipped." in warnings
+    assert ("delegation.backends.model_map.options[4] has no provider or base_url, and its model 'm' is not a "
+            "model_aliases entry; set provider or base_url, or name a model_aliases entry; skipped.") in warnings
     assert "delegation.backends.model_map.options[6] repeats option 'ok'; skipped." in warnings
 
 
@@ -284,6 +285,7 @@ def test_a_default_daybreak_route_is_gated_too(provider, daybreak_env):
     ({"provider": "openrouter"}, "needs provider: openai-codex"),
     ({"provider": None, "base_url": "https://chatgpt.com/backend-api/codex"}, "needs provider: openai-codex"),
     ({"daybreak": "yes"}, "use true or false"),
+    ({"daybreak": 1}, "use true or false"),  # 1 == True, but it is not a boolean
 ])
 def test_a_misconfigured_daybreak_route_is_skipped_with_a_warning(provider, caplog, change, problem):
     with caplog.at_level(logging.WARNING):
@@ -295,3 +297,122 @@ def test_a_misconfigured_daybreak_route_is_skipped_with_a_warning(provider, capl
 def test_daybreak_false_is_a_plain_route(provider, daybreak_env):
     route = _pick(provider, _config(options=[{**DAYBREAK, "daybreak": False}]), "daybreak")
     assert "request_overrides" not in route and daybreak_env["calls"] == []
+
+
+# --- options that name a model_aliases entry --------------------------------------------------
+
+ALIASES = {
+    "coder": {"model": "vendor/coder-model", "provider": "openrouter"},
+    "local": {"model": "qwen3-coder", "provider": "custom", "base_url": "http://localhost:8080/v1",
+              "key_env": "LOCAL_ALIAS_KEY"},
+    "keyless": {"model": "qwen3-coder", "provider": "custom", "base_url": "http://localhost:8080/v1"},
+}
+
+
+@pytest.fixture
+def aliases(tmp_path):
+    """Write ``model_aliases`` into the test's profile config; returns a function that rewrites it."""
+    import hermes_yaml as yaml
+
+    path = tmp_path / "os-home" / ".hermes" / "config.yaml"
+
+    def write(entries):
+        path.write_text(yaml.safe_dump({"model_aliases": entries}), encoding="utf-8")
+
+    write(ALIASES)
+    return write
+
+
+def _role(name, model, **extra):
+    return {"name": name, "description": f"{name} role.", "model": model, **extra}
+
+
+def test_an_option_naming_an_alias_needs_no_provider_and_runs_on_the_alias_route(provider, aliases):
+    config = _config(options=[_role("coder", "coder", reasoning_effort="high")])
+    assert provider.task_parameters(config)["option"]["enum"] == ["coder"]
+    assert _pick(provider, config, "coder") == {
+        "model": "vendor/coder-model", "provider": "openrouter", "reasoning_effort": "high", "label": "coder"}
+
+
+def test_an_alias_is_matched_case_insensitively_like_model(provider, aliases):
+    assert _pick(provider, _config(options=[_role("c", "Coder")]), "c")["model"] == "vendor/coder-model"
+
+
+def test_editing_the_alias_moves_the_option_without_touching_it(provider, aliases):
+    config = _config(options=[_role("coder", "coder")])
+    assert _pick(provider, config, "coder")["model"] == "vendor/coder-model"
+    aliases({**ALIASES, "coder": {"model": "claude-opus-5", "provider": "anthropic"}})
+    assert _pick(provider, config, "coder") == {"model": "claude-opus-5", "provider": "anthropic", "label": "coder"}
+
+
+def test_an_alias_with_an_endpoint_carries_its_own_key(provider, aliases, monkeypatch):
+    monkeypatch.setenv("LOCAL_ALIAS_KEY", "alias-key")
+    route = _pick(provider, _config(options=[_role("local", "local")]), "local")
+    assert (route["model"], route["base_url"], route["api_key"]) == (
+        "qwen3-coder", "http://localhost:8080/v1", "alias-key")
+
+
+def test_an_alias_with_an_endpoint_but_no_key_is_refused(provider, aliases, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[_role("local", "keyless")])) == {}
+    assert "options[0] names model alias 'keyless', whose base_url has no api_key or key_env" in caplog.text
+
+
+@pytest.mark.parametrize("model", ["vendor/raw-model-id", "codr"])  # a raw model ID, an unknown alias name
+def test_an_option_without_provider_whose_model_is_no_alias_is_refused(provider, aliases, caplog, model):
+    config = _config(options=[_role("x", model), OPTIONS[0]])
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(config)["option"]["enum"] == ["fast"]
+    assert (f"options[0] has no provider or base_url, and its model {model!r} is not a model_aliases entry"
+            in caplog.text)
+
+
+def test_a_provider_on_the_option_keeps_the_model_raw(provider, aliases):
+    # An option that sets provider or base_url is routed as written, even when its model is also an alias name.
+    route = _pick(provider, _config(options=[_role("c", "coder", provider="anthropic")]), "c")
+    assert route == {"model": "coder", "provider": "anthropic", "label": "c"}
+
+
+def test_daybreak_is_checked_against_the_alias_provider(provider, aliases, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[_role("d", "coder", daybreak=True)])) == {}
+    assert "needs provider: openai-codex" in caplog.text
+
+
+def test_an_option_level_key_never_follows_the_alias_to_its_provider(provider, aliases):
+    route = _pick(provider, _config(options=[_role("coder", "coder", api_key="option-key")]), "coder")
+    assert "api_key" not in route and route["provider"] == "openrouter"
+
+
+def test_the_alias_table_is_read_once_per_routing_decision(provider, aliases, monkeypatch):
+    from advanced_delegation_plugin import model_map, store
+
+    reads = []
+    monkeypatch.setattr(model_map, "load_aliases", lambda: reads.append(1) or store.load_aliases())
+    config = _config(options=[_role("a", "coder"), _role("b", "coder"), _role("c", "local")])
+    assert set(provider.task_parameters(config)["option"]["enum"]) >= {"a", "b"}
+    assert len(reads) == 1
+
+
+def test_an_alias_backed_option_needs_fallbacks_with_their_own_provider(provider, aliases, caplog):
+    bad = _role("bad", "coder", fallback_providers=[{"model": "backup"}])
+    good = _role("good", "coder", fallback_providers=[{"provider": "anthropic", "model": "backup"}])
+    with caplog.at_level(logging.WARNING):
+        assert provider.task_parameters(_config(options=[bad, good]))["option"]["enum"] == ["good"]
+    assert "each of its fallback_providers needs its own provider or base_url" in caplog.text
+
+
+def test_an_alias_that_breaks_after_the_enum_was_built_refuses_the_task(provider, aliases):
+    from agent.delegation_provider import DelegationRouteError
+
+    config = _config(options=[_role("coder", "coder"), OPTIONS[0]], default="coder")
+    assert provider.task_parameters(config)["option"]["enum"] == ["coder", "fast"]
+    aliases({**ALIASES, "coder": ALIASES["keyless"]})  # the alias moves to an endpoint with no key of its own
+    for task in ({"option": "coder"}, {}):  # picked by name, and reached through `default`
+        with pytest.raises(DelegationRouteError, match="'coder' names model alias 'coder'"):
+            provider.route_task({"goal": "g", "index": 0, **task}, config)
+
+
+def test_an_explicit_route_that_turns_invalid_still_falls_back(provider, aliases):
+    config = _config(options=[OPTIONS[0], {**OPTIONS[1], "description": ""}])
+    assert provider.route_task({"goal": "g", "index": 0, "option": OPTIONS[1]["name"]}, config) == {}

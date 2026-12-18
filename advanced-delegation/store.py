@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 #: ``delegation.backend`` value -> the name users see.
 MODES: dict[str, str] = {"default": "Default", "model_map": "Model routes", "profile_routes": "Profile routes"}
@@ -137,6 +137,36 @@ def save_profiles(entries: list[dict[str, Any]], default: str = "") -> None:
 
 # --- validation -------------------------------------------------------------------------------
 
+def load_aliases() -> Mapping[str, Any]:
+    """The ``model_aliases`` table from the live config, keyed by lowercase name, the way ``/model`` reads it."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.model_switch import _load_direct_aliases
+    except ImportError:  # a core without config-snapshot alias resolution: no alias can back a route
+        return {}
+    return _load_direct_aliases(dict(load_config_readonly() or {}))
+
+
+def alias_route(model: str, aliases: Optional[Mapping[str, Any]] = None) -> tuple[dict[str, str], str]:
+    """``(route, problem)`` for a ``model_aliases`` name: the alias's model, provider, endpoint and own key.
+    ``({}, "")`` when ``model`` names no alias. ``aliases`` is a ``load_aliases()`` table; the live config is read
+    when it is omitted."""
+    alias = (load_aliases() if aliases is None else aliases).get(model.strip().lower())
+    if alias is None or not str(alias.model or "").strip():
+        return {}, ""
+    from hermes_cli.model_switch import direct_alias_runtime_request
+    provider, api_key = direct_alias_runtime_request(alias)
+    route: dict[str, str] = {"model": alias.model.strip(), "provider": provider}
+    if alias.base_url:
+        if not api_key:
+            # The child would inherit the parent's key on this endpoint. Refuse rather than send it elsewhere.
+            return {}, f"names model alias {model!r}, whose base_url has no api_key or key_env of its own"
+        route.update(base_url=alias.base_url.strip(), api_key=api_key)
+    elif api_key:
+        route["api_key"] = api_key
+    return route, ""
+
+
 def _provider_known(provider: str) -> bool:
     from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
     from hermes_cli.providers import resolve_provider_full
@@ -161,9 +191,19 @@ def _tier_problem(route: Mapping[str, Any]) -> str:
     return ""
 
 
+def resolved(route: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The route a spawn runs on: ``route`` itself, or for one with neither provider nor base_url, the route with
+    the ``model_aliases`` entry its model names (its model, provider and endpoint) merged in."""
+    if _text(route.get("provider")) or _text(route.get("base_url")) or not _text(route.get("model")):
+        return route
+    target, _ = alias_route(_text(route.get("model")))
+    return {**route, **target}
+
+
 def offered_tier(route: Mapping[str, Any], tier: str) -> bool:
     """Whether the route's model/provider offers ``tier`` (``priority`` or ``ultrafast``), by the same
     gate as ``/fast``. Core re-checks at spawn (for ultrafast also against the Codex account)."""
+    route = resolved(route)
     from hermes_cli.models import resolve_fast_mode_overrides
     return bool(resolve_fast_mode_overrides(
         _text(route.get("model")) or None, provider=_text(route.get("provider")) or None,
@@ -174,6 +214,7 @@ def offered_daybreak(route: Mapping[str, Any]) -> bool:
     """Whether Daybreak (OpenAI's ``daybreak_blue`` trusted-access program) is offered for the route's model:
     the ``openai-codex`` route and this account's Codex catalog listing it, by the same check as the Desktop
     switch. False on a Hermes without Daybreak support or when the catalog cannot be read."""
+    route = resolved(route)
     try:
         from agent.codex_service_tiers import daybreak_offered
     except ImportError:
@@ -184,7 +225,7 @@ def offered_daybreak(route: Mapping[str, Any]) -> bool:
 
 def _daybreak_shape_problem(route: Mapping[str, Any]) -> str:
     daybreak = route.get("daybreak")
-    if daybreak not in (None, True, False):
+    if daybreak is not None and type(daybreak) is not bool:
         return f"daybreak must be true or false, not {daybreak!r}."
     return ""
 
@@ -209,7 +250,8 @@ def validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]]
 
 
 def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]], *, runtime: bool) -> list[str]:
-    """Structural checks always apply; provider/tier availability only applies at save/use."""
+    """Structural checks always apply; provider/tier availability only applies at save/use. A route with neither
+    provider nor base_url runs on the model_aliases entry its model names."""
     problems: list[str] = []
     name = _text(route.get("name"))
     if not _NAME_RE.match(name):
@@ -223,8 +265,18 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         problems.append("A route needs a model.")
     provider = _text(route.get("provider"))
     if not provider and not _text(route.get("base_url")):
-        problems.append("A route needs a provider or a base_url.")
-    elif runtime and provider and not _provider_known(provider):
+        # A saved preset is checked for shape only; whether its model names an alias is read at save/use.
+        model = _text(route.get("model"))
+        target, problem = alias_route(model) if runtime and model else ({}, "")
+        if problem:
+            problems.append(f"This route {problem}; add one to the alias, or set a provider or base_url.")
+        elif runtime and model and not target:
+            problems.append(f"A route needs a provider or a base_url, unless its model names a model_aliases entry "
+                            f"({model!r} is not one).")
+        # Provider, tier and Daybreak are checked against the alias's model and provider, the route the spawn runs on.
+        route = {**route, **target}
+        provider = _text(route.get("provider"))
+    if runtime and provider and not problems and not _provider_known(provider):
         problems.append(f"Unknown provider {provider!r} (see `hermes model` for the providers Hermes knows).")
     effort = route.get("reasoning_effort")
     if effort not in (None, ""):
@@ -300,6 +352,11 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                 if any(value is not None and not isinstance(value, str)
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
+                # Core hands each fallback to its provider as written: an alias-backed route's fallback cannot borrow
+                # the provider its route takes from the alias. Checked at save/use only.
+                mapped = not (_text(entry.get("provider")) or _text(entry.get("base_url")))
+                if runtime and mapped and not (_text(item.get("provider")) or _text(item.get("base_url"))):
+                    raise ValueError("A fallback route needs its own provider or base_url.")
                 problems = _validate_route(
                     {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime)
                 if problems:
@@ -434,10 +491,36 @@ def delete_preset(name: str) -> None:
 
 # --- display ----------------------------------------------------------------------------------
 
+def _codex_provider(provider: str) -> bool:
+    """Whether ``provider`` normalizes to ``openai-codex``, the only provider Daybreak routes run on."""
+    if not provider:
+        return False
+    try:
+        from hermes_cli.models import normalize_provider
+    except ImportError:
+        return provider.strip().lower() == "openai-codex"
+    return normalize_provider(provider) == "openai-codex"
+
+
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier]`` for one route."""
-    where = _text(route.get("provider")) or _text(route.get("base_url"))
-    parts = [where, _text(route.get("model"))]
+    """``provider · model [· reasoning X] [· tier]`` for one route. A route that runs on a model_aliases entry shows
+    the entry's current provider (or endpoint) and model, and a ``daybreak`` flag only when that provider still
+    allows it; one whose model names no entry shows the model alone."""
+    where, model = _text(route.get("provider")) or _text(route.get("base_url")), _text(route.get("model"))
+    if not where and model:
+        target, _ = alias_route(model)
+        if not target:
+            return model  # runs nowhere: no provider for the route ledger to read as one
+        where, model = _text(target.get("provider")), _text(target.get("model"))
+        fallbacks = route.get("fallback_providers")
+        bare_fallback = any(isinstance(item, Mapping) and not (_text(item.get("provider")) or _text(item.get("base_url")))
+                            for item in fallbacks) if isinstance(fallbacks, list) else False
+        bad_daybreak = route.get("daybreak") is not None and type(route.get("daybreak")) is not bool
+        if bare_fallback or bad_daybreak or (route.get("daybreak") is True and not _codex_provider(where)):
+            # delegate_task refuses all three: a fallback entry is handed to its provider as written, daybreak must be
+            # a boolean, and Daybreak needs openai-codex. The model alone makes the route ledger skip the option.
+            return model
+    parts = [where, model]
     if _text(route.get("reasoning_effort")):
         parts.append(f"reasoning {_text(route.get('reasoning_effort'))}")
     if _text(route.get("service_tier")) and _text(route.get("service_tier")) != "normal":
@@ -460,9 +543,12 @@ def describe(section: Mapping[str, Any]) -> str:
         if active:
             lines.append(f"  Active preset: {active}")
         options, default = routes(section), route_default(section)
-        lines.append(f"  Model routes ({len(options)}){f', default: {default}' if default else ''}:")
-        width = max((len(_text(o.get('name'))) for o in options), default=0)
-        for option in options:
+        # A route needs a name and a description; counting one without either would list a route
+        # delegate_task refuses, or abort the ledger's whole sync.
+        shown = [option for option in options if _text(option.get("name")) and _text(option.get("description"))]
+        lines.append(f"  Model routes ({len(shown)}){f', default: {default}' if default else ''}:")
+        width = max((len(_text(o.get('name'))) for o in shown), default=0)
+        for option in shown:
             name = _text(option.get("name"))
             mark = "  (default)" if name == default else ""
             lines.append(f"    {name.ljust(width)}  {_text(option.get('description'))}")

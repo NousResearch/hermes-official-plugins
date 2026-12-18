@@ -88,3 +88,22 @@ def test_a_git_refusal_quoting_not_a_git_repository_is_not_a_refused_target(tmp_
     with pytest.raises(TargetError) as info:
         resolve_target(str(target), mode='diff')
     assert not isinstance(info.value, TargetRefused)
+
+
+def test_a_plain_folder_on_another_filesystem_is_still_a_refused_target(tmp_path, monkeypatch):
+    # Across a mount, Git follows its not-a-repository verdict with a boundary line.
+    from hermes_security.errors import TargetRefused
+    from hermes_security.target import resolve as resolve_mod
+    real_run = resolve_mod.subprocess.run
+
+    def run(argv, **kw):
+        if 'rev-parse' in argv:
+            return resolve_mod.subprocess.CompletedProcess(argv, 128, b'', (
+                b'warning: ignoring something\n'
+                b'fatal: not a git repository (or any parent up to mount point /mnt)\n'
+                b'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n'))
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(resolve_mod.subprocess, 'run', run)
+    with pytest.raises(TargetRefused):
+        resolve_target(str(tmp_path), mode='diff')

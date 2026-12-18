@@ -538,12 +538,12 @@ def _remember_platform_settings(extra):
             _platform_settings_stat[home] = stat_sig
 
 
-def _platform_setting(name):
-    """The push platform's setting *name* for this turn's Hermes home; ``None`` when that home set
-    none, or Hermes cannot name it. One home's settings never apply to another."""
+def _presence_settings():
+    """Snapshot of the push platform's presence settings for this turn's Hermes home (``{}`` when
+    that home set none, or Hermes cannot name it). One home's settings never apply to another."""
     home = _settings_home()
     if home is None:
-        return None
+        return {}
     settings = _sync_platform_settings_from_config(home)
     if settings is None:
         with _platform_settings_lock:
@@ -555,13 +555,13 @@ def _platform_setting(name):
             # A gateway that builds a profile's adapter under another home lands here; say so once.
             logger.debug("No push platform settings for Hermes home %s while %d other home(s) have some; "
                          "using the defaults", home, other_count)
-        return None
-    return settings.get(name)
+        return {}
+    return dict(settings)
 
 
-def _active_seconds():
+def _active_seconds(settings=None):
     """``active_seconds``: a positive number of seconds, else ``DEFAULT_ACTIVE_SECONDS``."""
-    value = _platform_setting("active_seconds")
+    value = (_presence_settings() if settings is None else settings).get("active_seconds")
     if value is None:
         return DEFAULT_ACTIVE_SECONDS
     seconds = None
@@ -581,9 +581,9 @@ def _active_seconds():
     return DEFAULT_ACTIVE_SECONDS
 
 
-def _quiet_while_active():
+def _quiet_while_active(settings=None):
     """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
-    value = _platform_setting("quiet_while_active")
+    value = (_presence_settings() if settings is None else settings).get("quiet_while_active")
     if isinstance(value, str):
         return value.strip().lower() in {"true", "yes", "on", "1"}
     # The integer 1 is on, as the string "1" is; any other number is off, as "2" or "1.0" is.
@@ -1323,7 +1323,8 @@ def _on_session_end(*args, **kwargs):
     # session, and only for a turn that notifies; the stream hooks run off the turn's thread.
     # ``facts``: the turn's client and its presence list, or unknown (``_read_turn_facts``).
     facts, presence_source = _read_turn_facts(fields, platform)
-    active_seconds = _active_seconds()
+    settings = _presence_settings()
+    active_seconds = _active_seconds(settings)
     # A turn Hermes started itself reads as a Desktop reply while the user is active at a computer
     # reported as present, so each device's choice for Desktop replies applies to it too.
     present, turn_origin = _unattributed_turn_presence(platform, facts, active_seconds)
@@ -1349,7 +1350,7 @@ def _on_session_end(*args, **kwargs):
         presence_source=presence_source,
         active_seconds=active_seconds,
     )
-    if hermes.get("desktop_active") is True and _quiet_while_active():
+    if hermes.get("desktop_active") is True and _quiet_while_active(settings):
         # The user is active at a computer. The turn's end is already reported
         # and its reply taken, as for a reply that says nothing.
         logger.info("Push reply suppressed by quiet_while_active: %s", summary)

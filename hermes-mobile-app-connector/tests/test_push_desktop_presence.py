@@ -1669,6 +1669,64 @@ class PresenceNormalizationAndConfigReloadTests(PresenceTestCase):
         # Subsequent read picks up the newer file (stale stat was not cached).
         self.assertEqual(self.adapter._active_seconds(), 120.0)
 
+    def test_one_settings_snapshot_per_reply(self):
+        config = self.home / "config.yaml"
+        bump = 0
+
+        def write_cfg(active_s, quiet):
+            nonlocal bump
+            bump += 2
+            config.write_text(
+                f"platforms:\n  push:\n    active_seconds: {active_s}\n"
+                f"    quiet_while_active: {'true' if quiet else 'false'}\n",
+                encoding="utf-8",
+            )
+            st = config.stat()
+            os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + bump * 1_000_000_000))
+
+        real_summary = self.adapter._reply_decision_summary
+
+        def swap_mid_reply(active_s, quiet):
+            swapped = False
+            def hook(*args, **kwargs):
+                nonlocal swapped
+                if not swapped:
+                    swapped = True
+                    write_cfg(active_s, quiet)
+                return real_summary(*args, **kwargs)
+            return hook
+
+        # Forward: (300, false) -> (10, true) mid-reply at 60s idle must not drop the push.
+        write_cfg(300, False)
+        self.client = DESKTOP
+        self.viewers = [viewer(idle_seconds=60.0)]
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (300.0, False))
+        before = len(self.sent)
+        with patch.object(self.adapter, "_reply_decision_summary", side_effect=swap_mid_reply(10, True)), \
+             patch.object(self.adapter, "_config_stat", wraps=self.adapter._config_stat) as stat_spy:
+            finish_turn(self.adapter, "local-1", "Done.", "local")
+        self.assertEqual(len(self.sent), before + 1, "mid-reply swap must not drop the push")
+        self.assertIs(self.sent[-1]["hermes"]["desktop_active"], True)
+        self.assertEqual(stat_spy.call_count, 1)
+        # Next reply observes the new (10, true) config and sends with desktop_active=False.
+        self.assertIs(self.reply()["hermes"]["desktop_active"], False)
+
+        # Reverse: (10, true) -> (300, false) mid-reply at 5s idle stays suppressed by the (10, true) snapshot.
+        self.viewers = [viewer(idle_seconds=5.0)]
+        before = len(self.sent)
+        with patch.object(self.adapter, "_reply_decision_summary", side_effect=swap_mid_reply(300, False)), \
+             patch.object(self.adapter, "_config_stat", wraps=self.adapter._config_stat) as stat_spy:
+            finish_turn(self.adapter, "local-1", "Done.", "local")
+        self.assertEqual(len(self.sent), before, "mid-reply swap must not leak past the (10, true) snapshot")
+        self.assertEqual(stat_spy.call_count, 1)
+        # Next reply observes the new (300, false) config and sends with desktop_active=True.
+        self.assertIs(self.reply()["hermes"]["desktop_active"], True)
+
+        # Mutating the returned snapshot does not alter the cached settings dict.
+        snapshot = self.adapter._presence_settings()
+        snapshot["quiet_while_active"] = True
+        self.assertIs(self.adapter._quiet_while_active(), False)
+
     def test_fallback_config_precedence_matches_gateway_order(self):
         config = self.home / "config.yaml"
         cases = [

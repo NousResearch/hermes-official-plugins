@@ -1271,7 +1271,6 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
         context_token = self._token_store.get(self._account_id, chat_id)
-        last_message_id: Optional[str] = None
         # Extract MEDIA: tags and bare local file paths before text delivery, under the routed
         # profile's scope: Docker MEDIA translation infers the sandbox from the active profile (#109024).
         with self._media_delivery_scope(self.build_source(chat_id=chat_id)):
@@ -1292,7 +1291,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.warning("[%s] %s delivery failed for %s: %s", self.name, label, path, exc)
             # Image tags reach send() only from send_message/cron (core's reply paths deliver them first):
             # send each natively (send_image falls back to the URL as text), and keep the tag as text
-            # when that fails, so the image is never silently lost.
+            # when that fails, so the image is never silently lost. Their ids seed the text chunks' delivered list.
+            delivered: list[str] = []
             for url, alt in images.items():
                 try:
                     result = await self.send_image(chat_id, url, alt, metadata=metadata)
@@ -1300,7 +1300,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.warning("[%s] image delivery failed for %s: %s", self.name, url, exc)
                     continue
                 if result.success:
-                    last_message_id = result.message_id or last_message_id
+                    if result.message_id:
+                        delivered.append(result.message_id)
                     for pattern in _image_tag_patterns(url):
                         final_content = pattern.sub("", final_content)
                     final_content = re.sub(r"\n{3,}", "\n\n", final_content).strip()
@@ -1308,10 +1309,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             for idx, chunk in enumerate(chunks):
                 client_id = f"hermes-weixin-{uuid.uuid4().hex}"
                 await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
-                last_message_id = client_id
+                delivered.append(client_id)
                 if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
                     await asyncio.sleep(self._send_chunk_delay_seconds)
-            return SendResult(success=True, message_id=last_message_id)
+            return SendResult(success=True, message_id=delivered[-1] if delivered else None)
         except Exception as exc:
             logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), shown := describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc))
             return SendResult(success=False, error=shown)  # the text may echo the proxy URL

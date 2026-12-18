@@ -803,8 +803,15 @@ def _inbound_media_spec(item: dict[str, Any]) -> Optional[tuple[Any, ...]]:
     return spec
 
 
-def _has_new_inbound_media(item_list: list[dict[str, Any]]) -> bool:
-    return any(_inbound_media_spec(item) for item in item_list)
+def _inbound_media_refs(item_list: list[dict[str, Any]]) -> list[list[Any]]:
+    """CDN identity of each top-level attachment, so a redelivery of the same attachment still dedups."""
+    refs = []
+    for item in item_list:
+        spec = _inbound_media_spec(item)
+        if spec:
+            media = (item.get(spec[0]) or {}).get("media") or {}
+            refs.append([item.get("type"), media.get("encrypt_query_param") or media.get("full_url")])
+    return refs
 
 # Outbound local-file dispatch by extension: (extensions, sender method, path kwarg); default = send_document.
 _OUTBOUND_BY_EXT: tuple[tuple[frozenset, str, str], ...] = (
@@ -1067,12 +1074,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         created_at = message.get("create_time_ms") if is_approval_command else None
         has_creation_time = type(created_at) is int and created_at > 0
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
-        has_new_media = _has_new_inbound_media(item_list)
-        should_content_dedup = is_approval_command and has_creation_time or not is_approval_command and not has_new_media
-        if text and should_content_dedup:
+        if text and (not is_approval_command or has_creation_time):
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
             dedup_material = json.dumps(
-                [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None],
+                [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None,
+                 _inbound_media_refs(item_list)],
                 ensure_ascii=False,
                 separators=(",", ":"),
             )

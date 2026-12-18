@@ -923,6 +923,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._hermes_home = hermes_home = str(get_hermes_home())
         self._token_store = ContextTokenStore(hermes_home)
         self._typing_cache = TypingTicketCache()
+        # Latest context_token of senders still awaiting pairing: memory only, so the pairing-code reply
+        # can echo it without persisting a stranger's conversation context (#718).
+        self._pending_context_tokens: dict[str, str] = {}
         self._poll_session: Optional[aiohttp.ClientSession] = None
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
@@ -1179,9 +1182,15 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         elif not self._is_dm_intake_allowed(sender_id):
             return
         else:
-            dm_approved = self._is_dm_sender_approved(sender_id)
+            dm_approved = self._is_dm_sender_approved(sender_id, effective_chat_id)
         context_token = str(message.get("context_token") or "").strip()
+        if not dm_approved and context_token:
+            self._pending_context_tokens.pop(sender_id, None)
+            self._pending_context_tokens[sender_id] = context_token
+            while len(self._pending_context_tokens) > 256:
+                self._pending_context_tokens.pop(next(iter(self._pending_context_tokens)))
         if dm_approved:
+            self._pending_context_tokens.pop(sender_id, None)
             if context_token:
                 await self._token_store.set(self._account_id, sender_id, context_token)
             if self._poll_session and self._token and not self._typing_cache.get(sender_id):
@@ -1217,19 +1226,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         else:
             await self.handle_message(event)
 
-    def _is_dm_sender_approved(self, sender_id: str) -> bool:
-        """Return False for unapproved DM senders under pairing policy so media/context work is deferred (#718)."""
-        if self._dm_policy != "pairing":
-            return True
-        if sender_id in self._allow_from:
-            return True
-        try:
-            from gateway.pairing import PairingStore
-
-            platform_name = getattr(getattr(self, "platform", None), "value", "weixin")
-            return bool(PairingStore().is_approved(platform_name, sender_id))
-        except Exception:
-            return False
+    def _is_dm_sender_approved(self, sender_id: str, chat_id: str) -> bool:
+        """False only when the gateway's own authorization check (allowlists, allow-all, the profile's pairing
+        store) refuses the sender under pairing policy: their media and context work waits for approval (#718).
+        No registered check (None) keeps today's behaviour."""
+        return self._dm_policy != "pairing" or self._is_sender_authorized(sender_id, "dm", chat_id) is not False
 
     async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
         """Download one media item and return labels for failed downloads."""
@@ -1361,7 +1362,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
-        context_token = self._token_store.get(self._account_id, chat_id)
+        context_token = self._token_store.get(self._account_id, chat_id) or self._pending_context_tokens.get(chat_id)
         last_message_id: Optional[str] = None
         # Extract MEDIA: tags and bare local file paths before text delivery, under the routed
         # profile's scope: Docker MEDIA translation infers the sandbox from the active profile (#109024).

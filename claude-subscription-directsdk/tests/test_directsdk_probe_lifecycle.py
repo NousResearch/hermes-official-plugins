@@ -15,14 +15,18 @@ import time
 
 import pytest
 
+# How long the probe CLIs below run when nothing kills them. A probe that waits for its CLI, or for a descendant holding
+# its stdout, instead of ending at its deadline takes at least this long.
+CLI_LIFETIME_S = 120
+
 # A probe CLI that records its pid and cwd, then hangs without answering.
 HANG = textwrap.dedent("""
     import json, os, sys, time
     if sys.argv[1:3] == ["auth", "status"]:
         print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"})); sys.exit(0)
     open(os.environ["PROBE_LOG"], "w").write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd()}))
-    time.sleep(60)
-""")
+    time.sleep(CLI_LIFETIME_S)
+""").replace("CLI_LIFETIME_S", str(CLI_LIFETIME_S))
 
 
 def _alive(pid):
@@ -36,10 +40,10 @@ def _alive(pid):
 # A launcher that leaves a descendant holding the probe's stdout, outside its process group, and exits.
 DETACHED_HOLDER = textwrap.dedent("""
     import json, os, subprocess, sys
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=sys.stdout,
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(CLI_LIFETIME_S)"], stdout=sys.stdout,
                               **({} if os.name == "nt" else {"start_new_session": True}))
     open(os.environ["PROBE_LOG"], "w").write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(), "holder": holder.pid}))
-""")
+""").replace("CLI_LIFETIME_S", str(CLI_LIFETIME_S))
 
 
 @pytest.mark.parametrize("probe, cli", [
@@ -58,7 +62,12 @@ def test_a_timed_out_probe_leaves_no_child_and_no_scratch_dir(profile, tmp_path,
     started = time.monotonic()
     try:
         result = getattr(directsdk_setup, probe)(command=[sys.executable, str(script)], env=env, timeout=2)
-        assert time.monotonic() - started < 10
+        elapsed = time.monotonic() - started
+        # Ending on time takes the 2 s deadline plus the kill: 2.0-2.3 s on windows-latest. Waiting for the CLI takes
+        # CLI_LIFETIME_S. The bound sits far from both, so a stalled runner does not fail it (12.5 s once on
+        # windows-latest, actions run 50377003531, during a GitHub network incident) and a probe that waits for its
+        # CLI still does.
+        assert elapsed < CLI_LIFETIME_S / 2, f"the probe waited {elapsed:.1f} s for its CLI instead of its deadline"
         assert result is None or result[0] is None
         seen = json.loads(log.read_text())
         deadline = time.monotonic() + 3

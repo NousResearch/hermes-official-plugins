@@ -5,6 +5,7 @@ thread was inside the picker handshake, and the scratch cwd was finalized while 
 (Windows WinError 32, a leaked dir, a claude.exe alive for seconds). anthropics/claude-code#95236: a Claude Code
 that exits mid-refresh leaves `.oauth_refresh.lock`, which fails every later request until it is removed.
 """
+import contextlib
 import json
 import os
 import subprocess
@@ -12,12 +13,25 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
 # How long the probe CLIs below run when nothing kills them. A probe that waits for its CLI, or for a descendant holding
 # its stdout, instead of ending at its deadline takes at least this long.
 CLI_LIFETIME_S = 120
+
+# The deadline the tests below give each probe.
+BUDGET_S = 2
+
+# Longest a watched read wait really blocks. A wait asked for more than BUDGET_S, or for no limit, is the defect the
+# tests catch; the cap only makes them report it in seconds instead of after CLI_LIFETIME_S.
+READ_WAIT_CAP_S = 5
+
+# discover_models checks the login with `auth status` before the probe, under the same timeout. That step is a
+# prerequisite, not the deadline under test, so it gets a budget of its own: a CLI slow to answer it must not end
+# discover_models before the hanging probe child starts.
+AUTH_BUDGET_S = 60
 
 # A probe CLI that records its pid and cwd, then hangs without answering.
 HANG = textwrap.dedent("""
@@ -46,27 +60,61 @@ DETACHED_HOLDER = textwrap.dedent("""
 """).replace("CLI_LIFETIME_S", str(CLI_LIFETIME_S))
 
 
+class _WaitedPastBudget(BaseException):
+    """Ends a probe at its first read wait past the budget (a BaseException, so no handler in the probe absorbs it)."""
+
+
+def _watch_read_waits(monkeypatch, directsdk_setup):
+    """The timeouts the probe joins its stdout reader with, in order, observed on the real join. A probe that ends on
+    time waits once, for its budget, then kills its child. Any later wait is extra (a refresh wait, say): the first one
+    ends the probe on the spot, so the test reports it at once rather than after the wait."""
+    waits = []
+
+    class Reader(threading.Thread):
+        def join(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) > 1:
+                raise _WaitedPastBudget
+            return super().join(READ_WAIT_CAP_S if timeout is None else min(timeout, READ_WAIT_CAP_S))
+
+    # Only directsdk_setup's own threads: a module proxy, not a patch of threading.Thread for the whole process.
+    monkeypatch.setattr(directsdk_setup, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": Reader}))
+    return waits
+
+
+def _auth_on_its_own_budget(monkeypatch, directsdk_setup):
+    real = directsdk_setup.read_auth_status
+    monkeypatch.setattr(directsdk_setup, "read_auth_status",
+                        lambda resolved, child, timeout: real(resolved, child, AUTH_BUDGET_S))
+
+
 @pytest.mark.parametrize("probe, cli", [
     ("discover_models", HANG), ("fetch_usage", HANG),
     ("fetch_usage", DETACHED_HOLDER)], ids=["picker", "usage", "usage-detached-holder"])
-def test_a_timed_out_probe_leaves_no_child_and_no_scratch_dir(profile, tmp_path, probe, cli):
+def test_a_timed_out_probe_leaves_no_child_and_no_scratch_dir(profile, tmp_path, monkeypatch, probe, cli):
     """A detached holder of stdout is out of the kill's reach (Greptile 4512444851), so the read has its own
     deadline. (A launcher-exits-first case was dropped: it failed once on ubuntu, actions run 48043526330, "the probe
     child outlived the call", and was neither reproduced nor root-caused.)"""
     import psutil
     import directsdk_setup
+    _auth_on_its_own_budget(monkeypatch, directsdk_setup)
+    waits = _watch_read_waits(monkeypatch, directsdk_setup)
     script = tmp_path / "claude.py"
     script.write_text(cli, encoding="utf-8")
     log = tmp_path / "probe.json"
     env = {**os.environ, "PATH": os.defpath, "HOME": str(tmp_path), "PROBE_LOG": str(log)}
     started = time.monotonic()
+    result = None
     try:
-        result = getattr(directsdk_setup, probe)(command=[sys.executable, str(script)], env=env, timeout=2)
+        with contextlib.suppress(_WaitedPastBudget):
+            result = getattr(directsdk_setup, probe)(command=[sys.executable, str(script)], env=env, timeout=BUDGET_S)
         elapsed = time.monotonic() - started
-        # Ending on time takes the 2 s deadline plus the kill: 2.0-2.3 s on windows-latest. Waiting for the CLI takes
-        # CLI_LIFETIME_S. The bound sits far from both, so a stalled runner does not fail it (12.5 s once on
-        # windows-latest, actions run 50377003531, during a GitHub network incident) and a probe that waits for its
-        # CLI still does.
+        assert log.exists(), "the hanging probe child never started"
+        # The deadline itself: the read waited once, for the budget. Kill and cleanup come after it and take what a
+        # loaded runner gives them (12.5 s for the whole call once on windows-latest, actions run 50377003531, during
+        # a GitHub network incident), so they are not timed here.
+        assert waits == [BUDGET_S], f"the probe's read waited {waits} instead of once for its {BUDGET_S} s budget"
+        # Sanity bound only: ending on time takes about 2 s, waiting for the CLI CLI_LIFETIME_S.
         assert elapsed < CLI_LIFETIME_S / 2, f"the probe waited {elapsed:.1f} s for its CLI instead of its deadline"
         assert result is None or result[0] is None
         seen = json.loads(log.read_text())
@@ -234,17 +282,20 @@ def test_a_refresh_that_never_finishes_still_ends_the_probe(profile, tmp_path, m
         probe.join(10)
 
 
-def test_a_lock_no_live_process_holds_does_not_delay_a_probe_past_its_deadline(profile, tmp_path):
+def test_a_lock_no_live_process_holds_does_not_delay_a_probe_past_its_deadline(profile, tmp_path, monkeypatch):
     """A lock an earlier kill left behind is younger than Claude Code's 60 s stale window for a while, but nothing bumps
-    it, so it is not a refresh in flight and the probe ends on time."""
+    it, so it is not a refresh in flight and the probe ends on time: its read waits once, for the budget, with no
+    refresh wait before the kill. (Kill and cleanup are not timed: a loaded runner stretches them.)"""
     import directsdk_setup
+    waits = _watch_read_waits(monkeypatch, directsdk_setup)
     config, command, env, log = _probe_cli(tmp_path, HANG)
     _lock(config, 30)
-    started = time.monotonic()
+    answer = None
     try:
-        limits, reason = directsdk_setup.fetch_usage(command=command, env=env, timeout=2)
-        assert (limits, reason) == (None, "Claude Code did not answer in time")
-        assert time.monotonic() - started < 10, "the probe waited on a lock no live process held"
+        with contextlib.suppress(_WaitedPastBudget):
+            answer = directsdk_setup.fetch_usage(command=command, env=env, timeout=BUDGET_S)
+        assert waits == [BUDGET_S], f"the probe waited on a lock no live process held (read waits {waits})"
+        assert answer == (None, "Claude Code did not answer in time")
         _assert_reaped(log)
     finally:
         _kill_left(log)

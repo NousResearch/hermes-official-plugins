@@ -394,6 +394,31 @@ def test_a_refused_target_is_a_400_with_its_reason_in_the_log(api, caplog):
     assert client.get(PREFIX + '/scans').json()['items'] == []
 
 
+def test_git_failing_to_run_is_a_500_not_a_refused_target(api, tmp_path, monkeypatch, caplog):
+    # A valid repository on a server whose Git cannot run is a server fault: the operator must see
+    # it as one, so it is not answered as a folder the user picked wrong.
+    import subprocess
+    module, client = api
+    root = tmp_path / 'repo'; root.mkdir()
+    def git(*args):
+        subprocess.run(['git', '-c', 'user.name=Local test', '-c', 'user.email=test@example.invalid', '-C', str(root), *args], check=True)
+    git('init', '-q')
+    for n in (1, 2):
+        (root / 'app.py').write_text(f'print({n})\n')
+        git('add', '.'); git('commit', '-qm', str(n))
+    real_run = subprocess.run
+    def no_git(argv, *args, **kwargs):
+        if argv and argv[0] == 'git':
+            raise FileNotFoundError('git')
+        return real_run(argv, *args, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', no_git)
+    with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+        response = client.post(PREFIX + '/scans', json={'path': str(root), 'mode': 'diff'})
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'Git operation unavailable' in caplog.text and 'refused its target' not in caplog.text
+
+
 def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):
     module, client, root, sid, fid, secret = populated
     for path in ['/scans/missing', '/findings/missing', '/scans/missing/activity', '/scans/missing/coverage']:
@@ -415,7 +440,7 @@ def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):
     monkeypatch.setattr(module.get_service(), 'summary', fail)
     response = client.get(PREFIX + '/summary')
     assert response.status_code == 500 and secret not in response.text and '/private' not in response.text
-    for code, status in [('invalid_input', 400), ('not_found', 404), ('conflict', 409), ('sealed', 409), ('policy_denied', 403), ('target_error', 400)]:
+    for code, status in [('invalid_input', 400), ('not_found', 404), ('conflict', 409), ('sealed', 409), ('policy_denied', 403), ('target_error', 500)]:
         def fail(code=code):
             raise module.SecurityError('/private/file ' + secret, code=code)
         monkeypatch.setattr(module.get_service(), 'summary', fail)

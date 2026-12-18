@@ -107,18 +107,19 @@ def test_an_interval_routine_shows_its_real_time_in_its_own_zone(tmp_path, local
 
 
 def test_each_routine_lists_only_its_own_bots_unconnected_apps(tmp_path, capsys):
-    """Two Bots imported into one profile: Ops Desk's routine names Gmail, not Sales's Salesforce."""
+    """Two Bots imported into one profile, one named like the other plus " / West": each routine
+    names only its own Bot's unconnected app."""
     export = tmp_path / "export.json"
     routine = {"name": "Sweep", "instruction": "Sweep.", "trigger": "schedule", "schedule_cron": "0 9 * * *"}
     export.write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
-        {"name": "Ops Desk", "routines": [routine], "apps": [{"name": "Gmail"}]},
-        {"name": "Sales", "routines": [dict(routine, name="Pipeline")], "apps": [{"name": "Salesforce"}]}]}),
+        {"name": "Ops", "routines": [routine], "apps": [{"name": "Gmail"}]},
+        {"name": "Ops / West", "routines": [dict(routine, name="Pipeline")], "apps": [{"name": "Salesforce"}]}]}),
         encoding="utf-8")
 
     _run(["grok-bot", "--source", str(export), "-y"])
     out = capsys.readouterr().out
 
     rehearsal = out.split("Before you resume them", 1)[1].split("routine(s) were created PAUSED", 1)[0]
-    ops, sales = rehearsal.split("Ops Desk: Sweep:", 1)[1].split("Sales: Pipeline:", 1)
+    ops, sales = rehearsal.split("Ops: Sweep:", 1)[1].split("Ops / West: Pipeline:", 1)
     assert "not connected here" in ops and "Gmail" in ops and "Salesforce" not in ops
     assert "Salesforce" in sales and "Gmail" not in sales

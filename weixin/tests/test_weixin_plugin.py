@@ -486,6 +486,48 @@ class TestWeixinOutboundMedia:
         assert file_item["media"]["encrypt_query_param"] == "enc-param"
         assert list(tmp_path.glob("weixin-upload-*")) == []
 
+    def test_send_file_unreadable_source_leaves_no_temp_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        adapter = _make_adapter()
+        adapter._send_session = adapter._session = object()
+        adapter._token = "test-token"
+
+        with pytest.raises(FileNotFoundError):
+            asyncio.run(adapter._send_file("wxid_test123", str(tmp_path / "missing.bin"), ""))
+
+        assert list(tmp_path.glob("weixin-upload-*")) == []
+
+    def test_upload_ciphertext_streams_file_over_real_aiohttp_and_can_post_it_again(self, tmp_path):
+        """aiohttp closes a file body after sending it, so each POST must open the ciphertext file afresh
+        (a retry that reused the first handle would fail with 'seek of closed file')."""
+        from aiohttp import ClientSession, web
+
+        lengths = []
+
+        async def upload(request):
+            lengths.append(len(await request.read()))
+            return web.Response(status=200, headers={"x-encrypted-param": "enc"})
+
+        async def run():
+            app = web.Application()
+            app.router.add_post("/upload", upload)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/upload"
+            try:
+                async with ClientSession() as session:
+                    for _ in range(2):
+                        assert await weixin._upload_ciphertext(session, ciphertext_path=str(src), upload_url=url) == "enc"
+            finally:
+                await runner.cleanup()
+
+        src = tmp_path / "cipher.bin"
+        src.write_bytes(b"x" * 4096)
+        asyncio.run(run())
+        assert lengths == [4096, 4096]
+
 
 class TestWeixinRemoteMediaSafety:
     def test_download_remote_media_blocks_unsafe_urls(self):

@@ -391,30 +391,28 @@ async def _get_upload_url(
 
 
 async def _upload_ciphertext(
-    session: aiohttp.ClientSession, *, ciphertext: Optional[bytes] = None, ciphertext_file: Optional[Any] = None,
-    ciphertext_size: Optional[int] = None, upload_url: str,
+    session: aiohttp.ClientSession, *, ciphertext: Optional[bytes] = None, ciphertext_path: Optional[str] = None,
+    upload_url: str,
 ) -> str:
-    """POST the encrypted payload to the CDN. Pass ``ciphertext`` (bytes) or ``ciphertext_file`` (an open binary
-    file, streamed by aiohttp) so large attachments never need to sit in memory."""
-    if (ciphertext is None) == (ciphertext_file is None):
-        raise ValueError("_upload_ciphertext needs exactly one of ciphertext / ciphertext_file")
-    if ciphertext is not None:
-        payload: Any = ciphertext
-        size = len(ciphertext)
-    else:
-        payload = ciphertext_file
-        size = ciphertext_size or 0
+    """POST the encrypted payload to the CDN. Pass ``ciphertext`` (bytes) or ``ciphertext_path`` (a file aiohttp
+    streams from disk) so large attachments never need to sit in memory."""
+    if (ciphertext is None) == (ciphertext_path is None):
+        raise ValueError("_upload_ciphertext needs exactly one of ciphertext / ciphertext_path")
+    size = len(ciphertext) if ciphertext is not None else os.path.getsize(ciphertext_path)
     # A size-proportional floor keeps large uploads from timing out while idle/small ones keep the 120 s cap.
     timeout = max(120.0, size / _UPLOAD_MIN_BYTES_PER_SECOND)
 
     async def _do() -> str:
-        async with session.post(upload_url, data=payload, headers={"Content-Type": "application/octet-stream"}) as response:
-            encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
-            if encrypted_param:
-                await response.read()
-                return encrypted_param
-            raw = (await response.text())[:200]
-            raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}" if response.status == 200 else f"CDN upload HTTP {response.status}: {raw}")
+        # aiohttp closes a file body once sent, so each POST (a retried one too) opens the file afresh.
+        with contextlib.ExitStack() as stack:
+            payload: Any = ciphertext if ciphertext is not None else stack.enter_context(open(ciphertext_path, "rb"))
+            async with session.post(upload_url, data=payload, headers={"Content-Type": "application/octet-stream"}) as response:
+                encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
+                if encrypted_param:
+                    await response.read()
+                    return encrypted_param
+                raw = (await response.text())[:200]
+                raise RuntimeError(f"CDN upload missing x-encrypted-param header: {raw}" if response.status == 200 else f"CDN upload HTTP {response.status}: {raw}")
     return await asyncio.wait_for(_do(), timeout=timeout)
 
 
@@ -1401,8 +1399,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # (plus pad copy, update copy and concatenation) into RAM OOM-killed a 2 GB host on a 386 MB file.
         with tempfile.NamedTemporaryFile(prefix="weixin-upload-", suffix=".bin", delete=False) as cipher_out:
             ciphertext_path = cipher_out.name
-            rawsize, rawfilemd5, ciphertext_size = _encrypt_file_to_fd(path, cipher_out, aes_key)
         try:
+            with open(ciphertext_path, "wb") as cipher_out:  # off the event loop: a large file takes seconds
+                rawsize, rawfilemd5, ciphertext_size = await asyncio.to_thread(_encrypt_file_to_fd, path, cipher_out, aes_key)
             upload_response = await _get_upload_url(
                 self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
                 rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=ciphertext_size, aeskey_hex=aes_key.hex())
@@ -1412,9 +1411,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
             if not upload_url:
                 raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
-            with open(ciphertext_path, "rb") as cipher_in:
-                encrypted_query_param = await _upload_ciphertext(
-                    self._send_session, ciphertext_file=cipher_in, ciphertext_size=ciphertext_size, upload_url=upload_url)
+            encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext_path=ciphertext_path, upload_url=upload_url)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(ciphertext_path)

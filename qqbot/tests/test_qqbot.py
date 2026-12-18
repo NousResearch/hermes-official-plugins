@@ -1355,6 +1355,34 @@ class TestQQBotErrorCodeClassification:
         assert adapter._send_retry_is_final(result) is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [40034024, 40034128, 304103])
+    async def test_send_chunk_stops_on_documented_msg_id_codes(self, code, caplog):
+        """#821: QQ's msg_id-invalid / reply-limit / expired codes are final, and the failing
+        chat and msg_id are logged so a permanent rejection is diagnosable."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        attempts = []
+
+        async def fake_c2c_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                f"QQ Bot API error [400] /v2/users/U1/messages (QQ code {code}): 请求参数msg_id无效或越权",
+                status_code=400,
+                qq_code=code,
+            )
+
+        adapter._send_c2c_text = fake_c2c_text
+        with caplog.at_level("WARNING"):
+            result = await adapter._send_chunk("U1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 1
+        assert result.retryable is False
+        assert adapter._send_retry_is_final(result) is True
+        assert any("permanent send failure" in r.getMessage() and "MSG_1" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.asyncio
     async def test_send_chunk_still_retries_non_final_http_400_errors(self, monkeypatch):
         """HTTP 400 with a retryable/non-final QQ code (e.g. 22009 rate limit) must still retry."""
         from qqbot_plugin.adapter import QQBotAPIError

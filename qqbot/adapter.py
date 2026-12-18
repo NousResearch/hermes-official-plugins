@@ -1559,6 +1559,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         40034102,  # proactive message permission denied
         11251,     # missing API permission
         11253,     # missing proactive/send permission
+        # From QQ's send-message error table (v2_users_user_openid_messages.post): a retry or the
+        # plain-text fallback resends the same msg_id / target, so these cannot succeed either.
+        304103,    # passive reply msg_id expired
+        40034024,  # msg_id invalid or not this bot's (#821)
+        40034105,  # proactive message: no permission
+        40034128,  # passive reply window or reply count exceeded
+        40054004,  # no friend relationship
+        40054013,  # user refuses the bot's messages
     })
 
     @classmethod
@@ -1607,6 +1615,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 last_exc = exc
                 if isinstance(exc, QQBotAPIError):
                     if self._is_permanent_qq_api_error(exc):
+                        # Which chat / msg_id failed for good, so a permanent rejection is diagnosable (#821).
+                        logger.warning(
+                            "[%s] permanent send failure: chat=%s reply_to=%s len=%d: %s",
+                            self._log_tag, chat_id, (reply_to or "-")[:24], len(content), exc,
+                        )
                         break  # terminal QQ business error code or permanent HTTP status — don't retry
                 elif any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
                     break  # non-QQAPI permanent error — don't retry

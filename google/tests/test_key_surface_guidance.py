@@ -76,3 +76,9 @@ class TestExpressHostIdentity:
         """The OAuth Vertex ``/endpoints/openapi`` base is not the express surface."""
         base = "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi"
         assert _adapter().wrong_gemini_surface_guidance(base, "AIza" + "x" * 10, _permission_denied()) == ""
+
+    def test_regional_vertex_host_keeps_studio_guidance(self):
+        """Core routes ``{region}-aiplatform`` project URLs natively, so a 403 there keeps the hint."""
+        base = "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/google"
+        out = _adapter().wrong_gemini_surface_guidance(base, "AIza" + "x" * 10, _permission_denied())
+        assert out, "expected studio-key-on-express guidance for a regional Vertex host"

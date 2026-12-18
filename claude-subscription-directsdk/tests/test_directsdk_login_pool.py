@@ -435,3 +435,59 @@ def test_an_account_added_from_the_app_keeps_the_profile_login_in_use(profile, t
                                                       keep_profile_login=True))
     rows = [(row.label, row.extra.get("login_dir")) for row in load_pool(PLUGIN_NAME).entries()]
     assert rows == [(".claude@example.com", str(own)), ("account-1@example.com", str(added))]
+
+
+def _signed_in(folder, account, email):
+    folder.mkdir(exist_ok=True)
+    (folder / "signed-in").write_text("")
+    (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": account, "emailAddress": email}}),
+                                         encoding="utf-8")
+
+
+def _default_login_pooled(profile, tmp_path, monkeypatch):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    script = tmp_path / "claude.py"
+    script.write_text(APP_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv(NATIVE_DIR, raising=False)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
+    # Claude Code's default login (CLAUDE_CONFIG_DIR unset, how the plugin runs the ~/.claude row) keeps its account
+    # in ~/.claude.json; ~/.claude/.claude.json is only what a sign-in with CLAUDE_CONFIG_DIR=~/.claude exported left.
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "signed-in").write_text("")
+    (tmp_path / ".claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "acct-default", "emailAddress": "default@example.invalid"}}), encoding="utf-8")
+    return lambda path: profile.auth_handler("add", SimpleNamespace(api_key=str(path), label=None, priority=None,
+                                                                    keep_profile_login=True))
+
+
+def test_another_account_is_not_refused_for_a_stale_file_in_the_default_folder(profile, tmp_path, monkeypatch):
+    # #984: the default row's account is the one in ~/.claude.json. A leftover ~/.claude/.claude.json naming the
+    # account being added must not make a different account read as a duplicate of login #1.
+    add = _default_login_pooled(profile, tmp_path, monkeypatch)
+    from agent.credential_pool import load_pool
+    _signed_in(tmp_path / "account-1", "acct-other", "other@example.invalid")
+    assert add(tmp_path / "account-1")
+    (tmp_path / ".claude" / ".claude.json").write_text(json.dumps({"oauthAccount": {
+        "accountUuid": "acct-second", "emailAddress": "second@example.invalid"}}), encoding="utf-8")
+    _signed_in(tmp_path / "account-2", "acct-second", "second@example.invalid")
+    assert add(tmp_path / "account-2")
+    assert len(load_pool(PLUGIN_NAME).entries()) == 3
+
+
+def test_a_folder_signed_in_to_the_default_login_account_is_refused(profile, tmp_path, monkeypatch):
+    # The same rule the other way: a new folder signed in to the default login's account (from ~/.claude.json)
+    # shares its plan limit, so it is refused as a twin of the pooled default row.
+    add = _default_login_pooled(profile, tmp_path, monkeypatch)
+    from agent.credential_pool import load_pool
+    _signed_in(tmp_path / "account-1", "acct-other", "other@example.invalid")
+    assert add(tmp_path / "account-1")
+    _signed_in(tmp_path / "account-2", "acct-default", "default@example.invalid")
+    with pytest.raises(SystemExit) as same:
+        add(tmp_path / "account-2")
+    assert "same Claude account (default@example.invalid) as login #1" in str(same.value)
+    assert len(load_pool(PLUGIN_NAME).entries()) == 2

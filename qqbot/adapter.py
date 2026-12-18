@@ -371,6 +371,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             now_wall = time.time()
             wall_jump = now_wall - last_loop_wall
             last_loop_wall = now_wall
+            if backoff_idx > MAX_RECONNECT_ATTEMPTS:
+                wall_jump -= SLOW_PROBE_INTERVAL  # our own slow-probe sleep, not a suspend
             if wall_jump > SLEEP_RESUME_THRESHOLD_SECONDS and (backoff_idx or quick_disconnect_count):
                 logger.info(
                     "[%s] System sleep/wake suspected (wall clock jumped %.0fs); "

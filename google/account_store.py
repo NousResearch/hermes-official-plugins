@@ -423,7 +423,25 @@ class GoogleAccountStore:
                 finally:
                     os.close(fd)
             else:
-                yield
+                import msvcrt
+                import time
+
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    # LK_LOCK gives up after ~10 s; wait as long as POSIX flock(LOCK_EX) does.
+                    while True:
+                        try:
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.05)
+                    try:
+                        yield
+                    finally:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
 
     def unreadable_error(self) -> Optional[OSError]:
         """The ``OSError`` that keeps this process from opening an existing store file, else ``None``.

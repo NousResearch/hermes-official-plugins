@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
-import os
+import subprocess
+import sys
 import threading
 import time
 
 import httpx
 import pytest
 
-from conftest import load_plugin_module
+from conftest import PLUGIN_ROOT, load_plugin_module
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="cross-process flock is POSIX-only")
+# A real second process (every OS): it holds the store's refresh lock, rotates the grant when
+# told to, then exits, which releases the lock.
+_PEER = r"""
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("peer_store", sys.argv[1])
+mod = sys.modules["peer_store"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+store = mod.GoogleAccountStore(store_path=sys.argv[2], auto_detect_keychain=False)
+with store.refresh_lock():
+    print("locked", flush=True)
+    sys.stdin.readline()
+    store.update_tokens("1", access_token="at-v2", refresh_token="rt-v2", expires_at=int(time.time()) + 3600)
+"""
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_refresh_waits_for_a_peer_rotation(tmp_path, force):
-    import fcntl
-
+def test_refresh_waits_for_a_peer_process_rotation(tmp_path, force):
     auth = load_plugin_module("account_auth")
     store_mod = load_plugin_module("account_store")
     dpop = load_plugin_module("dpop")
@@ -27,28 +38,29 @@ def test_refresh_waits_for_a_peer_rotation(tmp_path, force):
         sub="1", email="a@example.com", client_id="cid", access_token="at-v1", refresh_token="rt-v1",
         expires_at=int(time.time()) + 60, dpop_jwk_private=dpop.generate_dpop_keypair()))
 
-    # A peer process is mid-rotation: it holds the refresh lock (a separate open file description
-    # conflicts with flock exactly like another process would).
-    peer = os.open(str(path.parent / f".{path.name}.refresh.lock"), os.O_CREAT | os.O_RDWR, 0o600)
-    fcntl.flock(peer, fcntl.LOCK_EX)
-
+    peer = subprocess.Popen(
+        [sys.executable, "-c", _PEER, str(PLUGIN_ROOT / "account_store.py"), str(path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     posted: list[str] = []
-
-    def post(_url, *, data, **_kwargs):
-        posted.append(data["refresh_token"])
-        return httpx.Response(200, json={"access_token": "at-v3", "refresh_token": "rt-v3", "expires_in": 3600})
-
     result: dict = {}
-    worker = threading.Thread(target=lambda: result.update(auth.ensure_fresh_access_token(
-        sub="1", force=force, client_secret="s", store=store, http_post=post)))
-    worker.start()
-    time.sleep(0.3)
-    # The peer finishes: it stores the rotated pair, then releases the lock.
-    store.update_tokens("1", access_token="at-v2", refresh_token="rt-v2", expires_at=int(time.time()) + 3600)
-    fcntl.flock(peer, fcntl.LOCK_UN)
-    os.close(peer)
-    worker.join(10)
+    try:
+        assert peer.stdout.readline().strip() == "locked"
 
-    assert "rt-v1" not in posted  # the spent token is never sent
-    assert posted == (["rt-v2"] if force else [])
+        def post(_url, *, data, **_kwargs):
+            posted.append(data["refresh_token"])
+            return httpx.Response(200, json={"access_token": "at-v3", "refresh_token": "rt-v3", "expires_in": 3600})
+
+        worker = threading.Thread(target=lambda: result.update(auth.ensure_fresh_access_token(
+            sub="1", force=force, client_secret="s", store=store, http_post=post)))
+        worker.start()
+        worker.join(2)
+        assert worker.is_alive() and posted == []  # waiting on the peer's lock, nothing sent
+        peer.stdin.write("go\n")
+        peer.stdin.flush()
+        assert peer.wait(10) == 0
+        worker.join(10)
+    finally:
+        peer.kill()
+
+    assert posted == (["rt-v2"] if force else [])  # the spent rt-v1 is never sent
     assert result["access_token"] == ("at-v3" if force else "at-v2")

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 from agent_importers_plugin.antigravity import AntigravityImporter, plan_project_profiles
+from agent_importers_plugin.cli import handle_cli, setup_cli
 from agent_importers_plugin.importer import load_config_file
 
 SECRET = "FAKE-SECRET-1111"
@@ -80,3 +82,30 @@ def test_a_project_keeps_the_profile_an_earlier_import_gave_it(tmp_path):
     # globex owns antigravity-api from the earlier run; acme must not merge into it.
     assert [(p.folder, p.profile, p.exists) for p in plans] == [
         (acme, "antigravity-api-2", False), (globex, "antigravity-api", True)]
+
+
+def test_a_new_project_profile_takes_the_project_values_over_what_it_cloned(tmp_path):
+    """The current profile already has a terminal.cwd, an MCP server named like the project's and an
+    earlier import's ``antigravity-imports/deploy``; ``profile create --clone`` copies all three into
+    the new project profile. The project's own values still land there, and a second run (the folder
+    named twice, once through ``..``) finds that same profile instead of planning another."""
+    home = tmp_path / ".hermes"
+    folder = _project(tmp_path, "acme")
+    _write(home / "config.yaml", f"terminal:\n  cwd: {tmp_path / 'old'}\nmcp_servers:\n  db:\n    command: old-db\n")
+    _write(home / "skills" / "antigravity-imports" / "deploy" / "SKILL.md",
+           "---\nname: deploy\ndescription: Old.\n---\nRun ./old.sh\n")
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command").add_parser("import-agent")
+    setup_cli(sub)
+    argv = ["import-agent", "antigravity", "--source", str(tmp_path / "no-gemini"), "--project", str(folder), "-y"]
+
+    for extra in ([], ["--project", str(folder / ".." / "api")]):
+        handle_cli(parser.parse_args(argv + extra))
+
+    profile = home / "profiles" / "antigravity-api"
+    config = load_config_file(profile / "config.yaml")
+    assert config["terminal"]["cwd"] == str(folder)
+    assert config["mcp_servers"]["db"]["command"] == "uvx"
+    assert "deploy-acme.sh" in (profile / "skills" / "antigravity-imports" / "deploy" / "SKILL.md").read_text()
+    assert sorted(p.name for p in (home / "profiles").iterdir()) == ["antigravity-api"]
+    assert load_config_file(home / "config.yaml")["mcp_servers"]["db"]["command"] == "old-db"  # untouched

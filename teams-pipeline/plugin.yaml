@@ -1,6 +1,6 @@
 name: teams-pipeline
 label: Teams Meeting Pipeline
-version: 0.2.2
+version: 0.2.3
 manifest_version: 2
 author: NousResearch
 kind: standalone

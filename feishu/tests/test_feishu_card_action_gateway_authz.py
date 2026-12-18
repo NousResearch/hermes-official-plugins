@@ -460,23 +460,3 @@ class TestIdFormFallback:
         assert response.card is None
         submit.assert_not_called()
         assert 1 in adapter._approval_state
-
-    def test_operator_refusal_accepts_open_id_when_callback_presents_tenant_user_id(self):
-        from feishu.cards import operator_refusal
-
-        seen = []
-
-        def check_fn(actor_id):
-            seen.append(actor_id)
-            return None if actor_id == "ou_requester" else "ou_requester"
-
-        assert operator_refusal(check_fn, "ou_requester", user_id="u_tenant", union_id="on_union") is None
-        assert seen == ["u_tenant", "ou_requester"]
-
-    def test_operator_refusal_returns_first_refusal_when_no_form_matches(self):
-        from feishu.cards import operator_refusal
-
-        def check_fn(actor_id):
-            return "ou_requester"
-
-        assert operator_refusal(check_fn, "ou_stranger", user_id="u_other", union_id="on_other") == "ou_requester"

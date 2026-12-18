@@ -107,10 +107,11 @@ class FeishuChoiceCardsMixin:
             return self._card_response()
         open_id, _chat_id, user_name, user_id, union_id = checked
         from gateway.approval_actor import clarify_refusal, refusal_text
-        if requester := operator_refusal(
+        requester, _ = operator_refusal(
             lambda actor: clarify_refusal(clarify_id, actor, extra=self.config.extra),
             open_id, user_id=user_id, union_id=union_id,
-        ):
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         from tools import clarify_gateway
 
@@ -205,10 +206,11 @@ class FeishuChoiceCardsMixin:
         if checked is None:
             return self._card_response()
         from gateway.approval_actor import picker_refusal, refusal_text
-        if requester := operator_refusal(
+        requester, _ = operator_refusal(
             lambda actor: picker_refusal(state["on_choice_selected"], actor, extra=self.config.extra),
             checked[0], user_id=checked[3], union_id=checked[4],
-        ):
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # another member's tap: only they see it, card stays open
         token = str(action_value.get("hermes_choice_picker_action") or "")
         choices = state["choices"]

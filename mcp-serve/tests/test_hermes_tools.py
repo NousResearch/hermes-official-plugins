@@ -89,6 +89,11 @@ def _call(server, name, args):
     ("vision_analyze", {"query": "q", "image_url": "~/secret.png"}),
     ("vision_analyze", {"query": "q", "image_url": "secret.png"}),
     ("vision_analyze", {"query": "q", "image_url": "screenshots/secret.png"}),
+    ("vision_analyze", {"query": "q", "image_url": "http:/../x.png"}),
+    ("vision_analyze", {"query": "q", "image_url": "https:/../x.png"}),
+    ("vision_analyze", {"query": "q", "image_url": "HTTP:/../x.png"}),
+    ("vision_analyze", {"query": "q", "image_url": "DATA:/../x.png"}),
+    ("vision_analyze", {"query": "q", "image_url": "HTTP://example.com/x.png"}),
 ])
 def test_tools_mode_refuses_local_files_before_dispatch(real_tools, tool, args):
     server = bridge.create_mcp_server(event_bridge=bridge.EventBridge(), include_tools=True)
@@ -118,8 +123,9 @@ def test_tools_mode_refuses_bare_host_for_vision(real_tools):
 
 
 def test_bare_host_allowance_is_web_extract_only():
-    assert hermes_tools._URL_ARGS["web_extract"][2] is True   # allow_bare
-    assert hermes_tools._URL_ARGS["vision_analyze"][2] is False
+    for tool, rules in hermes_tools._URL_ARGS.items():
+        for _arg, _allow_data, allow_bare in rules:
+            assert allow_bare is (tool == "web_extract")
 
 
 def test_every_exposed_tool_is_a_registered_hermes_tool():
@@ -163,3 +169,107 @@ def test_allowlist_excludes_shell_reaching_tools():
     exposed = set(hermes_tools.EXPOSED_TOOLS)
     assert not exposed & {"terminal", "process", "execute_code", "read_file", "write_file", "patch",
                           "search_files", "delegate_task", "kanban_create", "kanban_complete"}
+
+
+@pytest.fixture
+def image_generate_tool(monkeypatch, require_mcp_2_sdk):
+    """Expose image_generate with its edit/reference image parameters through the real MCP wire."""
+    import model_tools
+
+    params = {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "image_url": {"type": "string"},
+            "reference_image_urls": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["prompt"],
+    }
+    defs = [{"type": "function", "function": {"name": "image_generate", "description": "gen", "parameters": params}}]
+    calls = []
+    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **_: defs)
+    monkeypatch.setattr(
+        model_tools,
+        "handle_function_call",
+        lambda name, args, *a, **k: calls.append((name, args)) or json.dumps({"ok": name}),
+    )
+    return calls
+
+
+@pytest.mark.parametrize("args", [
+    {"prompt": "edit", "image_url": "/etc/hosts"},
+    {"prompt": "edit", "image_url": "~/secret.png"},
+    {"prompt": "edit", "image_url": "private.png"},
+    {"prompt": "edit", "image_url": "shots/private.png"},
+    {"prompt": "edit", "image_url": "file:///abs/path/private.png"},
+    {"prompt": "edit", "image_url": "javascript:alert(1)"},
+    {"prompt": "edit", "image_url": "localhost:8080/private.png"},
+    {"prompt": "edit", "image_url": "http:/../x.png"},
+    {"prompt": "edit", "image_url": "https:/../x.png"},
+    {"prompt": "edit", "image_url": "HTTP:/../x.png"},
+    {"prompt": "edit", "image_url": "DATA:/../x.png"},
+    {"prompt": "edit", "image_url": "HTTP://example.com/x.png"},
+    {"prompt": "edit", "reference_image_urls": ["/etc/hosts"]},
+    {"prompt": "edit", "reference_image_urls": ["~/secret.png"]},
+    {"prompt": "edit", "reference_image_urls": ["private.png"]},
+    {"prompt": "edit", "reference_image_urls": ["file:///abs/path/private.png"]},
+    {"prompt": "edit", "reference_image_urls": ["http:/../x.png"]},
+    {"prompt": "edit", "reference_image_urls": ["https:/../x.png"]},
+    {"prompt": "edit", "reference_image_urls": ["HTTP:/../x.png"]},
+    {"prompt": "edit", "reference_image_urls": ["DATA:/../x.png"]},
+    {"prompt": "edit", "reference_image_urls": ["https://example.com/ok.png", "/etc/hosts"]},
+    {"prompt": "edit", "reference_image_urls": ["", "/etc/hosts"]},
+    {"prompt": "edit", "image_url": "https://example.com/ok.png", "reference_image_urls": ["private.png"]},
+])
+def test_image_generate_refuses_local_files_before_dispatch(image_generate_tool, args):
+    server = bridge.create_mcp_server(tools_only=True)
+    result = _call(server, "image_generate", args)
+    assert "not local files" in result.get("error", "")
+    assert image_generate_tool == []
+
+
+def test_image_generate_allows_web_and_data_urls_and_text_only(image_generate_tool):
+    server = bridge.create_mcp_server(tools_only=True)
+    assert _call(server, "image_generate", {"prompt": "a cat"}) == {"ok": "image_generate"}
+    assert _call(server, "image_generate", {
+        "prompt": "edit",
+        "image_url": "https://example.com/in.png",
+        "reference_image_urls": ["http://example.com/ref.png", "data:image/png;base64,AAAA"],
+    }) == {"ok": "image_generate"}
+    assert image_generate_tool == [
+        ("image_generate", {"prompt": "a cat"}),
+        ("image_generate", {
+            "prompt": "edit",
+            "image_url": "https://example.com/in.png",
+            "reference_image_urls": ["http://example.com/ref.png", "data:image/png;base64,AAAA"],
+        }),
+    ]
+
+
+@pytest.mark.parametrize("args", [
+    {"prompt": "a cat", "image_url": ""},
+    {"prompt": "a cat", "image_url": "  "},
+    {"prompt": "a cat", "reference_image_urls": [""]},
+    {"prompt": "edit", "image_url": "https://example.com/in.png", "reference_image_urls": [""]},
+])
+def test_image_generate_allows_blank_optional_url_args(image_generate_tool, args):
+    server = bridge.create_mcp_server(tools_only=True)
+    assert _call(server, "image_generate", args) == {"ok": "image_generate"}
+    assert image_generate_tool == [("image_generate", args)]
+
+
+def test_refusal_keeps_rejecting_non_strings_and_blank_required_url_args(real_tools):
+    server = bridge.create_mcp_server(event_bridge=bridge.EventBridge(), include_tools=True)
+    assert "not local files" in _call(server, "vision_analyze", {"query": "q", "image_url": ""})["error"]
+    assert "not local files" in _call(server, "vision_analyze", {"query": "q", "image_url": "  "})["error"]
+    assert real_tools == []
+    assert "not local files" in (hermes_tools._refusal("web_extract", {"urls": [""]}) or "")
+    assert "not local files" in (hermes_tools._refusal("web_extract", {"urls": ["  "]}) or "")
+    assert "not local files" in (hermes_tools._refusal("image_generate", {"prompt": "p", "image_url": 123}) or "")
+    assert "not local files" in (
+        hermes_tools._refusal("image_generate", {"prompt": "p", "reference_image_urls": [123]}) or ""
+    )
+    assert "not local files" in (
+        hermes_tools._refusal("image_generate", {"prompt": "p", "reference_image_urls": [False]}) or ""
+    )
+    assert hermes_tools._refusal("image_generate", {"prompt": "p", "reference_image_urls": [None, "  "]}) is None

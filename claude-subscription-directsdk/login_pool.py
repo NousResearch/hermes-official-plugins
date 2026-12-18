@@ -10,26 +10,29 @@ token: a directory row only points at a login Claude Code keeps.
 """
 import getpass
 import os
+import shlex
 import sys
 import time
 import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
+                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                  scrub_hermes_internal_env, subscription_verdict)
-    from .extra_usage import usage_percent
+                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+    from .extra_usage import usage_percent, window_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _resolve, apply_pool_login, apply_traffic_policy,
+                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
+                                 apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
-                                 scrub_hermes_internal_env, subscription_verdict)
-    from extra_usage import usage_percent
+                                 powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
+    from extra_usage import usage_percent, window_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
-PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token: "
+PROMPT = "Claude config directory (e.g. ~/.claude-work) or a `claude setup-token` token (typing is hidden): "
 NEEDS_CORE = (f"`hermes auth add {PLUGIN_ID}` needs a Hermes release whose credential pool serves external-process "
               "providers (agent.credential_pool_plugin.external_process_pool_key). Update Hermes, or keep one login per "
               "profile with the claude_config_dir setting or CLAUDE_CODE_OAUTH_TOKEN.")
@@ -55,11 +58,50 @@ def parse_login(value):
     if value.startswith(TOKEN_KEY_PREFIX):
         return value
     path = os.path.abspath(os.path.expanduser(value))
+    if not os.path.isdir(path) and (os.path.isabs(value) or value.startswith(("~", "."))) and " " not in value:
+        # Plainly a path (no token starts like one; isabs covers C:\\ and UNC paths on Windows): the sign-in
+        # that creates it is runnable as shown.
+        raise SystemExit(f"Not added: {path} doesn't exist. To sign a Claude account in there, run "
+                         f"`{sign_in_command(config_dir=path)}`, then run `{_add_command()} --api-key {_quoted(path)}` again.")
     if not os.path.isdir(path):
-        raise SystemExit("That is neither a `claude setup-token` token (sk-ant-oat…) nor an existing directory. "
-                         "Check the path; for a new login, sign a Claude account in to that directory first: "
-                         "CLAUDE_CONFIG_DIR=<dir> claude auth login")
+        # Never echoed: a mistyped paste may be a secret.
+        raise SystemExit("Not added: that is neither a `claude setup-token` token (those start with sk-ant-oat) nor an "
+                         "existing folder. Check the path and try again. For a new login, sign in first: run `claude auth "
+                         "login` with CLAUDE_CONFIG_DIR set to the folder you want, then add that folder.")
     return CONFIG_DIR_KEY_PREFIX + path
+
+
+def _quoted(path, *, windows=None):
+    """``path`` as one shell word (``windows`` defaults to this host): POSIX quoting, or a PowerShell literal."""
+    return powershell_word(path) if (os.name == "nt" if windows is None else windows) else shlex.quote(path)
+
+
+def _add_command():
+    """``hermes [-p <profile> ]auth add <provider>`` for the profile this runs in."""
+    try:
+        from hermes_constants import profile_cli_selector
+    except ImportError:
+        return f"hermes auth add {PLUGIN_ID}"
+    return f"hermes {profile_cli_selector()}auth add {PLUGIN_ID}"
+
+
+def _account(path):
+    """``(account id, email)`` Claude Code records for the login in config folder ``path``, else None (metadata only).
+    Read where the login this row runs keeps it: Claude Code's default folder (``~/.claude``) runs with
+    ``CLAUDE_CONFIG_DIR`` unset (``_select_config_dir``), and then its account is in ``~/.claude.json``, not in a
+    ``~/.claude/.claude.json`` a sign-in with the folder exported left behind (#984)."""
+    import json
+    env = dict(os.environ)
+    _select_config_dir(env, path)
+    state = os.path.join(env["CLAUDE_CONFIG_DIR"], ".claude.json") if env.get("CLAUDE_CONFIG_DIR") \
+        else str(_env_home(env) / ".claude.json")
+    try:
+        account = json.loads(open(state, encoding="utf-8").read()).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(account, dict) or not account.get("accountUuid"):
+        return None
+    return account["accountUuid"], account.get("emailAddress") or ""
 
 
 def login_status(login, command=None, timeout=20):
@@ -78,7 +120,31 @@ def login_status(login, command=None, timeout=20):
                 "detail": "`claude auth status` gave no answer"}
     logged_in, plan, metered = subscription_verdict(auth)
     return {"known": True, "logged_in": logged_in, "plan": plan, "metered": metered,
-            "detail": METERED_HINT.format(metered) if metered else ""}
+            "detail": METERED_HINT.format(metered) if metered else "",
+            # The account, as `auth status` names it: the default label of a row Hermes' app adds.
+            "email": str(auth.get("email") or "") if logged_in else ""}
+
+
+def _keep_profile_login(pool):
+    """Hermes' app adds "another" account: the first pooled row would replace the profile's own login, so a
+    signed-in profile login joins the pool first (row #1), and both stay in use."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential
+    env = dict(os.environ)
+    try:
+        # Under isolate_profile_logins a profile without a login of its own is refused here: never pool the
+        # shared default login into it.
+        apply_profile_credential(apply_config_dir(env))
+    except Exception:  # noqa: BLE001 -- ClaudeCodeLoggedOut/UnscopedSecretError: no login of this profile's own
+        return
+    path = str(_config_dir(env))
+    login = ("config_dir", path)
+    status = login_status(login)
+    if not (status["logged_in"] and os.path.isdir(path)):
+        return
+    pool.add_entry(PooledCredential(
+        provider=PLUGIN_ID, id=uuid.uuid4().hex[:6], label=status.get("email") or "main", auth_type=AUTH_TYPE_OAUTH, priority=0,
+        source=SOURCES["config_dir"], access_token=CONFIG_DIR_KEY_PREFIX + path, base_url=BASE_URL,
+        extra={"login_dir": path}))
 
 
 def _describe(login):
@@ -96,9 +162,11 @@ def _state(status, login, label):
 
 def _relogin_hint(login, label):
     kind, value = login
-    step = (f"CLAUDE_CONFIG_DIR={value} claude auth login" if kind == "config_dir"
-            else f"claude setup-token, then `hermes auth remove {PLUGIN_ID} {label}` and add the new token")
-    return f"{step}; then `hermes auth reset {PLUGIN_ID} {label}`"
+    import shlex
+    step = (f"sign in with `{sign_in_command(config_dir=value)}`" if kind == "config_dir"
+            else f"make a new token with `claude setup-token`, remove this one with `hermes auth remove {PLUGIN_ID} "
+                 f"{shlex.quote(label)}`, and add the new one")
+    return f"{step}, then run `hermes auth reset {PLUGIN_ID} {shlex.quote(label)}`"
 
 
 def _record(pool, entry, status):
@@ -133,12 +201,24 @@ def add_login(args):
         )
     if status["metered"]:
         raise SystemExit(f"Not added: {status['detail']}")
+    if login[0] == "config_dir" and not status["logged_in"] and not _has_live_login(pool):
+        # As the pool's only login it would take over from the profile's own and fail every request until signed in.
+        raise SystemExit(f"Not added: no Claude account is signed in to {login[1]}. Sign in with "
+                         f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()} --api-key {_quoted(login[1])}` again.")
+    twin = _same_account(pool, login)
+    if twin:
+        raise SystemExit(twin)
+    if getattr(args, "keep_profile_login", False) and not pool.entries():
+        _keep_profile_login(pool)
     count = len(pool.entries())
-    default = os.path.basename(login[1].rstrip(os.sep)) if login[0] == "config_dir" else f"setup-token-{count + 1}"
+    default = status.get("email") or (os.path.basename(login[1].rstrip(os.sep)) if login[0] == "config_dir"
+                                      else f"setup-token-{count + 1}")
     label = (getattr(args, "label", None) or "").strip() or default
+    # ``login_dir`` lets Hermes' app sign this directory in again (`claude auth login` against it).
+    extra = {"login_dir": login[1]} if login[0] == "config_dir" else {}
     entry = pool.add_entry(PooledCredential(
         provider=PLUGIN_ID, id=uuid.uuid4().hex[:6], label=label, auth_type=AUTH_TYPE_OAUTH, priority=count,
-        source=SOURCES[login[0]], access_token=key, base_url=BASE_URL))
+        source=SOURCES[login[0]], access_token=key, base_url=BASE_URL, extra=extra))
     if getattr(args, "priority", None) is not None:
         pool.move_entry(entry.id, int(args.priority))
     _record(pool, entry, status)
@@ -148,6 +228,27 @@ def add_login(args):
         print(f"  Requests now use this login instead of the profile's default Claude login. Add another login and "
               f"Hermes moves to it when this one reaches its plan limit.")
     return True
+
+
+def _has_live_login(pool):
+    from agent.credential_pool import STATUS_DEAD
+    return any(pool_login(entry.access_token) and entry.last_status != STATUS_DEAD for entry in pool.entries())
+
+
+def _same_account(pool, login):
+    """Why ``login`` would add no usage (it is signed in to the same Claude account as a pooled folder), else None:
+    the pool moves to the next login when one reaches its plan limit, and a second folder of one account shares it."""
+    mine = _account(login[1]) if login[0] == "config_dir" else None
+    if mine is None:
+        return None
+    for index, entry in enumerate(pool.entries(), start=1):
+        other = pool_login(entry.access_token)
+        if other and other[0] == "config_dir" and _account(other[1]) == mine:
+            who = f" ({mine[1]})" if mine[1] else ""
+            return (f"Not added: {login[1]} is signed in to the same Claude account{who} as login #{index} "
+                    f"\"{entry.label}\", so it shares that plan limit. To add another account, sign it in with "
+                    f"`{sign_in_command(config_dir=login[1])}`, then run `{_add_command()} --api-key {_quoted(login[1])}` again.")
+    return None
 
 
 def _bench(entry):
@@ -168,7 +269,13 @@ def report_status(args):
     pool = load_pool(PLUGIN_ID)
     entries = [entry for entry in pool.entries() if pool_login(entry.access_token)]
     if not entries:
-        return False  # one login per profile: core's own external-process status
+        # One login per profile: what Claude Code itself says (core's own status reads only "the binary exists").
+        probe = setup_status()
+        state = ("signed in" + (f" ({probe['plan']})" if probe["plan"] else "")) if probe["logged_in"] else probe["detail"]
+        print(f"{PLUGIN_ID}: {state}")
+        if probe["logged_in"]:
+            print(f"  To add another Claude account, run `{_add_command()}`.")
+        return True
     print(f"{PLUGIN_ID}: {len(entries)} Claude login(s) in this profile's pool")
     for index, entry in enumerate(entries, start=1):
         login = pool_login(entry.access_token)
@@ -188,7 +295,7 @@ def _account_windows_open(limits):
     used = [usage_percent(entry.get("percent")) for entry in limits.get("limits") or ()
             if isinstance(entry, dict) and entry.get("kind") in ("session", "weekly_all")]
     if not limits.get("limits"):
-        used = [usage_percent(limits[name].get("utilization"), fraction=True) for name in ("five_hour", "seven_day")
+        used = [window_percent(limits[name]) for name in ("five_hour", "seven_day")
                 if isinstance(limits.get(name), dict)]
     return bool(used) and all(percent is not None and percent < 100 for percent in used)
 

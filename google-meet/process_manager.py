@@ -103,15 +103,15 @@ def _pid_is_recorded_bot(pid: int, record: dict[str, Any]) -> bool:
     return argv[1:] in (_bot_argv()[1:], ["-m", "plugins.google_meet.meet_bot"])
 
 
-def _caption_language() -> str:
-    """Read the caption language from the profile running Chromium."""
+def plugin_setting(key: str) -> str:
+    """A string setting from the active profile's ``plugins.entries.google-meet.settings`` ("" when unset)."""
     from hermes_cli.config import load_config_readonly
 
     value = load_config_readonly()
-    for key in ("plugins", "entries", "google-meet", "settings", "caption_language"):
+    for part in ("plugins", "entries", "google-meet", "settings", key):
         if not isinstance(value, dict):
             return ""
-        value = value.get(key)
+        value = value.get(part)
     return value.strip() if isinstance(value, str) else ""
 
 
@@ -125,7 +125,14 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     if not _is_safe_meet_url(url):
         return {"ok": False, "error": "refusing: only https://meet.google.com/ URLs are allowed. got: " + repr(url)}
     if _pid_alive(int((_read_active() or {}).get("pid", 0))):
-        stop(reason="replaced by new meet_join")
+        stopped = stop(reason="replaced by new meet_join")
+        if stopped.get("stillAlive"):
+            return {
+                "ok": False,
+                "error": stopped.get("reason") or "previous meeting worker is still shutting down",
+                "stillAlive": bool(stopped.get("stillAlive")),
+                "pid": stopped.get("pid"),
+            }
     meeting_id = _meeting_id_from_url(url)
     out = out_dir or (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
@@ -139,7 +146,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     from tools.environments.local import served_profile_child_env
     env = {**served_profile_child_env(), "HERMES_MEET_URL": url, "HERMES_MEET_OUT_DIR": str(out),
            "HERMES_MEET_GUEST_NAME": guest_name}
-    env["_HERMES_MEET_CAPTION_LANGUAGE"] = _caption_language()
+    env["_HERMES_MEET_CAPTION_LANGUAGE"] = plugin_setting("caption_language")
     if os.environ.get("PYTHONPATH"):
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     for value, var in (
@@ -248,7 +255,7 @@ def enqueue_say(text: str) -> dict[str, Any]:
 
 
 def stop(*, reason: str = "requested") -> dict[str, Any]:
-    """SIGTERM the active bot (SIGKILL after 10s), then clear the active pointer."""
+    """SIGTERM the active bot (SIGKILL after 10s), clearing the active pointer only once shutdown completes."""
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
@@ -263,6 +270,20 @@ def stop(*, reason: str = "requested") -> dict[str, Any]:
         else:
             if _pid_is_recorded_bot(pid, active):
                 _kill(pid, signal.SIGKILL)  # windows-footgun: ok — POSIX-only plugin (google_meet registers no-op on Windows; see __init__.py)
+                for _ in range(10):
+                    if not _pid_is_recorded_bot(pid, active):
+                        break
+                    time.sleep(0.2)
+                else:
+                    # Retain active.json while the worker is still alive so later start/stop calls keep tracking it (#720).
+                    return {
+                        "ok": False,
+                        "stillAlive": True,
+                        "pid": pid,
+                        "reason": "active meeting worker did not exit before stop deadline",
+                        "meetingId": active.get("meeting_id"),
+                        "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None,
+                    }
     _active_file().unlink(missing_ok=True)
     return {"ok": True, "reason": reason, "meetingId": active.get("meeting_id"),
             "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None}

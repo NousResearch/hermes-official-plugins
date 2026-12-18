@@ -62,6 +62,7 @@ Before running the helper:
 With `--migrate-secrets`, it will also import a small allowlisted set of Hermes-compatible secrets, currently:
 
 - `TELEGRAM_BOT_TOKEN`
+- `MINIMAX_API_KEY` (global) and `MINIMAX_CN_API_KEY` (China) for direct MiniMax providers. The source endpoint selects the region for both Chat Completions and Anthropic Messages.
 
 ## Default workflow
 

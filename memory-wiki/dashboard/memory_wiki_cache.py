@@ -90,6 +90,7 @@ class SessionUnitCache:
         # floor also doubles as the smallest testable bound.
         self._max_bytes = max(1024, int(max_bytes))
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._units: dict[str, dict] = {}
         self._sizes: dict[str, int] = {}  # per-unit serialized size, for the byte bound
         self._actives: dict[str, float] = {}  # current last_active per cached key
@@ -144,37 +145,40 @@ class SessionUnitCache:
     def flush(self) -> None:
         """Persist pending stores with an atomic replace; tolerates read-only homes.
 
-        The payload is serialized under the lock but written outside it, to a
-        unique tmp path, so concurrent flushes can never interleave into one
-        half-written file. ``_dirty`` survives a failed write (read-only home)
-        so the next flush retries, and it is only cleared when no new store
-        happened while the bytes were being written.
+        ``_flush_lock`` serializes concurrent flushes so an older snapshot can
+        never overwrite a newer sidecar on disk, while ``_lock`` is still held
+        only briefly to snapshot the payload and update ``_dirty`` so
+        ``lookup()`` and ``store()`` do not block on disk I/O. ``_dirty``
+        survives a failed write (read-only home) so the next flush retries, and
+        it is only cleared when no new store happened while the bytes were
+        being written.
         """
 
         if self._path is None:
             return
-        with self._lock:
-            if not self._dirty:
-                return
-            payload = self._serialize_locked()
-            version = self._version
-        tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            # Session titles and snippets: owner-only, like state.db itself.
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp, self._path)
-        except OSError:
+        with self._flush_lock:
+            with self._lock:
+                if not self._dirty:
+                    return
+                payload = self._serialize_locked()
+                version = self._version
+            tmp = self._path.with_name(f"{self._path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             try:
-                tmp.unlink(missing_ok=True)
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                # Session titles and snippets: owner-only, like state.db itself.
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp, self._path)
             except OSError:
-                pass
-            return  # keep _dirty: the next flush retries
-        with self._lock:
-            if self._version == version:
-                self._dirty = False
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return  # keep _dirty: the next flush retries
+            with self._lock:
+                if self._version == version:
+                    self._dirty = False
 
     def stats(self) -> dict:
         with self._lock:

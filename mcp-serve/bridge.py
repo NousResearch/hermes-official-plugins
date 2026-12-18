@@ -92,6 +92,16 @@ class _StateDbVersion:
             self.close()
             return None
 
+    def latest_message_id(self) -> Optional[int]:
+        """Highest committed ``messages.id``, or None when unreadable. SQLite has one writer, so ids follow
+        commit order: every message committed later has a higher id. Call after ``read``."""
+        if self._conn is None:
+            return None
+        try:
+            return self._conn.execute("SELECT MAX(id) FROM messages").fetchone()[0] or 0
+        except sqlite3.Error:
+            return None
+
     def close(self) -> None:
         if self._conn is not None:
             self._conn.close()
@@ -118,14 +128,53 @@ def _close_quietly(db, what: str) -> None:
         logger.debug("Failed to close MCP %s SessionDB", what, exc_info=True)
 
 
+class _StoreSessionReader:
+    """Session reads on a ``persistence_assembly`` handle, in the dict shapes of the deprecated ``SessionDB``:
+    ``get_messages`` and ``list_gateway_sessions`` are the only calls the bridge makes; ``close`` releases the handle."""
+
+    def __init__(self, store):
+        self._store = store
+
+    def get_messages(self, session_id: str) -> list:
+        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id)]
+
+    def list_gateway_sessions(self, *, platform: Optional[str] = None, active_only: bool = True) -> list:
+        return [{**entry.session.as_session_row(), "last_active": entry.last_active}
+                for entry in self._store.sessions.list_gateway_sessions(platform=platform, active_only=active_only)]
+
+    def close(self) -> None:
+        self._store.close()
+
+
 def _get_session_db():
-    """SessionDB instance for reading message transcripts, or None."""
+    """Session reader for message transcripts and the gateway index, or None.
+
+    Hermes with the storage interface (``persistence_assembly``) is read through it. Older Hermes has no such
+    module and keeps the ``hermes_state_registry`` path, which newer Hermes only carries as a deprecated stand-in."""
     try:
+        from persistence_assembly import open_persistence, profile_scope
+    except ImportError:
+        open_persistence = None
+    try:
+        if open_persistence is not None:
+            return _StoreSessionReader(open_persistence(profile_scope(), eager=True))
         from hermes_state_registry import acquire
         return acquire()
     except Exception as e:
         logger.debug("SessionDB unavailable: %s", e)
         return None
+
+
+def _release_session_db(db) -> None:
+    """Release a reader from :func:`_get_session_db`."""
+    try:
+        if isinstance(db, _StoreSessionReader):
+            db.close()
+        else:
+            from hermes_state_registry import release_or_close
+            release_or_close(db)
+    except Exception:
+        logger.debug("Failed to close MCP SessionDB", exc_info=True)
 
 
 def _load_session_messages(session_id: str):
@@ -138,11 +187,7 @@ def _load_session_messages(session_id: str):
     except Exception as e:
         return None, f"Failed to read messages: {e}"
     finally:
-        try:
-            from hermes_state_registry import release_or_close
-            release_or_close(db)
-        except Exception:
-            logger.debug("Failed to close MCP SessionDB", exc_info=True)
+        _release_session_db(db)
 
 
 def _load_sessions_index() -> dict:
@@ -270,6 +315,9 @@ def _extract_attachments(msg: dict) -> list[dict]:
 
 QUEUE_LIMIT = 1000
 POLL_INTERVAL = 0.2  # seconds between DB polls (200ms)
+# A message's cursor is its state.db id times this, so every mcp-serve process and every restart agree on it.
+# Approval events, which have no row, take the free slots after the newest delivered message.
+_CURSOR_SLOTS = 1024
 
 
 @dataclass
@@ -284,24 +332,39 @@ class QueueEvent:
         return {"cursor": self.cursor, "type": self.type, "session_key": self.session_key, **self.data}
 
 
-def _ts_float(ts) -> float:
-    """Normalize a message timestamp (epoch int/float or ISO string) to float."""
-    if isinstance(ts, (int, float)):
-        return float(ts)
-    if not (isinstance(ts, str) and ts):
-        return 0.0
+def _message_id(msg) -> int:
     try:
-        return float(ts)
-    except ValueError:
+        return int(msg.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _message_events(db, index: dict, after_id: int, upto_id: Optional[int],
+                    session_key: Optional[str] = None) -> list[QueueEvent]:
+    """Message events for after_id < id <= upto_id (no upper bound when None), in id order."""
+    events = []
+    for key, entry in index.items():
+        session_id = entry.get("session_id", "")
+        if not session_id or (session_key and key != session_key):
+            continue
         try:
-            return datetime.fromisoformat(ts).timestamp()
+            messages = db.get_messages(session_id)
         except Exception:
-            return 0.0
-
-
-def _latest_ts(messages) -> float:
-    """Newest normalized timestamp among *messages* (0.0 when none)."""
-    return max((_ts_float(m.get("timestamp", 0)) for m in (messages or ())), default=0.0)
+            continue
+        for msg in messages or ():
+            msg_id = _message_id(msg)
+            if msg_id <= after_id or (upto_id is not None and msg_id > upto_id):
+                continue
+            if msg.get("role", "") not in {"user", "assistant"}:
+                continue
+            content = _extract_message_content(msg)
+            if not content:
+                continue
+            events.append(QueueEvent(msg_id * _CURSOR_SLOTS, "message", key, {
+                "role": msg.get("role", ""), "content": content[:500],
+                "timestamp": str(msg.get("timestamp", "")), "message_id": str(msg.get("id", "")),
+            }))
+    return sorted(events, key=lambda e: e.cursor)
 
 
 class EventBridge:
@@ -316,7 +379,8 @@ class EventBridge:
         self._new_event = threading.Event()
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._last_poll_timestamps: dict[str, float] = {}  # session_key -> unix timestamp
+        self._last_id = 0  # newest state.db message id delivered or baselined
+        self._launch_id = 0  # cursors from before this id are answered from state.db, not the queue
         self._pending_approvals: dict[str, dict] = {}  # populated from events
         self._db_version = _StateDbVersion()
         self._state_db_version: Optional[int] = None  # skip polling work when state.db is unchanged
@@ -386,13 +450,37 @@ class EventBridge:
             return [e.as_dict() for e in self._queue
                     if e.cursor > after_cursor and (not session_key or e.session_key == session_key)][:limit]
 
+    def _from_state_db(self, after_cursor: int, session_key: Optional[str], limit: int) -> tuple[list[dict], int]:
+        """Answer a cursor from before this process launched (a restart, or another mcp-serve process) from
+        state.db, up to the launch baseline; the queue holds only what came after. Returns the events and the
+        cursor to continue from. A cursor below one slot (0, or one from the old per-process counter) means
+        "since launch", so it never replays history."""
+        after_id = after_cursor // _CURSOR_SLOTS
+        if not 0 < after_id < self._launch_id:
+            return [], after_cursor
+        db = _get_session_db()
+        if not db:
+            return [], after_cursor
+        try:
+            events = _message_events(db, _load_sessions_index(), after_id, self._launch_id, session_key)[:limit]
+        finally:
+            _close_quietly(db, "catch-up")
+        if not events:
+            return [], self._launch_id * _CURSOR_SLOTS
+        return [e.as_dict() for e in events], after_cursor
+
     def poll_events(self, after_cursor: int = 0, session_key: Optional[str] = None, limit: int = 20) -> dict:
         """Return events since after_cursor, optionally filtered by session_key."""
-        events = self._matching(after_cursor, session_key, limit)
+        events, after_cursor = self._from_state_db(after_cursor, session_key, limit)
+        if not events:
+            events = self._matching(after_cursor, session_key, limit)
         return {"events": events, "next_cursor": events[-1]["cursor"] if events else after_cursor}
 
     def wait_for_event(self, after_cursor: int = 0, session_key: Optional[str] = None, timeout_ms: int = 30000) -> Optional[dict]:
         """Block until a matching event arrives or timeout expires."""
+        missed, after_cursor = self._from_state_db(after_cursor, session_key, 1)
+        if missed:
+            return missed[0]
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while time.monotonic() < deadline:
             # Clear BEFORE the queue check. An enqueue between the check and the clear would
@@ -426,17 +514,16 @@ class EventBridge:
     def _enqueue(self, event: QueueEvent) -> None:
         """Add an event to the queue (trimmed to QUEUE_LIMIT) and wake any waiters."""
         with self._lock:
-            self._cursor += 1
-            event.cursor = self._cursor
+            # A message arrives with its state.db cursor; an approval event takes the next free slot.
+            event.cursor = max(event.cursor, self._cursor + 1)
+            self._cursor = event.cursor
             self._queue.append(event)
             while len(self._queue) > QUEUE_LIMIT:
                 self._queue.pop(0)
         self._new_event.set()
 
     def _establish_baseline(self) -> None:
-        """Record per-session latest timestamps and the state.db signature WITHOUT
-        emitting events. Only sessions existing now are baselined; later ones
-        default to last_seen=0.0 in _poll_once, so their first message is delivered."""
+        """Record the newest message id and the state.db signature WITHOUT emitting events."""
         db = _get_session_db()
         if not db:
             return
@@ -446,16 +533,17 @@ class EventBridge:
                 self._cached_sessions_index = _load_sessions_index()
             except Exception:
                 self._cached_sessions_index = {}
-            for session_key, entry in self._cached_sessions_index.items():
-                session_id = entry.get("session_id", "")
-                if not session_id:
-                    continue
-                try:
-                    latest = _latest_ts(db.get_messages(session_id))
-                except Exception:
-                    continue
-                if latest > 0.0:
-                    self._last_poll_timestamps[session_key] = latest
+            latest = self._db_version.latest_message_id()
+            if latest is None:
+                latest = 0
+                for entry in self._cached_sessions_index.values():
+                    try:
+                        latest = max([latest, *map(_message_id, db.get_messages(entry.get("session_id", "")) or ())])
+                    except Exception:
+                        continue
+            self._last_id = self._launch_id = latest
+            with self._lock:
+                self._cursor = max(self._cursor, latest * _CURSOR_SLOTS)
         finally:
             _close_quietly(db, "baseline")
 
@@ -489,33 +577,19 @@ class EventBridge:
         if version is not None and version == self._state_db_version:
             return
         self._state_db_version = version
+        # Transcripts are read one conversation at a time. Deliver only ids committed before they are read:
+        # a commit to an already-read conversation could otherwise get a lower id than one delivered from a
+        # conversation read after it, and the cursor would move past it. Read after the version, so a later
+        # commit reopens the gate.
+        upto = self._db_version.latest_message_id()
         # Refresh the index on every change tick: one indexed query, never lags messages.
         self._cached_sessions_index = _load_sessions_index()
-
-        for session_key, entry in self._cached_sessions_index.items():
-            session_id = entry.get("session_id", "")
-            if not session_id:
-                continue
-            last_seen = self._last_poll_timestamps.get(session_key, 0.0)
-            try:
-                messages = db.get_messages(session_id)
-            except Exception:
-                continue
-            if not messages:
-                continue
-            for msg in messages:
-                if msg.get("role", "") not in {"user", "assistant"} or _ts_float(msg.get("timestamp", 0)) <= last_seen:
-                    continue
-                content = _extract_message_content(msg)
-                if not content:
-                    continue
-                self._enqueue(QueueEvent(0, "message", session_key, {
-                    "role": msg.get("role", ""), "content": content[:500],
-                    "timestamp": str(msg.get("timestamp", "")), "message_id": str(msg.get("id", "")),
-                }))
-            latest = _latest_ts(messages)
-            if latest > last_seen:
-                self._last_poll_timestamps[session_key] = latest
+        events = _message_events(db, self._cached_sessions_index, self._last_id, upto)
+        for event in events:
+            self._enqueue(event)
+        if upto is None:
+            upto = events[-1].cursor // _CURSOR_SLOTS if events else self._last_id
+        self._last_id = max(self._last_id, upto)
 
 
 # --- MCP Server ---------------------------------------------------------------

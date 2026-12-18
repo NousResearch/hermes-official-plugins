@@ -377,8 +377,8 @@ def build_daily_logs(db, *, limit_days: int = 60, cache=None) -> list[dict]:
         return []
     limit = max(limit_days * 25, 100)
     while True:
-        # The daily log is an activity record: it keeps cron and subagent runs (#379), so a profile
-        # with frequent scheduled jobs can need far more than 25 sessions a day.
+        # The daily log is an activity record: it keeps non-conversation runs (#379, #808), so a
+        # profile with frequent workers can need far more than 25 sessions a day.
         sessions = _recent_sessions(db, limit=limit, conversations_only=False)
         logs = _daily_logs_from_units(_session_units(db, sessions, cache))
         if len(sessions) < limit:
@@ -472,41 +472,6 @@ def _day_epoch_bounds(date: str) -> tuple[float, float] | None:
         return None
 
 
-def _sessions_for_day(
-    db,
-    date: str,
-    *,
-    max_sessions: int = _SINGLE_DAY_SESSION_BUDGET,
-    max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
-) -> list[dict]:
-    """Return sessions overlapping ``date``, bounded by session and message budgets."""
-    bounds = _day_epoch_bounds(date)
-    if bounds is None:
-        return []
-    day_start, day_end = bounds
-    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
-    selected: list[dict] = []
-    msg_total = 0
-    for session in sessions:
-        info = _session_info(session)
-        started = float(info.get("started_at") or 0)
-        last_active = float(info.get("last_active") or started)
-        if last_active < day_start or started >= day_end:
-            continue
-        msg_count = int(
-            (session.get("message_count") if isinstance(session, dict) else None)
-            or info.get("message_count")
-            or 0
-        )
-        if selected and (len(selected) >= max_sessions or msg_total + msg_count > max_messages):
-            break
-        selected.append(session)
-        msg_total += msg_count
-        if len(selected) >= max_sessions or msg_total >= max_messages:
-            break
-    return selected
-
-
 def get_daily_log(
     db,
     date: str,
@@ -515,19 +480,65 @@ def get_daily_log(
     max_sessions: int = _SINGLE_DAY_SESSION_BUDGET,
     max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
 ) -> dict | None:
-    """Return one daily memory log by ``YYYY-MM-DD`` date, or ``None``."""
+    """Return one daily memory log, marking a budget-limited result as partial."""
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or ""):
         return None
-    day_sessions = _sessions_for_day(
-        db, date, max_sessions=max_sessions, max_messages=max_messages
-    )
-    if not day_sessions:
+    bounds = _day_epoch_bounds(date)
+    if bounds is None:
         return None
-    for day in _daily_logs_from_units(_session_units(db, day_sessions, cache)):
-        if day["date"] == date:
-            return day
-    return None
+    day_start, day_end = bounds
+    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
+    units: list[dict] = []
+    remaining = max(0, max_messages)
+    # Beyond a full window, there may be older matching sessions unless even
+    # the last visible activity predates the requested day.
+    truncated = len(sessions) >= _DAILY_SESSION_CAP and min(
+        _session_info(session)["last_active"] for session in sessions
+    ) >= day_start
+    for session in sessions:
+        info = _session_info(session)
+        if info["last_active"] < day_start or info["started_at"] >= day_end:
+            continue
+        unit = cache.lookup(session) if cache is not None else None
+        if unit is None:
+            if remaining <= 0 or int(session.get("message_count") or 0) > remaining:
+                truncated = True
+                continue
+            messages = db.get_messages(session["id"], limit=remaining + 1)
+            if len(messages) > remaining:
+                # One lookahead row detects stale metadata; never cache a partial unit.
+                remaining = 0
+                truncated = True
+                continue
+            remaining -= len(messages)
+            unit = _build_session_unit(session, messages)
+            if cache is not None:
+                unit["fingerprint"] = _cache_module().session_fingerprint(session)
+                cache.store(unit)
+        if not any(bucket["day_key"] == date for bucket in unit["days"]):
+            continue
+        if len(units) >= max_sessions:
+            truncated = True
+            break
+        units.append(unit)
+
+    day = next((day for day in _daily_logs_from_units(units) if day["date"] == date), None)
+    if not truncated:
+        return day
+    if day is None:
+        day = {
+            "date": date,
+            "started_at_min": None,
+            "last_active_max": None,
+            "session_count": 0,
+            "message_count": 0,
+            "subjects": [],
+            "sessions": [],
+            "work_items": [],
+        }
+    day["truncated"] = True
+    return day
 
 
 def build_memory_notes(memory_dir: Path | None = None) -> dict:
@@ -587,12 +598,15 @@ def build_memory_overview(
     }
 
 
-# Cron scaffolding and delegated subagents are activity records, not conversations. Their prompt
-# text otherwise dominates the subject index and the Recent sessions list (#379). The daily log
-# keeps full coverage: it is an activity record, so it still includes them. The filter runs in the
-# query so the limit counts conversations: filtering after it left Recent sessions empty whenever the
-# newest rows were all cron runs.
-NON_CONVERSATION_SOURCES = ("cron", "subagent")
+# Automation and internal worker sessions are activity records, not conversations. Their prompt text
+# otherwise dominates the subject index and the Recent sessions list (#379, #808). This tuple is the
+# union of core's persistence.conversation.sessions.INTERNAL_LISTING_SOURCES and
+# tools.session_search_tool._HIDDEN_SESSION_SOURCES, plus cron. Keep it self-contained so the plugin
+# remains compatible with older Hermes versions that do not expose those current internal modules.
+# The daily log keeps full coverage: it is an activity record, so it still includes these sessions.
+# Filtering in the query makes the limit count conversations; filtering afterward can leave Recent
+# sessions empty whenever the newest rows are all internal runs.
+NON_CONVERSATION_SOURCES = ("cron", "subagent", "tool", "kanban", "oneshot")
 
 _CORE_CACHE_MODULE = "hermes_dashboard_plugin_memory_wiki_cache"
 _CACHE_LOAD_LOCK = threading.Lock()
@@ -682,8 +696,8 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     derived here in local time; cached units keep their day bucket until the
     session's next write, which is an acceptable staleness window.
 
-    Non-conversation sources (``cron``, ``subagent``) are excluded from the
-    subject index (#379) and read only by daily logs (via ``session`` and
+    Non-conversation sources are excluded from the subject index (#379, #808)
+    and read only by daily logs (via ``session`` and
     ``days``), so their units omit top-level ``candidates`` and
     ``snippets_by_slug`` instead of caching dead-weight subject data (#678).
     """

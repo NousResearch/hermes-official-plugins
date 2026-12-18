@@ -18,6 +18,7 @@ from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 from agent.secret_scope import get_secret
 from hermes_constants import get_hermes_home
 from .meetings import (
+    TeamsMeetingArtifactNotFoundError,
     download_recording_artifact,
     enrich_meeting_with_call_record,
     fetch_preferred_transcript_text,
@@ -327,7 +328,10 @@ class TeamsMeetingPipeline:
             fallback_name = f"{recording.artifact_id}.mp4"
             recording_name = Path(recording.display_name or fallback_name).name
             recording_path = Path(tmp_dir) / (fallback_name if recording_name in ("", ".", "..") else recording_name)
-            await download_recording_artifact(self.graph_client, meeting_ref, recording, recording_path)
+            try:
+                await download_recording_artifact(self.graph_client, meeting_ref, recording, recording_path)
+            except TeamsMeetingArtifactNotFoundError as exc:
+                raise TeamsPipelineArtifactNotFoundError(str(exc)) from exc
             audio_path = await self._prepare_audio_path(recording_path)
             job = self._persist_job(job, status="transcribing_audio")
             result = await asyncio.to_thread(self.transcribe_fn, str(audio_path), self.config.stt_model)

@@ -98,3 +98,37 @@ def test_register_force_backs_up_existing_blob(monkeypatch, tmp_path, capsys):
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == "b2xk\n"
     assert blob.read_text(encoding="utf-8") == "bmV3YmxvYg==\n"
+
+
+@pytest.mark.parametrize("register", [False, True])
+def test_rotation_persists_both_tokens(monkeypatch, tmp_path, register):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from xchat_plugin import adapter, api
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("XCHAT_ACCESS_TOKEN", "old")
+    monkeypatch.setenv("XCHAT_REFRESH_TOKEN", "first")
+    monkeypatch.setenv("XCHAT_CLIENT_ID", "client")
+    monkeypatch.setenv("XCHAT_USER_ID", "")
+    monkeypatch.setattr(adapter, "_read_key_blob", lambda: "blob")
+    saved = {}
+    monkeypatch.setattr("hermes_cli.config.save_env_value", saved.__setitem__)
+    response = Mock(status_code=200)
+    response.json.return_value = {"access_token": "new", "refresh_token": "second"}
+    http = AsyncMock()
+    http.post.return_value = response
+    monkeypatch.setattr(api.XChatApi, "_http", lambda self: http)
+
+    async def lookup(self):
+        await self._refresh_access_token()
+        return {}
+
+    monkeypatch.setattr(api.XChatApi, "get_my_user", lookup)
+    if register:
+        assert xchat_cli.cmd_register(force=False) == 1
+    else:
+        assert "error" in asyncio.run(adapter._standalone_send(None, "123", "hello"))
+    http.post.assert_awaited_once()
+    assert saved == {"XCHAT_ACCESS_TOKEN": "new", "XCHAT_REFRESH_TOKEN": "second"}

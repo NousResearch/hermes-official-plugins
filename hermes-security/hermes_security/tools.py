@@ -120,10 +120,13 @@ def error_envelope(exc):
     return {"ok": False, "error": {"code": "internal_error", "message": "Security operation failed"}}
 
 
+def _encode_ok(result):
+    return json.dumps({"ok": True, "result": export_document(result)}, ensure_ascii=True, allow_nan=False)
+
+
 def encode_result(result, *, args=None, cap=True):
     """Return valid JSON even when a result exceeds the model-facing limit."""
-    envelope = {"ok": True, "result": export_document(result)}
-    raw = json.dumps(envelope, ensure_ascii=True, allow_nan=False)
+    raw = _encode_ok(result)
     if cap and len(raw) > MAX_RESULT_CHARS:
         args = args or {}
         # Do not cut JSON mid-string or suggest that omitted records were returned.
@@ -174,11 +177,28 @@ def make_handler(name: str, get_service: Callable):
             service = get_service()
             result = getattr(service, _METHODS.get(suffix, suffix))(**opts)
             _after_call(service, suffix, args, result, session_id)
-            return encode_result(result, args=args)
+            return encode_result(_fit_coverage(suffix, args, result), args=args)
         except Exception as exc:
             return json.dumps(error_envelope(exc))
 
     return handler
+
+
+def _fit_coverage(suffix, args, result):
+    """Coverage results drop their listed exclusions, keeping the counts, rather than be omitted at the tool cap."""
+    if suffix == "get" and args.get("section") == "coverage":
+        coverage = result
+    elif suffix == "checkpoint" and isinstance(result, dict):
+        coverage = result.get("coverage")
+    else:
+        return result
+    files = coverage.get("files") if isinstance(coverage, dict) else None
+    if not isinstance(files, dict) or not isinstance(files.get("excluded"), list) or not files["excluded"]:
+        return result
+    if len(_encode_ok(result)) <= MAX_RESULT_CHARS:
+        return result
+    coverage = {**coverage, "files": {**files, "excluded": [], "excludedTruncated": True}}
+    return coverage if suffix == "get" else {**result, "coverage": coverage}
 
 
 def _after_call(service, suffix, args, result, session_id):

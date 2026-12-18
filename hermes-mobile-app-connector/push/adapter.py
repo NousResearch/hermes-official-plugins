@@ -151,7 +151,19 @@ def _post_notify(relay_url, install_key, payload):
         return resp.status, resp.read().decode("utf-8", "replace")[:500]
 
 
-def _notify_failure(status, response):
+def _log_relay_outcome(http_status, result):
+    fields = []
+    if isinstance(result, dict):
+        status = result.get("status")
+        if status in ("sent", "muted", "filtered", "skipped"):
+            fields.append(f"status={status}")
+        for name in ("sent", "failed", "pruned", "filtered"):
+            if type(result.get(name)) in (int, float):
+                fields.append(f"{name}={result[name]}")
+    logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
+
+
+def _notify_failure(status, response, *, log_outcome=False):
     """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
     purpose (a muted conversation, the devices' preferences, a duplicate)."""
     if status != 200:
@@ -159,9 +171,11 @@ def _notify_failure(status, response):
     try:
         result = json.loads(response)
     except ValueError:
-        return ""
+        result = None
     if isinstance(result, dict) and result.get("status") == "failed":
         return f"delivery failed: {response}"
+    if log_outcome:
+        _log_relay_outcome(status, result)
     return ""
 
 
@@ -290,8 +304,9 @@ def _creation_source(platform):
 
 
 # What a Hermes with the plugin session accessors says about the running turn:
-# ``ctx.turn_client()`` names the client that submitted it, ``ctx.session_viewers()``
-# the clients attached to its session, ``ctx.turn_origin()`` the Hermes producer that
+# ``ctx.turn_client()`` names the client that submitted it, ``ctx.active_clients()``
+# the clients live across the gateway (falling back to ``ctx.session_viewers()``, the
+# clients attached to its session), ``ctx.turn_origin()`` the Hermes producer that
 # started it, where Hermes knows one. A Hermes without them, or an accessor that fails,
 # leaves the fact unknown.
 _UNKNOWN = object()
@@ -416,30 +431,31 @@ def _quiet_while_active():
 
 
 def _active_at_computer(viewer, active_seconds):
-    """Whether *viewer* (one of ``session_viewers()``) is a computer whose user gave input less
-    than *active_seconds* ago and that can get the user's attention itself. A viewer of a shape
-    Hermes does not report (a kind that is not a string, an idle time that is not a number of
-    seconds from 0 up, a ``can_alert`` that is neither a boolean nor ``None``) does not count."""
+    """Whether *viewer* (one of ``active_clients()`` or ``session_viewers()``) is a computer
+    whose user gave input less than *active_seconds* ago and that can get the user's attention
+    itself. A client of a shape Hermes does not report (a kind that is not a string, an idle time
+    that is not a number of seconds from 0 up, a ``can_alert`` that is neither a boolean nor
+    ``None``) does not count."""
     if not isinstance(viewer, dict) or not isinstance(viewer.get("kind"), str):
         return False
     if viewer["kind"] not in _COMPUTER_CLIENT_KINDS:
         return False
     idle, can_alert = viewer.get("idle_seconds"), viewer.get("can_alert")
     if isinstance(idle, bool) or not isinstance(idle, (int, float)):
-        return False  # None: no input seen from it in this session.
+        return False  # None: no input seen from it.
     # The threshold is a finite number of seconds, so NaN and infinity are never within it.
     return 0 <= idle < active_seconds and (can_alert is True or can_alert is None)
 
 
 def _desktop_active(facts, active_seconds):
     """Whether the user is active at a computer (``hermes.desktop_active``), by known *facts*
-    (``_turn_facts``): the turn's client is a Desktop or Webapp, and a Desktop or Webapp attached
-    to the session is active (``_active_at_computer``). That need not be the computer that sent
-    the turn."""
-    client, viewers = facts
+    (``_turn_facts``): the turn's client is a Desktop or Webapp, and a Desktop or Webapp reported
+    as present (via ``active_clients()``, else ``session_viewers()``) is active
+    (``_active_at_computer``). That need not be the computer that sent the turn."""
+    client, present = facts
     if client is None or client.get("kind") not in _COMPUTER_CLIENT_KINDS:
         return False
-    return any(_active_at_computer(viewer, active_seconds) for viewer in viewers)
+    return any(_active_at_computer(viewer, active_seconds) for viewer in present)
 
 
 def _present_for_unattributed_turn(platform, facts):
@@ -450,8 +466,8 @@ def _present_for_unattributed_turn(platform, facts):
     client for it (``turn_client()`` is ``None``), the turn runs on one of Hermes' own surfaces
     (``_OWN_SURFACES``: an app, Desktop, TUI or CLI session; never a messaging platform, the API
     server or the curator, and cron and Kanban runs are decided before) under a platform the hook
-    named, and a Desktop or Webapp attached to its session is active (``_active_at_computer``).
-    Anything else says no."""
+    named, and a Desktop or Webapp reported as present (via ``active_clients()``, else
+    ``session_viewers()``) is active (``_active_at_computer``). Anything else says no."""
     if facts is _UNKNOWN or facts[0] is not None or not platform or platform not in _OWN_SURFACES:
         return False
     origin = _plugin_session_fact("turn_origin")
@@ -461,21 +477,35 @@ def _present_for_unattributed_turn(platform, facts):
     return any(_active_at_computer(viewer, active_seconds) for viewer in facts[1])
 
 
+def _turn_presence():
+    """The computers present for the running turn: ``ctx.active_clients()`` (gateway-wide across
+    live connections) when this Hermes exposes it and answers with a list or tuple, else
+    ``ctx.session_viewers()`` (attached to this session), else ``_UNKNOWN``."""
+    clients = _plugin_session_fact("active_clients")
+    if isinstance(clients, (list, tuple)):
+        return clients
+    viewers = _plugin_session_fact("session_viewers")
+    if isinstance(viewers, (list, tuple)):
+        return viewers
+    return _UNKNOWN
+
+
 def _turn_facts(fields, platform):
-    """What Hermes says about a finished turn whose reply is its own: ``(client, viewers)``, from
-    ``turn_client()`` and ``session_viewers()``. Both or neither: ``_UNKNOWN`` when either accessor
-    is missing, raises or answers in a shape it does not give (``_well_formed_client``, a list).
-    A delegated child's completion and a webhook run's reply are no client's turn: for them
-    neither accessor is read, and their push is today's."""
+    """What Hermes says about a finished turn whose reply is its own: ``(client, present)``, from
+    ``turn_client()`` and ``active_clients()`` (falling back to ``session_viewers()``). Both or
+    neither: ``_UNKNOWN`` when ``turn_client()`` is missing, raises or answers in a shape it does
+    not give (``_well_formed_client``), or when neither presence accessor answers with a list or
+    tuple. A delegated child's completion and a webhook run's reply are no client's turn: for them
+    no accessor is read, and their push is today's."""
     if _delegated_turn(fields) or platform in _WEBHOOK_SURFACES:
         return _UNKNOWN
     client = _plugin_session_fact("turn_client")
     if client is _UNKNOWN or not _well_formed_client(client):
         return _UNKNOWN
-    viewers = _plugin_session_fact("session_viewers")
-    if not isinstance(viewers, (list, tuple)):
+    present = _turn_presence()
+    if present is _UNKNOWN:
         return _UNKNOWN
-    return client, viewers
+    return client, present
 
 
 def _turn_source(fields, platform, facts):
@@ -499,8 +529,8 @@ def _origin_metadata(fields, *, use_context=False):
     session_id = str(fields.get("session_id") or fields.get("session_key") or "")
     if use_context and not source and not session_id:
         # An addressed message (send(), no hook): the session that sent it.
-        source = _session_env("HERMES_SESSION_PLATFORM").strip().lower()
-        session_id = _session_env("HERMES_SESSION_ID")
+        source = _turn_session_env("HERMES_SESSION_PLATFORM").strip().lower()
+        session_id = _turn_session_env("HERMES_SESSION_ID")
         # A child can inherit the parent's messaging platform in its tool
         # context. Hermes' task-local/subprocess marker identifies the actual
         # caller without mutating the parent's environment.
@@ -615,7 +645,8 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         if k not in ("title", "thread_id", "desktop_active") and not str(k).startswith("_")
         and isinstance(v, (str, int, float, bool))
     }
-    hermes.update(_origin_metadata(meta, use_context=True))
+    # A manually triggered job doesn't belong to the turn that requested it.
+    hermes.update(_origin_metadata(meta, use_context=not (cron_result or meta.get("job_id"))))
     # The apps file a notification by its sealed kind (the relay sees only the public one).
     hermes.setdefault("kind", payload["kind"])
     if payload["kind"] == "delivery" and not hermes.get("session_id"):
@@ -711,15 +742,15 @@ class PushAdapter(BasePlatformAdapter):
                 detail = exc.read().decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
-            logger.warning("push relay rejected notification: %s %s", exc.code, detail)
+            logger.warning("push relay rejected notification: HTTP %s", exc.code)
             return SendResult(success=False, error=f"HTTP {exc.code}: {detail}")
         except Exception as exc:
-            logger.warning("push relay unreachable: %s", exc)
+            logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response)
+        failure = _notify_failure(status, response, log_outcome=True)
         if failure:
-            logger.warning("push relay did not deliver the notification: %s", failure)
+            logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
         return SendResult(success=True, message_id=None)
 
@@ -790,7 +821,7 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response)
+    failure = _notify_failure(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
     return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}
@@ -840,7 +871,7 @@ def _activity_profile():
 
 def _activity_begin(fields):
     """Show this turn on the Live Activity, if a person is watching it: not
-    cron, Kanban, subagents, webhooks or messaging platforms."""
+    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms."""
     session_id = str(fields.get("session_id") or "")
     platform = str(fields.get("platform") or "").lower()  # "subagent" for a delegated child
     tracker = _activity()
@@ -976,7 +1007,7 @@ def _on_session_end(*args, **kwargs):
         })
         return
     if (session_id.startswith(_UNATTENDED_SESSION_PREFIXES) or platform in _UNATTENDED_SOURCES
-            or os.getenv("HERMES_KANBAN_TASK")):
+            or os.getenv("HERMES_KANBAN_TASK") or _session_source() in _UNATTENDED_SOURCES):
         return
     if not _gateway_platform_notifies(platform):
         return
@@ -1303,6 +1334,24 @@ def _session_env(name):
         return ""
 
 
+def _turn_session_env(name):
+    """Once turns bind sessions, the process environment may name an unrelated turn."""
+    try:
+        from gateway import session_context
+        bound = getattr(session_context, "bound_session_env", None)
+        engaged = getattr(session_context, "session_context_engaged", None)
+        if not (callable(bound) and callable(engaged) and engaged()):
+            return _session_env(name)
+    except Exception:
+        logger.debug("Could not check session context", exc_info=True)
+        return _session_env(name)
+    try:
+        return str(bound(name) or "")
+    except Exception:
+        logger.debug("Could not read the sending turn's session", exc_info=True)
+        return ""
+
+
 # Whether this Hermes reports every wait on a person through
 # ``on_human_input_request`` (0.21.6+): only once a person is asked, never for a
 # Smart-mode decision or an approval that joins one already asked, with the
@@ -1569,8 +1618,8 @@ def _first_string(mapping, keys):
 # Desktop's sessions; their agents run as "desktop" ("gui" in a managed worker), and
 # the gateway itself calls them "local".
 _OWN_SURFACES = frozenset({"", "ios", "android", "gui", "web", "desktop", "cli", "tui", "local"})
-# Turns no person waits on: Kanban workers.
-_UNATTENDED_SOURCES = frozenset({"kanban"})
+# Turns no person waits on: Kanban workers and oneshot runs (hermes chat -q / -z).
+_UNATTENDED_SOURCES = frozenset({"kanban", "oneshot"})
 # Turns an incoming webhook started: no person asked, and a silent run says nothing.
 _WEBHOOK_SURFACES = frozenset({"webhook", "msgraph_webhook"})
 # The mobile app's Show Source switch removes these names again: change both together.

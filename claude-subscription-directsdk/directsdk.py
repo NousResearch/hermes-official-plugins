@@ -31,19 +31,19 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
+        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
-        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, max_concurrent, observe_rate_limit,
-        reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
+        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -1166,7 +1166,7 @@ class Client:
                 # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
                 resolved = resolve_claude(self.command, env)
                 if resolved is None:
-                    raise ClaudeCodeMissing(INSTALL_HINT)
+                    raise ClaudeCodeMissing(missing_hint(self.command, env))
                 if self._rejected_console_key:
                     raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
                 apply_config_dir(env)
@@ -1304,13 +1304,15 @@ class Client:
                         raise RuntimeError('Claude request cancelled')
                 for index, frame in enumerate(frames):
                     frame = copy.deepcopy(frame)
-                    if frame['type'] == 'user' and index < len(frames) - 1:
-                        frame['shouldQuery'] = False
-                    elif frame['type'] == 'user':
-                        # Hermes' text, never a command line: native runs a turn that opens with one of its built-in
-                        # names (/skills, /help, /cost) as a local command even under --disable-slash-commands, and
-                        # answers with no model request (#550). Native's own SDK mark for such a message.
+                    if frame['type'] == 'user':
+                        # Every user frame is Hermes' text, never a line typed at native's prompt; native's own SDK
+                        # mark says so. Unmarked, native runs a turn that opens with a built-in name (/skills, /help,
+                        # /cost) as a local command even under --disable-slash-commands (#550), on replay too, and
+                        # notes "The user @-mentioned X" for any @word in a replayed turn, including memory recall
+                        # Hermes injected (#852). The mark changes nothing else upstream.
                         frame['text_not_typed'] = True
+                        if index < len(frames) - 1:
+                            frame['shouldQuery'] = False
                     send(json.dumps(frame, allow_nan=False) + '\n')
                     if frame.get('shouldQuery') is False:
                         while True:
@@ -1423,7 +1425,15 @@ class Client:
                         # The child's own HOME, not Hermes': that is where native looked for ~/.claude.
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
-                        raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}')
+                        # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
+                        # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
+                        if (self._login and pool_has_another_login(self._login)
+                                and login_confirmed_signed_in(resolved, env)):
+                            raise ClaudeAPIError(
+                                f'Native authentication error (login verified signed in; native: {native_error}; '
+                                f'cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', 401)
+                        hint = logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'), pooled=bool(self._login))
+                        raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', hint)
                     native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
                     if native_error_code == 'rate_limit' and rejected_reset is not None:
                         raise ClaudeAPIError('Native API error: ' + native_error, native_status,

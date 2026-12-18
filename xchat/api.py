@@ -61,6 +61,17 @@ class XChatRateLimited(XChatApiError):
         self.reset_epoch = reset_epoch
 
 
+async def persist_rotated_tokens(access_token: str, refresh_token: str) -> None:
+    try:
+        from hermes_cli.config import save_env_value
+
+        save_env_value("XCHAT_ACCESS_TOKEN", access_token)
+        if refresh_token:
+            save_env_value("XCHAT_REFRESH_TOKEN", refresh_token)
+    except Exception:
+        logger.warning("[xchat] failed to persist rotated OAuth tokens", exc_info=True)
+
+
 class XChatApi:
     """Async client bound to one bot account's OAuth2 user token."""
 
@@ -373,10 +384,11 @@ class XChatApi:
         max_bytes = get_inbound_media_max_bytes()
         await self.ensure_token()
         url = f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}"
-        headers = {"Authorization": f"Bearer {self._access_token}"}
+        token_used = self._access_token
+        headers = {"Authorization": f"Bearer {token_used}"}
         async with self._http().stream("GET", url, headers=headers) as resp:
             if resp.status_code == 401 and self.can_refresh:
-                await self._refresh_access_token()
+                await self._refresh_access_token(token_used)
                 headers = {"Authorization": f"Bearer {self._access_token}"}
                 async with self._http().stream("GET", url, headers=headers) as retry:
                     if retry.status_code >= 300:

@@ -299,9 +299,6 @@ def migrate_command(args):
     # Migrating tokens while OpenClaw or the gateway is active causes conflicts (e.g. Telegram 409).
     _warn_if_openclaw_running(opts.yes)
     _warn_if_gateway_running(opts.yes)
-    # Ensure config.yaml exists before migration tries to read it
-    if not get_config_path().exists():
-        save_config(load_config())
     run_migrator = _load_migrator(MIGRATION_SCRIPT, opts)
     if run_migrator is None or not _preview_migration(run_migrator, opts):
         return
@@ -309,6 +306,8 @@ def migrate_command(args):
     if _confirm(opts.yes, "Proceed with migration?", default=True, declined="Migration cancelled.",
                 non_tty=("Non-interactive session — preview only.",
                          "To execute, re-run with: hermes import-agent openclaw --yes")):
+        if not get_config_path().exists():
+            save_config(load_config())
         _apply_migration(run_migrator, opts)
     # Source directory is left untouched — archiving is `hermes claw cleanup`'s job.
 

@@ -142,12 +142,33 @@ The allowlist and the hidden set are fixed when the backend starts, so a command
 changing `PATH`. The listing of the home directory is read at every command, so a directory you create
 on the host shows up in the next command.
 
+#### Mount precedence for the HOME policy
+
+When the `HOME` policy, explicit `binds`, the working directory (`terminal.cwd`) and hidden paths overlap, `bwrap` receives them in a fixed order:
+
+1. **Empty `HOME` tmpfs (`--tmpfs $HOME`)**: starts with an empty home directory so nothing under `$HOME` is exposed by default.
+2. **Allowlisted top-level entries**: non-dot entries (under `home_default_deny: dot`) and allowlisted dot entries not covered by `hidden_paths` are bound in. Dot entries are always read-only (`--ro-bind-try`); non-dot entries are writable only when `$HOME` falls inside a writable root.
+3. **Default-deny subdirectories (`~/.config`, `~/.local`, `~/.local/share`)**: each directory is sealed with its own `--tmpfs`, and only allowlisted children (not covered by `hidden_paths`) are mounted read-only inside it.
+4. **Explicit `binds` and the working directory, strictly below `$HOME`**: applied **after** steps 1-3, so one at or above a default-deny directory (`~/.config`, say) covers that tmpfs and grants the requested access. A bind or `terminal.cwd` at `$HOME` itself or a parent is mounted **before** step 1 and is covered by the `$HOME` tmpfs: if writable, it makes the visible non-dot entries writable, but it does not reveal hidden dot entries or unseal the default-deny directories. A bind that puts a different directory over `$HOME` or a parent replaces the HOME layout: only the hidden-path masks still apply.
+5. **Hidden paths (`hide` and built-in credential stores)**: applied **after** explicit binds. Any hidden directory inside a visible mount is masked with `--tmpfs` and any hidden file with an empty `--ro-bind`, so credentials and `hide` paths stay hidden even when a broader bind or working directory encloses them.
+6. **Backend mounts**: the sandbox's own state and scratch directories, staged chat inputs, hidden CA bundles and, under a profile `terminal.home_mode`, the profile home are bound on top of the masks.
+7. **Read-only remounts (`--remount-ro`)**: `$HOME` and every default-deny tmpfs **not** covered by a mount from step 4 are remounted read-only so commands cannot create new top-level entries. Default-deny directories covered by an operator bind are skipped so `bwrap` preserves the operator's bind and does not fail on a non-mountpoint path.
+
+Some combinations that cannot preserve the policy stop the backend with a `ValueError` naming the setting to fix. Others only log a warning: under the default `home_default_deny: dot`, a `HOME` that is not a usable directory gets no HOME layout, so its dot entries are not hidden by default (known credential stores are still masked), and a read-write bind that fails validation is skipped. Errors include:
+
+- `home_default_deny: all` when `HOME` is not a usable directory (`HOME ... is not a usable directory, so nothing under it could be hidden`).
+- A read-only operator bind that cannot be bound safely (`<bind> is read-only, but the bubblewrap backend cannot bind it safely`).
+- `terminal.cwd` set to `/` (`terminal.cwd must not be / with the bubblewrap backend`).
+- A `terminal.home_mode` profile home that cannot be bound safely (`terminal.home_mode=... cannot be bound safely`).
+
 ### The Hermes home
 
 The Hermes home (`HERMES_HOME`, normally `.hermes` in your home directory) is hidden as well. A few
 directories under it stay reachable: the directories where Hermes stages what you hand the agent in a
 chat (`HERMES_HOME/attachments`, `HERMES_HOME/images`, `HERMES_HOME/composer-pastes`), read-only at
-their own paths so the agent can open the file its prompt names; the backend's own state directory
+their own paths so the agent can open the file its prompt names; the skills directory
+(`HERMES_HOME/skills`), read-only so the agent can run a skill's bundled scripts but not edit them
+(`skills.external_dirs` entries elsewhere under the Hermes home stay hidden); the backend's own state directory
 (`HERMES_HOME/sandboxes/bwrap-*`) and the Hermes scratch directory (`HERMES_HOME/cache/scratch`, the
 path Hermes names in its system prompt and points `TMPDIR`, `TMP` and `TEMP` at). On the host the
 scratch directory is shared by every Hermes process and session, so the sandbox mounts its own

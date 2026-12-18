@@ -1084,5 +1084,179 @@ class QuietWhileActiveTests(PresenceTestCase):
         self.assertEqual([p["kind"] for p in self.sent], ["approval", "clarify", "reply"])
 
 
+@unittest.skipUnless(_hermes_presence_accessors() and callable(getattr(_hermes_presence_accessors(), "active_clients", None)),
+                     "needs a Hermes checkout with plugin_session.active_clients on PYTHONPATH")
+class HermesActiveClientsAccessorTests(unittest.TestCase):
+    """The plugin against a Hermes checkout exposing ``plugin_session.active_clients``."""
+
+    def setUp(self):
+        self.adapter = load_module("adapter.py")
+        ps = _hermes_presence_accessors()
+        self.adapter._ctx = types.SimpleNamespace(
+            turn_client=ps.turn_client,
+            active_clients=ps.active_clients,
+            session_viewers=ps.session_viewers,
+            session_surface=ps.session_surface,
+            **{name: getattr(ps, name) for name in ("session_source", "in_delegated_child", "turn_origin")
+               if callable(getattr(ps, name, None))},
+        )
+        self.sent = []
+        self.adapter._deliver_in_background = lambda payload, relay=None: self.sent.append(payload)
+        self.adapter._report_activity = lambda *args: None
+
+    def test_outside_a_gateway_turn_active_clients_is_empty(self):
+        self.assertEqual(self.adapter._plugin_session_fact("active_clients"), [])
+        finish_turn(self.adapter, "20261120_101500_abcdef", "Done.", "cli")
+        [payload] = self.sent
+        self.assertEqual(payload["hermes"]["source"], self.adapter._creation_source("cli"))
+        self.assertNotIn("desktop_active", payload["hermes"])
+
+    def test_active_clients_drives_pc_wide_presence_for_real_turn_origin_wake(self):
+        if not callable(getattr(self.adapter._ctx, "turn_origin", None)):
+            self.skipTest("needs plugin_session.turn_origin")
+        _real_turn(self, "process_notification")
+        with patch.object(self.adapter._ctx, "session_viewers", list), \
+                patch.object(self.adapter._ctx, "active_clients", lambda: [viewer(idle_seconds=5)]):
+            finish_turn(self.adapter, "local-1", "Done.", "local")
+        [payload] = self.sent
+        self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+
+
+class ActiveClientsTests(PresenceTestCase):
+    """PC-wide presence via ``ctx.active_clients()`` with fallback to ``ctx.session_viewers()``."""
+
+    def setUp(self):
+        super().setUp()
+        self.clients = []
+        self.ctx.active_clients = lambda: self.read("active_clients", self.clients)
+
+    def test_active_clients_marks_desktop_active_even_when_session_viewers_is_empty(self):
+        self.client = DESKTOP
+        self.viewers = []
+        for clients in ([viewer(idle_seconds=5)], (viewer(kind="webapp", idle_seconds=12, basis="page"),)):
+            with self.subTest(clients=clients):
+                self.reads.clear()
+                self.clients = clients
+                payload = self.reply()
+                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+                self.assertEqual(self.reads, ["turn_client", "active_clients"])
+
+    def test_empty_idle_or_unalertable_active_clients_means_not_active_without_falling_back(self):
+        self.client = DESKTOP
+        self.viewers = [viewer(idle_seconds=1)]  # Must NOT be consulted when active_clients() gives a list.
+        cases = [[], (), [viewer(idle_seconds=300)], [viewer(idle_seconds=600)], [viewer(idle_seconds=None)],
+                 [viewer(can_alert=False)], [viewer(kind="mobile", idle_seconds=1)],
+                 [viewer(kind="tui", idle_seconds=1)], [viewer(kind=None, idle_seconds=1)]]
+        for clients in cases:
+            with self.subTest(clients=clients):
+                self.reads.clear()
+                self.clients = clients
+                payload = self.reply()
+                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", False))
+                self.assertEqual(self.reads, ["turn_client", "active_clients"])
+
+    def test_falls_back_to_session_viewers_when_active_clients_absent_raises_or_malformed(self):
+        self.client = DESKTOP
+        self.viewers = [viewer(idle_seconds=4)]
+        # Raises -> logs DEBUG once and falls back to session_viewers().
+        self.failing = {"active_clients"}
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            payload = self.reply()
+        self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self.reads, ["turn_client", "active_clients", "session_viewers"])
+        self.failing.clear()
+        # Non-list/tuple -> falls back to session_viewers().
+        for bad in [None, "desktop", {"kind": "desktop"}, 42, viewer()]:
+            with self.subTest(bad=bad):
+                self.reads.clear()
+                self.clients = bad
+                payload = self.reply()
+                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+                self.assertEqual(self.reads, ["turn_client", "active_clients", "session_viewers"])
+        # Absent (older Hermes) -> falls back silently without logging.
+        del self.ctx.active_clients
+        self.reads.clear()
+        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
+            payload = self.reply()
+        self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+        self.assertEqual(self.reads, ["turn_client", "session_viewers"])
+
+    def test_both_presence_accessors_unavailable_means_todays_push(self):
+        self.client = DESKTOP
+        self.clients = None
+        self.viewers = None
+        payload = self.reply()
+        self.assertEqual(payload["hermes"]["source"], "gui")
+        self.assertNotIn("desktop_active", payload["hermes"])
+        self.failing = {"active_clients", "session_viewers"}
+        payload = self.reply()
+        self.assertEqual(payload["hermes"]["source"], "gui")
+        self.assertNotIn("desktop_active", payload["hermes"])
+
+    def test_mobile_submitted_turns_are_never_suppressed_by_active_computer(self):
+        self.clients = [viewer(idle_seconds=1)]
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        for client, expected_source in [(IPHONE, "ios"), (ANDROID, "android"), ({"kind": "mobile"}, "mobile")]:
+            with self.subTest(client=client):
+                self.client = client
+                payload = self.reply()
+                self.assertEqual(payload["hermes"]["source"], expected_source)
+                self.assertNotIn("desktop_active", payload["hermes"])
+
+    def test_unattributed_turns_use_active_clients_with_allow_listed_origins(self):
+        self.client = None
+        self.viewers = []
+        self.clients = [viewer(idle_seconds=5)]
+        for origin in ("delegation_result", "process_notification"):
+            with self.subTest(origin=origin):
+                self.origin = origin
+                payload = self.reply(platform="local")
+                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+        # Non-allow-listed origin stays today's push even with an active computer.
+        self.origin = "restart_resume"
+        payload = self.reply(platform="local")
+        self.assertEqual(payload["hermes"]["source"], "gui")
+        self.assertNotIn("desktop_active", payload["hermes"])
+        # Empty active_clients -> phone notifies (today's push).
+        self.origin = "process_notification"
+        self.clients = []
+        payload = self.reply(platform="local")
+        self.assertEqual(payload["hermes"]["source"], "gui")
+        self.assertNotIn("desktop_active", payload["hermes"])
+
+    def test_quiet_while_active_follows_active_clients(self):
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        self.client = DESKTOP
+        self.viewers = []
+        self.clients = [viewer(idle_seconds=5)]
+        before = len(self.sent)
+        finish_turn(self.adapter, "local-1", "Done.", "desktop")
+        self.assertEqual(self.sent[before:], [])
+        # When PC is idle or cannot alert, phone notifies.
+        for clients in ([], [viewer(idle_seconds=300)], [viewer(can_alert=False)]):
+            with self.subTest(clients=clients):
+                self.clients = clients
+                payload = self.reply()
+                self.assertIs(payload["hermes"]["desktop_active"], False)
+
+    def test_approvals_questions_failed_cron_and_webhooks_never_read_active_clients(self):
+        self.client = DESKTOP
+        self.clients = [viewer(idle_seconds=1)]
+        self.adapter._on_human_input_request(kind="approval", request_id="r1", session_id="local-1",
+                                             session_key="route", platform="local", prompt="rm -rf build")
+        self.adapter._on_human_input_request(kind="clarify", request_id="r2", session_id="local-1",
+                                             session_key="route", platform="local", prompt="Which?")
+        finish_turn(self.adapter, "local-1", "Partial.", "desktop", failed=True)
+        with patch.object(self.adapter, "_webhook_route_delivers_to_push", lambda: False):
+            self.reply("s-hook", "webhook")
+        self.ctx.current_cron_execution = lambda: types.SimpleNamespace(job_id="job-1", job_name="Brief")
+        redactor = types.ModuleType("agent.redact")
+        redactor.redact_sensitive_text = lambda text, *, force: text
+        with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.redact": redactor}):
+            finish_turn(self.adapter, "local-cron", "Brief ready.", "cron")
+        self.assertNotIn("active_clients", self.reads)
+
+
 if __name__ == "__main__":
     unittest.main()

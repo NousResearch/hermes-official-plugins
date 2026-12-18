@@ -6,12 +6,59 @@ set -euo pipefail
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
 OK="${GREEN}✔${NC}"; FAIL="${RED}✘${NC}"; WARN="${YELLOW}⚠${NC}"
 
-TWOZERO_URL="https://www.404zero.com/pisang/twozero.tox"
+# Pinned twozero component release (#727). Maintainers update TWOZERO_VERSION,
+# TWOZERO_URL, and TWOZERO_SHA256 together when qualifying a new upstream release
+# (see touchdesigner/README.md -> "Updating the twozero pin").
+TWOZERO_VERSION="${TWOZERO_VERSION:-4.097}"
+TWOZERO_URL="${TWOZERO_URL:-https://wablabuda.com/plugin/twozero/versions/twozero_install_4_097.tox}"
+TWOZERO_SHA256="${TWOZERO_SHA256:-b369db16df27000dcbc791d88194f575da1e11f253a5b449963647b865e673c2}"
 TOX_PATH="$HOME/Downloads/twozero.tox"
 HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_CFG="${HERMES_HOME_DIR}/config.yaml"
 MCP_PORT=40404
 MCP_ENDPOINT="http://localhost:${MCP_PORT}/mcp"
+
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+verify_tox_artifact() {
+    local file="$1"
+    if [[ ! -s "$file" ]]; then
+        echo -e " ${FAIL} Downloaded artifact is empty"
+        return 1
+    fi
+    # Reject HTML error pages mistakenly saved as .tox
+    if head -c 256 "$file" | grep -qiE '<!doctype html|<html'; then
+        echo -e " ${FAIL} Downloaded artifact looks like an HTML error page, not a .tox component"
+        return 1
+    fi
+    if [[ ! "$TWOZERO_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo -e " ${FAIL} TWOZERO_SHA256 is missing or malformed; refusing to trust twozero.tox"
+        return 1
+    fi
+    local actual expected
+    if ! actual="$(compute_sha256 "$file")"; then
+        echo -e " ${FAIL} Neither sha256sum nor shasum is available to verify TWOZERO_SHA256"
+        return 1
+    fi
+    # tr, not ${var,,}: macOS ships Bash 3.2.
+    actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+    expected="$(printf '%s' "$TWOZERO_SHA256" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$actual" != "$expected" ]]; then
+        echo -e " ${FAIL} Checksum mismatch for twozero.tox (expected ${expected}, got ${actual})"
+        return 1
+    fi
+    echo -e " ${OK} Verified SHA-256 checksum (${actual})"
+    return 0
+}
 
 manual_steps=()
 
@@ -31,15 +78,22 @@ fi
 
 # ── 2. Ensure twozero.tox exists ──
 if [[ -f "$TOX_PATH" ]]; then
+    # A file already there is the user's own copy (possibly a newer twozero); leave it alone.
     echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
 else
-    echo -e " ${WARN} twozero.tox not found — downloading..."
-    if curl -fSL -o "$TOX_PATH" "$TWOZERO_URL" 2>/dev/null; then
-        echo -e " ${OK} Downloaded twozero.tox to ${TOX_PATH}"
+    echo -e " ${WARN} twozero.tox not found — downloading (${TWOZERO_VERSION})..."
+    mkdir -p "$(dirname "$TOX_PATH")"
+    tmp_tox="$(mktemp "${TOX_PATH}.XXXXXX")"
+    trap 'rm -f "${tmp_tox:-}"' EXIT
+    if curl -fSL --proto '=https' --tlsv1.2 --max-time 60 -o "$tmp_tox" "$TWOZERO_URL" 2>/dev/null \
+        && verify_tox_artifact "$tmp_tox"; then
+        mv -f "$tmp_tox" "$TOX_PATH"
+        echo -e " ${OK} Downloaded and verified twozero.tox to ${TOX_PATH}"
     else
-        echo -e " ${FAIL} Failed to download twozero.tox from ${TWOZERO_URL}"
+        rm -f "$tmp_tox"
+        echo -e " ${FAIL} Failed to download or verify twozero.tox from ${TWOZERO_URL}"
         echo "       Please download manually and place at ${TOX_PATH}"
-        manual_steps+=("Download twozero.tox from ${TWOZERO_URL} to ${TOX_PATH}")
+        manual_steps+=("Download and verify twozero.tox from ${TWOZERO_URL} to ${TOX_PATH}")
     fi
 fi
 
@@ -58,13 +112,64 @@ if nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
     echo -e " ${OK} Port ${MCP_PORT} is open"
 
     # ── 5. Verify MCP endpoint responds ──
-    resp=$(curl -s --max-time 3 "$MCP_ENDPOINT" 2>/dev/null || true)
-    if [[ -n "$resp" ]]; then
-        echo -e " ${OK} MCP endpoint responded at ${MCP_ENDPOINT}"
+    # GET /mcp reports the hub and its connected TouchDesigner instances.
+    curl_rc=0
+    resp=$(curl -fs --max-time 3 --max-filesize 1048576 "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
+    if [[ "$curl_rc" -eq 0 ]]; then
+        hub_status=0
+        python3 -I -c '
+import json, sys
+try:
+    hub = json.loads(sys.stdin.buffer.read())
+except (ValueError, RecursionError):
+    sys.exit(3)
+if not isinstance(hub, dict) or hub.get("hub") is not True:
+    sys.exit(3)
+instances = hub.get("instances")
+if not isinstance(instances, dict):
+    sys.exit(3)
+sys.exit(0 if instances else 2)
+' <<< "$resp" 2>/dev/null || hub_status=$?
+    elif [[ "$curl_rc" -eq 22 || "$curl_rc" -eq 63 ]]; then
+        hub_status=3
     else
-        echo -e " ${WARN} Port open but MCP endpoint returned empty response"
-        manual_steps+=("Verify MCP is enabled in twozero settings")
+        hub_status=4
     fi
+
+    case "$hub_status" in
+        0)
+            echo -e " ${OK} MCP endpoint responded at ${MCP_ENDPOINT}"
+            ;;
+        2)
+            echo -e " ${WARN} twozero hub is running at ${MCP_ENDPOINT}, but no TouchDesigner instance is registered"
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("Open or reload a TouchDesigner project containing the twozero.tox COMP")
+            manual_steps+=("Verify MCP is enabled: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        3)
+            echo -e " ${WARN} Port ${MCP_PORT} responded at ${MCP_ENDPOINT}, but it does not look like a twozero MCP hub (another service may be using port ${MCP_PORT})"
+            manual_steps+=("Check whether another service is using port ${MCP_PORT} and free the port if needed")
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("In TD: drag twozero.tox into the network editor and click Install")
+            manual_steps+=("Enable MCP: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        4)
+            echo -e " ${WARN} Port ${MCP_PORT} is open, but ${MCP_ENDPOINT} did not return a complete HTTP response (timed out, stalled, or a non-HTTP service may be using port ${MCP_PORT})"
+            manual_steps+=("Check whether TouchDesigner / the twozero hub is stalled or a non-HTTP service is using port ${MCP_PORT}, then inspect manually: curl -fs ${MCP_ENDPOINT}")
+            if [[ "$td_running" == false ]]; then
+                manual_steps+=("Launch TouchDesigner")
+            fi
+            manual_steps+=("Verify MCP is enabled: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        *)
+            echo -e " ${WARN} Port ${MCP_PORT} responded at ${MCP_ENDPOINT}, but could not verify the JSON payload automatically (python3 unavailable or failed)"
+            manual_steps+=("Inspect the endpoint response manually: curl -fs ${MCP_ENDPOINT}")
+            ;;
+    esac
 else
     echo -e " ${WARN} Port ${MCP_PORT} is not open"
     if [[ "$td_running" == true ]]; then

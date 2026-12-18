@@ -1,7 +1,9 @@
 """#43: the extra_usage setting acts on the signal Claude Code already reports (rate_limit_event's
 isUsingOverage, get_usage's extra_usage + full plan windows), before the next request is billed."""
+import contextlib
 import json
 import logging
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -62,6 +64,15 @@ def native(profile, tmp_path, monkeypatch):
     extra_usage.reset()
 
 
+def _switch_notice(error, verdict):
+    """The detail core's "Provider fallback" line shows for this error (its handler stashes it, the switch quotes it)."""
+    from agent.api_error_summary import ApiErrorSummaryMixin
+    from agent.fallback_notice import fallback_trigger_text, record_fallback_trigger
+    agent = SimpleNamespace(api_key=None, _anthropic_api_key=None)
+    record_fallback_trigger(agent, verdict.reason, ApiErrorSummaryMixin._summarize_api_error(error))
+    return fallback_trigger_text(agent, verdict.reason)
+
+
 @pytest.mark.parametrize("mode", ["notify", "stop", "ask", "stpo"])
 def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog):
     """notify (the default) warns once per window; stop and ask refuse the next request before it is billed; an
@@ -84,8 +95,13 @@ def test_a_spilling_window_follows_the_extra_usage_setting(native, mode, caplog)
     message = str(raised.value)
     assert time.strftime("%Y-%m-%dT%H:%M", time.gmtime(RESETS)) in message
     verdict = classify_api_error(raised.value, provider=PLUGIN_NAME, model="sonnet")
-    assert verdict.reason == FailoverReason.billing and not verdict.retryable and not verdict.should_fallback
+    # Teknium's ruling: a plan limit moves to the next pooled login, then the user's fallback_providers, with a notice.
+    assert (verdict.reason, verdict.retryable, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.billing, False, True, True)
+    assert not verdict.error_context.get("usage_window")  # core's "never switch providers" mark
     assert verdict.error_context["display_message"] == message
+    assert _switch_notice(raised.value, verdict).startswith(
+        f"billing or quota exhausted: HTTP 429: Claude plan limit reached (resets at {time.strftime('%Y-%m-%dT%H:%M', time.gmtime(RESETS))}")
     if mode == "ask":
         assert "extra_usage_allowed_until" in message
         _settings(extra_usage="ask", extra_usage_allowed_until=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(RESETS)))
@@ -118,6 +134,26 @@ def test_a_fresh_process_under_stop_asks_claude_code_before_the_first_turn(nativ
         native()
         native()
     assert native.spawns() == (0 if refused else 2) and len(probes) == 1
+
+
+@pytest.mark.parametrize("logged_in", [False, None], ids=["signed-out", "status-unknown"])
+def test_a_missing_login_under_stop_is_a_sign_in_not_used_up_usage(native, monkeypatch, logged_in):
+    # #835: Claude Code answers get_usage without plan limits when it has no login. That is no extra-usage
+    # verdict: refuse as signed out (Hermes offers the sign-in), not as a plan limit (it offered billing).
+    # Only an explicit loggedIn false says so; an unreadable status keeps the fail-closed usage refusal.
+    import directsdk_setup
+    from extra_usage import ClaudeExtraUsageBlocked
+    _settings(extra_usage="stop")
+    _usage_probe(monkeypatch, json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "hermes-usage", "response": {"rate_limits_available": False}}}) + "\n")
+    monkeypatch.setattr(directsdk_setup, "read_auth_status",
+                        lambda *_: None if logged_in is None else {"loggedIn": logged_in})
+    expected = directsdk_setup.ClaudeCodeLoggedOut if logged_in is False else ClaudeExtraUsageBlocked
+    with pytest.raises(expected) as raised:
+        native()
+    assert type(raised.value) is expected and native.spawns() == 0
+    if logged_in is False:  # with no fallback this is the whole reply: it names the sign-in, not just the problem
+        assert "auth login`" in str(raised.value)
 
 
 def _usage_probe(monkeypatch, answer):
@@ -192,3 +228,68 @@ def test_a_get_usage_refusal_names_the_window_that_holds_the_account(native, mon
     context = extract_api_error_context(raised.value)
     assert context.get("subscription_window") == window
     assert context.get("reset_at") == (pytest.approx(1893628800, abs=1) if window else None)
+
+
+def test_a_usage_check_that_times_out_once_is_asked_again_before_stop_refuses(native, monkeypatch):
+    # #841: one slow get_usage answer dropped the message under stop. Ask once more; send if the retry can tell.
+    import directsdk_setup
+    import extra_usage
+    _settings(extra_usage="stop")
+    answers = iter([subprocess.TimeoutExpired("claude", 8),
+                    _answer({"extra_usage": {"is_enabled": True}, "limits": [{"kind": "session", "percent": 50}]})])
+    probes, sleeps = [], []
+
+    def fake_run(argv, **kwargs):
+        probes.append(argv)
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(stdout=answer, returncode=0)
+    monkeypatch.setattr(directsdk_setup.subprocess, "Popen", popen_from_run(fake_run, turns=directsdk_setup.subprocess.Popen))
+    monkeypatch.setattr(extra_usage.time, "sleep", sleeps.append)
+    native()
+    assert native.spawns() == 1 and len(probes) == 2 and sleeps == [extra_usage._RETRY_S]
+
+
+def _limits(percent):
+    return {"extra_usage": {"is_enabled": True},
+            "limits": [{"kind": "session", "percent": percent, "resets_at": "2030-01-01T00:00:00Z"}]}
+
+
+TIMED_OUT = (None, "Claude Code did not answer in time")
+
+
+@pytest.mark.parametrize("mode", ["stop", "ask"])
+@pytest.mark.parametrize("answers, refused, probed_again", [
+    ([TIMED_OUT, (_limits(50), None)], None, False),
+    ([TIMED_OUT, (_limits(100), None)], "resets at 2030-01-01T00:00:00Z", False),
+    ([TIMED_OUT, TIMED_OUT], "did not answer in time", True),  # still unknown: refuse, and remember nothing
+    ([TIMED_OUT, (None, "Claude Code returned no plan limits")], "returned no plan limits", True),
+    ([(None, "Claude Code returned no plan limits")], "returned no plan limits", True),  # not slow: no retry
+], ids=["retry-within", "retry-spilling", "retry-timed-out", "retry-unknown", "no-retry"])
+def test_only_a_timed_out_usage_check_is_retried_and_only_once(monkeypatch, mode, answers, refused, probed_again):
+    import extra_usage
+    extra_usage.reset()
+    calls, sleeps = list(answers), []
+    monkeypatch.setattr(extra_usage.time, "sleep", sleeps.append)
+    settings = {"extra_usage": mode}
+    setting = lambda key, default="": settings.get(key, default)
+    if refused:
+        with pytest.raises(extra_usage.ClaudeExtraUsageBlocked, match=refused):
+            extra_usage.admit("k", setting, lambda: calls.pop(0))
+    else:
+        extra_usage.admit("k", setting, lambda: calls.pop(0))
+    assert calls == [] and sleeps == ([extra_usage._RETRY_S] if len(answers) == 2 else [])
+    # An answer is kept for the next turn; an unknown is not, so the next turn asks again.
+    calls.append((_limits(50), None))
+    with contextlib.suppress(extra_usage.ClaudeExtraUsageBlocked):  # a kept spilling answer refuses again
+        extra_usage.admit("k", setting, lambda: calls.pop(0))
+    assert (calls == []) is probed_again
+
+
+@pytest.mark.parametrize("mode", ["allow", "notify"])
+def test_modes_that_never_refuse_never_ask(mode):
+    import extra_usage
+    extra_usage.reset()
+    extra_usage.admit("k", lambda key, default="": mode if key == "extra_usage" else default,
+                      lambda: pytest.fail("allow and notify must not run the usage check"))

@@ -13,7 +13,7 @@ def _adapter(authorized):
     adapter = weixin.WeixinAdapter(
         weixin.PlatformConfig(enabled=True, token="test-token", extra={"account_id": "test-account"})
     )
-    adapter.set_authorization_check(lambda *_a, **_kw: authorized)
+    adapter.set_authorization_check(authorized if callable(authorized) else lambda *_a, **_kw: authorized)
     adapter._poll_session = object()
     adapter._token = ""
     adapter._download_media = AsyncMock(return_value=("/tmp/x.png", "image/png"))
@@ -53,6 +53,20 @@ async def test_unapproved_sender_gets_no_media_work_and_the_pairing_reply_keeps_
     adapter._send_text_chunk = _chunk
     await adapter.send("stranger", "Your pairing code is 123456")
     assert sent == ["ctx-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_authorization_check_defers_media_like_a_refusal():
+    def _raises(*_a, **_kw):
+        raise RuntimeError("pairing store unreadable")
+
+    adapter = _adapter(_raises)
+
+    await adapter._process_message(dict(_IMAGE_DM))
+
+    adapter._download_media.assert_not_called()
+    adapter._token_store.set.assert_not_called()
+    assert len(adapter.events) == 1 and adapter.events[0].media_urls == []
 
 
 @pytest.mark.asyncio

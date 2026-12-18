@@ -50,6 +50,9 @@ _ERRORS = {
     'conflict': (409, 'The current record state does not permit this action.'),
     'sealed': (409, 'This scan is sealed.'),
     'policy_denied': (403, 'This action is not authorized by the safety policy.'),
+    # A folder the plugin refuses (the home directory, the filesystem root, one that is not there) is
+    # a fixable request, not a server fault: the reason is logged, the client gets the mapped 4xx.
+    'target_error': (400, 'The selected folder cannot be scanned.'),
 }
 
 
@@ -98,6 +101,11 @@ class SecurityRoute(APIRoute):
             except RequestValidationError:
                 return _error('invalid_input')
             except SecurityError as exc:
+                if exc.code == 'target_error':
+                    # A refused target is a fixable request, not a server fault: the client gets the
+                    # mapped 4xx and the reason goes to the gateway log. These messages are fixed
+                    # strings from target validation, so they carry no user data.
+                    _log.info('%s %s refused its target: %s', request.method, request.url.path, str(exc))
                 return _error(exc.code)
             except Exception:
                 # The client only sees a generic message; the gateway log keeps the cause.

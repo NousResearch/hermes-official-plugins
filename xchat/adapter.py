@@ -1678,12 +1678,11 @@ async def _standalone_send(
                     conv = ev.get("conversation_id")
                     if conv and canonical == chat_id:
                         canonical = str(conv)
-                    if (
-                        ev.get("type") == "KeyChange"
-                        and ev.get("verified") is True
-                        and ev.get("key_version") is not None
-                    ):
-                        verified_versions.add(str(ev["key_version"]))
+                    # chatxdk 0.4.x names the version ``key_version``, 0.8.x
+                    # ``conversation_key_version``.
+                    kc_version = ev.get("conversation_key_version") or ev.get("key_version")
+                    if ev.get("type") == "KeyChange" and ev.get("verified") is True and kc_version:
+                        verified_versions.add(str(kc_version))
                 conv_keys = (batch.get("conversation_keys") or {}).get("keys") or {}
                 # Only treat a backlog key as usable when decrypt_batch emitted
                 # a verified KeyChange event for it: chat_xdk returns raw keys

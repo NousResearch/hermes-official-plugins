@@ -99,6 +99,7 @@ _MD_RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
 _MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _MD_QUOTE = re.compile(r"^\s{0,3}>\s?")
 _MD_BULLET = re.compile(r"^(\s*)[-*+]\s+")
+_MD_TABLE_SEPARATOR = re.compile(r":?-+:?")
 _MD_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _MD_STRONG = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
@@ -107,11 +108,75 @@ _MD_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
 _MD_CODE = re.compile(r"`([^`\n]+)`")
 
 
+def _table_cells(raw):
+    raw = raw.strip()
+    if "|" not in raw or raw == "|":
+        return None
+    row = raw[1:] if raw.startswith("|") else raw
+    if row.endswith("|"):
+        prefix = row[:-1]
+        if (len(prefix) - len(prefix.rstrip("\\"))) % 2 == 0:
+            row = prefix
+    cells = []
+    start = 0
+    index = 0
+    while index < len(row):
+        if row[index] == "\\":
+            index += 2
+            continue
+        if row[index] == "|":
+            cells.append(row[start:index])
+            start = index + 1
+        index += 1
+    cells.append(row[start:])
+    return [cell.replace(r"\|", "|").strip() for cell in cells]
+
+
+def _plain_table_row(headers, cells):
+    labels = [_plain_notification_text(cell) for cell in headers]
+    values = [_plain_notification_text(cell) for cell in cells]
+    return ", ".join(f"{label}: {value}" if label else value
+                     for label, value in zip(labels, values) if value)
+
+
 def _plain_notification_text(text):
     """*text* without markdown syntax, keeping its words and line structure."""
     lines = []
-    for raw in str(text or "").splitlines():
-        if _MD_FENCE.match(raw) or _MD_RULE.match(raw):
+    raw_lines = str(text or "").splitlines()
+    in_fence = False
+    index = 0
+    while index < len(raw_lines):
+        raw = raw_lines[index]
+        if _MD_FENCE.match(raw):
+            in_fence = not in_fence
+            index += 1
+            continue
+        headers = _table_cells(raw) if not in_fence and index + 1 < len(raw_lines) else None
+        separator = _table_cells(raw_lines[index + 1]) if headers else None
+        if headers and separator and len(headers) == len(separator) and all(
+            _MD_TABLE_SEPARATOR.fullmatch(cell) for cell in separator
+        ):
+            row_index = index + 2
+            rows = []
+            while row_index < len(raw_lines) and raw_lines[row_index].strip():
+                cells = _table_cells(raw_lines[row_index])
+                if cells is None:
+                    break
+                rows.append(cells)
+                row_index += 1
+            if rows:
+                for cells in rows:
+                    line = _plain_table_row(headers, cells)
+                    if line:
+                        lines.append(line)
+            else:
+                header = ", ".join(filter(None, (_plain_notification_text(cell).strip() for cell in headers)))
+                if header:
+                    lines.append(header)
+            index = row_index
+            continue
+        if _MD_RULE.match(raw):
+            index += 1
             continue
         line = _MD_HEADING.sub("", raw)
         line = _MD_QUOTE.sub("", line)
@@ -124,6 +189,7 @@ def _plain_notification_text(text):
         line = _MD_EMPHASIS.sub(lambda m: m.group(1) or m.group(2), line)
         if line.strip() or (lines and lines[-1]):
             lines.append(line.rstrip())
+        index += 1
     return "\n".join(lines).strip()
 
 

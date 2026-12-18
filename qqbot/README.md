@@ -83,7 +83,7 @@ platforms:
       markdown_support: true       # QQ markdown (msg_type 2); config only
       dm_policy: "pairing"         # pairing | open | allowlist | disabled
       allow_from: ["user_openid_1"]
-      group_policy: "allowlist"    # open | allowlist | disabled | pairing
+      group_policy: "allowlist"    # open | allowlist | disabled | pairing (pairing admits no groups)
       group_allow_from: ["group_openid_1"]
       group_require_mention: true  # true = reply only when @-ed; false = every group message
       group_history_limit: 20      # non-@ lines kept until the next @ (0 disables)

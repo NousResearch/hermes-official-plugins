@@ -126,5 +126,49 @@ class TestGroupReplyGate:
     def test_mention_tag_is_stripped(self):
         from qqbot_plugin.adapter import QQAdapter
 
-        assert QQAdapter._strip_at_mention("<@!1903885637> hello") == "hello"
+        assert QQAdapter._strip_at_mention("<@!1903885637> hello", "1903885637") == "hello"
         assert QQAdapter._strip_at_mention("@BotUser hello there") == "hello there"
+
+    def test_only_this_bots_tag_is_stripped(self):
+        from qqbot_plugin.adapter import QQAdapter
+
+        assert QQAdapter._strip_at_mention(
+            "<@!1903885637> ask <@!42>", "1903885637") == "ask <@!42>"
+        assert QQAdapter._strip_at_mention(
+            "<@!1903885637> @Alice hi", "1903885637") == "@Alice hi"
+        assert QQAdapter._strip_at_mention("<@!1903885637>", "1903885637") == ""
+
+    def test_is_you_mention_id_is_stripped_when_it_differs_from_the_app_id(self):
+        from qqbot_plugin.adapter import QQAdapter
+
+        payload = {"mentions": [{"id": "bot-openid", "is_you": True}]}
+        assert QQAdapter._strip_at_mention("<@!bot-openid> status", "1903885637", payload) == "status"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("require_mention", [True, False])
+    async def test_bot_message_is_neither_dispatched_nor_buffered(self, require_mention):
+        adapter = _adapter(group_require_mention=require_mention)
+        payload = _group("echo", msg_id="1")
+        payload["author"]["bot"] = True
+        await adapter._on_message("GROUP_MESSAGE_CREATE", payload)
+        adapter.handle_message.assert_not_awaited()
+        assert adapter._group_context.drain("g1") == []
+
+    @pytest.mark.asyncio
+    async def test_at_message_that_mentions_another_member_keeps_that_tag(self):
+        adapter = _adapter()
+        payload = _group("<@!1903885637> ask <@!42>", msg_id="1")
+        await adapter._on_message("GROUP_MESSAGE_CREATE", payload)
+        assert adapter.handle_message.await_args.args[0].text == "ask <@!42>"
+
+    @pytest.mark.asyncio
+    async def test_slash_command_leaves_pending_context_for_the_next_at(self):
+        adapter = _adapter()
+        await adapter._on_message("GROUP_MESSAGE_CREATE", _group("earlier line", msg_id="1"))
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("@bot /status", msg_id="2"))
+        assert adapter.handle_message.await_args.args[0].channel_context is None
+
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("@bot go on", msg_id="3"))
+        event = adapter.handle_message.await_args.args[0]
+        assert event.text == "go on"
+        assert "earlier line" in event.channel_context

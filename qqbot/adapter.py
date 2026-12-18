@@ -20,7 +20,6 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import time
 import uuid
 from datetime import datetime, UTC
@@ -65,8 +64,9 @@ from .utils import coerce_list as _coerce_list, build_user_agent, describe_conne
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_activation import (
-    GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, config_flag, detect_mentioned,
-    history_limit, per_group_require_mention, resolve_require_mention)
+    GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
+    detect_mentioned, history_limit, per_group_require_mention, resolve_require_mention,
+    strip_bot_mention)
 from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
@@ -917,6 +917,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
             return
+        # Full-push mode delivers other bots' messages, and this bot's own replies, as
+        # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.
+        if author.get("bot"):
+            return
         mentioned = detect_mentioned(event_type, d, content, self._app_id)
         require_mention = resolve_require_mention(
             group_openid, global_default=self._group_require_mention,
@@ -930,8 +934,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 "[%s] Group %s: buffered non-mention message (event=%s)",
                 self._log_tag, group_openid, event_type)
             return
-        text = self._strip_at_mention(content) if mentioned else content
-        pending = self._group_context.drain(group_openid)
+        text = self._strip_at_mention(content, self._app_id, d) if mentioned else content
+        # A slash command is answered by core without a model turn, so buffered lines
+        # would be dropped with it. Keep them for the next @ that starts a turn.
+        pending = [] if text.startswith("/") else self._group_context.drain(group_openid)
         channel_context = GroupContextBuffer.format_context_block(pending) if pending else None
         await self._ingest(
             d, msg_id, text, d.get("attachments"), timestamp,
@@ -1864,10 +1870,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return self._chat_type_map.get(chat_id, "c2c")
 
     @staticmethod
-    def _strip_at_mention(content: str) -> str:
-        """Drop ``<@!app_id>`` tags and a leading ``@name`` prefix."""
-        stripped = re.sub(r"<@!?\d+>", "", content or "")
-        return re.sub(r"^@\S+\s*", "", stripped.strip()).strip()
+    def _strip_at_mention(content: str, app_id: str = "", payload: Optional[dict[str, Any]] = None) -> str:
+        """Drop the ``<@!id>`` tags that address this bot, or else a leading ``@name`` prefix."""
+        return strip_bot_mention(content, bot_mention_ids(payload or {}, app_id))
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
         normalized_target = str(target).strip().lower()

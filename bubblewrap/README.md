@@ -147,7 +147,9 @@ on the host shows up in the next command.
 The Hermes home (`HERMES_HOME`, normally `.hermes` in your home directory) is hidden as well. A few
 directories under it stay reachable: the directories where Hermes stages what you hand the agent in a
 chat (`HERMES_HOME/attachments`, `HERMES_HOME/images`, `HERMES_HOME/composer-pastes`), read-only at
-their own paths so the agent can open the file its prompt names; the backend's own state directory
+their own paths so the agent can open the file its prompt names; the skills directory
+(`HERMES_HOME/skills`), read-only so the agent can run a skill's bundled scripts but not edit them
+(`skills.external_dirs` entries elsewhere under the Hermes home stay hidden); the backend's own state directory
 (`HERMES_HOME/sandboxes/bwrap-*`) and the Hermes scratch directory (`HERMES_HOME/cache/scratch`, the
 path Hermes names in its system prompt and points `TMPDIR`, `TMP` and `TEMP` at). On the host the
 scratch directory is shared by every Hermes process and session, so the sandbox mounts its own

@@ -163,7 +163,9 @@ CA_BUNDLE_VARS: tuple[str, ...] = (
 # @file: reference), so each is bound back read-only at its own path; core
 # lists the same directories for its container backends
 # (tools/credential_files.py _CACHE_DIRS). Read-only, so a command cannot
-# plant a file there that a later turn would take for an upload.
+# plant a file there that a later turn would take for an upload. The
+# skills dir rides along so a skill's bundled scripts run at the path
+# skill_view names (#837); skill_manage writes it in-process, not here.
 STAGED_INPUT_DIRS: tuple[str, ...] = ("attachments", "images", "composer-pastes", "skills")
 
 DEFAULT_PROFILE = "network"

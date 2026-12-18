@@ -705,7 +705,10 @@ def _store_unreadable_error(stores: Iterable[GoogleAccountStore]) -> Optional[Au
         if os.name == "nt":
             remedy = f'from an elevated prompt run: icacls "{path.parent}" /reset /t'
         else:
-            remedy = f'run: sudo chown -R "$(id -un)" "{path.parent}"'
+            remedy = (
+                f"give the folder back to your user with your system's admin tools, e.g. from your own "
+                f'login shell run chown -R "$(id -un)" "{path.parent}" with administrator rights'
+            )
         logger.warning("Google account store at %s is not readable by this process: %s", path, exc)
         return _err(
             f"The saved Google AI Ultra sign-in at {path} exists but this process cannot read it "

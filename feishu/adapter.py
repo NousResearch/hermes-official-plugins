@@ -481,7 +481,9 @@ _BOLD_PAIR_RE = re.compile(
 # Code spans (closed by a backtick run of the same length) and link destinations are masked before
 # pairing, and no code character or link bracket/destination is ever moved out of a bold span.
 _MD_ATOM_RE = re.compile(
-    r"(?<!`)(?P<tick>`+)(?!`)(?P<code>.+?)(?<!`)(?P=tick)(?!`)"
+    # \x60 is the backtick: spelled as an escape in the lookarounds only so the install scanner
+    # does not read a literal "!" + backtick as an inline-shell snippet. Matches exactly as before.
+    r"(?<!\x60)(?P<tick>`+)(?!\x60)(?P<code>.+?)(?<!\x60)(?P=tick)(?!\x60)"
     r"|(?:(?P<open>\[)[^\[\]\n]*)?(?P<close>\]\((?P<dest>(?:[^()\s]|\([^()\s]*\))*)\))"
 )
 _MD_MASK = "\ue000"

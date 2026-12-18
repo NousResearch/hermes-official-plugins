@@ -1507,3 +1507,95 @@ def test_interactions_function_result_preserves_audio_blocks():
             ],
         }
     ]
+
+
+def test_helium_release_models_display_names_and_static_models():
+    ep = load_plugin_module("error_policy")
+    acct = load_plugin_module("account")
+    api_key = load_plugin_module("api_key")
+
+    assert ep.RELEASE_MODELS[0] == "gemini-4-hydrogen"
+    assert ep.RELEASE_MODELS[1] == "gemini-helium"
+    assert "gemini-4-helium" not in ep.RELEASE_MODELS
+    assert acct.FALLBACK_MODELS == ep.RELEASE_MODELS
+
+    assert ep.MODEL_DISPLAY_NAMES["gemini-helium"] == "Gemini Helium"
+    assert ep.MODEL_DISPLAY_NAMES["gemini-4-helium"] == "Gemini Helium"
+    for model_id in ("gemini-helium", "gemini-4-helium", "google/gemini-helium", "gemini/gemini-4-helium"):
+        assert ep.model_display_name(model_id) == "Gemini Helium"
+
+    assert api_key.gemini.static_models[0] == "gemini-3.8-flash"
+    hydrogen_idx = api_key.gemini.static_models.index("gemini-4-hydrogen")
+    assert api_key.gemini.static_models[hydrogen_idx + 1] == "gemini-helium"
+    assert "gemini-4-helium" not in api_key.gemini.static_models
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-helium", "gemini-4-helium", "google/gemini-helium", "gemini/gemini-4-helium"],
+)
+def test_helium_thinking_levels_and_config(model):
+    acct = load_plugin_module("account")
+    wire = load_plugin_module("interactions")
+
+    expected_levels = ("minimal", "low", "medium", "high", "xhigh")
+    assert acct.current_model_id(model) is None
+    assert acct._thinking_levels(model) == (expected_levels, "high")
+    assert acct._setup_efforts(model) == expected_levels
+    assert "minimal" in wire._THINKING_LEVELS
+    assert "xhigh" in wire._THINKING_LEVELS
+
+    for unset in (None, {}, {"enabled": True}):
+        assert acct._thinking_config(model, unset) == {"includeThoughts": True, "thinkingLevel": "high"}
+    for disabled in ({"enabled": False}, {"enabled": False, "effort": "high"}, {"effort": "none"}, {"effort": "disabled"}):
+        assert acct._thinking_config(model, disabled) == {"includeThoughts": False, "thinkingLevel": "minimal"}
+    for level in expected_levels:
+        assert acct._thinking_config(model, {"effort": level}) == {"includeThoughts": True, "thinkingLevel": level}
+    assert acct._thinking_config(model, {"effort": "max"}) == {"includeThoughts": True, "thinkingLevel": "xhigh"}
+
+    assert acct.google_ai_ultra.build_extra_body(model=model, reasoning_config={"effort": "minimal"}) == {
+        "thinking_config": {"includeThoughts": True, "thinkingLevel": "minimal"}
+    }
+    assert acct.google_ai_ultra.build_extra_body(model=model, reasoning_config=None) == {
+        "thinking_config": {"includeThoughts": True, "thinkingLevel": "high"}
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-helium",
+        "gemini-4-helium",
+        "google/gemini-helium",
+        "gemini/gemini-helium",
+        "google/gemini-4-helium",
+        "gemini/gemini-4-helium",
+        "GOOGLE/gemini-helium",
+        "gemini-4-hydrogen",
+    ],
+)
+def test_helium_long_decode_max_output_tokens(model):
+    ld = load_plugin_module("long_decode")
+
+    assert ld.long_decode_max_output_tokens(model, {"effort": "xhigh"}) == 262_144
+    assert ld.long_decode_max_output_tokens(model, {"effort": "max"}) == 1_048_576
+    assert ld.long_decode_max_output_tokens(model, {"effort": "ultra"}) == 1_048_576
+    assert ld.long_decode_max_output_tokens(model, {"effort": "high"}) is None
+    assert ld.long_decode_max_output_tokens(model, {"effort": "minimal"}) is None
+    assert ld.long_decode_max_output_tokens(model, {"enabled": False, "effort": "xhigh"}) is None
+    assert ld.long_decode_max_output_tokens(model, None) is None
+    assert ld.long_decode_max_output_tokens("gemini-3.8-flash", {"effort": "xhigh"}) is None
+
+
+def test_helium_uses_interactions_auto_on_older_core(monkeypatch):
+    client_mod = load_plugin_module("client")
+
+    monkeypatch.setattr(client_mod, "_configured_api", lambda _m, _b: client_mod.API_AUTO)
+    monkeypatch.setattr(client_mod, "gemini_uses_thinking_level", lambda _b: False)
+    assert client_mod.uses_interactions("gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is True
+    assert client_mod.uses_interactions("google/gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is True
+    assert client_mod.uses_interactions("gemini-helium", "https://aiplatform.googleapis.com/v1beta1") is False
+    assert client_mod.uses_interactions("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta") is False
+
+    monkeypatch.setattr(client_mod, "_configured_api", lambda _m, _b: client_mod.API_GENERATE_CONTENT)
+    assert client_mod.uses_interactions("gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is False

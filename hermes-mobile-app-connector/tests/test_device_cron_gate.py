@@ -120,6 +120,46 @@ def test_without_ctx_accessors_the_module_seams_are_used(monkeypatch):
     assert plugin.can_defer_in_current_run(None) is True
 
 
+@pytest.mark.parametrize("run, allowed", [(None, True), (_RUN, True), (_RUN, False)])
+def test_a_subagent_never_defers(monkeypatch, tmp_path, run, allowed):
+    """A ``delegate_task`` child schedules no follow-up, in a cron run or a chat, whatever
+    ``cron.allow_agent_scheduling`` says: core gives a cron job's child no cron identity, and blocks
+    a child's ``cronjob_manage`` for the same reason (no scheduling more work in the parent's name)."""
+    ctx = Context(in_delegated_child=lambda: True, current_cron_execution=lambda: run,
+                  cron_agent_scheduling_allowed=lambda: allowed)
+    result, deferred, timers, store = _pending_location(monkeypatch, tmp_path, ctx)
+    assert deferred == [] and timers == [] and "followup" not in result
+    assert store.reply_due(result["id"]) is None
+
+
+@pytest.mark.parametrize("probe", ["delegated", "cron"])
+def test_a_probe_that_cannot_answer_fails_closed(monkeypatch, tmp_path, probe):
+    """A subagent check that raises, and a cron check that raises ImportError (no seam to ask), are
+    "cannot say": no follow-up, and the tool still answers."""
+    def cannot_say():
+        raise ImportError("No module named 'cron.execution_identity'") if probe == "cron" else RuntimeError("boom")
+
+    ctx = Context(in_delegated_child=cannot_say if probe == "delegated" else (lambda: False),
+                  current_cron_execution=cannot_say if probe == "cron" else (lambda: None),
+                  cron_agent_scheduling_allowed=lambda: True)
+    result, deferred, timers, _ = _pending_location(monkeypatch, tmp_path, ctx)
+    assert deferred == [] and timers == [] and "followup" not in result
+
+
+def test_without_a_ctx_accessor_the_subagent_seam_is_core_s_module(monkeypatch):
+    session = types.ModuleType("hermes_cli.plugin_session")
+    answers = [True]
+    session.in_delegated_child = lambda: answers[0]
+    monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", session)
+    outside_cron = Context(current_cron_execution=lambda: None)
+    assert plugin.can_defer_in_current_run(outside_cron) is False
+    answers[0] = False
+    assert plugin.can_defer_in_current_run(outside_cron) is True
+    delattr(session, "in_delegated_child")  # an older module: cannot say
+    assert plugin.can_defer_in_current_run(outside_cron) is False
+
+
 def test_only_the_tool_handler_defers_replies():
     """``defer_reply`` has one caller, the gated tool handler; the continuation only drains replies
     an allowed run already deferred."""
@@ -157,3 +197,29 @@ def test_real_hermes_cron_run_follows_allow_agent_scheduling(monkeypatch, tmp_pa
     finally:
         exit_cron_execution(token)
     assert plugin.can_defer_in_current_run(Context()) is True
+
+
+@pytest.mark.skipif(not _real_cron_seams(), reason="needs Hermes' cron.plugin_api.agent_scheduling_allowed")
+@pytest.mark.parametrize("setting", ["false", "true"])
+def test_real_hermes_a_cron_jobs_subagent_schedules_no_follow_up(monkeypatch, tmp_path, setting):
+    """Core's own seams, as a cron job's ``delegate_task`` child sees them: core does not hand the
+    job's cron identity down (``current_cron_execution()`` is None there), so the cron check alone let
+    the child defer a reply (one that carries the device tools) with ``allow_agent_scheduling: false``."""
+    delegated_child_context = pytest.importorskip("agent.delegation_context").delegated_child_context
+    from cron.execution_identity import current_cron_execution, enter_cron_execution, exit_cron_execution
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text(f"cron:\n  allow_agent_scheduling: {setting}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    token = enter_cron_execution({"id": "job-1", "name": "Morning briefing"}, "exec-1",
+                                 {"source": "schedule", "started_at": "2026-12-06T09:00:00Z"})
+    try:
+        with delegated_child_context("child"):
+            assert current_cron_execution() is None  # what the cron check alone saw
+            assert plugin.can_defer_in_current_run(Context()) is False
+    finally:
+        exit_cron_execution(token)
+    with delegated_child_context("chat-child"):  # a live chat's subagent: the parent schedules, not the child
+        assert plugin.can_defer_in_current_run(Context()) is False
+    assert plugin.can_defer_in_current_run(Context()) is True  # control: the chat itself still may

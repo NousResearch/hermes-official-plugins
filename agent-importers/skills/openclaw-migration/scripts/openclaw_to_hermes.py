@@ -1801,8 +1801,11 @@ class Migrator:
                 if named_slot and named_slot != env_var:
                     redirected_vars.add(named_slot)
                 api_key = resolve_secret_input(raw_key, openclaw_env)
-                if raw_key is None and named_slot and provider in {"minimax", "minimax-cn"}:
-                    api_key = openclaw_env.get(named_slot, "").strip()
+                # Only a MiniMax-named provider may borrow the other region's key, and the
+                # region's own key wins; another vendor's key is never sent to MiniMax.
+                minimax_slots = {"MINIMAX_API_KEY", "MINIMAX_CN_API_KEY"}
+                if raw_key is None and env_var in minimax_slots and named_slot in minimax_slots:
+                    api_key = openclaw_env.get(env_var, "").strip() or openclaw_env.get(named_slot, "").strip()
                 if not api_key:
                     # Warn if a SecretRef with file/exec source was silently unresolvable
                     if isinstance(raw_key, dict) and raw_key.get("source") in {"file", "exec"}:

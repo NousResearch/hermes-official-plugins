@@ -671,6 +671,20 @@ def test_minimax_region_env_and_auth_profile(tmp_path, dotenv):
     assert mod.parse_env_file(target / ".env") == {"MINIMAX_CN_API_KEY": "china", "MINIMAX_API_KEY": "global"}
 
 
+@pytest.mark.parametrize(("name", "other_key"), [("openai", "OPENAI_API_KEY"), ("minimax", "MINIMAX_API_KEY")])
+def test_implicit_minimax_key_prefers_the_regional_slot(tmp_path, name, other_key):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    (source / "openclaw.json").write_text(json.dumps({"models": {"providers": {
+        name: {"baseUrl": "https://api.minimaxi.com/v1"}}}}))
+    (source / ".env").write_text(f"{other_key}=fixture-other\nMINIMAX_CN_API_KEY=fixture-cn\n")
+    mod.Migrator(source_root=source, target_root=target, workspace_target=None, execute=True,
+                 overwrite=False, migrate_secrets=True, output_dir=None,
+                 selected_options={"provider-keys"}).migrate()
+    assert mod.parse_env_file(target / ".env") == {"MINIMAX_CN_API_KEY": "fixture-cn"}
+
+
 @pytest.mark.parametrize(("name", "url", "custom"), [
     ("minimax", "https://relay.example/anthropic", False),
     ("minimax-cn", "https://api.minimaxi.com.relay.example/anthropic", False),

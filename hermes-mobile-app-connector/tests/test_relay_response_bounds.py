@@ -40,7 +40,7 @@ def test_late_relay_response_raises_timeout_error():
         def __init__(self):
             self.calls = 0
 
-        def read(self, n=-1):
+        def read1(self, n=-1):
             self.calls += 1
             time.sleep(0.05)
             return b"a"

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sys
+import types
 
 import pytest
 from push_plugin import load_dashboard_api, load_device_package
@@ -27,6 +28,13 @@ def registered_tools(store, monkeypatch):
     tools = {}
 
     class Context:
+        # A live chat, stated rather than looked up, so no answer here depends on Hermes being importable.
+        def current_cron_execution(self):
+            return None
+
+        def in_delegated_child(self):
+            return False
+
         def register_tool(self, **tool):
             tools[tool["name"]] = tool
 
@@ -313,7 +321,8 @@ def test_the_tools_tell_the_agent_what_happened(tmp_path, monkeypatch):
 
 
 def live_screen_tool(tmp_path, monkeypatch, **context):
-    """mobile_screen_read registered under a Context carrying the given run facts."""
+    """mobile_screen_read registered under a Context carrying the given run facts. Not a subagent
+    unless a test says so; ``None`` leaves an accessor out, as on a Hermes without that seam."""
     store = paired(tmp_path)
     tools = {}
 
@@ -322,8 +331,9 @@ def live_screen_tool(tmp_path, monkeypatch, **context):
             tools[tool["name"]] = tool
 
     ctx = Context()
-    for name, value in context.items():
-        setattr(ctx, name, value)
+    for name, value in {"in_delegated_child": not_delegated, **context}.items():
+        if value is not None:
+            setattr(ctx, name, value)
     plugin.register(ctx)
     monkeypatch.setattr(plugin, "store", lambda: store)
     monkeypatch.setattr(plugin, "wake", lambda _: None)
@@ -335,13 +345,24 @@ def not_in_cron():
     return None
 
 
+def not_delegated():
+    return False
+
+
 def failing_probe():
     raise RuntimeError("cannot tell")
+
+
+def cron_not_importable():
+    raise ImportError("No module named 'cron.execution_identity'")
 
 
 @pytest.mark.parametrize("context, env", [
     ({"current_cron_execution": lambda: object()}, {}),                    # a scheduled job (or a device follow-up)
     ({"current_cron_execution": failing_probe}, {}),                       # Hermes cannot say: fail closed
+    ({"current_cron_execution": cron_not_importable}, {}),                 # no cron module to ask: fail closed
+    ({"current_cron_execution": not_in_cron, "in_delegated_child": lambda: True}, {}),  # a subagent, also of a cron job
+    ({"current_cron_execution": not_in_cron, "in_delegated_child": failing_probe}, {}),  # cannot say: fail closed
     ({"current_cron_execution": not_in_cron}, {"HERMES_KANBAN_TASK": "t_1"}),  # a Kanban worker
     ({"current_cron_execution": not_in_cron, "session_source": lambda: "oneshot"}, {}),  # hermes chat -q
     ({"current_cron_execution": not_in_cron, "session_source": lambda: "webhook"}, {}),  # a webhook run
@@ -353,6 +374,54 @@ def test_the_screen_is_read_in_a_live_chat_only(tmp_path, monkeypatch, context, 
     reply = call_tool(tools["mobile_screen_read"], {"wait_seconds": 0, "notify_when_ready": False})
     assert reply["status"] == "failed" and reply["retryable"] is False and "live chat" in reply["error"]
     assert store.claim("phone", TOKEN) == []  # nothing reached the phone
+
+
+def test_without_a_ctx_accessor_the_subagent_seam_is_core_s_module(tmp_path, monkeypatch):
+    """A context without ``in_delegated_child`` asks core's module function, as the cron check does;
+    a module without it cannot say, so the read is refused."""
+    session = types.ModuleType("hermes_cli.plugin_session")
+    answers = [True]
+    session.in_delegated_child = lambda: answers[0]
+    monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", session)
+    store, tools = live_screen_tool(tmp_path, monkeypatch, current_cron_execution=not_in_cron,
+                                    in_delegated_child=None, session_source=lambda: "desktop")
+    read = {"wait_seconds": 0, "notify_when_ready": False}
+    assert call_tool(tools["mobile_screen_read"], read)["status"] == "failed"  # the module says: a subagent
+    answers[0] = False
+    assert call_tool(tools["mobile_screen_read"], read)["status"] == "pending"  # the module says: a chat
+    assert [item["operation"] for item in store.claim("phone", TOKEN)] == ["screen.read"]
+    delattr(session, "in_delegated_child")  # an older module: cannot say
+    reply = call_tool(tools["mobile_screen_read"], read)
+    assert reply["status"] == "failed" and "live chat" in reply["error"]
+    assert store.claim("phone", TOKEN) == []
+
+
+def test_a_cron_jobs_subagent_is_refused_by_hermes_own_answers(tmp_path, monkeypatch):
+    """Core's real accessors, as a cron job's delegate_task child sees them: core does not hand the
+    job's cron identity down (current_cron_execution() is None there) and binds no launch source."""
+    identity = pytest.importorskip("cron.execution_identity")
+    delegation = pytest.importorskip("agent.delegation_context")
+    session = pytest.importorskip("hermes_cli.plugin_session")
+    store, tools = live_screen_tool(tmp_path, monkeypatch, current_cron_execution=identity.current_cron_execution,
+                                    in_delegated_child=session.in_delegated_child,
+                                    session_source=session.session_source)
+    monkeypatch.setattr(plugin, "_turn_platform", lambda: "")  # the scheduler binds platform=""
+    read = {"wait_seconds": 0, "notify_when_ready": False}
+    assert call_tool(tools["mobile_screen_read"], read)["status"] == "pending"  # control: the same seams, a chat
+    assert [item["operation"] for item in store.claim("phone", TOKEN)] == ["screen.read"]
+    token = identity.enter_cron_execution({"id": "job", "name": "Morning brief"}, "run-1",
+                                          {"source": "builtin", "scheduled_instant": None,
+                                           "started_at": "2026-12-18T09:00:00"})
+    try:
+        assert call_tool(tools["mobile_screen_read"], read)["status"] == "failed"  # the job itself
+        with delegation.delegated_child_context("child"):
+            assert identity.current_cron_execution() is None  # what the cron check alone missed
+            reply = call_tool(tools["mobile_screen_read"], read)
+    finally:
+        identity.exit_cron_execution(token)
+    assert reply["status"] == "failed" and "live chat" in reply["error"]
+    assert store.claim("phone", TOKEN) == []
 
 
 def test_a_webhook_run_is_recognised_by_its_turn_platform(tmp_path, monkeypatch):

@@ -274,8 +274,9 @@ def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Op
     same_endpoint = where.get("provider", "") == _text(existing.get("provider")) and \
         where.get("base_url", "") == _text(existing.get("base_url"))
     for key, value in existing.items():
-        # A route's standing instructions and toolset cap describe its job, not its endpoint: they always survive.
-        keep_always = key in ("fallback_providers", "instructions", "toolsets")
+        # A route's standing instructions, toolset cap and worker role describe its job, not its endpoint: they
+        # always survive.
+        keep_always = key in ("fallback_providers", "instructions", "toolsets", "role")
         if key not in route and key not in store.ROUTE_KEYS and (same_endpoint or keep_always):
             route[key] = value
     _pick_effort(route, _text(existing.get("reasoning_effort")))

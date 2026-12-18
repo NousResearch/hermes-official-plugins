@@ -142,3 +142,58 @@ async def test_upload_ciphertext_raises_after_exhausting_5xx_retries(monkeypatch
         await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload")
 
     assert session.calls == 3
+
+
+class _BrokenBodyResponse(_FakeUploadResponse):
+    async def read(self):
+        raise weixin.aiohttp.ClientPayloadError("truncated body")
+
+    async def text(self):
+        raise weixin.aiohttp.ClientPayloadError("truncated body")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    _BrokenBodyResponse(400, headers={"x-error-code": "-5102031"}),  # permanent, body unreadable
+    _FakeUploadResponse(500, headers={"x-error-code": "-5102031"}),  # invalid payload/key: same bytes cannot succeed
+])
+async def test_upload_ciphertext_permanent_failures_post_once(monkeypatch, response):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    session = _FakeUploadSession([response, _FakeUploadResponse(200, headers={"x-encrypted-param": "enc-ok"})])
+
+    with pytest.raises(RuntimeError, match=r"x-error-code=-5102031"):
+        await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload")
+
+    assert session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_accepted_upload_is_not_resent_when_body_read_fails(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    session = _FakeUploadSession([_BrokenBodyResponse(200, headers={"x-encrypted-param": "enc-ok"})])
+
+    assert await weixin._upload_ciphertext(session, ciphertext=b"abc", upload_url="https://cdn.example/upload") == "enc-ok"
+    assert session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_upload_ciphertext_takes_a_fresh_grant_for_each_retry(monkeypatch):
+    monkeypatch.setattr(weixin, "MEDIA_UPLOAD_RETRY_DELAY_SECONDS", 0)
+    posted = []
+    session = _FakeUploadSession([
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}),
+        _FakeUploadResponse(500, headers={"x-error-code": "-5104001"}),
+        _FakeUploadResponse(200, headers={"x-encrypted-param": "enc-ok"}),
+    ])
+    post = session.post
+    session.post = lambda url, **kw: (posted.append(url), post(url, **kw))[1]
+    grants = iter(["https://cdn.example/upload?g=2", "https://cdn.example/upload?g=3"])
+
+    async def refresh():
+        return next(grants)
+
+    result = await weixin._upload_ciphertext(
+        session, ciphertext=b"abc", upload_url="https://cdn.example/upload?g=1", refresh_upload_url=refresh)
+
+    assert result == "enc-ok"
+    assert posted == ["https://cdn.example/upload?g=1", "https://cdn.example/upload?g=2", "https://cdn.example/upload?g=3"]

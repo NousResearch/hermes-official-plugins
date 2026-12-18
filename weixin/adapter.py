@@ -66,6 +66,7 @@ MEDIA_DOWNLOAD_RETRY_COUNT = 2
 MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
 MEDIA_UPLOAD_RETRY_COUNT = 2
 MEDIA_UPLOAD_RETRY_DELAY_SECONDS = 5.0
+CDN_INVALID_PAYLOAD_ERRCODE = "-5102031"  # corrupt payload or key mismatch: resending the same bytes cannot help
 MEDIA_IMAGE, MEDIA_VIDEO, MEDIA_FILE, MEDIA_VOICE = 1, 2, 3, 4  # getuploadurl media_type
 ITEM_TEXT, ITEM_IMAGE, ITEM_VOICE, ITEM_FILE, ITEM_VIDEO = 1, 2, 3, 4, 5  # item_list entry types
 MSG_TYPE_BOT, MSG_STATE_FINISH = 2, 2
@@ -359,28 +360,35 @@ class _RetryableUploadError(RuntimeError):
     """Transient CDN upload failure (HTTP 5xx) eligible for bounded retry."""
 
 
-async def _upload_ciphertext(session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str) -> str:
-    """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors."""
-    async def _do() -> str:
-        async with session.post(upload_url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
+async def _upload_ciphertext(
+    session: aiohttp.ClientSession, *, ciphertext: bytes, upload_url: str,
+    refresh_upload_url: Optional[Callable[[], Awaitable[str]]] = None,
+) -> str:
+    """Upload encrypted media to the Weixin CDN with bounded retries on transient 5xx/transport errors.
+
+    Retry is decided from status and headers alone (never from reading the body), so a slow or broken
+    error body cannot turn a permanent failure into a retry, nor re-send an upload the CDN accepted.
+    ``refresh_upload_url`` fetches a fresh upload grant for each retry (#777 recovered on fresh grants)."""
+    async def _do(url: str) -> str:
+        async with session.post(url, data=ciphertext, headers={"Content-Type": "application/octet-stream"}) as response:
             encrypted_param = response.headers.get("x-encrypted-param") if response.status == 200 else None
             if encrypted_param:
-                await response.read()
                 return encrypted_param
-            raw = (await response.text())[:200]
-            err_code = response.headers.get("x-error-code")
+            err_code = (response.headers.get("x-error-code") or "").strip()
             suffix = f" (x-error-code={err_code})" if err_code else ""
             if response.status == 200:
-                raise RuntimeError(f"CDN upload missing x-encrypted-param header{suffix}: {raw}")
-            msg = f"CDN upload HTTP {response.status}{suffix}: {raw}"
-            if response.status >= 500:
+                raise RuntimeError(f"CDN upload missing x-encrypted-param header{suffix}")
+            msg = f"CDN upload HTTP {response.status}{suffix}"
+            if response.status >= 500 and err_code != CDN_INVALID_PAYLOAD_ERRCODE:
                 raise _RetryableUploadError(msg)
             raise RuntimeError(msg)
 
     retries = 0
     while True:
         try:
-            return await asyncio.wait_for(_do(), timeout=120)
+            if retries and refresh_upload_url is not None:
+                upload_url = await refresh_upload_url()
+            return await asyncio.wait_for(_do(upload_url), timeout=120)
         except (_RetryableUploadError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError, OSError) as exc:
             if retries >= MEDIA_UPLOAD_RETRY_COUNT:
                 if isinstance(exc, _RetryableUploadError):
@@ -1399,17 +1407,21 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey, aes_key = secrets.token_hex(16), secrets.token_bytes(16)
         rawsize, rawfilemd5 = len(plaintext), hashlib.md5(plaintext).hexdigest()
-        upload_response = await _get_upload_url(
-            self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
-            rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
-        upload_param = str(upload_response.get("upload_param") or "")
         ciphertext = _aes128_ecb_encrypt(plaintext, aes_key)
-        # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
-        upload_url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
-            f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
-        if not upload_url:
-            raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
-        encrypted_query_param = await _upload_ciphertext(self._send_session, ciphertext=ciphertext, upload_url=upload_url)
+
+        async def _grant_upload_url() -> str:
+            upload_response = await _get_upload_url(
+                self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
+                rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=((rawsize + 16) // 16) * 16, aeskey_hex=aes_key.hex())
+            upload_param = str(upload_response.get("upload_param") or "")
+            # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
+            url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
+                f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
+            if not url:
+                raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
+            return url
+        encrypted_query_param = await _upload_ciphertext(
+            self._send_session, ciphertext=ciphertext, upload_url=await _grant_upload_url(), refresh_upload_url=_grant_upload_url)
         context_token = self._token_store.get(self._account_id, chat_id)
         # iLink expects aes_key as base64(hex_string), not base64(raw_bytes) — otherwise images render as grey boxes.
         item_kwargs = {

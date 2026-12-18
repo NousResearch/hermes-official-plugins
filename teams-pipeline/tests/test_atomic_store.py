@@ -69,7 +69,7 @@ def test_windows_lock_keeps_waiting_past_lk_lock_timeout(monkeypatch, tmp_path):
     def locking(fd, mode, nbytes):
         calls.append(mode)
         if mode == fake.LK_LOCK and calls.count(fake.LK_LOCK) < 3:
-            raise OSError(errno.EDEADLOCK, "Resource deadlock avoided")
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
 
     fake = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
     monkeypatch.setitem(sys.modules, "msvcrt", fake)

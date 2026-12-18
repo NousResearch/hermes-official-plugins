@@ -201,11 +201,6 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
                 steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
             else:
                 steps.append({"type": "user_input", "content": blocks})
-    # Drop any leading orphan function_result steps left when history trimming slices past the
-    # preceding assistant tool call (HTTP 400 "function response turn comes immediately after a
-    # function call turn"), before checking whether the remaining history opens with a function_call.
-    while steps and steps[0].get("type") == "function_result":
-        steps.pop(0)
     # Interactions enforces the same turn-order rule as generateContent: a model function_call turn
     # must follow a user_input or function_result step (HTTP 400 "function call turn comes immediately
     # after a user turn or after a function response turn"). History trimming or compaction can leave

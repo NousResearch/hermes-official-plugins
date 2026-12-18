@@ -37,6 +37,16 @@ In Hermes Desktop, open **Settings → Providers → Accounts** and select **Sig
 - **End-user guide:** [https://ai.dev/connect](https://ai.dev/connect)
 - **Data terms:** Requests run under the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
 
+When the monthly allowance runs out, the turn pauses on the allowance notice so you can switch to a Gemini API key, pick another model, or wait for the reset. To have the turn continue on your configured `fallback_providers` instead (Hermes still shows its fallback notice), opt in:
+
+```yaml
+providers:
+  google-ai-ultra:
+    fallback_on_allowance_limit: true
+```
+
+Only a spent allowance is affected; plan eligibility, region, unsupported-model and sign-in errors still end the turn.
+
 ### Option 2 — Gemini API key
 
 Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in `~/.hermes/.env` or via `hermes setup`, then select `gemini` in `hermes model`.

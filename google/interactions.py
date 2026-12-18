@@ -32,6 +32,7 @@ from .native_adapter import (
     _effective_gemini_max_output_tokens,
     _envelope,
     _function_declaration,
+    _inline_data_part,
     _looks_like_json_schema,
     _make_stream_chunk,
     _normalize_thinking_config,
@@ -94,6 +95,14 @@ def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     return {"type": "image", "mime_type": mime, "data": data} if mime in _IMAGE_MIME_TYPES else None
 
 
+def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``video`` content for a ``video_url`` item carrying a ``data:`` URL (what ``video_analyze``
+    sends); None otherwise, so remote URLs are dropped as on the generateContent path."""
+    inline = _inline_data_part(item) if item.get("type") == "video_url" else None
+    mime = str(inline["inlineData"]["mimeType"]).strip().lower() if inline else ""
+    return {"type": "video", "mime_type": mime, "data": inline["inlineData"]["data"]} if mime.startswith("video/") else None
+
+
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
     if not isinstance(content, list):
         text = _coerce_content_to_text(content)
@@ -103,8 +112,8 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
         text = _text_of(item)
         if text:
             blocks.append({"type": "text", "text": text})
-        elif isinstance(item, dict) and (image := _image_content(item)):
-            blocks.append(image)
+        elif isinstance(item, dict) and (media := _image_content(item) or _video_content(item)):
+            blocks.append(media)
     return blocks
 
 

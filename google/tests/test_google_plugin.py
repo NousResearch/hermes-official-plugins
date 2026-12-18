@@ -368,3 +368,21 @@ def test_inline_data_part_supports_video_url_data_urls():
         {"inlineData": {"mimeType": "video/mp4", "data": video_b64}},
         {"inlineData": {"mimeType": "image/png", "data": image_b64}},
     ]
+
+
+def test_interactions_user_input_carries_video_url_data_urls():
+    """video_analyze sends a video_url data URL; the Interactions wire (Gemini 3+, AI Ultra) must keep it."""
+    interactions = load_plugin_module("interactions")
+    video_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode("ascii")
+
+    steps, _ = interactions.build_input_steps([{"role": "user", "content": [
+        {"type": "text", "text": "describe this clip"},
+        {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{video_b64}"}},
+        {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+        {"type": "video_url", "video_url": None},
+    ]}])
+
+    assert steps == [{"type": "user_input", "content": [
+        {"type": "text", "text": "describe this clip"},
+        {"type": "video", "mime_type": "video/mp4", "data": video_b64},
+    ]}]

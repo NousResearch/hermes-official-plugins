@@ -443,6 +443,13 @@ def _walk_markdown_lines(content: str):
             in_code_block = not in_code_block
 
 
+def _image_tag_patterns(url: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """The Markdown and HTML image tags for *url*, in the shapes core's ``extract_images()`` matches."""
+    escaped = re.escape(url)
+    return (re.compile(r"!\[[^\]]*\]\(" + escaped + r"\)"),
+            re.compile(r"<img\s+src=[\"']?" + escaped + r"[\"']?\s*/?>\s*(?:</img>)?", re.IGNORECASE))
+
+
 def _normalize_markdown_blocks(content: str) -> str:
     """rstrip lines and collapse blank runs to one, leaving fenced code untouched."""
     result: list[str] = []
@@ -1233,8 +1240,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """Extract bare local file paths without dropping Markdown/HTML image URLs.
 
         ``extract_images()`` is used only to shield image URLs from ``extract_local_files()``;
-        image tags remain in the delivered text instead of being silently stripped or fetched
-        from inside ``send()``.
+        image tags stay in the text, and ``send()`` removes each one only once it was delivered.
         """
         images, image_cleaned = self.extract_images(content)
         if not images:
@@ -1250,11 +1256,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if url in seen_urls:
                 continue
             seen_urls.add(url)
-            escaped = re.escape(url)
-            for pattern in (
-                re.compile(r"!\[[^\]]*\]\(" + escaped + r"\)"),
-                re.compile(r"<img\s+src=[\"']?" + escaped + r"[\"']?\s*/?>\s*(?:</img>)?", re.IGNORECASE),
-            ):
+            for pattern in _image_tag_patterns(url):
                 def _stash(match: re.Match[str]) -> str:
                     token = f"\x00WXIMG-{nonce}-{len(placeholders)}\x00"
                     placeholders.append((token, match.group(0)))
@@ -1274,6 +1276,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # profile's scope: Docker MEDIA translation infers the sandbox from the active profile (#109024).
         with self._media_delivery_scope(self.build_source(chat_id=chat_id)):
             media_files, cleaned_content = self.extract_media(content)
+            images: dict[str, str] = {}  # url -> first alt, in message order
+            for url, alt in self.extract_images(cleaned_content)[0]:
+                images.setdefault(url, alt)
             local_files, final_content = self._extract_local_files_preserving_image_tags(cleaned_content)
             deliveries = [(p, v, "media") for p, v in self.filter_media_delivery_paths(media_files)]
             deliveries += [(p, False, "local file") for p in self.filter_local_delivery_paths(local_files)]
@@ -1285,6 +1290,20 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     await getattr(self, sender)(chat_id=chat_id, metadata=metadata, **{key: path})
                 except Exception as exc:
                     logger.warning("[%s] %s delivery failed for %s: %s", self.name, label, path, exc)
+            # Image tags reach send() only from send_message/cron (core's reply paths deliver them first):
+            # send each natively (send_image falls back to the URL as text), and keep the tag as text
+            # when that fails, so the image is never silently lost.
+            for url, alt in images.items():
+                try:
+                    result = await self.send_image(chat_id, url, alt, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("[%s] image delivery failed for %s: %s", self.name, url, exc)
+                    continue
+                if result.success:
+                    last_message_id = result.message_id or last_message_id
+                    for pattern in _image_tag_patterns(url):
+                        final_content = pattern.sub("", final_content)
+                    final_content = re.sub(r"\n{3,}", "\n\n", final_content).strip()
             chunks = [c for c in self._split_text(self.format_message(final_content)) if c and c.strip()]
             for idx, chunk in enumerate(chunks):
                 client_id = f"hermes-weixin-{uuid.uuid4().hex}"

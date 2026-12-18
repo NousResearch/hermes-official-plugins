@@ -126,7 +126,7 @@ async def _qqbot_send_text_message(
     format. ``outcome`` (a ``DeliveryOutcome``) records the receipt, and every 5xx: the server may
     have committed the message before failing, so the next endpoint's failure cannot prove nothing
     was sent."""
-    from .constants import MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
+    from .constants import API_BASE, MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
 
     content = (message or "")[:4000]
     channel_payload = {"content": content}
@@ -134,10 +134,10 @@ async def _qqbot_send_text_message(
         fallback_payload = {"markdown": {"content": content}, "msg_type": MSG_TYPE_MARKDOWN}
     else:
         fallback_payload = {"content": content, "msg_type": MSG_TYPE_TEXT}
-    endpoints = (("channel", f"https://api.sgroup.qq.com/channels/{chat_id}/messages"),
-                 ("dm", f"https://api.sgroup.qq.com/dms/{chat_id}/messages"),
-                 ("c2c", f"https://api.sgroup.qq.com/v2/users/{chat_id}/messages"),
-                 ("group", f"https://api.sgroup.qq.com/v2/groups/{chat_id}/messages"))
+    endpoints = (("channel", f"{API_BASE}/channels/{chat_id}/messages"),
+                 ("dm", f"{API_BASE}/dms/{chat_id}/messages"),
+                 ("c2c", f"{API_BASE}/v2/users/{chat_id}/messages"),
+                 ("group", f"{API_BASE}/v2/groups/{chat_id}/messages"))
     statuses = []
     for kind, url in endpoints:
         payload = channel_payload if kind in ("channel", "dm") else fallback_payload

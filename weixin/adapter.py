@@ -1502,7 +1502,9 @@ async def send_weixin_direct(
     send_session = getattr(live_adapter, '_send_session', None)
     if send_session is not None and not send_session.closed and send_session._loop is asyncio.get_running_loop():
         return await _deliver_direct(live_adapter, chat_id, message, media_files, context_token)
-    async with _new_session() as session:
+    # No aiohttp ClientTimeout, as on the connected send session: its default 300 s total would cut a large
+    # attachment's upload short of _upload_ciphertext's size-scaled wait. Every request is bounded by wait_for.
+    async with _new_session(timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)) as session:
         merged = {**dict(extra or {}), "account_id": account_id, "base_url": base_url, "cdn_base_url": cdn_base_url}
         adapter = WeixinAdapter(PlatformConfig(enabled=True, token=resolved_token, extra=merged))
         adapter._send_session = adapter._session = session

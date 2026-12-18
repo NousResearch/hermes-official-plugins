@@ -350,9 +350,21 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "oauth" not in out.lower()
 
 
-def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypatch):
+def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypatch, tmp_path):
     ac = load_plugin_module("account_client")
     auth = load_plugin_module("account_auth")
+    store_mod = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = store_mod.GoogleAccountStore(
+        store_path=tmp_path / "credentials" / "google_accounts.json", auto_detect_keychain=False
+    )
+    store.save_account(store_mod.GoogleAccountRecord(
+        sub="S", email="s@example.com", client_id="cid", access_token="", refresh_token="rt",
+        expires_at=4_000_000_000, dpop_jwk_private=dpop.generate_dpop_keypair()))
+
+    def signed_in_with(token):  # the client's bearer is the stored one when the client is built
+        store.update_tokens("S", access_token=token)
 
     # 1. Streaming 401 when store already has a rotated token: adopts it without force=True
     seen_headers: list[str] = []
@@ -375,6 +387,7 @@ def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypa
         return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
 
     monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure_adopt)
+    signed_in_with("ya29.stale-client")
     client = ac.GoogleAccountClient(
         api_key="ya29.stale-client",
         http_client=httpx.Client(transport=httpx.MockTransport(stream_handler)),
@@ -406,6 +419,7 @@ def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypa
         })
 
     monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure_force)
+    signed_in_with("ya29.stale-store")
     client2 = ac.GoogleAccountClient(
         api_key="ya29.stale-store",
         http_client=httpx.Client(transport=httpx.MockTransport(unary_handler)),
@@ -461,7 +475,7 @@ def test_account_client_401_refresh_stays_on_the_bearers_account(monkeypatch, tm
 
     monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure)
 
-    def run(api_key):
+    def run(api_key, before_request=lambda: None):
         sent: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -477,6 +491,7 @@ def test_account_client_401_refresh_stays_on_the_bearers_account(monkeypatch, tm
             api_key=api_key, http_client=httpx.Client(transport=httpx.MockTransport(handler)),
             sleep=lambda _: None, jitter=lambda: 0.0,
         )
+        before_request()
         try:
             client.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
         except Exception as exc:
@@ -488,4 +503,8 @@ def test_account_client_401_refresh_stays_on_the_bearers_account(monkeypatch, tm
 
     refreshed.clear()  # a bearer that matches no stored account: surface the 401, never guess
     assert run("ya29.unknown") == ["Bearer ya29.unknown"]
+    assert refreshed == []
+
+    # A's client outlives A's sign-out, leaving B as the only account: never resend as B.
+    assert run("ya29.A-old", before_request=lambda: store.delete_account("A")) == ["Bearer ya29.A-old"]
     assert refreshed == []

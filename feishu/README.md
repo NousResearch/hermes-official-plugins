@@ -477,7 +477,7 @@ Plain text messages (no markdown detected) are sent as the simple `text` message
 
 #### Card JSON 2.0 Rendering (opt-in)
 
-The post format (`{tag: "md"}`) drops headings, tables, blockquotes, and code blocks — the most common markdown elements in LLM output. For full markdown rendering, enable **Card JSON 2.0** (`{tag: "markdown"}`), which renders all these elements natively in the Feishu client.
+In the post format (`{tag: "md"}`) headings, emoji shortcodes, blockquote styling and `<font>` colors are lost (tables and code blocks do render). **Card JSON 2.0** (`{tag: "markdown"}`) renders all of these natively in the Feishu client.
 
 It is off by default. Turn it on in `config.yaml` (there is no environment variable for it), then restart the gateway:
 
@@ -488,13 +488,13 @@ platforms:
       reply_as_card: true   # default false
 ```
 
-When enabled, each finished markdown reply is sent as **one** card when it fits in one card, and never split across several cards:
+When enabled, a finished markdown reply sent through the gateway's normal (non-streamed) reply path is sent as **one** card when it fits in one card, and never split across several cards:
 - Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
-- A reply fits one card when the card is at most 28 KB and holds at most 5 tables, counting the table headers and code fences repeated where a long table or code block is cut between card sections; no line may be longer than one section (3,800 characters)
+- A reply fits one card when the card is at most 28 KB and holds at most 5 tables, counting the table headers and code fences repeated where a long table or code block is cut between card sections; no line may be longer than one section (3,800 characters), and a table's header always stays with its first row (otherwise the reply is not sent as a card)
 - Anything else (a longer reply, a single very long line, plain text without markdown) is sent exactly as with cards off: the post/text path above
 - If Feishu refuses the card, the whole reply is sent once through that post/text path instead; nothing of it was shown as a card
-- With streaming on, the reply streams as an ordinary post/text message; when it is complete and fits one card, the card replaces that preview. A reply the gateway already split over several messages while streaming stays as those messages
-- Tool progress and other in-progress messages are never cards
+
+Cards are used only for replies that are **not streamed**. Gateway streaming is off by default (`streaming.enabled: false`), so with default settings every finished markdown reply that fits is a card. With streaming on, streamed replies (the preview, its edits, and a reply split over several messages) are exactly what they are with cards off; cards then apply only when the gateway delivers a reply through its normal send instead, for example a turn it did not stream, or when it re-sends a reply whose streamed delivery failed or was incomplete. Cron deliveries, `send_message`, tool progress and other in-progress messages are never cards.
 
 When disabled (the default), behavior is identical to the standard post/text path described above.
 

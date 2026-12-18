@@ -89,6 +89,19 @@ def test_long_table_repeats_header():
         assert lines_in_el[1].startswith("|---"), f"Element {i} lacks the separator"
 
 
+def test_table_header_never_stranded_from_its_first_row():
+    """A section cut never leaves a table header (or header + separator) without its first row:
+    they move together into the next section, or the reply is not sent as a card."""
+    for n in range(3700, 3800):
+        text = "# " + "a" * n + "\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+        payload = _adapter._single_card_payload(text)
+        if payload is None:
+            continue
+        sections = [e["content"] for e in json.loads(payload)["body"]["elements"]]
+        table = [s for s in sections if "| A | B |" in s]
+        assert len(table) == 1 and "| A | B |\n|---|---|\n| 1 | 2 |" in table[0], (n, [s[-30:] for s in sections])
+
+
 # --- A fake Feishu chat: what is on screen after a reply ---
 
 
@@ -170,6 +183,12 @@ def _wire(chat: _Chat) -> _adapter.FeishuAdapter:
     return inst
 
 
+async def _final_send(inst, text: str):
+    """The gateway's normal (non-streamed) send of a finished reply."""
+    inst.platform = SimpleNamespace(value="feishu")
+    return await inst._send_with_retry("oc_chat", text, metadata={"notify": True}, base_delay=0)
+
+
 def _assert_one_card_at_most(chat: _Chat) -> None:
     for card in chat.cards():
         assert len(card.encode("utf-8")) <= _adapter._CARD_PAYLOAD_MAX_BYTES, len(card.encode("utf-8"))
@@ -207,15 +226,36 @@ def test_streamed_reply_too_big_for_one_card_is_shown_exactly_once():
         _assert_one_card_at_most(chat)
 
 
-def test_streamed_reply_that_fits_one_card_ends_as_that_card_alone():
-    """The preview streams as plain post/text; the complete reply replaces it with ONE card."""
-    reply = "# Report\n\n" + "| a | b |\n|---|---|\n" + "".join(f"| {i} | {BULB} |\n" for i in range(40))
-    chat = _Chat()
-    consumer = asyncio.run(_stream(_wire(chat), reply, preview="# Report\n\n| a"))
-    assert consumer.final_content_delivered
-    assert [kind for kind, _ in chat.shown.values()] == ["interactive"], chat.shown
-    assert chat.visible().count(BULB) == 40
-    _assert_one_card_at_most(chat)
+def test_streamed_reply_is_identical_with_cards_on_or_off():
+    """Cards are for non-streamed sends only: every streamed reply (preview edits, a reply split
+    over several messages, a preamble before a segment break) is byte-identical to cards off,
+    which is the plain post/text path of main.  It used to replace a fitting preview with a card,
+    and a lost acknowledgement then left the answer on screen twice."""
+    fits = "# Report\n\n" + "| a | b |\n|---|---|\n" + "".join(f"| {i} | {BULB} |\n" for i in range(40))
+    long = ("# MARK heading and more text.\n" * 401).strip()
+
+    async def run(card: bool, text: str, preview: str, preamble: bool) -> _Chat:
+        chat = _Chat()
+        inst = _wire(chat)
+        inst._reply_as_card = card
+        if not preamble:
+            await _stream(inst, text, preview=preview)
+            return chat
+        consumer = GatewayStreamConsumer(inst, "oc_chat", StreamConsumerConfig(edit_interval=0.05, buffer_threshold=1))
+        task = asyncio.create_task(consumer.run())
+        consumer.on_delta("# Checking now.")
+        consumer.on_segment_break()
+        await asyncio.sleep(0.35)
+        consumer.on_delta(text)
+        consumer.finish(text)
+        await asyncio.wait_for(task, 10)
+        return chat
+
+    for text, preview, preamble in ((fits, "# Report\n\n| a", False), (fits, "", False),
+                                    (long, "", False), (long, long[:60], False), (fits, "", True)):
+        on, off = (asyncio.run(run(card, text, preview, preamble)) for card in (True, False))
+        assert "interactive" not in on.creates, (preview, preamble, on.creates)
+        assert (on.creates, on.shown) == (off.creates, off.shown), (preview, preamble)
 
 
 def test_card_never_built_from_unrepresentable_markup_and_refusal_falls_back_once():
@@ -229,13 +269,13 @@ def test_card_never_built_from_unrepresentable_markup_and_refusal_falls_back_onc
     ]
     for text in unrepresentable:
         chat = _Chat()
-        sent = asyncio.run(_wire(chat).send("oc_chat", text, metadata={"notify": True}))
+        sent = asyncio.run(_final_send(_wire(chat), text))
         assert sent.success, sent.error
         assert "interactive" not in chat.creates, (text[:20], chat.creates)
 
     fits = "# Title\n\n" + "word " * 300
     chat = _Chat(refuse_on={1})
-    sent = asyncio.run(_wire(chat).send("oc_chat", fits, metadata={"notify": True}))
+    sent = asyncio.run(_final_send(_wire(chat), fits))
     assert sent.success, sent.error
     assert chat.creates == ["interactive", "post"], chat.creates
     assert chat.visible().count("word") == 300

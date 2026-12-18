@@ -174,6 +174,10 @@ _CARD_MD_ELEMENT_MAX_CHARS = 3800
 _CARD_PAYLOAD_MAX_BYTES = 28000
 # Feishu Card JSON 2.0 table count limit per card (empirical — API rejects above this).
 _CARD_MAX_TABLES = 5
+# True only inside this adapter's ``_send_with_retry``: the gateway's normal (non-streamed) send of a
+# finished reply.  The stream consumer never calls ``_send_with_retry``; it calls ``send`` from its
+# own task, where this stays False, so a streamed reply never becomes a card.
+_NON_STREAMED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("feishu_non_streamed_send", default=False)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -579,6 +583,7 @@ def _chunk_segment(seg: str, code_seg: bool) -> List[str]:
     lines = seg.split("\n")
     fence_info = lines[0].strip()[3:].strip() if code_seg and lines[0].strip().startswith("```") else ""
     header: List[str] = []
+    header_at = -1
     out: List[str] = []
     chunk: List[str] = []
     chunk_len = 0
@@ -587,17 +592,27 @@ def _chunk_segment(seg: str, code_seg: bool) -> List[str]:
         if not code_seg:
             # Track the ACTIVE table's header so a continuation repeats the right one.
             if li + 1 < len(lines) and _is_table_line(line) and _TABLE_SEPARATOR_RE.match(lines[li + 1]):
-                header = [line, lines[li + 1]]
+                header, header_at = [line, lines[li + 1]], li
             elif line.strip() and not _is_table_line(line):
-                header = []
+                header, header_at = [], -1
         if chunk and chunk_len + len(line) + 1 + close_cost > _CARD_MD_ELEMENT_MAX_CHARS:
+            # A cut at the separator or the first row would strand the header (and separator)
+            # at the end of this section: they move to the next one with ``line`` instead.
+            held = li - header_at if header and li - header_at in (1, 2) else 0
+            if held and len(chunk) <= held:
+                # Nothing above the header to cut off: keep growing; the oversized element makes
+                # ``_single_card_payload`` decline the card.
+                chunk.append(line)
+                chunk_len += len(line) + 1
+                continue
+            carried, chunk = (chunk[-held:], chunk[:-held]) if held else ([], chunk)
             if code_seg and chunk[-1].strip() != "```":
                 chunk.append("```")
             out.append("\n".join(chunk))
             if code_seg:
                 chunk = [f"```{fence_info}"]
             else:
-                chunk = list(header) if header and line not in header else []
+                chunk = carried or (list(header) if header and li - header_at > 2 else [])
             chunk_len = sum(len(x) + 1 for x in chunk)
         chunk.append(line)
         chunk_len += len(line) + 1
@@ -2152,7 +2167,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return SendResult(success=False, error="Not connected")
 
         formatted = self.format_message(content)
-        card = self._reply_card_payload(formatted) if (metadata or {}).get("notify") else None
+        card = (self._reply_card_payload(formatted)
+                if _NON_STREAMED_SEND.get() and (metadata or {}).get("notify") else None)
         if card is not None:
             sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
             if sent is not None:
@@ -2206,11 +2222,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return None
         return _single_card_payload(formatted)
 
-    def prefers_fresh_final_streaming(self, content: str, metadata: Optional[dict[str, Any]] = None) -> bool:
-        """A streamed reply previews as plain post/text; once it is complete and fits one card, the
-        stream consumer sends it fresh (``send`` then makes it the card) and deletes the preview.
-        Core never takes this path for a reply it already split over several messages."""
-        return self._reply_card_payload(self.format_message(content)) is not None
+    async def _send_with_retry(self, *args: Any, **kwargs: Any) -> SendResult:
+        """The gateway's normal send of a finished reply (never used by the stream consumer):
+        only sends made inside it may become a reply card."""
+        token = _NON_STREAMED_SEND.set(True)
+        try:
+            return await super()._send_with_retry(*args, **kwargs)
+        finally:
+            _NON_STREAMED_SEND.reset(token)
 
     def _remember_card(self, message_id: str) -> None:
         ids = self.__dict__.setdefault("_card_message_ids", OrderedDict())

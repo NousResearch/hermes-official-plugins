@@ -233,7 +233,11 @@ text. Malformed routes and repeated names are skipped with a warning in `hermes 
 `instructions` and `toolsets` turn a route into a named specialist. `instructions` goes into the system
 prompt of every subagent on the route, so its brief is written once instead of in every task.
 `toolsets` is intersected with the delegating agent's toolsets: a route can take tools away, never add
-one, and a list that leaves the subagent no tool refuses the task. Both need a Hermes core whose
+one, and a list that leaves the subagent no tool refuses the task. A cap works per toolset, not per tool:
+`file` includes `write_file` and `patch`, so "read-only" in the example above comes from its
+instructions. The route editor keeps both keys when you change a route's endpoint, and
+`hermes delegation config --show` lists them (`tools file, web · brief`); set or change them in
+`config.yaml`. Both need a Hermes core whose
 delegation routes carry them. On an older core, `instructions` is ignored (one warning in
 `hermes logs`), and a task on a route with `toolsets` is refused with one warning rather than run with
 every tool; every other route keeps working.

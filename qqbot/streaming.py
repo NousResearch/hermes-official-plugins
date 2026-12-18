@@ -68,6 +68,7 @@ class C2CStream:
         self._sleep = sleep
         self._log_tag = log_tag
         self._lock = asyncio.Lock()
+        self._last_inline_wait = 0.0  # how long the last non-final frame blocked core's reply loop
         self._pending_text: Optional[str] = None  # newest text held back by the frame interval
         self._flush_task: Optional[asyncio.Task] = None
         self._stop_flush = asyncio.Event()
@@ -130,18 +131,23 @@ class C2CStream:
         A non-final frame returns False only when the bubble could not be opened;
         after that a failed frame stays on this stream. ``finalize`` returns True
         only when QQ was shown the whole ``text``. The whole close, a flush still
-        on the wire and the retries included, is bounded by ``close_budget``.
+        on the wire and the retries included, is bounded by ``close_budget`` less
+        the time the last frame already blocked core's reply loop.
         """
         if self.status != OPEN:
             return self.status == CLOSED
         if finalize:
+            # Core may have started its five-second wait while the last frame was on the
+            # wire. That time counts against the close: past the wait core cancels it and
+            # still believes the answer was delivered, so the text is never sent.
+            remaining = None if close_budget is None else max(0.0, close_budget - self._last_inline_wait)
             try:
-                async with asyncio.timeout(close_budget):
+                async with asyncio.timeout(remaining):
                     return await self._close(text)
             except TimeoutError:
                 logger.warning(
                     "[%s] C2C stream close exceeded %ss; text QQ was not shown goes out through send()",
-                    self._log_tag, close_budget)
+                    self._log_tag, remaining)
                 return bool(text) and self.last_sent_content == text
         if not self.due():
             self._pending_text = text
@@ -149,7 +155,9 @@ class C2CStream:
                 self._flush_task = asyncio.create_task(self._flush())
             return True
         self._pending_text = None  # this text is newer than anything the flush is holding
+        started = time.monotonic()
         await self._post(text, done=False)
+        self._last_inline_wait = time.monotonic() - started  # includes waiting for the writer
         return self.status == OPEN
 
     async def _flush(self) -> None:

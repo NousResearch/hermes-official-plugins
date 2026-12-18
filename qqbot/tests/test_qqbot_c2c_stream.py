@@ -471,29 +471,42 @@ class TestNativeConsumerRun:
         would send two requests with the same index."""
         adapter, _posts = _run_adapter()
         adapter._C2C_FRAME_INTERVAL_SECONDS = 0.6
-        accepted, inflight = [], []
+        accepted, inflight, overlaps = [], [], []
+        opened, updating, closing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = adapter.send_stream_frame
+
+        async def frame(*args, **kwargs):
+            if kwargs.get("finalize"):
+                closing.set()
+            return await original(*args, **kwargs)
 
         async def api(method, path, body=None, timeout=30.0):
             if inflight:
+                overlaps.append(body["index"])
                 raise RuntimeError("index already in use")
             inflight.append(body["index"])
             try:
-                await asyncio.sleep(0.3)
+                if body["content_raw"] == "Hello wor":
+                    updating.set()
+                    await asyncio.wait_for(closing.wait(), 3)  # stay on the wire until the close starts
                 accepted.append((body["index"], body["input_state"], body["content_raw"]))
+                opened.set()
                 return {"id": "stream-9"}
             finally:
                 inflight.pop()
 
+        adapter.send_stream_frame = frame
         adapter._api_request = api
 
         async def feed(consumer):
             consumer.on_delta("Hel")
-            await asyncio.sleep(0.25)  # the first frame's request is still blocking core's loop
+            await asyncio.wait_for(opened.wait(), 3)
             consumer.on_delta("lo wor")  # its frame arrives inside the interval: held back
-            await asyncio.sleep(0.45)  # the held frame's request starts 0.25s in and is now in flight
+            await asyncio.wait_for(updating.wait(), 3)
 
         await _run_turn(adapter, feed, final="Hello world")
         adapter.send.assert_not_awaited()
+        assert not overlaps  # no frame was posted beside the one on the wire
         assert accepted == [(0, 1, "Hel"), (1, 1, "Hello wor"), (2, 10, "Hello world")]
 
     @pytest.mark.asyncio
@@ -525,25 +538,33 @@ class TestNativeConsumerRun:
         assert [body["input_state"] for body in posts] == [1, 1]  # no close frame went out
 
     @pytest.mark.asyncio
-    async def test_slow_close_leaves_time_for_core_to_send_the_answer(self):
+    @pytest.mark.parametrize("opening_delay", [0.0, 1.6])
+    async def test_slow_close_leaves_time_for_core_to_send_the_answer(self, opening_delay):
         """Core cancels the stream task after 5s. When every close attempt is slow and
-        rejected, the retries alone outlast that wait and the answer is never sent."""
+        rejected, the retries alone outlast that wait and the answer is never sent.
+        Core's wait can start while the opening frame is still on the wire."""
         from gateway.run_turn import GatewayTurnMixin
 
         adapter, _posts = _run_adapter()
         adapter._C2C_FINALIZE_RETRY_BASE_DELAY = type(adapter)._C2C_FINALIZE_RETRY_BASE_DELAY  # 0.5s, 1s
         accepted = []
+        opening = asyncio.Event()
 
         async def api(method, path, body=None, timeout=30.0):
             if body["input_state"] == 10:
                 await asyncio.sleep(1.1)
                 raise RuntimeError("down")
+            opening.set()
+            await asyncio.sleep(opening_delay)
             accepted.append(body["content_raw"])
             return {"id": "stream-9"}
 
+        async def feed(consumer):
+            consumer.on_delta("Example: ")
+            await asyncio.wait_for(opening.wait(), 3)
+
         adapter._api_request = api
-        await _run_turn(
-            adapter, lambda c: _deltas(c, "Example: "), final=_CODE, wait=GatewayTurnMixin._await_stream_task)
+        await _run_turn(adapter, feed, final=_CODE, wait=GatewayTurnMixin._await_stream_task)
         adapter.send.assert_called_once()
         assert adapter.send.call_args.kwargs["content"] == _CODE
         assert accepted == ["Example: "]  # the bubble kept this; the answer arrived through send()

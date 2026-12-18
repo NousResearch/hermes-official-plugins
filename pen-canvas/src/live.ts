@@ -25,7 +25,8 @@ export interface Live<B> {
 export class LiveCanvas<B extends SavingBridge> {
   private live: Live<B> | null = null
   private epoch = 0
-  private generation = 0
+  // Plugin teardown happened: this canvas is finished, and no switch may complete after it.
+  private torndown = false
   private queue: Promise<unknown> = Promise.resolve()
   private readonly makeBridge: (live: Live<B>) => B
   private readonly onSaveFailed: (message: string) => void
@@ -46,7 +47,7 @@ export class LiveCanvas<B extends SavingBridge> {
    */
   open(sessionId: null | string, doc: PenDoc | (() => Promise<PenDoc>)): Promise<Live<B>> {
     return this.serial(async () => {
-      const generation = this.generation
+      this.ensureOpen()
       const reuse = (target: PenDoc) => {
         const live = this.live
 
@@ -66,13 +67,14 @@ export class LiveCanvas<B extends SavingBridge> {
       }
 
       await this.flush()
-      this.ensure(generation)
+      this.ensureOpen()
       let target = doc as PenDoc
 
       if (typeof doc === 'function') {
         target = await doc()
-        this.ensure(generation)
+        this.ensureOpen()
         await this.flush()
+        this.ensureOpen()
       }
 
       const kept = reuse(target)
@@ -110,10 +112,10 @@ export class LiveCanvas<B extends SavingBridge> {
 
   /**
    * Plugin teardown: one bounded save attempt, then the canvas goes regardless. It does not wait behind
-   * a switch in progress; that switch is abandoned instead.
+   * a switch in progress; that switch, and any queued or later one, is refused instead.
    */
   async teardown(saveTimeoutMs: number): Promise<void> {
-    this.generation += 1
+    this.torndown = true
     const live = this.live
 
     if (live) {
@@ -131,9 +133,9 @@ export class LiveCanvas<B extends SavingBridge> {
     live?.bridge.dispose()
   }
 
-  /** Refuse to go on with a switch that teardown abandoned. */
-  private ensure(generation: number): void {
-    if (generation !== this.generation) {
+  /** Refuse to go on once teardown happened. */
+  private ensureOpen(): void {
+    if (this.torndown) {
       throw new Error('The canvas closed.')
     }
   }

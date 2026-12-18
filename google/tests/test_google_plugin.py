@@ -960,12 +960,14 @@ def test_parse_retry_after_rejects_bool_and_non_finite_values():
     assert ep._parse_retry_after(60) == 60.0
     assert ep._parse_retry_after("300") == 300.0
 
-    # QuotaCooldownTracker also rejects bool and non-finite reset durations.
+    # QuotaCooldownTracker treats bool, non-finite and short reset durations as unknown: it records the
+    # conservative fallback cooldown, and the active decision carries no exact reset time.
     tracker = ep.QuotaCooldownTracker(clock=lambda: 100.0)
     for bad in (True, False, float("inf"), float("-inf"), float("nan"), 120.0):
         pool, recorded = tracker.record_allowance_limit("gemini-4-neon", bad, account_scope="acct-bad")
-        assert pool == ep.SHARED_ALLOWANCE_POOL and recorded is None
-    assert tracker.active_decision("gemini-4-neon", account_scope="acct-bad") is None
+        assert pool == ep.SHARED_ALLOWANCE_POOL and recorded == ep.UNKNOWN_ALLOWANCE_COOLDOWN_S
+    active = tracker.active_decision("gemini-4-neon", account_scope="acct-bad")
+    assert active is not None and active.reset_after_s is None
 
     # _header_retry_after preserves numeric 0 and matches non-canonical header casing on plain dicts.
     assert ep._header_retry_after(SimpleNamespace(headers={"retry-after": 0})) == 0

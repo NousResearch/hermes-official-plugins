@@ -1407,11 +1407,8 @@ class Migrator:
         if not patterns:
             self.record("command-allowlist", source, destination, "skipped", "No allowlist patterns found")
             return
-        if not destination.exists():
-            self.record("command-allowlist", source, destination, "skipped", "Hermes config.yaml does not exist yet")
-            return
 
-        config = load_yaml_file(destination)
+        config = load_yaml_file(destination)  # absent -> {}: the preview no longer creates it (#728)
         current = config.get("command_allowlist", [])
         if not isinstance(current, list):
             current = []

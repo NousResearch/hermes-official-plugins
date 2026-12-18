@@ -1,35 +1,41 @@
-"""Verify that OpenClaw and CLI import previews do not write config.yaml before confirmation (#728)."""
+"""Import previews leave a profile without config.yaml untouched, and still show everything (#728)."""
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
+import json
+import types
+
+from agent_importers_plugin import openclaw
 
 
-def _call_lines(path: Path, func_name: str, target_call: str) -> list[int]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name)
-    lines: list[int] = []
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id == target_call:
-                lines.append(node.lineno)
-    return sorted(lines)
+def test_openclaw_dry_run_without_config_is_readonly_and_complete(tmp_path, monkeypatch, capsys):
+    source = tmp_path / ".openclaw"
+    source.mkdir()
+    (source / "exec-approvals.json").write_text(
+        json.dumps({"agents": {"main": {"allowlist": [{"pattern": "/usr/bin/*"}]}}}), encoding="utf-8")
+    monkeypatch.setattr(openclaw, "_warn_if_openclaw_running", lambda _yes: None)
+    monkeypatch.setattr(openclaw, "_warn_if_gateway_running", lambda _yes: None)
+    config = tmp_path / ".hermes" / "config.yaml"
+    assert not config.exists()
+
+    openclaw.migrate_command(types.SimpleNamespace(source=str(source), dry_run=True))
+
+    assert not config.exists()
+    out = capsys.readouterr().out
+    assert "Nothing to migrate" not in out  # the allowlist is in the plan, not "skipped"
+    assert "command-allowlist" in out
 
 
-def test_openclaw_preview_does_not_write_config_before_confirm():
-    openclaw_py = Path(__file__).resolve().parents[1] / "openclaw.py"
-    save_lines = _call_lines(openclaw_py, "migrate_command", "save_config")
-    preview_lines = _call_lines(openclaw_py, "migrate_command", "_preview_migration")
-    confirm_lines = _call_lines(openclaw_py, "migrate_command", "_confirm")
-    assert save_lines and preview_lines and confirm_lines
-    assert min(save_lines) > max(preview_lines)
-    assert min(save_lines) > max(confirm_lines)
+def test_cli_dry_run_without_config_is_readonly(tmp_path):
+    from agent_importers_plugin.cli import import_agent_command
 
+    source = tmp_path / ".codex"
+    source.mkdir()
+    (source / "config.toml").write_text('[mcp_servers.demo]\ncommand = "demo"\n', encoding="utf-8")
+    config = tmp_path / ".hermes" / "config.yaml"
+    assert not config.exists()
 
-def test_cli_import_preview_does_not_write_config_before_confirmation():
-    cli_py = Path(__file__).resolve().parents[1] / "cli.py"
-    save_lines = _call_lines(cli_py, "import_agent_command", "save_config")
-    prompt_lines = _call_lines(cli_py, "import_agent_command", "prompt_yes_no")
-    assert save_lines and prompt_lines
-    assert min(save_lines) > max(prompt_lines)
+    import_agent_command(types.SimpleNamespace(agent="codex", source=str(source), dry_run=True,
+                                               overwrite=False, yes=True, sync=False))
+
+    assert not config.exists()

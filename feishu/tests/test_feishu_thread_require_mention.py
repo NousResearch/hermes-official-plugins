@@ -16,7 +16,6 @@ def _adapter(monkeypatch, extra: dict):
     monkeypatch.setenv("FEISHU_APP_ID", "cli_test")
     monkeypatch.setenv("FEISHU_APP_SECRET", "secret_test")
     monkeypatch.delenv("FEISHU_REQUIRE_MENTION", raising=False)
-    monkeypatch.delenv("FEISHU_THREAD_REQUIRE_MENTION", raising=False)
     settings = FeishuAdapter._load_settings(extra=extra)
     adapter = object.__new__(FeishuAdapter)
     adapter._apply_settings(settings)
@@ -24,23 +23,21 @@ def _adapter(monkeypatch, extra: dict):
 
 
 @pytest.mark.parametrize(
-    "env_value, extra, expected",
+    "extra, expected",
     [
-        (None, {}, None),
-        ("false", {}, False),
-        ("true", {}, True),
-        ("true", {"thread_require_mention": False}, False),
+        ({}, None),
+        ({"thread_require_mention": False}, False),
+        ({"thread_require_mention": "true"}, True),
+        ({"thread_require_mention": None}, None),
     ],
 )
-def test_load_settings_thread_require_mention(monkeypatch, env_value, extra, expected):
+def test_load_settings_thread_require_mention(monkeypatch, extra, expected):
+    """A config.yaml setting only (like ``reply_in_thread``): no environment variable reads it."""
     from feishu_plugin.adapter import FeishuAdapter
 
     monkeypatch.setenv("FEISHU_APP_ID", "cli_test")
     monkeypatch.setenv("FEISHU_APP_SECRET", "secret_test")
-    if env_value is None:
-        monkeypatch.delenv("FEISHU_THREAD_REQUIRE_MENTION", raising=False)
-    else:
-        monkeypatch.setenv("FEISHU_THREAD_REQUIRE_MENTION", env_value)
+    monkeypatch.setenv("FEISHU_THREAD_REQUIRE_MENTION", "false")
 
     settings = FeishuAdapter._load_settings(extra=extra)
     assert settings.thread_require_mention is expected

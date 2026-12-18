@@ -3,7 +3,8 @@
 Mention mode (the default) replies only when the bot is @-ed. Always mode
 replies to every group message the platform delivers. ``GROUP_AT_MESSAGE_CREATE``
 is itself proof of an @. Full-push ``GROUP_MESSAGE_CREATE`` is checked against
-``mentions[].is_you`` and an ``<@!app_id>`` tag for this bot only.
+``mentions[].is_you`` and an ``<@!app_id>`` tag for this bot only. Only the tags that
+address this bot are stripped from the text; @s of other members are kept.
 """
 
 from __future__ import annotations
@@ -64,6 +65,36 @@ def detect_mentioned(event_type: str, payload: dict[str, Any], content: str, app
             if match.group(1) == target:
                 return True
     return False
+
+
+def bot_mention_ids(payload: dict[str, Any], app_id: str = "") -> list[str]:
+    """Tag ids that address this bot: our app id, then the ids of ``is_you`` mention entries.
+
+    ``is_you`` is the platform's own answer, so its id is trusted even when it differs
+    from the configured app id.
+    """
+    ids = [str(app_id)] if app_id else []
+    mentions = payload.get("mentions")
+    if isinstance(mentions, list):
+        for entry in mentions:
+            if isinstance(entry, dict) and entry.get("is_you") is True:
+                entry_id = str(entry.get("id") or "")
+                if entry_id and entry_id not in ids:
+                    ids.append(entry_id)
+    return ids
+
+
+def strip_bot_mention(content: str, tag_ids: list[str]) -> str:
+    """Drop ``<@!id>`` tags that address the bot, or else a leading ``@name`` prefix.
+
+    Tags of other members are left in place so the agent can see who was asked.
+    """
+    text, removed = content or "", 0
+    for tag_id in tag_ids:
+        text, count = re.subn(rf"<@!?{re.escape(tag_id)}>", "", text)
+        removed += count
+    text = text.strip()
+    return text if removed else re.sub(r"^@\S+\s*", "", text).strip()
 
 
 def resolve_require_mention(

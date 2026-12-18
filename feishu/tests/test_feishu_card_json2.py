@@ -29,12 +29,10 @@ def _make_card_adapter() -> _adapter.FeishuAdapter:
 
 
 def test_markdown_hint_re_does_not_match_emoji_shortcode():
-    """_MARKDOWN_HINT_RE should NOT match emoji shortcodes like :HOST: — only _CARD_HINT_RE should."""
+    """_MARKDOWN_HINT_RE should NOT match emoji shortcodes like :HOST:."""
     text = "Set :HOST: first before proceeding."
     assert not _adapter._MARKDOWN_HINT_RE.search(text), \
         "_MARKDOWN_HINT_RE should not match emoji shortcodes; that changes default-path behavior"
-    assert _adapter._CARD_HINT_RE.search(text), \
-        "_CARD_HINT_RE should match emoji shortcodes"
 
 
 def test_markdown_hint_re_does_not_match_card_xml_tags():
@@ -44,11 +42,6 @@ def test_markdown_hint_re_does_not_match_card_xml_tags():
         "_MARKDOWN_HINT_RE should not match <font> tags"
 
 
-def test_wants_card_matches_both():
-    """_wants_card should detect both markdown hints and card-only patterns."""
-    assert _adapter._wants_card("# Hello\n\nWorld")
-    assert _adapter._wants_card("Done :THUMBSUP:")
-    assert not _adapter._wants_card("Just plain text")
 
 
 def test_default_path_unchanged_for_emoji_text():
@@ -269,6 +262,17 @@ def test_card_never_built_from_unrepresentable_markup_and_refusal_falls_back_onc
         "# " + "a" * 3779 + " [manual](https://example.org/guide)",  # was a link cut in two
         "|" + BULB * 3699 + "|a|\n|---|---|\n|" + BULB * 3499 + "|b|",  # was a 28,999-byte card
         "```python\n" + "x" * 3785 + "```\nprint(1)\n```",
+        # five tables: Feishu holds at most four per markdown element (separator rows counted loosely)
+        "# Title\n\n" + "\n\n".join(f"| Item | B |\n|---|---|\n| DATA{i} | 1 |" for i in range(5)),
+        "# Title\n\n" + "\n\n".join(f"| Item |\n|---\n| DATA{i} |" for i in range(5)),
+        "# Title\n\n" + "\n\n".join(f"> | Item | B |\n> |---|---|\n> | DATA{i} | 1 |" for i in range(5)),
+        # a fence after a container prefix, or left open, could be read two ways
+        "# Title\n\n> ~~~py\n> x",
+        "# Title\n\n> ````py\n> x",
+        "# Title\n\n- ```py\n  x\n  ```",
+        "    ```py\nx\n```",
+        # a row wider than its header: the client drops the extra cells (a pipe in a code span splits too)
+        "# Title\n\n| A | B |\n|---|---|\n| `c|d` | row1 |",
     ]
     for text in unrepresentable:
         chat = _Chat()
@@ -282,6 +286,23 @@ def test_card_never_built_from_unrepresentable_markup_and_refusal_falls_back_onc
     assert sent.success, sent.error
     assert chat.creates == ["interactive", "post"], chat.creates
     assert chat.visible().count("word") == 300
+
+
+def test_reply_whose_markdown_could_hide_text_keeps_the_plain_path():
+    """A card is used only for real markdown that keeps every line: emoji shortcodes alone never make
+    one, and a line CommonMark reads as a link reference definition (``[Status]: FAILED``) renders
+    nothing, so the failure and balance lines would vanish from a card.  Such replies are sent exactly
+    as with cards off."""
+    replies = ["Build :DONE:\n\n[Status]: FAILED\n[Balance]: $540",
+               "# Build :DONE:\n\n[Status]: FAILED\n   [Balance]: $540",
+               "# Report\n\n> [Invoice #1234]: https://example.org/:DONE:"]
+    for text in replies:
+        on, off = _Chat(), _Chat()
+        assert asyncio.run(_final_send(_wire(on), text)).success
+        inst = _wire(off)
+        inst._reply_as_card = False
+        assert asyncio.run(_final_send(inst, text)).success
+        assert "interactive" not in on.creates and (on.creates, on.shown) == (off.creates, off.shown), text
 
 
 def test_readme_enable_snippet_turns_cards_on_and_default_is_off():

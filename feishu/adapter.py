@@ -114,11 +114,7 @@ logger = logging.getLogger(__name__)
 PLATFORM_NAME = "feishu"
 
 # --- Regex patterns ---
-_FEISHU_CARD_TAGS = r"font|text_tag|link|person|number_tag"
-
-# Shared markdown-hint regex — identical to upstream's plain-message path.
-# Must NOT include card-only patterns (emoji shortcodes, card XML tags) so
-# that the default ``reply_as_card=False`` path stays unchanged.  See #640.
+# Shared markdown-hint regex: also the only thing that lets a reply become a card (``reply_as_card``).
 _MARKDOWN_HINT_RE = re.compile(
     # Pipe table: any header line + separator line both starting with '|'.
     r"(^\|.*\|\s*\n\|[-:|\s]+\|)"
@@ -143,29 +139,52 @@ _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
 
-# Card-only hints: patterns that should trigger card rendering but must NOT
-# affect the default post/text path.  Checked only when ``reply_as_card=True``.
-_CARD_HINT_RE = re.compile(
-    # Feishu emoji shortcodes with an uppercase initial — e.g. :THUMBSUP:, :DONE:, :Fire:
-    r"(:(?:[A-Z][A-Za-z0-9_]+):)"
-    # Feishu Card-exclusive XML tags that only render inside Card JSON 2.0
-    r"|(<(?:" + _FEISHU_CARD_TAGS + r")\b[^>]*?>)",
-    re.MULTILINE,
-)
-# Any table separator row, with or without outer pipes or indentation (``|---|---|``, ``--- | ---``).
-# Counted conservatively (each one may start a table) against ``_CARD_MAX_TABLES``.
-_TABLE_SEPARATOR_LINE_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$")
+# Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
+_CONTAINER_PREFIX = r"(?:[ \t]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[ \t]*"
+_CONTAINER_PREFIX_RE = re.compile(_CONTAINER_PREFIX)
+# A code fence run of any length, after any container prefix.
+_FENCE_RUN_RE = re.compile(_CONTAINER_PREFIX + r"(?:`{3,}|~{3,})")
+# A line CommonMark may read as a link reference definition (``[label]: dest``, label possibly over
+# several lines): it renders nothing, so its text would vanish from a card.
+_LINK_REFERENCE_DEF_RE = re.compile(r"^" + _CONTAINER_PREFIX + r"\[(?:[^\[\]\\]|\\[\s\S])*\]:", re.MULTILINE)
+# A row of only pipes, colons, dashes and spaces: a possible table separator row.
+_SEPARATOR_LIKE_RE = re.compile(r"[|:\-\s]*-[|:\-\s]*")
+# A pipe not escaped by a backslash (an even run of backslashes before it).
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 
 
-def _wants_card(content: str) -> bool:
-    """Return True when *content* should use Card JSON 2.0 rendering.
+def _cell_count(row: str) -> int:
+    """Cells in a table row: unescaped pipes split cells, even inside code spans; outer pipes are edges."""
+    row = row.strip()
+    pipes = list(_UNESCAPED_PIPE_RE.finditer(row))
+    edges = row.startswith("|") + bool(pipes and pipes[-1].end() == len(row) and len(row) > 1)
+    return max(1, len(pipes) + 1 - edges)
 
-    Checks both the shared markdown hints (tables, headings, …) and the
-    card-only patterns (emoji shortcodes, Card XML tags).  Only called
-    when ``reply_as_card=True``; the default path uses ``_MARKDOWN_HINT_RE``
-    alone — identical to upstream.
-    """
-    return bool(_MARKDOWN_HINT_RE.search(content) or _CARD_HINT_RE.search(content))
+
+def _tables_ambiguous(text: str) -> bool:
+    """True when *text* may hold more tables than one markdown element renders, or a table row with
+    more cells than its header (the client drops the extra cells).  Every separator-like row (with or
+    without outer pipes, inside blockquotes or list items) that has a pipe or colon, or follows a line
+    with a pipe, counts as a table."""
+    tables, previous, header_cells = 0, "", 0
+    for line in text.split("\n"):
+        row = line[_CONTAINER_PREFIX_RE.match(line).end():]
+        if _SEPARATOR_LIKE_RE.fullmatch(row) and ("|" in row or ":" in row or "|" in previous):
+            tables, header_cells = tables + 1, _cell_count(previous)
+        elif not row.strip():
+            header_cells = 0
+        elif header_cells and _cell_count(row) > header_cells:
+            return True
+        previous = row
+    return tables > _CARD_MAX_TABLES
+
+
+def _card_markup_ambiguous(text: str) -> bool:
+    """True when the client could read *text* so that some of its text shows nothing in a card: a
+    link reference definition, more tables than one markdown element holds or a row wider than its
+    table, or a code fence run after a container prefix or left open.  Such a reply keeps the plain
+    post/text path."""
+    return bool(_LINK_REFERENCE_DEF_RE.search(text)) or _tables_ambiguous(text) or _code_segments(text) is None
 
 
 # --- Card JSON 2.0 limits ---
@@ -173,8 +192,8 @@ def _wants_card(content: str) -> bool:
 _CARD_MD_ELEMENT_MAX_CHARS = 3800
 # Feishu Card JSON 2.0 total payload size limit (official ~30 KB, we use 28 KB).
 _CARD_PAYLOAD_MAX_BYTES = 28000
-# Feishu Card JSON 2.0 table count limit per card (empirical — API rejects above this).
-_CARD_MAX_TABLES = 5
+# Tables per markdown element (Feishu doc: 单个富文本组件中最多可放置四个表格).
+_CARD_MAX_TABLES = 4
 # ``(adapter, task)`` while that adapter's ``_send_with_retry`` runs in that task: the gateway's normal
 # (non-streamed) send of a finished reply.  Only a ``send`` made by the same adapter in the same task
 # may become a card.  The stream consumer never calls ``_send_with_retry``, and a task created inside
@@ -540,10 +559,10 @@ def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
 def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
     """Split *content* at code-fence lines into (segments, is_code), or None when a fence is ambiguous.
 
-    Only a flush-left fence line opens or closes a block.  Any other line starting with three
-    backticks (an inline span such as ```` ```Invoice #1234``` ````, an indented fence, an info string
-    on a would-be closer, a ``~~~`` fence) or a block left open could be read either way by the
-    client, so the reply is not sent as a card.  The segments together hold every source line exactly once.
+    Only a flush-left fence line opens or closes a block.  Any other fence run of backticks or tildes,
+    of any length and after any container prefix (an inline span such as ```` ```Invoice #1234``` ````,
+    an indented, quoted or list-item fence, an info string on a would-be closer, a ``~~~`` fence) or a
+    block left open could be read either way by the client, so the reply is not sent as a card.  The segments together hold every source line exactly once.
     """
     segments: List[str] = []
     is_code: List[bool] = []
@@ -561,7 +580,7 @@ def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
     for line in content.split("\n"):
         fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
         is_fence = bool(fence_re.match(line)) and not line[:1].isspace()
-        if not is_fence and line.lstrip().startswith(("```", "~~~")):
+        if not is_fence and _FENCE_RUN_RE.match(line):
             return None
         if is_fence and not in_code_block:
             _flush()
@@ -589,15 +608,13 @@ def _single_card_payload(content: str) -> Optional[str]:
     (``_CARD_MD_ELEMENT_MAX_CHARS``): nothing is ever cut.  Code blocks become their own elements
     (``"text_size": "notation"``), and the elements must hold the source's lines exactly once, in
     order.  None sends the whole reply through the plain post/text path instead (the one used with
-    ``reply_as_card`` off): empty or longer content, an ambiguous code fence, more table separator
-    rows than one card renders, or a serialized card over the payload budget.
+    ``reply_as_card`` off): empty or longer content, markup ``_card_markup_ambiguous`` declines, or a
+    serialized card over the payload budget.
     """
     if not content.strip() or len(content) > _CARD_MD_ELEMENT_MAX_CHARS:
         return None
-    if sum(bool(_TABLE_SEPARATOR_LINE_RE.match(line)) for line in content.split("\n")) > _CARD_MAX_TABLES:
-        return None
     split = _code_segments(content)
-    if split is None:
+    if split is None or _card_markup_ambiguous(content):
         return None
     elements: List[Dict[str, Any]] = []
     for seg, code_seg in zip(*split):
@@ -2119,7 +2136,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return SendResult(success=False, error="Not connected")
 
         formatted = self.format_message(content)
-        card = (self._reply_card_payload(formatted)
+        card = (self._reply_card_payload(content, formatted)
                 if self._in_non_streamed_send() and (metadata or {}).get("notify") else None)
         if card is not None:
             sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
@@ -2168,9 +2185,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
 
-    def _reply_card_payload(self, formatted: str) -> Optional[str]:
-        """One-card payload for a markdown reply when ``reply_as_card`` is on, else None."""
-        if not getattr(self, "_reply_as_card", False) or not _wants_card(formatted):
+    def _reply_card_payload(self, content: str, formatted: str) -> Optional[str]:
+        """One-card payload for a markdown reply when ``reply_as_card`` is on, else None.  Ambiguous
+        markup is checked on the raw *content* too, before ``format_message`` strips indentation."""
+        if not getattr(self, "_reply_as_card", False) or not _MARKDOWN_HINT_RE.search(formatted):
+            return None
+        if _card_markup_ambiguous(content):
             return None
         return _single_card_payload(formatted)
 

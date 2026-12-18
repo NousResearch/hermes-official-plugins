@@ -11,6 +11,7 @@ Private previews require cryptography; the HTTP call uses urllib on a worker thr
 """
 
 import asyncio
+import functools
 import importlib.util
 import json
 import logging
@@ -661,21 +662,46 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
     return payload
 
 
+# Core's gateway lifecycle notices (gateway/run_shutdown.py and run_notifications*.py send
+# these keys verbatim), so a notice is recognised by core's own catalog rather than by a copy
+# of its strings that only covers the languages someone remembered to paste in.
+_LIFECYCLE_NOTICE_KEYS = (
+    "gateway.shutdown.notice_shutdown",
+    "gateway.shutdown.notice_restart",
+    "gateway.startup.online",
+    "gateway.startup.restarted",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _lifecycle_notices():
+    """Every localized lifecycle notice core ships, as _notification_kind sees text: lowercased
+    and stripped. Empty where ``agent.i18n`` is not importable, in which case only the English
+    prefixes in _notification_kind apply."""
+    try:
+        from agent import i18n
+    except ImportError:
+        return frozenset()
+    return frozenset(
+        str(i18n.t(key, lang)).strip().lower()
+        for lang in i18n.supported_languages()
+        for key in _LIFECYCLE_NOTICE_KEYS
+    )
+
+
 def _notification_kind(content, metadata):
     explicit = str(metadata.get("kind") or "").strip().lower()
     if explicit:
         return explicit
     text = str(content).strip().lower()
-    # zh-CN locale strings for the same gateway lifecycle notices (the gateway's
-    # locales/zh.yaml gateway.shutdown.notice_* / gateway.startup.* keys): without
-    # these the Chinese notices fall through to "delivery" and each one spawns a
-    # new push_delivery session in the apps instead of a system notification.
-    if text.startswith(("⚠️ gateway ", "gateway shutting down", "gateway restarting",
-                        "⚠️ hermes is shutting down", "⚠️ hermes is restarting",
-                        "⚠️ hermes 正在关闭", "⚠️ hermes 正在重启")):
+    # The whole notice, in any of core's languages. A status report that merely starts like
+    # one ("♻️ 网关已上线 30 天，流量报告如下。") stays a delivery and keeps its history.
+    if text in _lifecycle_notices():
         return "system"
-    if text.startswith(("♻️ gateway ", "♻ gateway ", "gateway online", "gateway restarted",
-                        "♻️ 网关已上线", "♻ 网关已上线", "♻️ 网关已成功重启", "♻ 网关已成功重启")):
+    if text.startswith(("⚠️ gateway ", "gateway shutting down", "gateway restarting",
+                        "⚠️ hermes is shutting down", "⚠️ hermes is restarting")):
+        return "system"
+    if text.startswith(("♻️ gateway ", "♻ gateway ", "gateway online", "gateway restarted")):
         return "system"
     return "delivery"
 

@@ -137,6 +137,11 @@ _MARKDOWN_HINT_RE = re.compile(
     r"|(^>\s)",
     re.MULTILINE,
 )
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
+_MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
+_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
+_POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
 
 # Card-only hints: patterns that should trigger card rendering but must NOT
 # affect the default post/text path.  Checked only when ``reply_as_card=True``.
@@ -147,6 +152,8 @@ _CARD_HINT_RE = re.compile(
     r"|(<(?:" + _FEISHU_CARD_TAGS + r")\b[^>]*?>)",
     re.MULTILINE,
 )
+_MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\s*\n\|[-:|\s]+\|", re.MULTILINE)
+_TABLE_SEPARATOR_RE = re.compile(r"^\|[-:\s|]+\|")
 
 
 def _wants_card(content: str) -> bool:
@@ -159,36 +166,14 @@ def _wants_card(content: str) -> bool:
     """
     return bool(_MARKDOWN_HINT_RE.search(content) or _CARD_HINT_RE.search(content))
 
-_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
-_MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
-_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
-_POST_CONTENT_INVALID_RE = re.compile(
-    r"content format of the post type is incorrect"
-    r"|card table.* over limit"
-    r"|card .* over limit"
-    r"|Failed to create card content",
-    re.IGNORECASE,
-)
-_CARD_TABLE_LIMIT_RE = re.compile(r"card table.* over limit", re.IGNORECASE)
-_MARKDOWN_TABLE_RE = re.compile(
-    r"^\|.*\|\s*\n\|[-:|\s]+\|",
-    re.MULTILINE,
-)
 
-# ---------------------------------------------------------------------------
-# Card JSON 2.0 constants
-# ---------------------------------------------------------------------------
-
+# --- Card JSON 2.0 limits ---
 # Max characters per markdown element in a Card JSON 2.0 payload.
 _CARD_MD_ELEMENT_MAX_CHARS = 3800
-
 # Feishu Card JSON 2.0 total payload size limit (official ~30 KB, we use 28 KB).
 _CARD_PAYLOAD_MAX_BYTES = 28000
-
 # Feishu Card JSON 2.0 table count limit per card (empirical — API rejects above this).
 _CARD_MAX_TABLES = 5
-
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -409,7 +394,7 @@ class FeishuAdapterSettings:
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
-    reply_as_card: bool = False
+    reply_as_card: bool = False  # True = send a finished markdown reply that fits one Card JSON 2.0 card as that card
 
 
 @dataclass
@@ -532,332 +517,131 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
     return default if parsed is None else parsed
 
 
-# ---------------------------------------------------------------------------
-# Card JSON 2.0 helpers
-# ---------------------------------------------------------------------------
+# --- Card JSON 2.0 payload builder (reply_as_card) ---
 
 
-def _assemble_card(elements: List[Dict[str, Any]], *, streaming: bool = False) -> Dict[str, Any]:
-    """Assemble a Card JSON 2.0 structure from a list of elements.
-
-    When ``streaming=True`` the card renders with a typing indicator on the
-    Feishu client, suitable for progressive edits.
-    """
+def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Assemble a Card JSON 2.0 structure from a list of elements."""
     return {
         "schema": "2.0",
-        "config": {
-            "wide_screen_mode": True,
-            "enable_forward": True,
-            "streaming_mode": streaming,
-            "update_multi": True,
-        },
-        "body": {
-            "elements": elements,
-        },
+        "config": {"wide_screen_mode": True, "enable_forward": True, "update_multi": True},
+        "body": {"elements": elements},
     }
 
 
 def _count_tables_in_element(element: Dict[str, Any]) -> int:
     """Count markdown tables in a single card element's content."""
-    content = element.get("content", "")
-    return len(_MARKDOWN_TABLE_RE.findall(content))
+    return len(_MARKDOWN_TABLE_RE.findall(element.get("content", "")))
 
 
-def _split_elements_into_cards(
-    elements: List[Dict[str, Any]],
-    *,
-    max_tables: int = _CARD_MAX_TABLES,
-    streaming: bool = False,
-) -> List[str]:
-    """Split elements into multiple card payloads respecting BOTH byte and table limits."""
-    cards: List[str] = []
-    current_elements: List[Dict[str, Any]] = []
-    current_tables = 0
+def _code_segments(content: str) -> tuple[List[str], List[bool]]:
+    """Split *content* at code-fence boundaries: (segments, is_code)."""
+    if "```" not in content:
+        return [content], [False]
+    segments: List[str] = []
+    is_code: List[bool] = []
+    current: List[str] = []
+    in_code_block = False
 
-    for element in elements:
-        elem_tables = _count_tables_in_element(element)
-        trial_elements = current_elements + [element]
-        trial_payload = json.dumps(_assemble_card(trial_elements, streaming=streaming), ensure_ascii=False)
-        exceeds_bytes = len(trial_payload.encode("utf-8")) > _CARD_PAYLOAD_MAX_BYTES
-        exceeds_tables = (current_tables + elem_tables) > max_tables
+    def _flush() -> None:
+        nonlocal current
+        segment = "\n".join(current)
+        if segment.strip():
+            segments.append(segment)
+            is_code.append(in_code_block or segment.lstrip().startswith("```"))
+        current = []
 
-        if (exceeds_bytes or exceeds_tables) and current_elements:
-            cards.append(json.dumps(_assemble_card(current_elements, streaming=streaming), ensure_ascii=False))
-            current_elements = [element]
-            current_tables = elem_tables
-        else:
-            current_elements = trial_elements
-            current_tables += elem_tables
+    for raw_line in content.splitlines():
+        fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
+        is_fence = bool(fence_re.match(raw_line.strip()))
+        if is_fence and not in_code_block:
+            _flush()
+        current.append(raw_line)
+        if is_fence:
+            in_code_block = not in_code_block
+            if not in_code_block:
+                _flush()
+    _flush()
+    return (segments, is_code) if segments else ([content], [False])
 
-    if current_elements:
-        cards.append(json.dumps(_assemble_card(current_elements, streaming=streaming), ensure_ascii=False))
 
-    return cards
+def _is_table_line(line: str) -> bool:
+    return line.startswith("|") and "|" in line[1:]
 
 
-def _explode_multi_table_elements(elements: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Break elements that contain multiple tables into one-table-per-element."""
-    result: List[Dict[str, Any]] = []
-    for element in elements:
-        tables_in = _count_tables_in_element(element)
-        if tables_in <= 1:
-            result.append(element)
-            continue
+def _chunk_segment(seg: str, code_seg: bool) -> List[str]:
+    """Cut one oversized segment into element texts at LINE boundaries only.
 
-        content = element.get("content", "")
-        lines = content.split("\n")
-        current_chunk: List[str] = []
-        tables_seen = 0
-        in_table = False
-
-        for line in lines:
-            is_table_line = line.startswith("|") and "|" in line[1:]
-            if is_table_line and not in_table:
-                # Starting a new table — if we already have one, flush current chunk
-                if tables_seen > 0 and current_chunk:
-                    result.append({"tag": "markdown", "content": "\n".join(current_chunk)})
-                    current_chunk = []
-                in_table = True
-                tables_seen += 1
-            elif not is_table_line and in_table:
-                in_table = False
-            current_chunk.append(line)
-
-        if current_chunk:
-            result.append({"tag": "markdown", "content": "\n".join(current_chunk)})
-
-    return result
+    A cut code block is closed and reopened with its own info string; a cut table repeats the
+    active table's header + separator.  A line is never cut: one longer than an element makes an
+    oversized element, which ``_single_card_payload`` refuses (the reply then goes as plain text).
+    """
+    lines = seg.split("\n")
+    fence_info = lines[0].strip()[3:].strip() if code_seg and lines[0].strip().startswith("```") else ""
+    header: List[str] = []
+    out: List[str] = []
+    chunk: List[str] = []
+    chunk_len = 0
+    close_cost = len("```") + 1 if code_seg else 0
+    for li, line in enumerate(lines):
+        if not code_seg:
+            # Track the ACTIVE table's header so a continuation repeats the right one.
+            if li + 1 < len(lines) and _is_table_line(line) and _TABLE_SEPARATOR_RE.match(lines[li + 1]):
+                header = [line, lines[li + 1]]
+            elif line.strip() and not _is_table_line(line):
+                header = []
+        if chunk and chunk_len + len(line) + 1 + close_cost > _CARD_MD_ELEMENT_MAX_CHARS:
+            if code_seg and chunk[-1].strip() != "```":
+                chunk.append("```")
+            out.append("\n".join(chunk))
+            if code_seg:
+                chunk = [f"```{fence_info}"]
+            else:
+                chunk = list(header) if header and line not in header else []
+            chunk_len = sum(len(x) + 1 for x in chunk)
+        chunk.append(line)
+        chunk_len += len(line) + 1
+    if chunk:
+        if code_seg and chunk[-1].strip() != "```":
+            chunk.append("```")
+        out.append("\n".join(chunk))
+    return out
 
 
 def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
-    """Build Card JSON 2.0 markdown elements, splitting at code-fence boundaries.
-
-    Similar to ``_build_markdown_post_rows`` but produces ``{tag: 'markdown'}``
-    elements for Card JSON 2.0.  Large elements are also chunked at
-    ``_CARD_MD_ELEMENT_MAX_CHARS`` to stay within Feishu element size limits.
-
-    Code-fence segments receive ``"text_size": "notation"`` for visual
-    distinction from prose segments.
-    """
-    if not content:
-        return [{"tag": "markdown", "content": ""}]
-
-    raw_segments: List[str] = []
-    is_code: List[bool] = []
-
-    if "```" not in content:
-        raw_segments = [content]
-        is_code = [False]
-    else:
-        current: List[str] = []
-        in_code_block = False
-
-        def _flush() -> None:
-            nonlocal current
-            segment = "\n".join(current)
-            if segment.strip():
-                raw_segments.append(segment)
-                is_code.append(in_code_block or segment.lstrip().startswith("```"))
-            current = []
-
-        for raw_line in content.splitlines():
-            fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
-            is_fence = bool(fence_re.match(raw_line.strip()))
-            if is_fence and not in_code_block:
-                _flush()
-            current.append(raw_line)
-            if is_fence:
-                in_code_block = not in_code_block
-                if not in_code_block:
-                    _flush()
-        _flush()
-
-    if not raw_segments:
-        raw_segments = [content]
-        is_code = [False]
-
-    # Chunk oversized segments
+    """Card JSON 2.0 markdown elements for *content*, split at code fences, then at line
+    boundaries when a segment exceeds ``_CARD_MD_ELEMENT_MAX_CHARS``.  Code segments get
+    ``"text_size": "notation"``."""
+    segments, is_code = _code_segments(content)
     elements: List[Dict[str, Any]] = []
-    for idx, seg in enumerate(raw_segments):
-        code_seg = is_code[idx] if idx < len(is_code) else False
-        base: Dict[str, Any] = {"tag": "markdown", "content": seg}
-        if code_seg:
-            base["text_size"] = "notation"
-        if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS:
-            elements.append(base)
-        else:
-            # Split at line boundaries respecting the char limit.
-            # For code blocks: close the fence at each cut and reopen it.
-            # For tables: repeat the header + separator row in each chunk.
-            lines = seg.split("\n")
-            chunk_lines: List[str] = []
-            chunk_len = 0
-
-            # Detect code-fence info string (e.g. "python" from "```python")
-            fence_info = ""
-            if code_seg and lines and lines[0].strip().startswith("```"):
-                fence_info = lines[0].strip()[3:].strip()
-
-            # A single line longer than the element budget is cut into pieces that
-            # each fit with the reopened/closing fence (cut on characters, so UTF-8
-            # stays valid); left whole it becomes one element, and one card, over
-            # the payload budget.
-            reserve = len(f"```{fence_info}") + len("```") + 2 if code_seg else 0
-            piece = _CARD_MD_ELEMENT_MAX_CHARS - 1 - reserve
-            lines = [ln[i:i + piece] for ln in lines for i in range(0, max(len(ln), 1), piece)]
-
-            # Detect table header: scan for the first header + separator pair.
-            # It may not be at lines[0] if the segment starts with a heading
-            # or other non-table content.
-            # NOTE: table_header_lines is updated dynamically during the loop
-            # below so that only the ACTIVE table's header is repeated on
-            # continuation chunks.  When a segment contains two tables, the
-            # second table's continuation must use the second header, not the
-            # first's.
-            table_header_lines: List[str] = []
-            table_header_len = 0
-            if not code_seg:
-                for hi in range(len(lines) - 1):
-                    l0, l1 = lines[hi], lines[hi + 1]
-                    if (l0.startswith("|") and "|" in l0[1:]
-                            and l1.startswith("|") and re.match(r"^\|[-:\s|]+\|", l1)):
-                        table_header_lines = [l0, l1]
-                        table_header_len = len(l0) + len(l1) + 2  # +2 for newlines
-                        break
-
-            for li, line in enumerate(lines):
-                line_cost = len(line) + 1
-                # Track the active table header: when we encounter a new
-                # header+separator pair, update the tracked header so that
-                # any continuation chunk uses the CURRENT table's header.
-                # Also clear header tracking when we leave table context
-                # (non-empty line that doesn't start with |) to avoid
-                # injecting stale headers into non-table continuations.
-                if not code_seg:
-                    if li < len(lines) - 1 and line.startswith("|") and "|" in line[1:]:
-                        next_line = lines[li + 1]
-                        if (next_line.startswith("|")
-                                and re.match(r"^\|[-:\s|]+\|", next_line)):
-                            table_header_lines = [line, next_line]
-                            table_header_len = len(line) + len(next_line) + 2
-                    elif line.strip() and not (line.startswith("|") and "|" in line[1:]):
-                        # Non-table, non-empty line: we've left the table context.
-                        # Only lines matching "| ... |" pattern are considered table-like.
-                        table_header_lines = []
-                        table_header_len = 0
-                # Reserve space for closing fence if we're in a code block
-                close_cost = (len("```") + 1) if code_seg else 0
-                if chunk_len + line_cost + close_cost > _CARD_MD_ELEMENT_MAX_CHARS and chunk_lines:
-                    # Close the chunk
-                    if code_seg:
-                        # Close the fence if the last line isn't already a closing fence
-                        if chunk_lines[-1].strip() != "```":
-                            chunk_lines.append("```")
-                    el: Dict[str, Any] = {"tag": "markdown", "content": "\n".join(chunk_lines)}
-                    if code_seg:
-                        el["text_size"] = "notation"
-                    elements.append(el)
-                    # Start new chunk
-                    chunk_lines = []
-                    chunk_len = 0
-                    if code_seg:
-                        # Reopen the fence with the same info string
-                        opener = f"```{fence_info}" if fence_info else "```"
-                        chunk_lines.append(opener)
-                        chunk_len = len(opener) + 1
-                    elif table_header_lines:
-                        # Repeat the table header
-                        chunk_lines = list(table_header_lines)
-                        chunk_len = table_header_len
-                chunk_lines.append(line)
-                chunk_len += line_cost
-            if chunk_lines:
-                if code_seg and chunk_lines[-1].strip() != "```":
-                    chunk_lines.append("```")
-                el = {"tag": "markdown", "content": "\n".join(chunk_lines)}
-                if code_seg:
-                    el["text_size"] = "notation"
-                elements.append(el)
-
+    for seg, code_seg in zip(segments, is_code):
+        texts = [seg] if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS else _chunk_segment(seg, code_seg)
+        for text in texts:
+            element: Dict[str, Any] = {"tag": "markdown", "content": text}
+            if code_seg:
+                element["text_size"] = "notation"
+            elements.append(element)
     return elements
 
 
-def _card_source_from_payload(payload: str) -> str:
-    """Extract markdown source text from a card JSON payload (module-level).
+def _single_card_payload(content: str) -> Optional[str]:
+    """The Card JSON 2.0 payload showing *content* as ONE card, or None when it cannot.
 
-    Used by ``_resplit_and_send_card`` to recover the markdown content of
-    unsent cards for plain-text fallback.
+    None sends the whole reply through the plain post/text path instead (the one used with
+    ``reply_as_card`` off): empty content, a line longer than one markdown element (cutting it
+    would break the link, fence or word it sits in), more tables than one card renders, or a
+    serialized card over the payload budget.  Every check runs on the elements actually sent,
+    repeated table headers and reopened code fences included.
     """
-    try:
-        result = "\n".join(
-            e.get("content", "") for e in json.loads(payload)["body"]["elements"]
-        )
-        return result or payload
-    except (KeyError, json.JSONDecodeError, TypeError, AttributeError):
-        return payload
-
-
-def _wire_source_from_payload(msg_type: str, payload: str) -> str:
-    """Recover the visible text of one delivered wire payload.
-
-    Card rendering is lossy (exploded tables repeat their header, long code
-    blocks get a synthetic closing/reopening fence), so callers must treat this
-    as an upper bound and clamp it against the original source.
-    """
-    if msg_type == "interactive":
-        return _card_source_from_payload(payload)
-    if msg_type == "text":
-        try:
-            return json.loads(payload).get("text", "")
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            return ""
-    return ""
-
-
-def _verified_prefix(content: str, sources: list[str]) -> str:
-    """Longest prefix of ``content`` that the confirmed wire sources provably show.
-
-    The gateway resumes a failed finalize with ``content[len(prefix):]`` and
-    only accepts the prefix when ``content.startswith(prefix)``.  Card sources
-    are element texts joined by ``"\\n"``, which is NOT always a literal slice
-    of the original markdown, so clamp to the longest common prefix: reporting
-    less is safe (the tail is re-sent, never lost), reporting more would drop
-    characters.
-    """
-    joined = "\n".join(s for s in sources if s)
-    limit = min(len(joined), len(content))
-    i = 0
-    while i < limit and joined[i] == content[i]:
-        i += 1
-    return content[:i]
-
-
-def _build_markdown_card_payload(content: str, *, streaming: bool = False) -> "str | List[str]":
-    """Build Card JSON 2.0 payload(s) for markdown content.
-
-    Returns a single JSON string when the content fits one card, or a list of
-    JSON strings when it must be split across multiple cards.
-
-    When ``streaming=True`` the card config includes ``streaming_mode: true``
-    for progressive edits with a typing indicator.
-    """
+    if not content.strip():
+        return None
     elements = _build_markdown_card_elements(content)
-
-    # Count total tables across all elements
-    total_tables = sum(_count_tables_in_element(e) for e in elements)
-
-    # If within limits, try a single card first
-    if total_tables <= _CARD_MAX_TABLES:
-        single = json.dumps(_assemble_card(elements, streaming=streaming), ensure_ascii=False)
-        if len(single.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES:
-            return single
-
-    # Need to split — explode multi-table elements first for finer granularity
-    if total_tables > _CARD_MAX_TABLES:
-        elements = _explode_multi_table_elements(elements)
-
-    cards = _split_elements_into_cards(elements, streaming=streaming)
-    return cards[0] if len(cards) == 1 else cards
+    if any(not e["content"].strip() or len(e["content"]) > _CARD_MD_ELEMENT_MAX_CHARS for e in elements):
+        return None
+    if sum(_count_tables_in_element(e) for e in elements) > _CARD_MAX_TABLES:
+        return None
+    payload = json.dumps(_assemble_card(elements), ensure_ascii=False)
+    return payload if len(payload.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES else None
 
 
 # --- Post payload builders and parsers ---
@@ -1957,16 +1741,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
 
-    @property
-    def REQUIRES_EDIT_FINALIZE(self) -> bool:  # type: ignore[override]
-        """Card streaming needs an explicit finalize to close streaming_mode.
-
-        Without this, the gateway may skip the final edit when preview content
-        equals final content, losing the streaming_mode close and any overflow
-        cards that are only sent on finalize.
-        """
-        return getattr(self, "_reply_as_card", False)
-
     # --- Lifecycle — init / settings / connect / disconnect ---
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform(PLATFORM_NAME))
@@ -2008,13 +1782,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._pending_inbound_max_depth = 1000  # cap queue; drop oldest beyond
         self._chat_locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()  # chat_id → lock (per-chat serial processing, LRU-bounded)
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
-        # Per-message preview type tracking for edit PATCH/PUT endpoint selection.
-        # Keyed by message_id so concurrent streaming sessions don't collide.
-        self._preview_msg_types: dict[str, str] = {}
-        # Per-message "this content was already delivered" signatures.  Kept
-        # SEPARATE from _preview_msg_types so a dedup token can never clobber
-        # the real wire type that edit_message() dispatches on.
-        self._preview_send_sigs: dict[str, str] = {}
+        # Ids of messages sent as cards: an edit of one must PATCH a card, never PUT text.
+        self._card_message_ids: OrderedDict[str, None] = OrderedDict()
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
@@ -2383,8 +2152,18 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return SendResult(success=False, error="Not connected")
 
         formatted = self.format_message(content)
-
+        card = self._reply_card_payload(formatted) if (metadata or {}).get("notify") else None
+        if card is not None:
+            sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
+            if sent is not None:
+                return sent
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+        # Decide markdown-vs-text once for the whole message: a chunk of a long
+        # markdown reply may be plain prose that fails the per-chunk regex and would
+        # otherwise render as literal ``**bold`` / fences while other chunks render.
+        # Lock the markdown decision at the whole-message level so every chunk consistently uses ``post``.
+        # See #26841.
+        prefer_post = bool(_MARKDOWN_HINT_RE.search(formatted))
 
         async def _send_plain(chunk: str) -> Any:
             return await self._feishu_send_with_retry(
@@ -2395,212 +2174,75 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 metadata=metadata,
             )
 
-        if not self._reply_as_card:
-            # --- Original post/text path (default) ---
-            # Decide markdown-vs-text once for the whole message so every chunk
-            # consistently uses ``post``.  See #26841.
-            prefer_post = bool(_MARKDOWN_HINT_RE.search(formatted))
-
-            async def _send_one(chunk: str) -> SendResult:
-                build_result = self._build_outbound_payload(chunk, prefer_post=prefer_post)
-                # Non-card path always returns a single tuple, never a list.
-                assert isinstance(build_result, tuple)
-                msg_type, payload = build_result
-                try:
-                    response = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
-                    )
-                except Exception as exc:
-                    if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
-                        raise
-                    logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
-                    response = await _send_plain(chunk)
-                if (
-                    msg_type == "post"
-                    and not self._response_succeeded(response)
-                    and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
-                ):
-                    logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
-                    response = await _send_plain(chunk)
-                return self._finalize_send_result(response, "send failed")
-
-            try:  # stops at the first refused chunk and marks a partial delivery: a later success never masks it
-                return await send_chunks(chunks, _send_one)
-            except Exception as exc:
-                logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-                return SendResult(success=False, error=shown or str(exc))
-
-        # --- Card JSON 2.0 path (reply_as_card enabled) ---
-        # Lock the decision at the whole-message level so every chunk consistently
-        # uses the same format (interactive card for markdown content).
-        prefer_card = bool(_wants_card(formatted))
-
-        async def _send_post_fallback(chunk: str) -> Any:
-            """Fallback to legacy post format when interactive card fails."""
-            return await self._feishu_send_with_retry(
-                chat_id=chat_id,
-                msg_type="post",
-                payload=_build_markdown_post_payload(chunk),
-                reply_to=reply_to,
-                metadata=metadata,
-            )
-
-        async def _send_single(msg_type: str, payload: str, chunk: str) -> Any:
-            """Send a single (msg_type, payload) pair with fallback chain."""
+        async def _send_one(chunk: str) -> SendResult:
+            msg_type, payload = self._build_outbound_payload(chunk, prefer_post=prefer_post)
             try:
                 response = await self._feishu_send_with_retry(
                     chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
                 )
             except Exception as exc:
-                if msg_type not in ("interactive", "post") or not _POST_CONTENT_INVALID_RE.search(str(exc)):
+                if msg_type != "post" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
                     raise
-                if msg_type == "interactive":
-                    # Interactive card rejected — try table-limit-aware resplit before giving up
-                    if _CARD_TABLE_LIMIT_RE.search(str(exc)):
-                        logger.warning("[Feishu] Card table limit hit; halving max_tables and resplitting")
-                        resplit = await self._resplit_and_send_card(
-                            chunk, chat_id=chat_id, reply_to=reply_to, metadata=metadata,
-                        )
-                        if resplit is not None:
-                            delivered_types.append("interactive")
-                            return resplit
-                    # Fall back to post format
-                    logger.warning("[Feishu] Interactive card rejected by API; falling back to post format")
-                    try:
-                        post_response = await _send_post_fallback(chunk)
-                        if self._response_succeeded(post_response):
-                            delivered_types.append("post")
-                            return post_response
-                    except Exception:
-                        logger.debug("[Feishu] Post fallback exception in send (exception path)", exc_info=True)
-                logger.warning("[Feishu] Post/card payload rejected by API; falling back to plain text")
-                delivered_types.append("text")
-                return await _send_plain(chunk)
-
+                logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
+                response = await _send_plain(chunk)
             if (
-                msg_type in ("interactive", "post")
+                msg_type == "post"
                 and not self._response_succeeded(response)
                 and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
             ):
-                error_msg = str(getattr(response, "msg", "") or "")
-                if msg_type == "interactive" and _CARD_TABLE_LIMIT_RE.search(error_msg):
-                    logger.warning("[Feishu] Card table limit hit in response; halving max_tables")
-                    resplit = await self._resplit_and_send_card(
-                        chunk, chat_id=chat_id, reply_to=reply_to, metadata=metadata,
-                    )
-                    if resplit is not None:
-                        delivered_types.append("interactive")
-                        return resplit
-                if msg_type == "interactive":
-                    logger.warning("[Feishu] Interactive card rejected in response; falling back to post")
-                    try:
-                        post_response = await _send_post_fallback(chunk)
-                        if self._response_succeeded(post_response):
-                            delivered_types.append("post")
-                            return post_response
-                    except Exception:
-                        logger.debug("[Feishu] Post fallback exception in send (response path)", exc_info=True)
-                logger.warning("[Feishu] Post/card payload rejected in response; falling back to plain text")
-                delivered_types.append("text")
-                return await _send_plain(chunk)
-            delivered_types.append(msg_type)
-            return response
+                logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
+                response = await _send_plain(chunk)
+            return self._finalize_send_result(response, "send failed")
 
-        def _card_source(payload: str) -> str:
-            """Extract the markdown source text from a card JSON payload."""
-            try:
-                result = "\n".join(e.get("content", "") for e in json.loads(payload)["body"]["elements"])
-                return result or payload  # empty elements → use original payload
-            except (KeyError, json.JSONDecodeError, TypeError):
-                return payload
-
-        try:
-            # Build a flat list of (msg_type, payload, source_text) units so
-            # each card carries its own source for fallback — not the whole
-            # chunk.  This avoids re-sending card 1's content when card 2
-            # falls back, and lets send_chunks stop on the first refusal.
-            # Wire type actually used per unit (fallback chain can change it).
-            delivered_types: list[str] = []
-            units: list[tuple[str, str, str]] = []
-            for chunk in chunks:
-                result = self._build_outbound_payload(chunk, prefer_card=prefer_card)
-                if isinstance(result, list):
-                    for msg_type, payload in result:
-                        units.append((msg_type, payload, _card_source(payload)))
-                else:
-                    msg_type, payload = result
-                    units.append((msg_type, payload, chunk))
-
-            # Wrap _send_single so it matches the send_chunks(chunks, send_one)
-            # contract: send_one(unit) -> SendResult.  send_chunks provides
-            # partial_overflow tracking that the gateway reads downstream.
-            if (metadata or {}).get("expect_edits") and units:
-                # The gateway will replace this one message with the whole answer.
-                kind, payload, source = units[0]
-                choices = [(kind, payload)]
-                if kind == "interactive":
-                    choices.extend([
-                        ("post", _build_markdown_post_payload(source)),
-                        ("text", json.dumps({"text": _strip_markdown_to_plain_text(source)}, ensure_ascii=False)),
-                    ])
-                for wire_type, body in choices:
-                    try:
-                        resp = await self._feishu_send_with_retry(
-                            chat_id=chat_id, msg_type=wire_type, payload=body,
-                            reply_to=reply_to, metadata=metadata,
-                        )
-                    except Exception as exc:
-                        if wire_type == "text" or not _POST_CONTENT_INVALID_RE.search(str(exc)):
-                            raise
-                        continue
-                    sent = self._finalize_send_result(resp, "preview failed")
-                    if sent.success:
-                        if sent.message_id:
-                            self._remember_preview(sent.message_id, wire_type)
-                        return sent
-                    if not _POST_CONTENT_INVALID_RE.search(sent.error or ""):
-                        return sent
-                # All choices exhausted (interactive/post both format-rejected;
-                # text always raises or returns above, so this is unreachable
-                # unless choices was [(post, ...)] and post was format-rejected).
-                return sent if "sent" in dir() else SendResult(  # type: ignore[possibly-undefined]
-                    success=False, error="all preview formats rejected",
-                )
-
-            async def _send_unit(unit: tuple[str, str, str]) -> SendResult:
-                # A raised send finishes this unit through the plain-text path, like a
-                # refused one; if that raises too it is a refusal, so send_chunks marks the
-                # cards already shown as a partial delivery instead of the outer handler
-                # reporting a bare failure (which retry/fallback answer by re-sending them).
-                try:
-                    resp = await _send_single(*unit)
-                except Exception:
-                    logger.warning("[Feishu] Card send raised; sending this part as plain text", exc_info=True)
-                    try:
-                        resp = await _send_plain(unit[2])
-                        delivered_types.append("text")
-                    except Exception as exc:
-                        shown = describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))
-                        logger.error("[Feishu] Send error: %s", shown or exc, exc_info=not shown)
-                        return SendResult(success=False, error=shown or str(exc))
-                if isinstance(resp, SendResult):
-                    return resp
-                return self._finalize_send_result(resp, "send failed")
-
-            sent = await send_chunks(units, _send_unit)
-            # One planned unit can become several messages (table-limit retry),
-            # so `len(units)` is NOT the delivery count.  Record the success
-            # whenever the whole content actually landed and nothing fell back
-            # to a lossy format — the gateway's finalize edit for identical
-            # content would otherwise re-PATCH the last card and repeat tables.
-            if sent.success and sent.message_id and (metadata or {}).get("notify"):
-                planned = [t for t, _, _ in units]
-                if delivered_types == planned:
-                    self._remember_send_sig(sent.message_id, self._split_digest(formatted))
-            return sent
+        try:  # stops at the first refused chunk and marks a partial delivery: a later success never masks it
+            return await send_chunks(chunks, _send_one)
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    def _reply_card_payload(self, formatted: str) -> Optional[str]:
+        """One-card payload for a markdown reply when ``reply_as_card`` is on, else None."""
+        if not getattr(self, "_reply_as_card", False) or not _wants_card(formatted):
+            return None
+        return _single_card_payload(formatted)
+
+    def prefers_fresh_final_streaming(self, content: str, metadata: Optional[dict[str, Any]] = None) -> bool:
+        """A streamed reply previews as plain post/text; once it is complete and fits one card, the
+        stream consumer sends it fresh (``send`` then makes it the card) and deletes the preview.
+        Core never takes this path for a reply it already split over several messages."""
+        return self._reply_card_payload(self.format_message(content)) is not None
+
+    def _remember_card(self, message_id: str) -> None:
+        ids = self.__dict__.setdefault("_card_message_ids", OrderedDict())
+        ids[message_id] = None
+        ids.move_to_end(message_id)
+        while len(ids) > 1024:
+            ids.popitem(last=False)
+
+    async def _send_card(
+        self, chat_id: str, payload: str, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Send one reply card.  None = Feishu refused it, so nothing is on screen and the caller
+        sends the whole reply through the plain path, once.  A raised send may still have landed
+        (timeout, reset), so it is returned as a failure exactly like a plain send's: re-sending it
+        as text here could show the reply twice."""
+        try:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type="interactive", payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Card send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] Card refused (code=%s msg=%s); sending the reply as plain post/text",
+                getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return None
+        result = self._finalize_send_result(response, "send failed")
+        if result.message_id:
+            self._remember_card(str(result.message_id))
+        return result
 
     async def _send_plain_fallback(
         self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any,
@@ -2642,298 +2284,56 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
         return self._finalize_send_result(last_response, "plain-text fallback failed")
 
-    def _remember_preview(self, mid: str, kind: str) -> None:
-        self._preview_msg_types.pop(mid, None)
-        self._preview_msg_types[mid] = kind
-        if len(self._preview_msg_types) > 1024:
-            del self._preview_msg_types[next(iter(self._preview_msg_types))]
-
-    def _split_digest(self, content: str) -> str:
-        """Signature for "this exact content was already delivered".
-
-        Always computed over ``format_message`` so send() and edit_message()
-        hash the same string (``format_message`` is ``content.strip()``).
-        """
-        return "split:" + hashlib.sha256(self.format_message(content).encode()).hexdigest()
-
-    def _remember_send_sig(self, mid: str, sig: str) -> None:
-        """Record a delivery signature for ``mid`` (bounded, LRU-ish)."""
-        sigs = getattr(self, "_preview_send_sigs", None)
-        if sigs is None:
-            sigs = self._preview_send_sigs = {}
-        sigs.pop(mid, None)
-        sigs[mid] = sig
-        if len(sigs) > 1024:
-            del sigs[next(iter(sigs))]
-
-    async def _resplit_and_send_card(
-        self, content: str, *, chat_id: str,
-        reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
-        max_tables: int = _CARD_MAX_TABLES,
-    ) -> Any:
-        """Resplit card with halved table limit and resend.
-
-        Return None only before delivery, the last SDK response on success,
-        or a partial SendResult when the unsent suffix could not be rescued.
-
-        When a card is refused *mid-sequence* (some cards already landed), the
-        remaining unsent cards are collected and sent as plain text so no
-        content is lost.  The last successful response is returned so the
-        caller does **not** re-send content that was already delivered.
-        """
-        halved = max(1, max_tables // 2)
-        try:
-            elements = _build_markdown_card_elements(content)
-            elements = _explode_multi_table_elements(elements)
-            cards = _split_elements_into_cards(elements, max_tables=halved)
-            last = None
-            for idx, card_payload in enumerate(cards):
-                try:
-                    resp = await self._feishu_send_with_retry(
-                        chat_id=chat_id, msg_type="interactive", payload=card_payload,
-                        reply_to=reply_to, metadata=metadata,
-                    )
-                except Exception:
-                    logger.warning(
-                        "[Feishu] Resplit card %d/%d exception", idx + 1, len(cards),
-                        exc_info=True,
-                    )
-                    resp = None
-                if resp is None or not self._response_succeeded(resp):
-                    logger.warning(
-                        "[Feishu] Resplit card refused mid-sequence; stopping at card %d/%d",
-                        idx + 1, len(cards),
-                    )
-                    if last is not None:
-                        # Some cards already landed.  Fall back to plain text
-                        # for the unsent cards so no content is lost.
-                        unsent = cards[idx:]
-                        unsent_text = "\n".join(
-                            _card_source_from_payload(c) for c in unsent
-                        )
-                        if unsent_text.strip():
-                            try:
-                                rescue_resp = await self._feishu_send_with_retry(
-                                    chat_id=chat_id, msg_type="text",
-                                    payload=json.dumps(
-                                        {"text": _strip_markdown_to_plain_text(unsent_text)},
-                                        ensure_ascii=False,
-                                    ),
-                                    reply_to=reply_to, metadata=metadata,
-                                )
-                                if self._response_succeeded(rescue_resp):
-                                    return rescue_resp
-                            except Exception:
-                                logger.warning("[Feishu] Text rescue failed", exc_info=True)
-                        return SendResult(
-                            success=False,
-                            error="resplit partial: text rescue for unsent cards failed",
-                            message_id=self._extract_response_field(last, "message_id"),
-                            raw_response={
-                                "partial_overflow": True,
-                                "delivered_chunks": idx,
-                                "total_chunks": len(cards),
-                            },
-                        )
-                    # Very first card refused — signal caller to try post/text
-                    return None
-                last = resp
-            return last
-        except Exception:
-            logger.warning("[Feishu] Resplit with max_tables=%d also failed", halved, exc_info=True)
-            return None
-
-    async def edit_message(self, chat_id: str, message_id: str, content: str, *,
-                           finalize: bool = False,
-                           metadata: Optional[Dict[str, Any]] = None) -> SendResult:
-        """Edit a previously sent Feishu text/post/interactive message.
-
-        When ``reply_as_card`` is enabled, streaming edits (``finalize=False``)
-        build the card with ``streaming_mode: true`` so the client shows a
-        typing indicator.  The final edit (``finalize=True``) sets
-        ``streaming_mode: false`` to close the indicator.
-
-        When ``reply_as_card`` is disabled (default), the original post/text
-        edit path is used.
-        """
+    async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
+        """Edit a previously sent Feishu text/post message."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
         content = self.format_message(content)
 
         async def _update(msg_type: str, payload: str) -> SendResult:
-            # Feishu has two edit endpoints:
-            #   - PUT  message.update  → text / post only
-            #   - PATCH message.patch  → interactive cards only
-            # Choose the endpoint based on msg_type.
-            # See: https://open.feishu.cn/document/server-docs/im-v1/message/update
-            #      https://open.feishu.cn/document/server-docs/im-v1/message-card/patch
-            if msg_type == "interactive":
-                body = _sdk_build(PatchMessageRequestBody, content=payload)
-                request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
-                response = await self._run_blocking(self._client.im.v1.message.patch, request)
-            else:
-                body = self._build_update_message_body(msg_type=msg_type, content=payload)
-                request = self._build_update_message_request(message_id=message_id, request_body=body)
-                response = await self._run_blocking(self._client.im.v1.message.update, request)
+            body = self._build_update_message_body(msg_type=msg_type, content=payload)
+            request = self._build_update_message_request(message_id=message_id, request_body=body)
+            response = await self._run_blocking(self._client.im.v1.message.update, request)
             return self._finalize_send_result(response, "update failed")
 
-        if not self._reply_as_card:
-            # --- Original post/text edit path (default) ---
-            try:
-                build_result = self._build_outbound_payload(content)
-                # Non-card path always returns a single tuple, never a list.
-                assert isinstance(build_result, tuple)
-                msg_type, payload = build_result
-                result = await _update(msg_type, payload)
-                if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
-                    logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
-                    result = await _update(
-                        "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
-                    )
-                if result.success:
-                    result.message_id = message_id
-                return result
-            except Exception as exc:
-                logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
-                return SendResult(success=False, error=shown or str(exc))
-
-        # --- Card JSON 2.0 edit path (reply_as_card enabled) ---
-        # streaming_mode: show typing indicator during progressive edits,
-        # close it on the final edit.
-        streaming = not finalize
+        if message_id in self.__dict__.get("_card_message_ids", ()):
+            return await self._edit_card(message_id, content)
 
         try:
-            original = self._preview_msg_types.get(message_id)
-            if finalize:
-                # A delivery signature lives in its own map so that the wire
-                # type above stays intact; legacy 'split:' values stored in
-                # _preview_msg_types are still honoured.
-                sig = (getattr(self, "_preview_send_sigs", None) or {}).get(message_id)
-                if sig is None and isinstance(original, str) and original.startswith("split:"):
-                    sig = original
-                if sig == self._split_digest(content):
-                    return SendResult(success=True, message_id=message_id)
-
-            def text_parts(text: str) -> list[tuple[str, str]]:
-                parts: list[tuple[str, str]] = []
-                data = text.encode("utf-8")
-                while data or not parts:
-                    part = data[:4000].decode("utf-8", errors="ignore")
-                    consumed = len(part.encode("utf-8"))
-                    if not consumed and data:
-                        # Safety: skip one invalid byte to guarantee progress
-                        data = data[1:]
-                        continue
-                    parts.append(("text", json.dumps({"text": part}, ensure_ascii=False)))
-                    if not finalize or not data:
-                        break
-                    data = data[consumed:]
-                return parts
-
-            if original == "text":
-                parts = text_parts(_strip_markdown_to_plain_text(content) if _wants_card(content) else content)
-            elif original == "post":
-                parts = [("post", _build_markdown_post_payload(content))]
-            else:
-                built = self._build_outbound_payload(
-                    content, streaming=streaming, prefer_card=original == "interactive",
+            msg_type, payload = self._build_outbound_payload(content)
+            result = await _update(msg_type, payload)
+            if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+                logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
+                result = await _update(
+                    "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
                 )
-                parts = built if isinstance(built, list) else [built]
-            first_type, first_payload = parts[0]
-            remaining = parts[1:]
-            result = await _update(first_type, first_payload)
-            if (not original and not result.success and first_type in ("interactive", "post")
-                    and _POST_CONTENT_INVALID_RE.search(result.error or "")):
-                if first_type == "interactive":
-                    first_type = "post"
-                    result = await _update("post", _build_markdown_post_payload(content))
-                    remaining = []
-                if not result.success:
-                    parts = text_parts(_strip_markdown_to_plain_text(content))
-                    first_type, first_payload = parts[0]
-                    result = await _update(first_type, first_payload)
-                    remaining = parts[1:]
-            if result.success and (original or not finalize):
-                self._remember_preview(message_id, first_type)
-
-            continuation_ids: list[str] = []
-            # Sources of the parts whose delivery the API confirmed: the edited
-            # card plus every overflow card that landed.  Used to tell the
-            # gateway how much of the original markdown is already on screen.
-            confirmed_sources: list[str] = []
-            if finalize and remaining and result.success:
-                confirmed_sources.append(_wire_source_from_payload(first_type, first_payload))
-                for idx, (extra_type, extra_payload) in enumerate(remaining):
-                    try:
-                        resp = await self._feishu_send_with_retry(
-                            chat_id=chat_id, msg_type=extra_type, payload=extra_payload,
-                            reply_to=None, metadata=metadata,
-                        )
-                    except Exception:
-                        # The edited card is already on screen: a raised send is a
-                        # refusal (partial result below), never a bare failure that
-                        # makes the gateway re-send the whole answer.
-                        logger.warning("[Feishu] Overflow card %d/%d raised after edit finalize",
-                                       idx + 1, len(remaining), exc_info=True)
-                        resp = None
-                    if resp is not None and self._response_succeeded(resp):
-                        cid = getattr(getattr(resp, "data", None), "message_id", None)
-                        if cid:
-                            continuation_ids.append(cid)
-                        confirmed_sources.append(
-                            _wire_source_from_payload(extra_type, extra_payload),
-                        )
-                    else:
-                        logger.warning(
-                            "[Feishu] Overflow card %d/%d refused after edit finalize; "
-                            "marking result as partial",
-                            idx + 1, len(remaining),
-                        )
-                        # Exact source prefix the gateway can resume from.  Only
-                        # reported when it is literally a prefix of `content` —
-                        # card rendering can reformat (repeated table headers,
-                        # re-closed code fences), and a guess would drop text.
-                        prefix = _verified_prefix(content, confirmed_sources)
-                        raw: dict[str, Any] = {
-                            "partial_overflow": True,
-                            "delivered_chunks": idx,
-                            "total_chunks": len(remaining),
-                        }
-                        if prefix:
-                            raw["delivered_prefix"] = prefix
-                        # Mark the result as partial — first card updated but
-                        # overflow cards were not fully delivered.
-                        result = SendResult(
-                            success=False,
-                            error=f"edit partial: overflow card {idx + 1}/{len(remaining)} refused",
-                            message_id=message_id,
-                            raw_response=raw,
-                        )
-                        break
-
             if result.success:
-                if continuation_ids:
-                    # Gateway contract: message_id = LAST overflow id so that
-                    # stream_consumer_transport detects overflow (message_id !=
-                    # self._message_id → _last_edit_overflowed = True).
-                    # continuation_message_ids lists only the overflow IDs
-                    # (excluding the original edit target, which gateway already
-                    # tracks as self._message_id).
-                    result.continuation_message_ids = tuple(continuation_ids)
-                    result.message_id = continuation_ids[-1]
-                else:
-                    result.message_id = message_id
-                if finalize:
-                    # The content is now on screen in its final form: the
-                    # delivery signature has served its purpose.
-                    sigs = getattr(self, "_preview_send_sigs", None)
-                    if sigs:
-                        sigs.pop(message_id, None)
+                result.message_id = message_id
             return result
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    async def _edit_card(self, message_id: str, content: str) -> SendResult:
+        """PATCH a reply card with *content* when it still fits one card.  Feishu cannot turn a card
+        into text by an edit, so anything else fails without sending: the caller's own fallback
+        then delivers the text, and no second card is ever opened for one reply."""
+        payload = _single_card_payload(content)
+        if payload is None:
+            return SendResult(success=False, error="card edit refused: the content no longer fits one card")
+        try:
+            body = _sdk_build(PatchMessageRequestBody, content=payload)
+            request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
+            result = self._finalize_send_result(
+                await self._run_blocking(self._client.im.v1.message.patch, request), "card update failed",
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Failed to edit card %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if result.success:
+            result.message_id = message_id
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (used by stream-consumer preview cleanup)."""
@@ -4964,36 +4364,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         return lock
 
     # --- Outbound payload construction and send pipeline ---
-    def _build_outbound_payload(
-        self, content: str, *, prefer_card: bool = False, prefer_post: bool = False,
-        streaming: bool = False,
-    ) -> "tuple[str, str] | List[tuple[str, str]]":
-        """Build the outbound (msg_type, payload) pair for *content*.
-
-        When ``self._reply_as_card`` is True, returns interactive Card JSON 2.0
-        payloads — a single ``(msg_type, payload)`` tuple when the content fits
-        one card, or a **list** of tuples when it must be split across multiple
-        cards (oversized payload or too many tables).
-
-        When ``self._reply_as_card`` is False (default), the original
-        post/text path is used: markdown content becomes ``post`` and
-        plain text stays ``text``.
-
-        ``prefer_card`` / ``prefer_post`` let ``send()`` lock the decision at
-        the whole-message level so every chunk of a long split reply
-        consistently uses the same format.
-
-        ``streaming`` passes through to ``_build_markdown_card_payload`` so
-        the card config includes ``streaming_mode`` for progressive edits.
-        """
-        if self._reply_as_card:
-            if prefer_card or _wants_card(content):
-                result = _build_markdown_card_payload(content, streaming=streaming)
-                if isinstance(result, list):
-                    return [("interactive", p) for p in result]
-                return "interactive", result
-            return "text", json.dumps({"text": content}, ensure_ascii=False)
-        # Original post/text path (reply_as_card disabled — default)
+    def _build_outbound_payload(self, content: str, *, prefer_post: bool = False) -> tuple[str, str]:
+        # Feishu clients render markdown tables inside ``post`` ``md`` elements natively, so tables
+        # take the common markdown path (no text downgrade). ``prefer_post`` lets ``send`` keep every
+        # chunk of a split markdown reply as ``post`` even when a chunk alone looks like prose.
+        # The previous table-downgrade branch forced any table-containing message to ``text``, which left
+        # Feishu readers seeing the raw pipe-and-dash source instead of a rendered table. ``prefer_post``
+        # lets ``send`` treat the chunk as part of a larger markdown document: when a long markdown reply is
+        # split at MAX_MESSAGE_LENGTH, the per-chunk regex would otherwise mis-classify a plain-prose chunk
+        # as ``text``. See #26841.
         if prefer_post or _MARKDOWN_HINT_RE.search(content):
             return "post", _build_markdown_post_payload(content)
         return "text", json.dumps({"text": content}, ensure_ascii=False)

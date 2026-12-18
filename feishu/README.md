@@ -488,12 +488,13 @@ platforms:
       reply_as_card: true   # default false
 ```
 
-When enabled:
+When enabled, each finished markdown reply is sent as **one** card when it fits in one card, and never split across several cards:
 - Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
-- Oversized replies split into several cards (28 KB or 5 tables per card); a single line too long for one card is cut across cards
-- Streaming edits show a typing indicator, closed on the final edit
-- A card the API refuses falls back in order: `interactive card → resplit → post → plain text`
-- If sending fails partway through a long reply, the cards already shown stay and are never sent again; only the missing part is retried (as plain text when the card itself fails)
+- A reply fits one card when the card is at most 28 KB and holds at most 5 tables, counting the table headers and code fences repeated where a long table or code block is cut between card sections; no line may be longer than one section (3,800 characters)
+- Anything else (a longer reply, a single very long line, plain text without markdown) is sent exactly as with cards off: the post/text path above
+- If Feishu refuses the card, the whole reply is sent once through that post/text path instead; nothing of it was shown as a card
+- With streaming on, the reply streams as an ordinary post/text message; when it is complete and fits one card, the card replaces that preview. A reply the gateway already split over several messages while streaming stays as those messages
+- Tool progress and other in-progress messages are never cards
 
 When disabled (the default), behavior is identical to the standard post/text path described above.
 

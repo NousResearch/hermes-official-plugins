@@ -234,8 +234,9 @@ text. Malformed routes and repeated names are skipped with a warning in `hermes 
 prompt of every subagent on the route, so its brief is written once instead of in every task.
 `toolsets` is intersected with the delegating agent's toolsets: a route can take tools away, never add
 one, and a list that leaves the subagent no tool refuses the task. Both need a Hermes core whose
-delegation routes carry them; on an older core a task on such a route is refused (so a cap is never
-silently dropped), and every other route keeps working.
+delegation routes carry them. On an older core, `instructions` is ignored (one warning in
+`hermes logs`), and a task on a route with `toolsets` is refused with one warning rather than run with
+every tool; every other route keeps working.
 
 `daybreak: true` runs the route with OpenAI's Daybreak trusted-access program
 (`access_programs.cyber: daybreak_blue`), the request field Hermes sends when the Daybreak switch is

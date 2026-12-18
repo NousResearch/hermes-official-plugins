@@ -82,3 +82,43 @@ def test_a_paused_cross_zone_routine_is_rehearsed_without_firing(tmp_path, local
     assert "results go to:" in out and str(tmp_path / ".hermes" / "cron" / "output" / job["id"]) in out
     assert job["enabled"] is False and not job.get("next_run_at") and due == []
     assert hashlib.sha256(export.read_bytes()).hexdigest() == before
+
+
+def test_an_interval_routine_shows_its_real_time_in_its_own_zone(tmp_path, local_zone):
+    """An ``every 45m`` job pinned to UTC on a Los Angeles computer: the UTC time printed is the real
+    instant in UTC, not the local clock time labelled UTC."""
+    from datetime import timezone
+
+    from cron import jobs as cron_jobs
+    from agent_importers_plugin.routine_rehearsal import format_rows, rehearse
+    if "timezone" not in inspect.signature(cron_jobs.compute_next_run).parameters:
+        pytest.skip("this Hermes cannot pin a zone per job")
+    home = tmp_path / ".hermes"
+    with cron_jobs.use_cron_store(home):
+        job = cron_jobs.create_job("Check the queue.", "every 45m", name="Queue", paused=True, timezone="UTC")
+    report = {"target": str(home), "items": [{"kind": "routine", "status": "imported", "job_id": job["id"],
+                                               "job_name": "Queue", "source": "x.json: Ops / Queue"}]}
+
+    expected = datetime.fromisoformat(cron_jobs.compute_next_run(job["schedule"], None, timezone="UTC"))
+    (row,) = rehearse(report)
+    assert row["next"].utcoffset().total_seconds() == 0 and abs((row["next"] - expected).total_seconds()) < 30
+    shown = row["next"].astimezone(timezone.utc)
+    assert f"{shown:%a %Y-%m-%d %H:%M} (UTC) = " in "\n".join(format_rows([row]))
+
+
+def test_each_routine_lists_only_its_own_bots_unconnected_apps(tmp_path, capsys):
+    """Two Bots imported into one profile: Ops Desk's routine names Gmail, not Sales's Salesforce."""
+    export = tmp_path / "export.json"
+    routine = {"name": "Sweep", "instruction": "Sweep.", "trigger": "schedule", "schedule_cron": "0 9 * * *"}
+    export.write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
+        {"name": "Ops Desk", "routines": [routine], "apps": [{"name": "Gmail"}]},
+        {"name": "Sales", "routines": [dict(routine, name="Pipeline")], "apps": [{"name": "Salesforce"}]}]}),
+        encoding="utf-8")
+
+    _run(["grok-bot", "--source", str(export), "-y"])
+    out = capsys.readouterr().out
+
+    rehearsal = out.split("Before you resume them", 1)[1].split("routine(s) were created PAUSED", 1)[0]
+    ops, sales = rehearsal.split("Ops Desk: Sweep:", 1)[1].split("Sales: Pipeline:", 1)
+    assert "not connected here" in ops and "Gmail" in ops and "Salesforce" not in ops
+    assert "Salesforce" in sales and "Gmail" not in sales

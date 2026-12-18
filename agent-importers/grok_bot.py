@@ -24,6 +24,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -106,6 +107,21 @@ are imported together.
 
 def _slug(name: str) -> str:
     return _SLUG_RE.sub("-", (name or "").strip().lower()).strip("-")[:64] or "grok-bot"
+
+
+def applied_ledger_path(home: Path, agent: str = AGENT) -> Path:
+    """Where a profile records the Bots whose import was applied to it."""
+    return home / f"{agent}-import" / "imported.json"
+
+
+def read_applied_ledger(ledger: Path) -> dict[str, dict[str, Any]]:
+    """Bot name (lowercase) → its applied-import record; empty when there is none or it is unreadable."""
+    try:
+        data = json.loads(read_text(ledger))
+    except (OSError, ValueError):
+        return {}
+    bots = data.get("bots") if isinstance(data, dict) else None
+    return {k: v for k, v in bots.items() if isinstance(v, dict)} if isinstance(bots, dict) else {}
 
 
 def detect_grok_bot() -> Optional[Path]:
@@ -273,7 +289,29 @@ def _validated_bots(data: dict[str, Any]) -> list[dict[str, Any]]:
     for i, bot in enumerate(bots):
         if not isinstance(bot, dict) or not str(bot.get("name") or "").strip():
             raise ExportFormatError(f"bots[{i}] needs a name")
+        # A field of the wrong shape would otherwise be dropped without a word and the Bot counted
+        # as exported; refuse the file instead so the Bot is asked again.
+        for field, kind in _FIELD_SHAPES.items():
+            value = bot.get(field)
+            if value is not None and not _has_shape(value, kind):
+                raise ExportFormatError(f"{str(bot['name']).strip()!r}: \"{field}\" is not {_SHAPE_WORDS[kind]}; "
+                                        "ask the Bot to export again")
     return bots
+
+
+# The export prompt's shape per field: list of objects, list of text, text, or an object.
+_FIELD_SHAPES = {"routines": "objects", "skills": "objects", "apps": "objects", "memories": "texts",
+                 "user_facts": "texts", "instructions": "text", "mcp_servers": "object"}
+_SHAPE_WORDS = {"objects": "a list of objects", "texts": "a list of text", "text": "text", "object": "an object"}
+
+
+def _has_shape(value: Any, kind: str) -> bool:
+    if kind == "text":
+        return isinstance(value, str)
+    if kind == "object":
+        return isinstance(value, dict)
+    item = dict if kind == "objects" else str
+    return isinstance(value, list) and all(isinstance(v, item) for v in value)
 
 
 def _strings(value: Any) -> list[str]:
@@ -333,6 +371,7 @@ class GrokBotImporter(AgentImporter):
         self.stripped_secrets: list[str] = []
         self._claimed_slugs: dict[str, str] = {}  # skill folder name → which skill took it this run
         self._exported: dict[str, set[str]] = {}  # bot name (lowercase) → slugs of its exported routines
+        self.origins: dict[str, list[Path]] = {}  # bot name (lowercase) → every export file it is in
 
     def run(self) -> dict[str, Any]:
         bots = self.load_bots()
@@ -342,9 +381,31 @@ class GrokBotImporter(AgentImporter):
                 self.record("export", None, None, "skipped", "No bot or agent matches --bot")
                 return self.build_report()  # a mistyped name imports nothing, shared items included
         for path, bot in bots:
+            start = len(self.items)
             self._import_bot(path, bot, single=len(bots) == 1)
+            if self.execute:
+                # Only this Bot's own items: an error recorded without a source (an unreadable
+                # config.yaml) still counts, and another Bot's error never does.
+                failed = any(i.get("status") == "error" for i in self.items[start:])
+                self._record_applied(path, str(bot["name"]).strip(), failed)
         self.import_shared()
         return self.build_report()
+
+    def _record_applied(self, path: Path, name: str, failed: bool) -> None:
+        """Note in the target profile that this Bot's import was applied, so ``--status`` can tell an
+        imported Bot from one that is only exported. A Bot whose import reported an error still
+        needs attention: it is recorded as failed (an earlier successful import is kept), so the
+        import note its routines left in ``MEMORY.md`` does not count as an import either."""
+        from datetime import datetime, timezone
+        ledger = applied_ledger_path(self.target_root, self.AGENT)
+        bots = read_applied_ledger(ledger)
+        if failed:
+            bots.setdefault(name.lower(), {"name": name, "failed": True})
+        else:
+            bots[name.lower()] = {"name": name, "export": path.name,
+                                  "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(ledger, json.dumps({"version": 1, "bots": bots}, indent=2, ensure_ascii=False) + "\n")
 
     def import_shared(self) -> None:
         """Check the export against what the Grok Bot app on this computer caches: Bots it lists
@@ -377,9 +438,14 @@ class GrokBotImporter(AgentImporter):
             if redacted:
                 self.stripped_secrets.append(f"{path.name}: {redacted} token-like value(s) redacted")
             found.extend((path, bot) for bot in parsed)
-        # The same Bot across files (a split export, or one exported twice) imports once.
-        origin = {str(b["name"]).strip().lower(): p for p, b in found}
-        return [(origin[str(b["name"]).strip().lower()], b) for b in merge_bots([b for _, b in found])]
+        # The same Bot across files (a split export, or one exported twice) imports once; every file
+        # it came from is kept in ``origins`` so a status can point at all of them.
+        self.origins = {}
+        for p, b in found:
+            files = self.origins.setdefault(str(b["name"]).strip().lower(), [])
+            if p not in files:
+                files.append(p)
+        return [(self.origins[str(b["name"]).strip().lower()][-1], b) for b in merge_bots([b for _, b in found])]
 
     def _import_bot(self, path: Path, bot: dict[str, Any], single: bool) -> None:
         name = str(bot["name"]).strip()
@@ -540,6 +606,7 @@ class GrokBotImporter(AgentImporter):
                     continue
                 planned.add(job_name)
                 job_skills = [skills[s.lower()] for s in _strings(routine.get("skills")) if s.lower() in skills]
+                missing_skills = [s for s in _strings(routine.get("skills")) if s.lower() not in skills]
                 paused = not self.activate_routines or bool(routine.get("paused"))
                 kwargs = _create_job_kwargs(cron_jobs.create_job, routine, paused, self.PRODUCT)
                 deliver = _delivery_target(self.target_root)
@@ -547,7 +614,8 @@ class GrokBotImporter(AgentImporter):
                     kwargs["deliver"] = deliver
 
                 details: dict[str, Any] = {"schedule": schedule, "paused": paused, "skills": job_skills,
-                                           "deliver": deliver or "local"}
+                                           "deliver": deliver or "local", "missing_skills": missing_skills,
+                                           "bot_source": source}
                 if zone_note := _zone_note(routine, kwargs):  # imported rows print only where they went
                     details["timezone_note"] = zone_note
                     where = f"{where} ({zone_note})"
@@ -625,7 +693,8 @@ class GrokBotImporter(AgentImporter):
                   if _slug(str(a.get("name"))) not in servers and str(a.get("name") or "").strip()]
         if others:
             self.record("apps", source, None, "skipped",
-                        f"Connect these in Hermes yourself (their logins stay in {self.PRODUCT}): " + ", ".join(others))
+                        f"Connect these in Hermes yourself (their logins stay in {self.PRODUCT}): " + ", ".join(others),
+                        apps=others)
 
 
 def _is_seeded_soul(text: str) -> bool:
@@ -724,26 +793,54 @@ def _zone_note(routine: dict[str, Any], kwargs: dict[str, Any]) -> str:
     return f"this Hermes cannot pin a zone per job, so it runs in the profile's time zone, not {tz}"
 
 
-def print_export_instructions(prompt_file: Optional[Path]) -> None:
+def print_export_instructions(prompt_file: Optional[Path], picked: Sequence[str] = (),
+                              standalone: bool = False) -> None:
+    """The export steps. With ``picked`` Bot names, the steps say which Bot's chat the message goes
+    into; the names stay outside the message, which is the same for every Bot (the Bot writes its own
+    name into the export, and the import checks it against the pick). Every import command printed
+    keeps the pick. ``standalone``: printed by ``--export-prompt``, which waits for nothing, so step 2
+    names the commands that import the reply instead of "press Enter"."""
     from hermes_cli.cli_output import print_header, print_info
 
     from .grok_bot_cache import read_cache
+    roster = read_cache().bots
     print()
-    print_header("Step 1 — ask each Grok Bot to export itself")
-    print_info("Grok Bot keeps your routines in its cloud account and has no export button, so each Bot")
-    print_info("writes its own export. Open a Bot's chat, paste the message below, and send it.")
-    print_info("Do this once per Bot you want to bring over. Nothing in Grok Bot is changed.")
-    if bots := read_cache().bots:
-        print_info(f"Your Bots in the Grok Bot app on this computer: {', '.join(bots)}")
+    if picked:
+        print_header("Step 1 — ask " + (f"{picked[0]!r}" if len(picked) == 1 else "these Bots")
+                     + " to export " + ("itself" if len(picked) == 1 else "themselves"))
+        print_info("Grok Bot keeps your routines in its cloud account and has no export button, so the Bot")
+        print_info("writes its own export. Paste the message below into the chat of:")
+        index = {name.lower(): i for i, name in enumerate(roster)}
+        for name in picked:
+            where = (f" (Bot {index[name.lower()] + 1} of {len(roster)} in the Grok Bot app)"
+                     if name.lower() in index else
+                     " (not a Bot the Grok Bot app on this computer lists; check the spelling)" if roster else "")
+            print_info(f"  {name}{where}")
+        print_info("Only that chat: another Bot would export itself instead. Nothing in Grok Bot is changed.")
+    else:
+        print_header("Step 1 — ask each Grok Bot to export itself")
+        print_info("Grok Bot keeps your routines in its cloud account and has no export button, so each Bot")
+        print_info("writes its own export. Open a Bot's chat, paste the message below, and send it.")
+        print_info("Do this once per Bot you want to bring over. Nothing in Grok Bot is changed.")
+        if roster:
+            print_info(f"Your Bots in the Grok Bot app on this computer: {', '.join(roster)}")
+            print_info("For one Bot's labelled steps: hermes import-agent grok-bot --export-prompt --bot <name>")
     if prompt_file is not None:
         print_info(f"(The same message is saved in {prompt_file})")
     print()
     print(EXPORT_PROMPT)
     print_header("Step 2 — bring the export back")
-    print_info("Copy the Bot's whole reply and press Enter when asked, or save the file it attaches")
-    print_info("to ~/Downloads (grok-bot-export-<bot>.json, one per Bot) and run this command again.")
-    print_info("Exports in ~/Downloads named grok-bot-export*.json are found without --source; a file")
-    print_info("elsewhere: hermes import-agent grok-bot --source <file>")
+    command = "hermes import-agent grok-bot" + "".join(f" --bot {shlex.quote(name)}" for name in picked)
+    if standalone:  # this command only prints: name the import commands themselves
+        print_info("Copy the Bot's whole reply, run this and paste it (end with Ctrl-D; Ctrl-Z then Enter")
+        print_info(f"on Windows):  {command} --source -")
+        print_info("Or save the file it attaches to ~/Downloads (grok-bot-export-<bot>.json) and run:")
+        print_info(f"  {command}")
+    else:
+        print_info("Copy the Bot's whole reply and press Enter when asked, or save the file it attaches")
+        print_info("to ~/Downloads (grok-bot-export-<bot>.json, one per Bot) and run this command again.")
+        print_info("Exports in ~/Downloads named grok-bot-export*.json are found without --source.")
+    print_info(f"A file elsewhere: {command} --source <file>")
 
 
 # Stands for the export read from stdin (``--source -``); the text rides on the importer.
@@ -862,7 +959,7 @@ def resolve_export_files(args) -> list[Path]:
             atomic_write_text(prompt_file, EXPORT_PROMPT)
         except OSError:
             prompt_file = None
-    print_export_instructions(prompt_file)
+    print_export_instructions(prompt_file, args.bot or ())
     if args.dry_run or args.yes or not sys.stdin.isatty():
         return []
     while True:

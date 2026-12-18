@@ -1,4 +1,4 @@
-"""#379: cron/subagent sessions must not dominate subjects or Recent sessions."""
+"""#379/#808: non-conversation sessions must not dominate subjects or Recent sessions."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import pytest
 
 
 @pytest.fixture
-def cron_and_chat_sessions():
+def non_conversation_and_chat_sessions():
     def session(sid, source, title):
         return {
             "id": sid, "title": title, "source": source, "preview": "",
@@ -17,34 +17,45 @@ def cron_and_chat_sessions():
         session("cron-2", "cron", "chief pilot"),
         session("chat-1", "cli", "Project Alpha roadmap"),
         session("sub-1", "subagent", "delegate research"),
+        session("tool-1", "tool", "Research integration worker"),
+        session("kanban-1", "kanban", "Board synchronization worker"),
+        session("oneshot-1", "oneshot", "Bootstrap environment probe"),
     ]
 
 
-def test_subjects_exclude_cron_and_subagent(memory_wiki_core, cron_and_chat_sessions):
-    db = _FakeDB(cron_and_chat_sessions)
+def test_subjects_exclude_non_conversation_sources(
+    memory_wiki_core, non_conversation_and_chat_sessions
+):
+    db = _FakeDB(non_conversation_and_chat_sessions)
     subjects = memory_wiki_core.build_memory_subjects(db, limit=10)
     slugs = {s["slug"] for s in subjects}
     assert "project-alpha-roadmap" in slugs
-    assert "exit-code" not in slugs
-    assert "chief-pilot" not in slugs
+    assert slugs == {"project-alpha-roadmap"}
 
 
-def test_recent_sessions_exclude_cron_and_subagent(memory_wiki_core, cron_and_chat_sessions):
-    db = _FakeDB(cron_and_chat_sessions)
+def test_recent_sessions_exclude_non_conversation_sources(
+    memory_wiki_core, non_conversation_and_chat_sessions
+):
+    db = _FakeDB(non_conversation_and_chat_sessions)
     overview = memory_wiki_core.build_memory_overview(db, subject_limit=10, day_limit=30)
     ids = {s["id"] for s in overview["recent_sessions"]}
     assert ids == {"chat-1"}
 
 
-def test_daily_log_keeps_full_activity_record(memory_wiki_core, cron_and_chat_sessions):
-    db = _FakeDB(cron_and_chat_sessions)
+def test_daily_log_keeps_full_activity_record(
+    memory_wiki_core, non_conversation_and_chat_sessions
+):
+    db = _FakeDB(non_conversation_and_chat_sessions)
     logs = memory_wiki_core.build_daily_logs(db, limit_days=30)
     session_ids = {s["id"] for day in logs for s in day.get("sessions", [])}
-    assert {"cron-1", "cron-2", "sub-1"} <= session_ids
+    assert {session["id"] for session in non_conversation_and_chat_sessions} == session_ids
 
 
-def test_cron_burst_does_not_empty_recent_sessions(memory_wiki_core, tmp_path):
-    """The 10 newest rows being cron runs must not push the last conversation out of the list."""
+@pytest.mark.parametrize("source", ["cron", "tool"])
+def test_non_conversation_burst_does_not_empty_recent_sessions(
+    memory_wiki_core, tmp_path, source
+):
+    """The 10 newest internal rows must not push the last conversation out of the list."""
     from hermes_state import SessionDB
 
     db = SessionDB(db_path=tmp_path / "state.db")
@@ -52,8 +63,9 @@ def test_cron_burst_does_not_empty_recent_sessions(memory_wiki_core, tmp_path):
         db.create_session("chat-1", "cli")
         db.append_message("chat-1", "user", "Plan the Project Alpha roadmap")
         for i in range(15):
-            db.create_session(f"cron-{i}", "cron")
-            db.append_message(f"cron-{i}", "user", "[IMPORTANT: You are running as a scheduled cron job] exit code")
+            session_id = f"{source}-{i}"
+            db.create_session(session_id, source)
+            db.append_message(session_id, "user", "Repeated integration worker prompt")
         overview = memory_wiki_core.build_memory_overview(db, subject_limit=10, day_limit=1)
     finally:
         db.close()

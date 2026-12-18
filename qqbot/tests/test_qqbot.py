@@ -127,13 +127,13 @@ class TestVoiceAttachmentTempCleanup:
         return QQAdapter(_make_config(**extra))
 
     def _setup_download_mocks(self, adapter, content=b"RIFFmock-wav-audio-data"):
-        response = mock.Mock()
-        response.content = content
-        response.headers = {"content-type": "audio/wav"}
-        response.raise_for_status = mock.Mock()
-
-        adapter._http_client = mock.AsyncMock()
-        adapter._http_client.get = mock.AsyncMock(return_value=response)
+        adapter._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, content=content, headers={"content-type": "audio/wav"}, request=request
+                )
+            )
+        )
 
     def test_temp_wav_cleaned_up_on_stt_failure(self):
         adapter = self._make_adapter(app_id="a", client_secret="b")
@@ -165,43 +165,186 @@ class TestVoiceAttachmentTempCleanup:
 # ---------------------------------------------------------------------------
 
 class TestQQWebSocketProxy:
-    @pytest.mark.asyncio
-    async def test_open_ws_honors_proxy_env(self, monkeypatch):
-        from qqbot_plugin.adapter import QQAdapter
-
+    @pytest.fixture(autouse=True)
+    def clean_proxy_env(self, monkeypatch):
         for key in (
-            "WSS_PROXY",
-            "wss_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
+            "WSS_PROXY", "wss_proxy", "WS_PROXY", "ws_proxy",
+            "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NETRC",
         ):
             monkeypatch.delenv(key, raising=False)
-        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+
+    @staticmethod
+    def _set_gateway_trust_env(value: bool) -> None:
+        from pathlib import Path
+
+        cfg_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        cfg_path.write_text(f"gateway:\n  trust_env: {'true' if value else 'false'}\n", encoding="utf-8")
+
+    @staticmethod
+    async def _capture_open_ws(url):
+        import aiohttp
+        from qqbot_plugin.adapter import QQAdapter
 
         adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        seen = []
 
-        seen_session_kwargs = {}
-        seen_ws_kwargs = {}
+        class StopBeforeDial(Exception):
+            pass
 
-        class FakeSession:
-            def __init__(self, **kwargs):
-                seen_session_kwargs.update(kwargs)
-                self.closed = False
+        async def capture(req, **kwargs):
+            seen.append((req.session.trust_env, str(req.proxy) if req.proxy else None))
+            raise StopBeforeDial
 
-            async def close(self):
-                self.closed = True
+        try:
+            with mock.patch.object(aiohttp.TCPConnector, "connect", side_effect=capture):
+                with pytest.raises(StopBeforeDial):
+                    await adapter._open_ws(url)
+        finally:
+            await adapter._close_ws()
+        return seen[0]
 
-            async def ws_connect(self, *args, **kwargs):
-                seen_ws_kwargs.update(kwargs)
-                return mock.AsyncMock(closed=False)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_honors_proxy_env(self, monkeypatch, proxy_env):
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "example.com")
 
-        with mock.patch("qqbot_plugin.adapter.aiohttp.ClientSession", side_effect=FakeSession):
-            await adapter._open_ws("wss://api.sgroup.qq.com/websocket")
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
 
-        assert seen_session_kwargs.get("trust_env") is True
-        assert seen_ws_kwargs.get("proxy") == "http://127.0.0.1:7897"
+        assert trust_env is True
+        assert proxy == "http://proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("higher", "lower"), [
+        ("WSS_PROXY", "HTTPS_PROXY"),
+        ("wss_proxy", "HTTPS_PROXY"),
+        ("HTTPS_PROXY", "ALL_PROXY"),
+        ("https_proxy", "all_proxy"),
+    ])
+    async def test_open_ws_proxy_precedence(self, monkeypatch, higher, lower):
+        monkeypatch.setenv(higher, "http://preferred-proxy.example:8080")
+        monkeypatch.setenv(lower, "http://fallback-proxy.example:8080")
+
+        _, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert proxy == "http://preferred-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("proxy_env", "no_proxy_env", "entry", "url"), [
+        ("HTTPS_PROXY", "NO_PROXY", "api.sgroup.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("HTTPS_PROXY", "NO_PROXY", ".qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "no_proxy", "*.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:8443", "wss://api.sgroup.qq.com:8443/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:443", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "192.0.2.0/24", "wss://192.0.2.42/websocket"),
+    ])
+    async def test_open_ws_does_not_proxy_excluded_host(self, monkeypatch, proxy_env, no_proxy_env, entry, url):
+        """Regression for #142866: don't reapply a proxy after NO_PROXY matches."""
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv(no_proxy_env, entry)
+
+        trust_env, proxy = await self._capture_open_ws(url)
+
+        assert proxy is None
+        assert trust_env is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_ignores_generic_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy"])
+    async def test_open_ws_honors_explicit_wss_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://ws-proxy.example:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy == "http://ws-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    async def test_open_ws_honors_no_proxy_for_explicit_wss_proxy_when_trust_env_false(self, monkeypatch):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "api.sgroup.qq.com:443")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    def test_describe_connect_proxy_error_redacts_wss_proxy_when_trust_env_false(self, monkeypatch):
+        from qqbot_plugin.adapter import _ws_proxy
+        from qqbot_plugin.utils import describe_connect_proxy_error
+
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://user:test-only@ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "bots.qq.com,api.sgroup.qq.com")
+
+        shown = describe_connect_proxy_error(
+            RuntimeError("proxy failed http://user:test-only@ws-proxy.example:8080"),
+            _ws_proxy(),
+        )
+
+        assert shown is not None
+        assert "test-only" not in shown
+        assert "ws-proxy.example:8080" in shown
+
+    @pytest.mark.asyncio
+    async def test_open_ws_rechecks_no_proxy_after_redirect(self, monkeypatch, tmp_path):
+        """Use real aiohttp redirect/auth logic; stop before dialing the second hop."""
+        import aiohttp
+        from aiohttp import web
+        from qqbot_plugin.adapter import QQAdapter
+
+        netrc_file = tmp_path / "netrc"
+        netrc_file.write_text("machine 127.0.0.1 login fixture password test-only\n", encoding="utf-8")
+        monkeypatch.setenv("NETRC", str(netrc_file))
+        monkeypatch.setenv("WSS_PROXY", "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.0/24")
+        seen = []
+
+        async def redirect(_request):
+            raise web.HTTPFound("http://not-excluded.example/next")
+
+        runner = web.ServerRunner(web.Server(redirect))
+        await runner.setup()
+        adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        connect = aiohttp.TCPConnector.connect
+
+        class StopBeforeRedirectDial(Exception):
+            pass
+
+        async def capture(connector, req, **kwargs):
+            seen.append((req.url.host, str(req.proxy) if req.proxy else None, req.headers.get("Authorization")))
+            if len(seen) == 2:
+                raise StopBeforeRedirectDial
+            return await connect(connector, req, **kwargs)
+
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            port = runner.addresses[0][1]
+            with mock.patch.object(aiohttp.TCPConnector, "connect", capture):
+                with pytest.raises(StopBeforeRedirectDial):
+                    await adapter._open_ws(f"ws://127.0.0.1:{port}/")
+        finally:
+            await adapter._close_ws()
+            await runner.cleanup()
+        assert seen == [
+            ("127.0.0.1", None, aiohttp.encode_basic_auth("fixture", "test-only")),
+            ("not-excluded.example", "http://proxy.example:8080", None),
+        ]
+
 
 # ---------------------------------------------------------------------------
 # _strip_at_mention
@@ -273,6 +416,42 @@ class TestResolveSTTConfig:
         adapter = self._make_adapter(app_id="a", client_secret="b")
         with mock.patch.dict(os.environ, {}, clear=True):
             assert adapter._resolve_stt_config() is None
+
+    def test_openai_provider_defaults_to_gpt_transcribe(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "openai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://api.openai.com/v1"
+        assert resolved["model"] == "gpt-transcribe"
+
+    def test_openai_provider_keeps_explicit_model(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"apiKey": "k", "provider": "openai", "model": "whisper-1"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "whisper-1"
+
+    def test_zai_provider_still_defaults_to_glm_asr(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "zai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "glm-asr"
+
+    def test_custom_base_url_still_defaults_to_whisper_1(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"baseUrl": "https://stt.example/v1", "apiKey": "k"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://stt.example/v1"
+        assert resolved["model"] == "whisper-1"
 
     def test_call_stt_posts_with_configured_timeout(self, tmp_path):
         """The configured ``stt.timeout`` reaches the STT HTTP request; default 60s, not the
@@ -942,10 +1121,7 @@ class TestDefaultInteractionDispatch:
         adapter = self._make_adapter()
         hermes_home = tmp_path / "hermes_home"
         hermes_home.mkdir()
-        monkeypatch.setattr(
-            "hermes_constants.get_hermes_home",
-            lambda: hermes_home,
-        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
         from qqbot_plugin.keyboards import parse_interaction_event
         event = parse_interaction_event({
@@ -1285,4 +1461,375 @@ class TestReadEventsClosedWsGuard:
         adapter._ws = SimpleNamespace(closed=True)
         with pytest.raises(RuntimeError):
             asyncio.run(adapter._read_events())
+
+
+# ---------------------------------------------------------------------------
+# Metadata reply_to_message_id fallback for media and text sends
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotReplyToMetadataFallback:
+    """Verify explicit metadata['reply_to_message_id'] fallback without fabricating proactive anchors."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_send_media_respects_metadata_reply_to_and_omits_for_proactive(self):
+        """_send_media uses metadata reply_to_message_id when provided, and omits msg_id for proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="media_sent")
+
+        adapter._post_message = fake_post_message
+        adapter._upload_media = mock.AsyncMock(return_value={"file_info": "fake_file_info"})
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "MSG_STALE_123"
+
+        # 1. Proactive send without reply_to or metadata -> msg_id must NOT be sent
+        result = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Proactive Caption",
+            reply_to=None,
+            metadata=None,
+        )
+        assert result.success
+        assert len(sent_payloads) == 1
+        _, body = sent_payloads[0]
+        assert "msg_id" not in body
+        assert body.get("content") == "Proactive Caption"
+
+        # 2. Reply send with metadata carrying reply_to_message_id -> msg_id MUST be sent
+        result2 = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Reply Caption",
+            reply_to=None,
+            metadata={"reply_to_message_id": "MSG_ANCHOR_456"},
+        )
+        assert result2.success
+        assert len(sent_payloads) == 2
+        _, body2 = sent_payloads[1]
+        assert body2.get("msg_id") == "MSG_ANCHOR_456"
+        assert body2.get("content") == "Reply Caption"
+
+    @pytest.mark.asyncio
+    async def test_media_wrappers_forward_metadata_reply_to(self):
+        """send_image_file / send_voice / send_video / send_document forward metadata reply_to_message_id."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=True, message_id="m1"))
+        meta = {"reply_to_message_id": "MSG_WRAPPER_1"}
+
+        await adapter.send_image_file("GROUP_100", "a.png", caption="img", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["metadata"] == meta
+
+        await adapter.send_voice("GROUP_100", "a.ogg", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_video("GROUP_100", "a.mp4", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_document("GROUP_100", "a.pdf", file_name="a.pdf", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["file_name"] == "a.pdf"
+
+    @pytest.mark.asyncio
+    async def test_send_image_link_fallback_forwards_metadata_and_flags_link_fallback(self):
+        """Refused image upload falls back to text with reply_to/metadata and sets link_fallback."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=False, error="upload refused"))
+        adapter.send = mock.AsyncMock(return_value=SendResult(success=True, message_id="text_fallback"))
+
+        meta = {"reply_to_message_id": "MSG_IMG_1", "user_id": "USER_IMG_1"}
+        sent = await adapter.send_image("GROUP_100", "https://example.com/cat.png", "cat", metadata=meta)
+
+        assert sent.success is True
+        assert sent.link_fallback is True
+        adapter.send.assert_awaited_with(
+            chat_id="GROUP_100",
+            content="cat\nhttps://example.com/cat.png",
+            reply_to="MSG_IMG_1",
+            metadata=meta,
+        )
+
+    @pytest.mark.asyncio
+    async def test_send_uses_metadata_reply_to_and_leaves_proactive_anchorless(self):
+        """send() uses explicit metadata['reply_to_message_id'] and omits msg_id on proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "EXPIRED_STALE_MSG"
+
+        # 1. Proactive send omits msg_id even when _last_msg_id is populated
+        res1 = await adapter.send(chat_id=group_id, content="Proactive announcement")
+        assert res1.success
+        assert "msg_id" not in sent_payloads[0][1]
+
+        # 2. Metadata reply anchor is attached as msg_id
+        res2 = await adapter.send(
+            chat_id=group_id, content="Anchored reply", metadata={"reply_to_message_id": "MSG_META_9"}
+        )
+        assert res2.success
+        assert sent_payloads[1][1].get("msg_id") == "MSG_META_9"
+
+        # 3. Blank/whitespace metadata reply_to_message_id stays anchorless
+        res3 = await adapter.send(
+            chat_id=group_id, content="Blank anchor", metadata={"reply_to_message_id": "   "}
+        )
+        assert res3.success
+        assert "msg_id" not in sent_payloads[2][1]
+
+
+# ---------------------------------------------------------------------------
+# Structured QQ error-code classification
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotErrorCodeClassification:
+    """Verify send error classification keys on structured QQ code / err_code fields, not error text."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_api_request_captures_qq_code_and_err_code(self):
+        """_api_request raises QQBotAPIError (a RuntimeError subclass) carrying code and err_code."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._auth_headers = mock.AsyncMock(return_value={"Authorization": "QQBot tok"})
+        fake_resp = mock.MagicMock(status_code=400, content=b"{}")
+        fake_resp.json.return_value = {
+            "message": "回复消息msg_id已过期",
+            "code": 22009,
+            "err_code": 40034005,
+        }
+        fake_client = mock.MagicMock()
+        fake_client.request = mock.AsyncMock(return_value=fake_resp)
+        adapter._http_client = fake_client
+
+        with pytest.raises(QQBotAPIError) as exc_info:
+            await adapter._api_request("POST", "/v2/groups/g1/messages", {"content": "hi"})
+
+        exc = exc_info.value
+        assert isinstance(exc, RuntimeError)
+        assert exc.status_code == 400
+        assert exc.qq_code == 22009
+        assert exc.err_code == 40034005
+        assert "(QQ code 22009, err_code 40034005)" in str(exc)
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_stops_immediately_on_terminal_qq_err_code(self):
+        """Terminal QQ error code (e.g. 40034005 expired msg_id) does not retry and returns retryable=False."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (err_code 40034005): expired",
+                status_code=400,
+                err_code=40034005,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert len(attempts) == 1
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert adapter._send_retry_is_final(result) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [40034024, 40034128, 304103])
+    async def test_send_chunk_stops_on_documented_msg_id_codes(self, code, caplog):
+        """#821: QQ's msg_id-invalid / reply-limit / expired codes are final, and the failing
+        chat and msg_id are logged so a permanent rejection is diagnosable."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        attempts = []
+
+        async def fake_c2c_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                f"QQ Bot API error [400] /v2/users/U1/messages (QQ code {code}): 请求参数msg_id无效或越权",
+                status_code=400,
+                qq_code=code,
+            )
+
+        adapter._send_c2c_text = fake_c2c_text
+        with caplog.at_level("WARNING"):
+            result = await adapter._send_chunk("U1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 1
+        assert result.retryable is False
+        assert adapter._send_retry_is_final(result) is True
+        assert any("permanent send failure" in r.getMessage() and "MSG_1" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_still_retries_non_final_http_400_errors(self, monkeypatch):
+        """HTTP 400 with a retryable/non-final QQ code (e.g. 22009 rate limit) must still retry."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        monkeypatch.setattr(asyncio, "sleep", mock.AsyncMock())
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(len(attempts) + 1)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (QQ code 22009): msg limit exceed",
+                status_code=400,
+                qq_code=22009,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 3
+        assert result.success is False
+        assert result.retryable is True
+        assert adapter._send_retry_is_final(result) is False
+
+    def test_send_retry_is_final_ignores_error_text_without_structured_code(self):
+        """Error text containing '400', 'msgid', or '过期' without a terminal QQ code must NOT be treated as final."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="QQ Bot API error [400]: msgid已经过期")
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="transient", raw_response={"qq_code": 22009})
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="expired", raw_response={"err_code": 40034005})
+        ) is True
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="denied", raw_response={"code": 40034102})
+        ) is True
+
+    @pytest.mark.asyncio
+    async def test_send_with_retry_bypasses_fallback_on_terminal_qq_error_code(self):
+        """_send_with_retry must not trigger plain-text fallback when SendResult carries a terminal QQ code."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        send_calls = []
+
+        async def fake_send(chat_id, content, reply_to=None, metadata=None):
+            send_calls.append((content, reply_to))
+            return SendResult(
+                success=False,
+                error="QQ Bot API error [400] (err_code 40034005): expired",
+                retryable=False,
+                raw_response={"status_code": 400, "qq_code": None, "err_code": 40034005},
+            )
+
+        adapter.send = fake_send
+        result = await adapter._send_with_retry("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert result.success is False
+        assert len(send_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_stops_immediately_on_permanent_http_status_without_qq_code(self):
+        """HTTP 401/403/404 QQBotAPIError stops immediately without retrying (while generic HTTP 400 still retries)."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(len(attempts) + 1)
+            raise QQBotAPIError(
+                "QQ Bot API error [403] /v2/groups/GROUP_1/messages: Forbidden",
+                status_code=403,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 1
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 403, "qq_code": None, "err_code": None}
+        assert adapter._send_retry_is_final(result) is True
+
+    @pytest.mark.asyncio
+    async def test_send_media_classifies_terminal_qq_api_error_as_non_retryable(self):
+        """_send_media surfaces retryable=False and structured raw_response on terminal QQBotAPIError."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+        adapter._chat_type_map["GROUP_1"] = "group"
+        adapter._upload_media = mock.AsyncMock(return_value={"file_info": "FI_1"})
+        adapter._post_message = mock.AsyncMock(
+            side_effect=QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (err_code 40034005): expired",
+                status_code=400,
+                err_code=40034005,
+            )
+        )
+
+        result = await adapter._send_media(
+            chat_id="GROUP_1",
+            media_source="https://example.com/pic.png",
+            file_type=1,
+            kind="image",
+            reply_to="EXPIRED_1",
+        )
+
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert adapter._send_retry_is_final(result) is True
 

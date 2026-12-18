@@ -1,0 +1,49 @@
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="setup.sh is a POSIX bash script")
+
+SCRIPT = Path(__file__).parents[1] / "skills/touchdesigner-mcp/scripts/setup.sh"
+
+
+def _run(tmp_path: Path, payload: bytes, **env: str) -> Path:
+    (tmp_path / "payload").write_bytes(payload)
+    stub = '''
+        pgrep() { return 1; }
+        nc() { return 1; }
+        curl() {  # offline stand-in: write the payload to the -o target
+            while [[ $# -gt 0 ]]; do [[ $1 == -o ]] && { cp "$PAYLOAD" "$2"; return 0; }; shift; done
+            return 7
+        }
+        source "$1"
+    '''
+    subprocess.run(
+        ["bash", "-c", stub, "bash", str(SCRIPT)],
+        env=dict(os.environ, HOME=str(tmp_path), HERMES_HOME=str(tmp_path / "hermes"),
+                 PAYLOAD=str(tmp_path / "payload"), **env),
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    return tmp_path / "Downloads"
+
+
+def test_matching_digest_installs(tmp_path):
+    payload = b"tox-bytes"
+    downloads = _run(tmp_path, payload, TWOZERO_SHA256=hashlib.sha256(payload).hexdigest().upper())
+    assert (downloads / "twozero.tox").read_bytes() == payload
+    assert sorted(p.name for p in downloads.iterdir()) == ["twozero.tox"]
+
+
+@pytest.mark.parametrize("digest", ["0" * 64, "", "not-a-digest"])
+def test_wrong_or_missing_digest_leaves_nothing(tmp_path, digest):
+    downloads = _run(tmp_path, b"tox-bytes", TWOZERO_SHA256=digest)
+    assert list(downloads.iterdir()) == []
+
+
+def test_default_pin_is_a_digest(tmp_path):
+    downloads = _run(tmp_path, b"something else")  # default pin must reject other bytes
+    assert list(downloads.iterdir()) == []

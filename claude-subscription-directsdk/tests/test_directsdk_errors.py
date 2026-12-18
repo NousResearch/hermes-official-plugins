@@ -114,3 +114,163 @@ def test_auxiliary_json_object_is_dropped_before_the_request(profile):
 
     extra = {'response_format': {'type': 'json_object'}, 'max_tokens': 5}
     assert without_unsupported_response_format(extra, profile.name, profile.base_url, 'claude-sonnet-5-5') == {'max_tokens': 5}
+
+
+def _pool_rows(*rows):
+    """Seed this profile's pool with ``(access_token, dead)`` rows, the way ``hermes auth add`` stores them."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential, load_pool
+    from conftest import PLUGIN_NAME
+
+    pool = load_pool(PLUGIN_NAME)
+    for index, (key, dead) in enumerate(rows):
+        entry = pool.add_entry(PooledCredential(
+            provider=PLUGIN_NAME, id=f'row{index}', label=f'row{index}', auth_type=AUTH_TYPE_OAUTH, priority=index,
+            source='manual:claude_config_dir', access_token=key, base_url=f'process://{PLUGIN_NAME}'))
+        if dead:
+            pool.mark_exhausted_and_rotate(status_code=401, credential_id=entry.id, error_context={'reason': 'invalid_token'})
+
+
+def _auth_failed(tmp_path, auth_json, *, oauth_token=None, pooled=True, other_logins=(False,)):
+    import directsdk_setup
+
+    auth_handler = (
+        "import os, sys\n"
+        "if sys.argv[1:3] == ['auth', 'status']:\n"
+        " print(os.environ.get('AUTH_STATUS_JSON', '{\"loggedIn\": false}'))\n"
+        " sys.exit()\n"
+    )
+    script = tmp_path / 'native_auth.py'
+    script.write_text(auth_handler + FAKE, encoding='utf-8')
+    env = {
+        'PATH': os.defpath,
+        'HOME': str(tmp_path),
+        'CLAUDE_CONFIG_DIR': str(tmp_path / 'claude-seat'),
+        'NATIVE_ERROR': 'authentication_failed:Please run /login',
+        'AUTH_STATUS_JSON': auth_json,
+    }
+    if oauth_token:
+        env['CLAUDE_CODE_OAUTH_TOKEN'] = oauth_token
+    api_key = (oauth_token or f'claude-config-dir:{tmp_path / "claude-seat"}') if pooled else None
+    if pooled:
+        _pool_rows((api_key, False), *((f'claude-config-dir:{tmp_path / f"other-seat-{index}"}', dead)
+                                      for index, dead in enumerate(other_logins)))
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env, api_key=api_key)
+    try:
+        with pytest.raises((directsdk_setup.ClaudeCodeLoggedOut, directsdk.ClaudeAPIError)) as raised:
+            client.create(**REQUEST)
+        return raised.value
+    finally:
+        client.close()
+
+
+def test_authentication_failed_stays_transient_for_pooled_login_confirmed_signed_in(profile, tmp_path):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}')
+    assert isinstance(err, directsdk.ClaudeAPIError)
+    assert not isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert err.status_code == 401
+    assert extract_api_error_context(err).get('reason') != 'invalid_token'
+
+
+@pytest.mark.parametrize('auth_json, oauth_token', [
+    ('{"loggedIn": false}', None),
+    ('{"loggedIn": true, "authMethod": "api_key", "subscriptionType": null}', None),
+    ('{"loggedIn": true, "subscriptionType": "max"}', 'sk-ant-oat01-token'),
+], ids=['signed-out', 'metered-api-key', 'setup-token'])
+def test_authentication_failed_marks_dead_when_unverified_or_logged_out(profile, tmp_path, auth_json, oauth_token):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, auth_json, oauth_token=oauth_token)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert err.status_code == 401
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'
+
+
+def test_authentication_failed_single_login_stays_logged_out_even_when_signed_in(profile, tmp_path):
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}', pooled=False)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'
+
+
+@pytest.mark.parametrize('other_logins', [(), (True,)], ids=['only-row', 'other-row-signed-out'])
+def test_authentication_failed_last_pooled_login_stays_logged_out_even_when_signed_in(profile, tmp_path, other_logins):
+    # Nothing to rotate to: a bench would read as "cooling down after a rate limit (429)" and hide the sign-in hint.
+    import directsdk_setup
+    from agent.agent_runtime_helpers import extract_api_error_context
+
+    err = _auth_failed(tmp_path, '{"loggedIn": true, "subscriptionType": "max"}', other_logins=other_logins)
+    assert isinstance(err, directsdk_setup.ClaudeCodeLoggedOut)
+    assert extract_api_error_context(err).get('reason') == 'invalid_token'
+
+
+def test_missing_or_logged_out_claude_code_leaves_the_fallback_chain_open(profile, tmp_path):
+    from agent.error_classifier import FailoverReason, classify_api_error
+
+    logged_out = _native(tmp_path, 'authentication_failed:Not logged in · Please run /login', profile.create_client)
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            logged_out.create(**REQUEST)
+    finally:
+        logged_out.close()
+    assert type(raised.value).__name__ == 'ClaudeCodeLoggedOut'
+    logged_out_verdict = classify_api_error(raised.value, provider=profile.name, model='sonnet')
+    # A signed-out login rotates within the profile's own credential pool first (#441/#37/#658), then the user's
+    # fallback_providers serve the turn (core announces the switch).
+    assert (logged_out_verdict.reason, logged_out_verdict.retryable, logged_out_verdict.should_rotate_credential,
+            logged_out_verdict.should_fallback) == (FailoverReason.auth, False, True, True)
+    missing = directsdk.ClaudeCodeMissing(directsdk.INSTALL_HINT)
+    missing_verdict = classify_api_error(missing, provider=profile.name, model='sonnet')
+    # A missing binary is host-wide: no retry and no pool rotation; a configured fallback may serve the turn.
+    assert (missing_verdict.reason, missing_verdict.retryable, missing_verdict.should_rotate_credential,
+            missing_verdict.should_fallback) == (FailoverReason.auth_permanent, False, False, True)
+
+
+
+def test_a_third_party_extra_usage_400_falls_back_with_the_plan_settings_sentence(profile):
+    # P#296's 400 is a plan limit for this login: next pooled login, then fallback_providers; never core's
+    # usage_window mark, which would end the turn while a configured fallback is open.
+    from agent.error_classifier import FailoverReason, classify_api_error
+    err = directsdk.ClaudeAPIError('Third-party apps now draw from your extra usage. Add more at claude.ai/settings/usage',
+                                   status_code=400)
+    verdict = classify_api_error(err, provider=profile.name, model='sonnet')
+    assert (verdict.reason, verdict.retryable, verdict.should_rotate_credential, verdict.should_fallback) == (
+        FailoverReason.billing, False, True, True)
+    assert not verdict.error_context.get('usage_window')
+    assert 'https://claude.ai/settings/usage' in verdict.error_context['display_message']
+
+@pytest.mark.skipif(os.name == 'nt', reason='the POSIX one-line form; Windows renders a PowerShell $env: prefix')
+def test_a_signed_out_reply_names_the_sign_in_for_the_login_that_failed(profile, tmp_path):
+    # The chat's whole reply (core shows display_message as is): one sign-in, for the config directory native used,
+    # with no `<dir>` placeholder and none of the diagnostics the log keeps.
+    from agent.error_classifier import classify_api_error
+
+    seat = tmp_path / 'claude-work seat'
+    native = tmp_path / 'native.py'
+    native.write_text(FAKE)
+    client = directsdk.Client(command=[sys.executable, str(native)], env={
+        'PATH': os.defpath, 'HOME': str(tmp_path), 'CLAUDE_CONFIG_DIR': str(seat),
+        'NATIVE_ERROR': 'authentication_failed:Not logged in · Please run /login'})
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            client.create(**REQUEST)
+    finally:
+        client.close()
+    shown = classify_api_error(raised.value, provider=profile.name, model='sonnet').error_context['display_message']
+    assert shown.startswith("Claude Code isn't signed in where Hermes runs it. Sign in with `CLAUDE_CONFIG_DIR='%s' " % seat)
+    assert " auth login`, then send your message again." in shown
+    assert 'native:' not in shown and '<' not in shown and 'native:' in str(raised.value)
+
+
+@pytest.mark.parametrize('pooled', [True, False], ids=['pooled', 'single-login'])
+def test_a_signed_out_login_names_every_step_back(profile, tmp_path, pooled):
+    # A pooled login stays out of rotation after its sign-in until `hermes auth reset`; a single login does not.
+    err = _auth_failed(tmp_path, '{"loggedIn": false}', pooled=pooled)
+    said = str(err)
+    assert 'auth login`' in said and 'send your message again' in said
+    assert ('auth reset claude-subscription-directsdk' in said) is pooled

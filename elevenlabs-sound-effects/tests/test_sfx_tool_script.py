@@ -382,3 +382,17 @@ def test_pack_variations_names_takes_and_reports_their_loudness_spread(tmp_path)
         levelled.append(str(dst))
     code, out = run("pack", *levelled, "--name", "Footstep Gravel", "--out-dir", str(out_dir), "--variations", "--force")
     assert code == 0 and out["loudness_spread_lu"] <= 1.0 and "loudness_note" not in out
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("ext", ["flac", "mp3"])
+def test_variations_preserve_extensionless_audio(tmp_path, ext):
+    source = tone(tmp_path / "take.wav", 1, 440)
+    encoded = tmp_path / f"encoded.{ext}"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source), str(encoded)],
+                   check=True, timeout=30)
+    bare = encoded.rename(tmp_path / "take")
+    other = tone(tmp_path / "other.wav", 1, 660)
+    code, out = run("pack", str(bare), str(other), "--name", "Bell", "--variations", "--out-dir", str(tmp_path))
+    assert code == 0, out
+    assert (tmp_path / "bell" / f"bell_01.{ext}").read_bytes() == bare.read_bytes()

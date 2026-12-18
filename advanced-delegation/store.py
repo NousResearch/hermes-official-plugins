@@ -448,7 +448,7 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier] [· daybreak]`` for one route.
+    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route.
 
     ``route_ledger.parse_show`` reads this line. Tool-guard flags are not part of the
     route identity, so they stay off it (the ``--show`` verdict is its own line).
@@ -461,6 +461,10 @@ def route_summary(route: Mapping[str, Any]) -> str:
         parts.append(_text(route.get("service_tier")))
     if route.get("daybreak") is True:
         parts.append("daybreak")
+    if isinstance(route.get("toolsets"), list) and route["toolsets"]:
+        parts.append("tools " + ", ".join(str(t) for t in route["toolsets"]))
+    if isinstance(route.get("instructions"), str) and route["instructions"].strip():
+        parts.append("brief")
     return " · ".join(p for p in parts if p)
 
 

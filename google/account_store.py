@@ -12,6 +12,7 @@ Zero private Hermes core imports so this package remains standalone-ready.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import secrets
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Protocol
@@ -289,6 +291,28 @@ def _normalize_jwk(raw: Any) -> Optional[dict[str, str]]:
     return None
 
 
+# msvcrt.locking reports a byte range another process holds as EACCES (or EDEADLOCK).
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
+
+
+def _msvcrt_lock_wait(fd: int) -> None:
+    """Take a Windows byte lock on ``fd``, waiting as long as POSIX ``flock(LOCK_EX)`` does.
+
+    ``LK_LOCK`` gives up after ~10 s, so poll ``LK_NBLCK`` instead. Only contention is retried;
+    any other error (bad handle, invalid argument, ...) is permanent and raised at once.
+    """
+    import msvcrt
+
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                raise
+            time.sleep(0.05)
+
+
 @dataclass
 class GoogleAccountStore:
     """Multi-account ``sub``-keyed store backed by OS keychain with strict ``0600`` file fallback."""
@@ -424,17 +448,10 @@ class GoogleAccountStore:
                     os.close(fd)
             else:
                 import msvcrt
-                import time
 
                 fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    # LK_LOCK gives up after ~10 s; wait as long as POSIX flock(LOCK_EX) does.
-                    while True:
-                        try:
-                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                            break
-                        except OSError:
-                            time.sleep(0.05)
+                    _msvcrt_lock_wait(fd)
                     try:
                         yield
                     finally:

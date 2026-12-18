@@ -1,6 +1,6 @@
 [project]
 name = "hermes-feishu"
-version = "2.1.2"
+version = "2.1.3"
 description = "Feishu / Lark gateway platform and feishu_doc / feishu_drive tools for Hermes Agent"
 readme = "README.md"
 license = { text = "MIT" }

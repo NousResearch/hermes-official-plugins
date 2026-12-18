@@ -344,3 +344,23 @@ class TestSlashConfirmRequesterAndThread:
             await adapter._resolve_slash_confirm("10", "once", "Norbert", open_id="ou_user1", chat_id="oc_12345")
 
         assert mock_send.call_args[1]["metadata"] == {"thread_id": "omt_1"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", [None, ImportError("approval.slash_confirm")])
+    async def test_nothing_ran_sends_the_expired_notice_in_the_topic(self, outcome):
+        """The card already reads "Approved": when resolve() ran nothing, say so where the card is."""
+        adapter = _make_adapter()
+        adapter.set_authorization_check(lambda *_a, **_kw: True)
+        with patch.object(adapter, "_feishu_send_with_retry", new_callable=AsyncMock,
+                          return_value=_success_response("om_card")):
+            await adapter.send_slash_confirm("oc_12345", "t", "m", "sess-11", "11", metadata={"thread_id": "omt_1"})
+        resolve_mock = AsyncMock(side_effect=outcome) if isinstance(outcome, Exception) else AsyncMock(return_value=outcome)
+        with (
+            patch("approval.slash_confirm.resolve", resolve_mock),
+            patch.object(adapter, "_feishu_send_with_retry", new_callable=AsyncMock) as mock_send,
+        ):
+            await adapter._resolve_slash_confirm("11", "once", "Norbert", open_id="ou_user1", chat_id="oc_12345")
+
+        mock_send.assert_awaited_once()
+        assert json.loads(mock_send.call_args[1]["payload"])["text"] == feishu_module.t("platform.shared.approval_expired")
+        assert mock_send.call_args[1]["metadata"] == {"thread_id": "omt_1"}

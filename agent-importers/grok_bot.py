@@ -614,7 +614,8 @@ class GrokBotImporter(AgentImporter):
                     kwargs["deliver"] = deliver
 
                 details: dict[str, Any] = {"schedule": schedule, "paused": paused, "skills": job_skills,
-                                           "deliver": deliver or "local", "missing_skills": missing_skills}
+                                           "deliver": deliver or "local", "missing_skills": missing_skills,
+                                           "bot_source": source}
                 if zone_note := _zone_note(routine, kwargs):  # imported rows print only where they went
                     details["timezone_note"] = zone_note
                     where = f"{where} ({zone_note})"

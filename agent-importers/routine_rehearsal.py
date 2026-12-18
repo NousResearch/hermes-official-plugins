@@ -38,7 +38,7 @@ def rehearse(report: dict[str, Any]) -> list[dict[str, Any]]:
                 "next": _next_occurrence(cron_jobs, job),
                 "deliver": str(job.get("deliver") or "local"),
                 "output": str(target / "cron" / "output" / str(item["job_id"])),
-                "accounts": _unconnected_accounts(items, str(item.get("source") or "")),
+                "accounts": _unconnected_accounts(items, item.get("bot_source")),
                 "missing_skills": list(item.get("missing_skills") or []),
             })
     return rows
@@ -62,10 +62,10 @@ def _next_occurrence(cron_jobs: Any, job: dict[str, Any]) -> Optional[datetime]:
         return nxt
 
 
-def _unconnected_accounts(items: list[dict[str, Any]], routine_source: str) -> list[str]:
+def _unconnected_accounts(items: list[dict[str, Any]], bot_source: Optional[str]) -> list[str]:
     """Apps the routine's own Bot left behind because their login lives in the source product."""
     return [name for i in items if i.get("kind") == "apps" and i.get("status") == "skipped"
-            and routine_source.startswith(f"{i.get('source')} /") for name in i.get("apps") or []]
+            and bot_source and i.get("source") == bot_source for name in i.get("apps") or []]
 
 
 def format_rows(rows: list[dict[str, Any]]) -> list[str]:

@@ -146,14 +146,14 @@ _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incor
 # Card-only hints: patterns that should trigger card rendering but must NOT
 # affect the default post/text path.  Checked only when ``reply_as_card=True``.
 _CARD_HINT_RE = re.compile(
-    # Feishu emoji shortcodes — e.g. :THUMBSUP:, :smile:, :DONE:
+    # Feishu emoji shortcodes with an uppercase initial — e.g. :THUMBSUP:, :DONE:, :Fire:
     r"(:(?:[A-Z][A-Za-z0-9_]+):)"
     # Feishu Card-exclusive XML tags that only render inside Card JSON 2.0
     r"|(<(?:" + _FEISHU_CARD_TAGS + r")\b[^>]*?>)",
     re.MULTILINE,
 )
-_MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\s*\n\|[-:|\s]+\|", re.MULTILINE)
-_TABLE_SEPARATOR_RE = re.compile(r"^\|[-:\s|]+\|")
+# One cell of a table separator row: dashes with optional alignment colons.
+_TABLE_SEPARATOR_CELL_RE = re.compile(r"^\s*:?-+:?\s*$")
 
 
 def _wants_card(content: str) -> bool:
@@ -174,10 +174,13 @@ _CARD_MD_ELEMENT_MAX_CHARS = 3800
 _CARD_PAYLOAD_MAX_BYTES = 28000
 # Feishu Card JSON 2.0 table count limit per card (empirical — API rejects above this).
 _CARD_MAX_TABLES = 5
-# True only inside this adapter's ``_send_with_retry``: the gateway's normal (non-streamed) send of a
-# finished reply.  The stream consumer never calls ``_send_with_retry``; it calls ``send`` from its
-# own task, where this stays False, so a streamed reply never becomes a card.
-_NON_STREAMED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("feishu_non_streamed_send", default=False)
+# ``(adapter, task)`` while that adapter's ``_send_with_retry`` runs in that task: the gateway's normal
+# (non-streamed) send of a finished reply.  Only a ``send`` made by the same adapter in the same task
+# may become a card.  The stream consumer never calls ``_send_with_retry``, and a task created inside
+# the bracket copies this value but runs as another task, so a streamed reply never becomes a card.
+_NON_STREAMED_SEND: contextvars.ContextVar[Optional[tuple[Any, Any]]] = contextvars.ContextVar(
+    "feishu_non_streamed_send", default=None,
+)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -533,9 +536,12 @@ def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _count_tables_in_element(element: Dict[str, Any]) -> int:
-    """Count markdown tables in a single card element's content."""
-    return len(_MARKDOWN_TABLE_RE.findall(element.get("content", "")))
+def _is_table_separator(line: str) -> bool:
+    """A full separator row: ``|`` at both ends and every cell dashes with optional colons."""
+    row = line.rstrip()
+    return len(row) > 1 and row.startswith("|") and row.endswith("|") and all(
+        _TABLE_SEPARATOR_CELL_RE.match(cell) for cell in row[1:-1].split("|")
+    )
 
 
 def _code_segments(content: str) -> tuple[List[str], List[bool]]:
@@ -573,49 +579,60 @@ def _is_table_line(line: str) -> bool:
     return line.startswith("|") and "|" in line[1:]
 
 
-def _chunk_segment(seg: str, code_seg: bool) -> List[str]:
+def _table_runs(seg: str) -> Optional[Dict[int, int]]:
+    """Tables in *seg* as ``{first line: end line}``, or None when the separator grammar is ambiguous.
+
+    A table is a run of consecutive table lines whose second line is a full separator row.  A
+    separator row anywhere else in a run (a second separator, or one not right under the first
+    line) could be read as another table or as a data row, so the reply is not sent as a card.
+    """
+    lines = seg.split("\n")
+    runs: Dict[int, int] = {}
+    li = 0
+    while li < len(lines):
+        if not _is_table_line(lines[li]):
+            li += 1
+            continue
+        end = li
+        while end < len(lines) and _is_table_line(lines[end]):
+            end += 1
+        separators = [i for i in range(li, end) if _is_table_separator(lines[i])]
+        if separators == [li + 1]:
+            runs[li] = end
+        elif separators:
+            return None
+        li = end
+    return runs
+
+
+def _chunk_segment(seg: str, code_seg: bool, tables: Dict[int, int]) -> List[str]:
     """Cut one oversized segment into element texts at LINE boundaries only.
 
-    A cut code block is closed and reopened with its own info string; a cut table repeats the
-    active table's header + separator.  A line is never cut: one longer than an element makes an
-    oversized element, which ``_single_card_payload`` refuses (the reply then goes as plain text).
+    A cut code block is closed and reopened with its own info string.  A table (``tables``, from
+    ``_table_runs``) is never cut: it goes whole into one element.  A table or line longer than an
+    element makes an oversized element, which ``_single_card_payload`` refuses (the reply then goes
+    through the plain post/text path).
     """
     lines = seg.split("\n")
     fence_info = lines[0].strip()[3:].strip() if code_seg and lines[0].strip().startswith("```") else ""
-    header: List[str] = []
-    header_at = -1
     out: List[str] = []
     chunk: List[str] = []
     chunk_len = 0
     close_cost = len("```") + 1 if code_seg else 0
-    for li, line in enumerate(lines):
-        if not code_seg:
-            # Track the ACTIVE table's header so a continuation repeats the right one.
-            if li + 1 < len(lines) and _is_table_line(line) and _TABLE_SEPARATOR_RE.match(lines[li + 1]):
-                header, header_at = [line, lines[li + 1]], li
-            elif line.strip() and not _is_table_line(line):
-                header, header_at = [], -1
-        if chunk and chunk_len + len(line) + 1 + close_cost > _CARD_MD_ELEMENT_MAX_CHARS:
-            # A cut at the separator or the first row would strand the header (and separator)
-            # at the end of this section: they move to the next one with ``line`` instead.
-            held = li - header_at if header and li - header_at in (1, 2) else 0
-            if held and len(chunk) <= held:
-                # Nothing above the header to cut off: keep growing; the oversized element makes
-                # ``_single_card_payload`` decline the card.
-                chunk.append(line)
-                chunk_len += len(line) + 1
-                continue
-            carried, chunk = (chunk[-held:], chunk[:-held]) if held else ([], chunk)
+    li = 0
+    while li < len(lines):
+        end = li + 1 if code_seg else tables.get(li, li + 1)
+        unit = lines[li:end]
+        unit_len = sum(len(x) + 1 for x in unit)
+        if chunk and chunk_len + unit_len + close_cost > _CARD_MD_ELEMENT_MAX_CHARS:
             if code_seg and chunk[-1].strip() != "```":
                 chunk.append("```")
             out.append("\n".join(chunk))
-            if code_seg:
-                chunk = [f"```{fence_info}"]
-            else:
-                chunk = carried or (list(header) if header and li - header_at > 2 else [])
+            chunk = [f"```{fence_info}"] if code_seg else []
             chunk_len = sum(len(x) + 1 for x in chunk)
-        chunk.append(line)
-        chunk_len += len(line) + 1
+        chunk.extend(unit)
+        chunk_len += unit_len
+        li = end
     if chunk:
         if code_seg and chunk[-1].strip() != "```":
             chunk.append("```")
@@ -623,37 +640,46 @@ def _chunk_segment(seg: str, code_seg: bool) -> List[str]:
     return out
 
 
-def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
-    """Card JSON 2.0 markdown elements for *content*, split at code fences, then at line
-    boundaries when a segment exceeds ``_CARD_MD_ELEMENT_MAX_CHARS``.  Code segments get
+def _build_markdown_card_elements(content: str) -> Optional[tuple[List[Dict[str, Any]], int]]:
+    """Card JSON 2.0 markdown elements for *content* and its table count, or None when a table's
+    separator grammar is ambiguous.  Split at code fences, then at line boundaries (tables kept
+    whole) when a segment exceeds ``_CARD_MD_ELEMENT_MAX_CHARS``.  Code segments get
     ``"text_size": "notation"``."""
     segments, is_code = _code_segments(content)
     elements: List[Dict[str, Any]] = []
+    table_count = 0
     for seg, code_seg in zip(segments, is_code):
-        texts = [seg] if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS else _chunk_segment(seg, code_seg)
+        tables = _table_runs(seg)
+        if tables is None:
+            return None
+        table_count += len(tables)
+        texts = [seg] if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS else _chunk_segment(seg, code_seg, tables)
         for text in texts:
             element: Dict[str, Any] = {"tag": "markdown", "content": text}
             if code_seg:
                 element["text_size"] = "notation"
             elements.append(element)
-    return elements
+    return elements, table_count
 
 
 def _single_card_payload(content: str) -> Optional[str]:
     """The Card JSON 2.0 payload showing *content* as ONE card, or None when it cannot.
 
     None sends the whole reply through the plain post/text path instead (the one used with
-    ``reply_as_card`` off): empty content, a line longer than one markdown element (cutting it
-    would break the link, fence or word it sits in), more tables than one card renders, or a
-    serialized card over the payload budget.  Every check runs on the elements actually sent,
-    repeated table headers and reopened code fences included.
+    ``reply_as_card`` off): empty content, a table that does not fit in one markdown element or whose
+    separator rows are ambiguous, a line longer than one element (cutting it would break the link,
+    fence or word it sits in), more tables than one card renders, or a serialized card over the
+    payload budget.  Every check runs on the elements actually sent, reopened code fences included.
     """
     if not content.strip():
         return None
-    elements = _build_markdown_card_elements(content)
+    built = _build_markdown_card_elements(content)
+    if built is None:
+        return None
+    elements, table_count = built
     if any(not e["content"].strip() or len(e["content"]) > _CARD_MD_ELEMENT_MAX_CHARS for e in elements):
         return None
-    if sum(_count_tables_in_element(e) for e in elements) > _CARD_MAX_TABLES:
+    if table_count > _CARD_MAX_TABLES:
         return None
     payload = json.dumps(_assemble_card(elements), ensure_ascii=False)
     return payload if len(payload.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES else None
@@ -2168,7 +2194,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
         formatted = self.format_message(content)
         card = (self._reply_card_payload(formatted)
-                if _NON_STREAMED_SEND.get() and (metadata or {}).get("notify") else None)
+                if self._in_non_streamed_send() and (metadata or {}).get("notify") else None)
         if card is not None:
             sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
             if sent is not None:
@@ -2225,11 +2251,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> SendResult:
         """The gateway's normal send of a finished reply (never used by the stream consumer):
         only sends made inside it may become a reply card."""
-        token = _NON_STREAMED_SEND.set(True)
+        token = _NON_STREAMED_SEND.set((self, asyncio.current_task()))
         try:
             return await super()._send_with_retry(*args, **kwargs)
         finally:
             _NON_STREAMED_SEND.reset(token)
+
+    def _in_non_streamed_send(self) -> bool:
+        owner = _NON_STREAMED_SEND.get()
+        return owner is not None and owner[0] is self and owner[1] is asyncio.current_task()
 
     def _remember_card(self, message_id: str) -> None:
         ids = self.__dict__.setdefault("_card_message_ids", OrderedDict())

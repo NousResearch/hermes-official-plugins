@@ -67,39 +67,11 @@ def test_long_code_block_closes_and_reopens_fence():
     lines = [f"line_{i} = 'x' * 100  # padding comment here to make this line long enough" for i in range(100)]
     content = "```python\n" + "\n".join(lines) + "\n```"
 
-    elements = _adapter._build_markdown_card_elements(content)
+    elements, _ = _adapter._build_markdown_card_elements(content)
     assert len(elements) >= 2, f"Expected split, got {len(elements)} element(s)"
     for el in elements:
         assert el["content"].startswith("```python") and el["content"].endswith("```")
     assert _adapter._single_card_payload(content) is not None
-
-
-def test_long_table_repeats_header():
-    """A table over _CARD_MD_ELEMENT_MAX_CHARS should repeat header+separator in each section."""
-    header = "| Column A | Column B | Column C |"
-    separator = "|----------|----------|----------|"
-    rows = [f"| val_{i:04d} | data_{i:04d} | info_{i:04d} |" for i in range(200)]
-    content = header + "\n" + separator + "\n" + "\n".join(rows)
-
-    elements = _adapter._build_markdown_card_elements(content)
-    assert len(elements) >= 2, f"Expected split, got {len(elements)} element(s)"
-    for i, el in enumerate(elements):
-        lines_in_el = el["content"].strip().split("\n")
-        assert lines_in_el[0].startswith("| Column A"), f"Element {i} lacks the header"
-        assert lines_in_el[1].startswith("|---"), f"Element {i} lacks the separator"
-
-
-def test_table_header_never_stranded_from_its_first_row():
-    """A section cut never leaves a table header (or header + separator) without its first row:
-    they move together into the next section, or the reply is not sent as a card."""
-    for n in range(3700, 3800):
-        text = "# " + "a" * n + "\n\n| A | B |\n|---|---|\n| 1 | 2 |"
-        payload = _adapter._single_card_payload(text)
-        if payload is None:
-            continue
-        sections = [e["content"] for e in json.loads(payload)["body"]["elements"]]
-        table = [s for s in sections if "| A | B |" in s]
-        assert len(table) == 1 and "| A | B |\n|---|---|\n| 1 | 2 |" in table[0], (n, [s[-30:] for s in sections])
 
 
 # --- A fake Feishu chat: what is on screen after a reply ---
@@ -187,6 +159,35 @@ async def _final_send(inst, text: str):
     """The gateway's normal (non-streamed) send of a finished reply."""
     inst.platform = SimpleNamespace(value="feishu")
     return await inst._send_with_retry("oc_chat", text, metadata={"notify": True}, base_delay=0)
+
+
+def test_table_data_is_delivered_exactly_once():
+    """A table is never cut across card sections: it sits whole in one section, or the whole reply
+    goes through the plain post path.  Repeating headers across sections promoted data rows to
+    headers (a ``| - | pending |`` row read as a separator) and showed them twice."""
+    rows = "| Item | B |\n|---|---|\n| Invoice #1234 | $55 |\n"
+    replies = [
+        rows + "| - | pending |\n| paid | ok |\n| " + "x" * 3714 + " | end |",
+        rows + "|   | pending |\n" + "| paid | ok |\n" * 310,
+    ] + ["# " + "a" * n + "\n\n" + rows + "| - | pending |" for n in range(3740, 3801)]
+    for text in replies:
+        chat = _Chat()
+        assert asyncio.run(_final_send(_wire(chat), text)).success
+        shown = chat.visible()
+        assert [shown.count(s) for s in ("| Item | B |", "Invoice #1234", "$55", "pending")] == [1] * 4, (
+            len(text), chat.creates, shown.count("Invoice #1234"))
+        for card in chat.cards():
+            sections = [e["content"] for e in json.loads(card)["body"]["elements"]]
+            assert any(rows + "| - | pending |" in s for s in sections), [s[-40:] for s in sections]
+
+
+def test_no_section_is_a_table_header_without_rows():
+    """Text after a table's last row is never given that table's header again."""
+    for n in range(3740, 3800):
+        chat = _Chat()
+        text = "| A | B |\n|---|---|\n| " + "x" * n + " | end |\n\nConclusion."
+        assert asyncio.run(_final_send(_wire(chat), text)).success
+        assert chat.visible().count("| A | B |") == 1, (n, chat.creates)
 
 
 def _assert_one_card_at_most(chat: _Chat) -> None:

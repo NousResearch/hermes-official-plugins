@@ -490,7 +490,8 @@ platforms:
 
 When enabled, a finished markdown reply sent through the gateway's normal (non-streamed) reply path is sent as **one** card when it fits in one card, and never split across several cards:
 - Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
-- A reply fits one card when the card is at most 28 KB and holds at most 5 tables, counting the table headers and code fences repeated where a long table or code block is cut between card sections; no line may be longer than one section (3,800 characters), and a table's header always stays with its first row (otherwise the reply is not sent as a card)
+- A reply fits one card when the card is at most 28 KB (counting the code fences reopened where a long code block is cut between card sections), holds at most 5 tables, and no line is longer than one section (3,800 characters)
+- A table is never cut between card sections: each table sits whole in one section. If any table is longer than one section, or a table has a separator row (`|---|---|`) anywhere but right under its header (a row of only dashes in the body, for example), the whole reply is not sent as a card
 - Anything else (a longer reply, a single very long line, plain text without markdown) is sent exactly as with cards off: the post/text path above
 - If Feishu refuses the card, the whole reply is sent once through that post/text path instead; nothing of it was shown as a card
 

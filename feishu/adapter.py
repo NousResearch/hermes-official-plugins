@@ -1070,6 +1070,62 @@ _WS_STUCK_BUSY_LIMIT_SECONDS = 1800.0  # ... but a wedged session must not keep 
 _WS_CONNECT_PER_IP_TIMEOUT = 4.0
 
 
+# Hosts served by the Lark WS endpoint (CDN pool). Only these get the per-IP failover dial;
+# every other SDK keeps the untouched ``websockets.connect`` contract.
+_FEISHU_WS_HOST_SUFFIXES = ("feishu.cn", "larksuite.com")
+
+
+def _is_feishu_ws_uri(uri: str) -> bool:
+    from urllib.parse import urlparse as _urlparse
+
+    try:
+        host = (_urlparse(uri).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == suffix or host.endswith("." + suffix) for suffix in _FEISHU_WS_HOST_SUFFIXES)
+
+
+class _DeferredConnect:
+    """``connect(uri)`` result usable as both an awaitable and an async context manager.
+
+    ``websockets.connect`` returns an object supporting ``await`` and ``async with``; the
+    failover shim hands back a coroutine factory, so it must be wrapped rather than returned
+    bare — dingtalk-stream 0.24.3 does ``async with websockets.connect(uri)`` and a bare
+    coroutine raises TypeError (#24851).
+    """
+
+    def __init__(self, factory: Any) -> None:
+        self._factory = factory
+        self._connection: Any = None
+
+    def __await__(self) -> Any:
+        return self._factory().__await__()
+
+    async def __aenter__(self) -> Any:
+        self._connection = await self._factory()
+        return self._connection
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._connection is not None:
+            await self._connection.close()
+
+
+class _WebsocketsConnectProxy:
+    """Module-surface proxy: forwards everything but ``connect`` to the real websockets module.
+
+    Reassigning ``websockets.connect`` on the shared module leaked into every other
+    websockets-based SDK in the process (dingtalk-stream call shape above). Scoping the patch
+    to the lark SDK module keeps ``websockets`` itself untouched.
+    """
+
+    def __init__(self, module: Any, connect: Any) -> None:
+        self._module = module
+        self.connect = connect
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+
 async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:
     """Dial each resolved IP behind the WS endpoint instead of whichever the resolver listed first.
 
@@ -1169,16 +1225,24 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             overrides = getattr(_ws_isolation_state, "connect_kwargs", None) or {}
             for key, value in overrides.items():
                 kwargs.setdefault(key, value)
-            # A bare URI (the SDK's call shape) dials through the per-IP failover; anything else
-            # (extra positionals, an already-pinned host) passes through untouched.
-            if len(args) == 1 and isinstance(args[0], str):
-                return _connect_with_ip_failover(args[0], real_connect, kwargs)
+            # Failover only for the Lark endpoint (where the CDN IP pool problem lives). Any other
+            # host must get the real ``websockets.connect`` object so ``await``/``async with`` and
+            # every other websockets-based SDK in this process keep working.
+            if len(args) == 1 and isinstance(args[0], str) and _is_feishu_ws_uri(args[0]):
+                return _DeferredConnect(
+                    lambda: _connect_with_ip_failover(args[0], real_connect, dict(kwargs))
+                )
             return real_connect(*args, **kwargs)
 
         # Keep inspect.signature(websockets.connect) honest — the SDK probes it for ``proxy`` support.
         _dispatch_connect.__wrapped__ = real_connect
         _dispatch_connect.__name__ = getattr(real_connect, "__name__", "connect")
-        ws_client_module.websockets.connect = _dispatch_connect
+        # Scope the patch to the lark SDK module only: mutating the shared ``websockets`` module
+        # broke the other SDKs in this process (dingtalk-stream calls
+        # ``async with websockets.connect(uri)``, which cannot take a coroutine).
+        ws_client_module.websockets = _WebsocketsConnectProxy(
+            ws_client_module.websockets, _dispatch_connect
+        )
 
         # Rebinds the SDK module's name only; the process-wide ``requests`` stays untouched.
         real_requests = getattr(ws_client_module, "requests", None)

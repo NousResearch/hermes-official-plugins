@@ -143,7 +143,10 @@ def test_thread_local_ping_overrides_still_merge(monkeypatch: pytest.MonkeyPatch
     try:
         import asyncio
 
-        asyncio.run(client_mod.websockets.connect(WS_URI))
+        async def _dial() -> Any:
+            return await client_mod.websockets.connect(WS_URI)
+
+        asyncio.run(_dial())
     finally:
         del feishu_adapter._ws_isolation_state.connect_kwargs
 

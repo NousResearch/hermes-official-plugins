@@ -4,7 +4,7 @@
 
 > Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly built into Hermes Agent core (`hermes_cli/agent_import.py`, and for OpenClaw `hermes_cli/claw.py` with the `openclaw-migration` optional skill).
 
-`hermes import-agent` brings an existing **OpenClaw** (`~/.openclaw`), **Claude Code** (`~/.claude`), **OpenAI Codex CLI** (`~/.codex`), **Cursor** (`~/.cursor`), **Grok Bot** or **OpenBot** setup into Hermes with one command. Every run shows a per-item preview first and `--dry-run` never touches disk. API keys and credentials are never imported, with one opt-in exception: OpenClaw's allowlisted secrets when you pass `--migrate-secrets`.
+`hermes import-agent` brings an existing **OpenClaw** (`~/.openclaw`), **Claude Code** (`~/.claude`), **OpenAI Codex CLI** (`~/.codex`), **Cursor** (`~/.cursor`), **Antigravity** (`~/.gemini` plus project folders), **Grok Bot** or **OpenBot** setup into Hermes with one command. Every run shows a per-item preview first and `--dry-run` never touches disk. API keys and credentials are never imported, with one opt-in exception: OpenClaw's allowlisted secrets when you pass `--migrate-secrets`.
 
 | Agent | Command | Default source |
 |---|---|---|
@@ -12,6 +12,7 @@
 | Claude Code | `hermes import-agent claude-code` | `~/.claude` |
 | Codex CLI | `hermes import-agent codex` | `~/.codex` |
 | Cursor | `hermes import-agent cursor` | `~/.cursor` |
+| Antigravity (App, CLI or IDE) | `hermes import-agent antigravity [--project <folder>]...` | `~/.gemini`, plus each `--project` folder |
 | Grok Bot | `hermes import-agent grok-bot` | an export the Bot writes (`~/Downloads/grok-bot-export*.json`) |
 | OpenBot (nightly-labs/openbot desktop app) | `hermes import-agent openbot` | its data folder: `~/Library/Application Support/OpenBot`, `~/.config/OpenBot` or `%APPDATA%\OpenBot` |
 
@@ -36,6 +37,7 @@ hermes import-agent openclaw           # import from ~/.openclaw (see "OpenClaw"
 hermes import-agent claude-code        # import from ~/.claude
 hermes import-agent codex              # import from ~/.codex
 hermes import-agent cursor             # import from ~/.cursor
+hermes import-agent antigravity --project ~/work/api --project ~/work/web  # ~/.gemini + two project profiles
 hermes import-agent claude-code --dry-run          # preview only
 hermes import-agent codex --source /path/to/.codex # custom location
 hermes import-agent claude-code --overwrite --yes  # replace conflicts, skip prompts
@@ -220,9 +222,36 @@ Claude's `Bash(npm run test:*)` prefix rules become `npm run test*` globs. Non-`
 
 `.mdc` frontmatter (`description`, `globs`, `alwaysApply`) is Cursor routing metadata and is stripped; only the rule body is imported. A skill is the folder holding `SKILL.md`, so `skills/shipping/land-it/` imports as `cursor-imports/land-it/`; two skills with the same name in different folders are reported as a conflict.
 
+### Antigravity (`~/.gemini` and project folders)
+
+Antigravity keeps its customizations in plain files: personal ones under `~/.gemini`, a project's in the
+folder itself (`.agents/`, `GEMINI.md`). Its list of projects, their settings and permission grants live
+inside the app with no documented format, so name each project folder with `--project` (repeatable). Your
+personal customizations go into the profile running the import; **each project folder gets its own profile**
+(`antigravity-<folder name>`, then `-2`, `-3` when two folders share a name), so two projects with a
+`deploy` skill each keep theirs. The preview lists every destination before anything is created, and the
+profiles (a clone of the current one, like `hermes profile create --clone`) are made only once you confirm.
+Re-running reuses the profile whose `terminal.cwd` is that folder.
+
+| Antigravity | Hermes |
+|---|---|
+| `~/.gemini/GEMINI.md`, `~/.gemini/AGENTS.md`, `~/.gemini/config/{GEMINI,AGENTS}.md` | Memory entries in `memories/MEMORY.md` |
+| `rules/*.md` with `trigger: always_on` (`~/.gemini/config/rules`, `.agents/rules`, legacy `.agent/rules`) | Memory entries in `memories/MEMORY.md` |
+| `rules/*.md` with `model_decision`, `glob` or `manual` triggers | Reported, not imported (a memory entry is always on) |
+| `skills/<name>/SKILL.md` (`~/.gemini/config/skills`, `.agents/skills`) | `skills/antigravity-imports/<name>/` |
+| `mcp_config.json` `mcpServers` (`serverUrl` becomes `url`) | `mcp_servers` in `config.yaml` |
+| MCP servers using Antigravity's Google sign-in (`authProviderType`), or disabled | Reported, not imported |
+| Project folder | The project profile's `terminal.cwd` |
+| Project `AGENTS.md` | Left in place: Hermes reads it from the folder |
+| Workflows (`global_workflows/`, `.agents/workflows/`) | Reported: run `/migrate-workflows` in the Antigravity App to turn them into skills, then import again |
+| Automations (`~/.gemini/config/sidecars/*/sidecar.json`) | Reported with their schedule, never turned into cron jobs; their access grants are never carried over |
+| Hooks, plugins, custom agents, CLI permission rules | Reported, not imported |
+
+Antigravity imports are one-off and not registered for `--sync`.
+
 ## What is never imported
 
-Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`) are never read, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
+Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`, anything under `~/.gemini` outside the customization files above) are never read, an Antigravity sidecar's `env` is never copied, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
 
 ## Behaviour
 

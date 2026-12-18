@@ -1,7 +1,7 @@
 name: feishu
 label: Feishu / Lark
 kind: platform
-version: 2.0.1
+version: 2.1.0
 # Oldest Hermes: 1.0.0 (first stable with approval.slash_confirm:resolve on the plugin API, used by the
 # slash-command confirm card). While core still bundles Feishu the plugin registers nothing
 # (register.core_ships_feishu); core's adapter and feishu_* tools keep serving, and the plugin takes over once

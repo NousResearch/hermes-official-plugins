@@ -479,22 +479,23 @@ Plain text messages (no markdown detected) are sent as the simple `text` message
 
 The post format (`{tag: "md"}`) drops headings, tables, blockquotes, and code blocks — the most common markdown elements in LLM output. For full markdown rendering, enable **Card JSON 2.0** (`{tag: "markdown"}`), which renders all these elements natively in the Feishu client.
 
-Add to your Hermes config (`config.yaml`):
+It is off by default. Turn it on in `config.yaml` (there is no environment variable for it), then restart the gateway:
 
 ```yaml
-gateway:
+platforms:
   feishu:
-    reply_as_card: true
+    extra:
+      reply_as_card: true   # default false
 ```
 
 When enabled:
 - Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
-- Oversized payloads auto-split into multiple cards (28 KB or 5-table limit per card)
-- Streaming edits show a typing indicator, closed on final edit
-- Four-level fallback chain: `interactive card → resplit → post → plain text`
-- Messages are never lost — each fallback preserves the full content
+- Oversized replies split into several cards (28 KB or 5 tables per card); a single line too long for one card is cut across cards
+- Streaming edits show a typing indicator, closed on the final edit
+- A card the API refuses falls back in order: `interactive card → resplit → post → plain text`
+- If sending fails partway through a long reply, the cards already shown stay and are never sent again; only the missing part is retried (as plain text when the card itself fails)
 
-When disabled (default), behavior is identical to the standard post/text path described above.
+When disabled (the default), behavior is identical to the standard post/text path described above.
 
 ### Processing Status Reactions
 

@@ -1520,3 +1520,17 @@ def test_raised_overflow_send_after_edit_reports_the_partial_delivery():
     assert sent.success, sent.error
     assert calls[:3] == ["interactive", "interactive", "text"], calls
     assert calls.count("interactive") == len(cards), f"card 1 re-sent: {calls}"
+
+
+def test_readme_enable_snippet_turns_cards_on_and_default_is_off():
+    """The README's config snippet must reach the real setting; unset stays off."""
+    import pathlib
+
+    from ruamel.yaml import YAML
+
+    readme = (pathlib.Path(_adapter.__file__).parent / "README.md").read_text(encoding="utf-8")
+    blocks = [b for b in re.findall(r"```yaml\n(.*?)```", readme, re.S) if "reply_as_card" in b]
+    assert len(blocks) == 1, blocks
+    extra = YAML(typ="safe").load(blocks[0])["platforms"]["feishu"]["extra"]
+    assert _adapter.FeishuAdapter._load_settings(extra).reply_as_card is True
+    assert _adapter.FeishuAdapter._load_settings({}).reply_as_card is False

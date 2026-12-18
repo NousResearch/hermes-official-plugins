@@ -1304,13 +1304,15 @@ class Client:
                         raise RuntimeError('Claude request cancelled')
                 for index, frame in enumerate(frames):
                     frame = copy.deepcopy(frame)
-                    if frame['type'] == 'user' and index < len(frames) - 1:
-                        frame['shouldQuery'] = False
-                    elif frame['type'] == 'user':
-                        # Hermes' text, never a command line: native runs a turn that opens with one of its built-in
-                        # names (/skills, /help, /cost) as a local command even under --disable-slash-commands, and
-                        # answers with no model request (#550). Native's own SDK mark for such a message.
+                    if frame['type'] == 'user':
+                        # Every user frame is Hermes' text, never a line typed at native's prompt; native's own SDK
+                        # mark says so. Unmarked, native runs a turn that opens with a built-in name (/skills, /help,
+                        # /cost) as a local command even under --disable-slash-commands (#550), on replay too, and
+                        # notes "The user @-mentioned X" for any @word in a replayed turn, including memory recall
+                        # Hermes injected (#852). The mark changes nothing else upstream.
                         frame['text_not_typed'] = True
+                        if index < len(frames) - 1:
+                            frame['shouldQuery'] = False
                     send(json.dumps(frame, allow_nan=False) + '\n')
                     if frame.get('shouldQuery') is False:
                         while True:

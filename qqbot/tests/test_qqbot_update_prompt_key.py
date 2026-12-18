@@ -19,6 +19,7 @@ def _adapter(owner_profile=None):
     adapter = QQAdapter.__new__(QQAdapter)
     adapter.config = SimpleNamespace(extra={})
     adapter.platform = Platform("qqbot")
+    adapter._update_prompt_sessions = {}
     if owner_profile:
         adapter._owner_profile = owner_profile
     return adapter

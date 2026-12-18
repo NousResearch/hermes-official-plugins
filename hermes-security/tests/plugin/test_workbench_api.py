@@ -377,6 +377,23 @@ def test_an_oversized_response_is_logged(populated, monkeypatch, caplog):
     assert 'exceeds the 10 byte cap' in caplog.text
 
 
+def test_a_refused_target_is_a_400_with_its_reason_in_the_log(api, caplog):
+    # A folder nobody can scan (the home directory, the filesystem root, one that is not there) is a
+    # fixable request, not a server fault: it must not read as "Security service request failed."
+    module, client = api
+    refused = [str(Path.home()), str(Path(Path.home().anchor)), str(Path.home() / 'no-such-folder')]
+    with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+        for path in refused:
+            response = client.post(PREFIX + '/scans', json={'path': path})
+            assert response.status_code == 400, (path, response.text)
+            assert response.json() == {'error': {'code': 'target_error',
+                                                 'message': 'The selected folder cannot be scanned.'}}
+    assert caplog.text.count('refused its target') == len(refused)
+    assert 'home directory' in caplog.text and 'existing directory' in caplog.text
+    # A refusal is decided before the scan is saved, so nothing is left behind.
+    assert client.get(PREFIX + '/scans').json()['items'] == []
+
+
 def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):
     module, client, root, sid, fid, secret = populated
     for path in ['/scans/missing', '/findings/missing', '/scans/missing/activity', '/scans/missing/coverage']:
@@ -398,7 +415,7 @@ def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):
     monkeypatch.setattr(module.get_service(), 'summary', fail)
     response = client.get(PREFIX + '/summary')
     assert response.status_code == 500 and secret not in response.text and '/private' not in response.text
-    for code, status in [('invalid_input', 400), ('not_found', 404), ('conflict', 409), ('sealed', 409), ('policy_denied', 403), ('target_error', 500)]:
+    for code, status in [('invalid_input', 400), ('not_found', 404), ('conflict', 409), ('sealed', 409), ('policy_denied', 403), ('target_error', 400)]:
         def fail(code=code):
             raise module.SecurityError('/private/file ' + secret, code=code)
         monkeypatch.setattr(module.get_service(), 'summary', fail)

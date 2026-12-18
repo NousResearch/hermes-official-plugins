@@ -179,3 +179,9 @@ def test_validate_route_names_each_daybreak_problem(catalog, change, problem):
 def test_route_summary_marks_daybreak():
     assert store.route_summary(DAYBREAK) == "openai-codex · gpt-6-sol · daybreak"
     assert "daybreak" not in store.route_summary({**DAYBREAK, "daybreak": False})
+
+
+def test_route_summary_shows_a_tool_cap_and_a_brief():
+    scout = {"provider": "openrouter", "model": "m", "toolsets": ["file", "web"], "instructions": "Never edit files."}
+    assert store.route_summary(scout) == "openrouter · m · tools file, web · brief"
+    assert store.route_summary({**scout, "instructions": " ", "toolsets": []}) == "openrouter · m"

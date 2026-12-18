@@ -754,7 +754,7 @@ def refresh_access_token(
             raise unreadable
         raise _legacy_reauth_error()
 
-    with _refresh_lock_for(record.sub):
+    with _refresh_lock_for(record.sub), owning_store.refresh_lock():
         # Re-read under lock so a peer thread/process's fresh rotation or nonce is observed.
         latest = owning_store.get_account(record.sub)
         _check_keychain(latest)

@@ -5,14 +5,26 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
+import os
 import sys
 import tempfile
+import tomllib
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from push_plugin import finish_turn, load_module, load_privacy, load_push_adapter
+from push_plugin import (
+    DASHBOARD_DIR,
+    PLUGIN_ROOT,
+    finish_turn,
+    load_device_module,
+    load_module,
+    load_privacy,
+    load_push_adapter,
+    load_yaml,
+)
 
 DESKTOP = {"name": "hermes-desktop", "version": "1.4.0", "kind": "desktop"}
 WEBAPP = {"name": "hermes-webapp", "kind": "webapp"}
@@ -82,11 +94,12 @@ class PresenceTestCase(unittest.TestCase):
 class TurnSourceTests(PresenceTestCase):
     def test_the_reply_names_the_client_that_sent_the_turn(self):
         table = [
-            (DESKTOP, "desktop"), (WEBAPP, "desktop"), (IPHONE, "ios"), (ANDROID, "android"),
+            (DESKTOP, "desktop"), (WEBAPP, "desktop"), ({"name": "hermes-desktop", "kind": "Desktop"}, "desktop"),
+            (IPHONE, "ios"), (ANDROID, "android"),
             ({"name": "hermes-mobile-watch", "kind": "mobile"}, "mobile"), ({"kind": "mobile"}, "mobile"),
             # No client, a client of another kind or without one, a malformed answer: today's label.
             (None, "gui"), ({"name": "hermes-tui", "kind": "tui"}, "gui"), ({"name": "hermes-desktop"}, "gui"),
-            ({"name": "hermes-desktop", "kind": "Desktop"}, "gui"), ("desktop", "gui"), ([], "gui"),
+            ("desktop", "gui"), ([], "gui"),
         ]
         for client, source in table:
             with self.subTest(client=client):
@@ -101,16 +114,19 @@ class TurnSourceTests(PresenceTestCase):
         self.failing.add("turn_client")
         with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
             self.assertEqual(self.reply()["hermes"]["source"], "gui", "the push still goes, with today's label")
-        self.assertEqual([record.levelname for record in logs.records], ["DEBUG"])
+        self.assertEqual([record.levelname for record in logs.records], ["DEBUG", "INFO"])
         self.failing.clear()
         del self.ctx.turn_client  # A Hermes whose PluginContext predates the accessor.
-        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
             self.assertEqual(self.reply()["hermes"]["source"], "gui")
             self.ctx.turn_client = "not callable"
             self.assertEqual(self.reply()["hermes"]["source"], "gui")
             del self.ctx.turn_client
             del self.ctx.session_viewers
             self.assertEqual(self.reply()["hermes"]["source"], "gui")
+        self.assertEqual([r for r in logs.records if r.levelno != logging.INFO], [])
+        seam_logs = [r.getMessage() for r in logs.records if "Hermes does not expose turn_client" in r.getMessage()]
+        self.assertEqual(len(seam_logs), 1, "missing turn_client seam is logged once")
 
     def test_a_delegated_child_keeps_its_own_label(self):
         self.client = DESKTOP
@@ -413,7 +429,9 @@ class DesktopActiveTests(PresenceTestCase):
                     payload = self.reply()
                 self.assertNotIn("desktop_active", payload["hermes"])
                 self.assertEqual(payload["hermes"]["source"], "gui", "both facts or neither")
-                self.assertEqual(len(logs.records), 1)
+                debug_records = [r for r in logs.records if r.levelno == logging.DEBUG]
+                self.assertEqual(len(debug_records), 1)
+                self.assertEqual([r for r in logs.records if r.levelno >= logging.WARNING], [])
         self.failing = set()
         self.viewers = None  # Not an answer the accessor gives.
         self.assertEqual(self.active(), "omitted")
@@ -459,8 +477,7 @@ class DesktopActiveTests(PresenceTestCase):
     def test_no_client_and_an_unknown_kind_are_answers(self):
         # Well formed, naming no computer: today's label, and no Desktop reply to say it of.
         self.viewers = [viewer()]
-        for client in [None, {}, {"kind": None, "name": None}, {"name": "hermes-cli", "kind": "cli"},
-                       {"kind": "Desktop"}]:
+        for client in [None, {}, {"kind": None, "name": None}, {"name": "hermes-cli", "kind": "cli"}]:
             with self.subTest(client=client):
                 self.client = client
                 payload = self.reply()
@@ -474,8 +491,9 @@ class DesktopActiveTests(PresenceTestCase):
         self.client = DESKTOP
         nan, inf = float("nan"), float("inf")
         malformed = [{"kind": {}}, {"kind": []}, {"kind": ["desktop"], "idle_seconds": 1, "can_alert": True},
-                     viewer(idle_seconds=-1), viewer(idle_seconds=-0.001), viewer(idle_seconds=nan),
-                     viewer(idle_seconds=inf), viewer(idle_seconds=-inf), viewer(idle_seconds=10**400),
+                     viewer(idle_seconds=-5.001), viewer(idle_seconds=-10), viewer(idle_seconds=-10**400),
+                     viewer(idle_seconds=nan), viewer(idle_seconds=inf),
+                     viewer(idle_seconds=-inf), viewer(idle_seconds=10**400),
                      viewer(idle_seconds=False), viewer(idle_seconds=[1]),
                      viewer(can_alert="false"), viewer(can_alert="true"), viewer(can_alert=0), viewer(can_alert=1),
                      viewer(can_alert=[]), "junk", None, ["desktop", 1]]
@@ -737,7 +755,7 @@ class UnattributedTurnTests(PresenceTestCase):
         nan, inf = float("nan"), float("inf")
         cases = [[], [viewer(idle_seconds=300)], [viewer(idle_seconds=301)], [viewer(idle_seconds=None)],
                  [viewer(can_alert=False)], [viewer(kind="mobile", idle_seconds=1)], [viewer(kind="tui", idle_seconds=1)],
-                 [viewer(kind=None, idle_seconds=1)], [viewer(idle_seconds=-1)], [viewer(idle_seconds=nan)],
+                 [viewer(kind=None, idle_seconds=1)], [viewer(idle_seconds=-5.1)], [viewer(idle_seconds=nan)],
                  [viewer(idle_seconds=inf)], [viewer(idle_seconds=10**400)], [viewer(idle_seconds="5")],
                  [viewer(idle_seconds=True)], [viewer(can_alert="true")], [viewer(can_alert=1)], [{"kind": {}}],
                  ["desktop"], [None]]
@@ -770,7 +788,7 @@ class UnattributedTurnTests(PresenceTestCase):
         client, however it names itself, is not \"no client\"."""
         for client, source in [(IPHONE, "ios"), (ANDROID, "android"), ({"kind": "mobile"}, "mobile"),
                                ({"name": "hermes-tui", "kind": "tui"}, "gui"), ({}, "gui"),
-                               ({"kind": None, "name": None}, "gui"), ({"kind": "Desktop"}, "gui")]:
+                               ({"kind": None, "name": None}, "gui")]:
             with self.subTest(client=client):
                 self.client = client
                 payload = self.reply()
@@ -960,32 +978,30 @@ class PresenceSettingsTests(PresenceTestCase):
 
     def test_a_home_without_settings_while_another_has_some_is_logged_once(self):
         self.client, self.viewers = DESKTOP, [viewer(idle_seconds=5000)]
-        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
-            self.reply()  # No home stored any: nothing to fall back from.
+
+        def debug_messages(fn):
+            with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+                fn()
+            return [r.getMessage() for r in logs.records if r.levelno == logging.DEBUG]
+
+        self.assertEqual(debug_messages(self.reply), [])  # No home stored any: nothing to fall back from.
         self.configure(active_seconds=4242, quiet_while_active="TRUE")
-        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
-            self.reply()  # The configured home.
+        self.assertEqual(debug_messages(self.reply), [])  # The configured home.
         for name in ["work", "play"]:
             with self.subTest(name):
                 self.constants.get_hermes_home = lambda name=name: self.home / "profiles" / name
-                with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
-                    self.reply()
-                    self.reply()
-                [record] = logs.records
-                self.assertEqual(record.levelname, "DEBUG")
-                message = record.getMessage()
+                messages = debug_messages(lambda: (self.reply(), self.reply()))
+                [message] = messages
                 self.assertIn(name, message)
                 for value in ["4242", "TRUE"]:  # No setting's value.
                     self.assertNotIn(value, message.replace(str(self.home), ""))
         self.constants.get_hermes_home = lambda: self.home / "profiles" / "fresh"
         self.configure()  # A home whose adapter set nothing has settings: the defaults, with no log.
-        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
-            self.reply()
+        self.assertEqual(debug_messages(self.reply), [])
         self.adapter._on_unload()
         self.configure(active_seconds=4242)
         self.constants.get_hermes_home = lambda: self.home / "profiles" / "work"
-        with self.assertLogs(self.adapter.logger, "DEBUG"):
-            self.reply()  # Unloading forgets what was logged with the settings.
+        self.assertEqual(len(debug_messages(self.reply)), 1)  # Unloading forgets what was logged with the settings.
 
     def test_an_unknown_home_shares_no_settings(self):
         self.client, self.viewers = DESKTOP, [viewer(idle_seconds=40)]
@@ -1008,7 +1024,8 @@ class PresenceSettingsTests(PresenceTestCase):
                     self.assertIs(self.reply()["hermes"]["desktop_active"], True)
                 self.constants.get_hermes_home = lambda: self.home
                 self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (30, True))
-                self.assertEqual(list(self.adapter._platform_settings), [str(self.home)])
+                self.assertEqual(list(self.adapter._platform_settings),
+                                 [os.path.normcase(os.path.realpath(self.home))])
 
     def test_unloading_forgets_the_settings(self):
         self.client, self.viewers = DESKTOP, [viewer(idle_seconds=5)]
@@ -1059,7 +1076,7 @@ class QuietWhileActiveTests(PresenceTestCase):
                  ("accessor failed", lambda: self.failing.add("session_viewers")),
                  ("client of another shape", lambda: setattr(self, "client", {"kind": []})),
                  ("viewer of another shape", lambda: setattr(self, "viewers", [{"kind": {}}])),
-                 ("negative idle", lambda: setattr(self, "viewers", [viewer(idle_seconds=-1)])),
+                 ("negative idle", lambda: setattr(self, "viewers", [viewer(idle_seconds=-5.1)])),
                  ("NaN idle", lambda: setattr(self, "viewers", [viewer(idle_seconds=float("nan"))])),
                  ("can_alert a string", lambda: setattr(self, "viewers", [viewer(idle_seconds=5, can_alert="false")]))]
         for name, change in cases:
@@ -1158,29 +1175,38 @@ class ActiveClientsTests(PresenceTestCase):
     def test_falls_back_to_session_viewers_when_active_clients_absent_raises_or_malformed(self):
         self.client = DESKTOP
         self.viewers = [viewer(idle_seconds=4)]
-        # Raises -> logs DEBUG once and falls back to session_viewers().
+        # Raises -> logs DEBUG once (plus INFO decision) and falls back to session_viewers().
         self.failing = {"active_clients"}
         with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
             payload = self.reply()
         self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
-        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(len([r for r in logs.records if r.levelno == logging.DEBUG]), 1)
+        self.assertEqual([r for r in logs.records if r.levelno >= logging.WARNING], [])
         self.assertEqual(self.reads, ["turn_client", "active_clients", "session_viewers"])
         self.failing.clear()
-        # Non-list/tuple -> falls back to session_viewers().
-        for bad in [None, "desktop", {"kind": "desktop"}, 42, viewer()]:
-            with self.subTest(bad=bad):
-                self.reads.clear()
-                self.clients = bad
-                payload = self.reply()
-                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
-                self.assertEqual(self.reads, ["turn_client", "active_clients", "session_viewers"])
-        # Absent (older Hermes) -> falls back silently without logging.
+        # Non-list/tuple -> logs WARNING once and falls back to session_viewers().
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            for bad in [None, "desktop", {"kind": "desktop"}, 42, viewer()]:
+                with self.subTest(bad=bad):
+                    self.reads.clear()
+                    self.clients = bad
+                    payload = self.reply()
+                    self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+                    self.assertEqual(self.reads, ["turn_client", "active_clients", "session_viewers"])
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("active_clients", warnings[0])
+        # Absent (older Hermes) -> logs INFO missing seam once (never WARNING) and falls back.
         del self.ctx.active_clients
         self.reads.clear()
-        with self.assertNoLogs(self.adapter.logger, "DEBUG"):
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
             payload = self.reply()
+            self.reply()
         self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
-        self.assertEqual(self.reads, ["turn_client", "session_viewers"])
+        self.assertEqual([r for r in logs.records if r.levelno != logging.INFO], [])
+        seam_logs = [r.getMessage() for r in logs.records if "Hermes does not expose active_clients" in r.getMessage()]
+        self.assertEqual(len(seam_logs), 1)
+        self.assertEqual(self.reads, ["turn_client", "session_viewers", "turn_client", "session_viewers"])
 
     def test_both_presence_accessors_unavailable_means_todays_push(self):
         self.client = DESKTOP
@@ -1256,6 +1282,502 @@ class ActiveClientsTests(PresenceTestCase):
         with patch.dict(sys.modules, {"agent": types.ModuleType("agent"), "agent.redact": redactor}):
             finish_turn(self.adapter, "local-cron", "Brief ready.", "cron")
         self.assertNotIn("active_clients", self.reads)
+
+
+class PresenceDiagnosticsTests(PresenceTestCase):
+    """Privacy-safe structured reply decision logs and once-per-seam missing/malformed warnings."""
+
+    def setUp(self):
+        super().setUp()
+        self.clients = []
+        self.ctx.active_clients = lambda: self.read("active_clients", self.clients)
+
+    def _dispatch_line(self, records):
+        lines = [r.getMessage() for r in records if r.levelno == logging.INFO
+                 and r.getMessage().startswith("Push reply dispatch: ")]
+        self.assertEqual(len(lines), 1, [r.getMessage() for r in records])
+        return lines[0]
+
+    def test_decision_log_fields_and_client_formatting(self):
+        self.client = DESKTOP
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 120}))
+        self.clients = [
+            viewer(kind="desktop", idle_seconds=12.56, can_alert=True, basis="system", name="Alice-MacBook.local"),
+            viewer(kind="webapp", idle_seconds=None, can_alert=None, basis="page", name="Bob-Browser"),
+            viewer(kind="mobile", idle_seconds=1.0, can_alert=True, basis="system", name="Alice-iPhone"),
+            viewer(kind="desktop", idle_seconds=-0.04, can_alert="false", basis="custom", name="Carol-PC"),
+            viewer(kind="webapp", idle_seconds=10**400, can_alert=False, basis=None),
+        ]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply(session_id="sess-secret-123", body="Super secret message body")
+        line = self._dispatch_line(logs.records)
+        self.assertEqual(
+            line,
+            "Push reply dispatch: source=desktop desktop_active=true facts_state=ok "
+            "client_kind=desktop turn_origin=none presence_source=active_clients "
+            "clients=5[(desktop,12.6,True,system),(webapp,None,None,page),"
+            "(desktop,0.0,invalid,other),(webapp,None,False,None)] active_s=120",
+        )
+
+    def test_decision_log_never_emits_secrets_or_pii(self):
+        self.client = {"name": "Alice-MacBook-Pro.local", "kind": "secret user kind with spaces"}
+        self.clients = [viewer(name="Private-Workstation-42.corp", idle_seconds=4.2)]
+        secrets_in = [
+            "Alice-MacBook-Pro.local", "Private-Workstation-42.corp",
+            "secret-body-text-xyz", "secret user kind", "sess-opaque-999",
+            "install-key-token-abc", "preview-key-xyz",
+        ]
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            self.reply(session_id="sess-opaque-999",
+                       body="secret-body-text-xyz install-key-token-abc preview-key-xyz")
+        combined = "\n".join(r.getMessage() for r in logs.records)
+        for forbidden in secrets_in:
+            self.assertNotIn(forbidden, combined)
+        self.assertIn("client_kind=other", combined)
+
+    def test_decision_log_allowlists_source_client_kind_and_turn_origin_tokens(self):
+        # Whitespace-free unknown tokens (hostnames, secrets) must map to "other".
+        self.policy = types.SimpleNamespace(source="internal-host.corp", platform="desktop")
+        self.client = {"name": "hermes-desktop", "kind": "sk-secret-kind-123"}
+        self.clients = [viewer(idle_seconds=2.0)]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply()
+        line = self._dispatch_line(logs.records)
+        self.assertIn("source=other", line)
+        self.assertIn("client_kind=other", line)
+        self.assertNotIn("internal-host.corp", line)
+        self.assertNotIn("sk-secret-kind-123", line)
+
+        self.policy = types.SimpleNamespace(source="gui", platform="desktop")
+        self.client = None
+        self.origin = "sk-secret-origin-456"
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply(platform="local")
+        line = self._dispatch_line(logs.records)
+        self.assertIn("turn_origin=other", line)
+        self.assertNotIn("sk-secret-origin-456", line)
+
+        self.origin = "kanban_wake"
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply(platform="local")
+        self.assertIn("turn_origin=kanban_wake", self._dispatch_line(logs.records))
+
+    def test_decision_log_reports_omitted_unknown_turn_origin_and_presence_source(self):
+        # Unattributed allow-listed turn_origin -> desktop_active=true, turn_origin shown.
+        self.client = None
+        self.origin = "delegation_result"
+        self.clients = [viewer(idle_seconds=3.0)]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply(platform="local")
+        line = self._dispatch_line(logs.records)
+        self.assertIn("desktop_active=true", line)
+        self.assertIn("client_kind=none", line)
+        self.assertIn("turn_origin=delegation_result", line)
+        self.assertIn("presence_source=active_clients", line)
+
+        # Unsafe turn_origin is sanitized to "other" and never logged verbatim.
+        self.origin = "secret origin text"
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply(platform="local")
+        line = self._dispatch_line(logs.records)
+        self.assertIn("desktop_active=omitted", line)
+        self.assertIn("turn_origin=other", line)
+        self.assertNotIn("secret origin", line)
+
+        # Missing both presence accessors -> facts_state=unknown, presence_source=none.
+        del self.ctx.active_clients
+        del self.ctx.session_viewers
+        self.client = DESKTOP
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply()
+        line = self._dispatch_line(logs.records)
+        self.assertIn("facts_state=unknown", line)
+        self.assertIn("presence_source=none", line)
+        self.assertIn("desktop_active=omitted", line)
+        self.assertIn("clients=0[]", line)
+
+    def test_decision_log_caps_logged_computer_entries(self):
+        self.client = DESKTOP
+        self.clients = [viewer(idle_seconds=float(i)) for i in range(20)]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            self.reply()
+        line = self._dispatch_line(logs.records)
+        self.assertIn("clients=20[", line)
+        self.assertIn(",...]", line)
+
+    def test_quiet_while_active_suppression_logs_info_summary_without_pii(self):
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True, "active_seconds": 90}))
+        self.client = DESKTOP
+        self.clients = [viewer(name="My-Personal-Laptop.local", idle_seconds=2.34, basis="system", can_alert=True)]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            finish_turn(self.adapter, "sess-quiet-1", "Top secret answer 12345", "desktop")
+        self.assertEqual(self.sent, [])
+        suppressed = [r.getMessage() for r in logs.records if r.levelno == logging.INFO
+                      and r.getMessage().startswith("Push reply suppressed by quiet_while_active: ")]
+        self.assertEqual(len(suppressed), 1)
+        msg = suppressed[0]
+        self.assertIn("source=desktop desktop_active=true facts_state=ok", msg)
+        self.assertIn("clients=1[(desktop,2.3,True,system)] active_s=90", msg)
+        self.assertNotIn("Top secret answer", msg)
+        self.assertNotIn("My-Personal-Laptop", msg)
+        self.assertNotIn("sess-quiet-1", msg)
+
+    def test_missing_and_malformed_seams_log_once_without_leaking_values_and_reset_on_unload(self):
+        # Malformed turn_client -> WARNING once, value not logged.
+        self.client = {"kind": ["leak-turn-client-secret"]}
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            self.reply()
+            self.reply()
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("turn_client", warnings[0])
+        self.assertNotIn("leak-turn-client-secret", "\n".join(r.getMessage() for r in logs.records))
+
+        # Malformed active_clients -> WARNING once, value not logged, falls back to session_viewers.
+        self.client = DESKTOP
+        self.clients = "leak-active-clients-secret"
+        self.viewers = [viewer(idle_seconds=2.0)]
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            payload = self.reply()
+            self.reply()
+        self.assertIs(payload["hermes"]["desktop_active"], True)
+        warnings = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("active_clients", warnings[0])
+        self.assertNotIn("leak-active-clients-secret", "\n".join(r.getMessage() for r in logs.records))
+        self.assertIn("presence_source=session_viewers", self._dispatch_line(logs.records[:2]))
+
+        # Unload clears seam-logged memory so the next occurrence logs once again.
+        self.adapter._on_unload()
+        with self.assertLogs(self.adapter.logger, "WARNING") as logs:
+            self.reply()
+        self.assertEqual(len(logs.records), 1)
+
+    def test_empty_active_clients_remains_authoritative_and_logs_active_clients_source(self):
+        self.client = DESKTOP
+        self.clients = []
+        self.viewers = [viewer(idle_seconds=1.0)]
+        with self.assertLogs(self.adapter.logger, "INFO") as logs:
+            payload = self.reply()
+        self.assertIs(payload["hermes"]["desktop_active"], False)
+        self.assertEqual(self.reads, ["turn_client", "active_clients"])
+        line = self._dispatch_line(logs.records)
+        self.assertIn("presence_source=active_clients", line)
+        self.assertIn("clients=0[]", line)
+
+
+class PresenceNormalizationAndConfigReloadTests(PresenceTestCase):
+    """Kind normalization, negative skew clamping, unattributed client=None, config reload, and version."""
+
+    def test_client_none_is_not_suppressed_for_kanban_wake_or_unannounced_turns(self):
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        self.viewers = [viewer(idle_seconds=5.0)]
+        for label, policy, origin in [
+            ("kanban_wake_no_policy", None, "kanban_wake"),
+            ("kanban_wake_empty_source", types.SimpleNamespace(source="", platform="desktop"), "kanban_wake"),
+            ("unannounced_desktop_source", types.SimpleNamespace(source="desktop", platform="desktop"), None),
+            ("unannounced_no_policy", None, None),
+        ]:
+            with self.subTest(label):
+                self.policy, self.client, self.origin = policy, None, origin
+                payload = self.reply(platform="desktop")
+                self.assertEqual(payload["hermes"]["source"], "desktop")
+                self.assertIs(payload["hermes"]["desktop_active"], False)
+        # Allow-listed unattributed origins still relabel and suppress via _unattributed_turn_presence.
+        self.policy, self.client, self.origin = None, None, "process_notification"
+        before = len(self.sent)
+        finish_turn(self.adapter, "local-1", "Done.", "desktop")
+        self.assertEqual(self.sent[before:], [])
+
+    def test_kind_is_normalized_for_client_source_and_computer_presence(self):
+        for raw_kind in ("Desktop", " DESKTOP ", "WebApp", " webapp\t"):
+            with self.subTest(raw_kind=raw_kind):
+                self.client = {"name": "hermes-desktop", "kind": raw_kind}
+                self.viewers = [viewer(kind=raw_kind, idle_seconds=5.0, can_alert=True)]
+                payload = self.reply()
+                self.assertEqual((payload["hermes"]["source"], payload["hermes"]["desktop_active"]), ("desktop", True))
+                # Unfocused can_alert=False gate stays intact.
+                self.viewers = [viewer(kind=raw_kind, idle_seconds=5.0, can_alert=False)]
+                self.assertIs(self.reply()["hermes"]["desktop_active"], False)
+        self.client = {"name": "hermes-mobile-ios", "kind": " Mobile "}
+        self.assertEqual(self.reply()["hermes"]["source"], "ios")
+
+    def test_minor_negative_idle_seconds_clamped_and_large_negative_rejected(self):
+        self.client = DESKTOP
+        for idle in (-5.0, -5, -2.5, -1, -0.001, -0.0):
+            with self.subTest(clamped_idle=idle):
+                self.viewers = [viewer(idle_seconds=idle)]
+                self.assertIs(self.reply()["hermes"]["desktop_active"], True)
+        for idle in (-5.001, -6, -100, -10**400, float("nan"), float("inf"), float("-inf"), True, False, None):
+            with self.subTest(rejected_idle=idle):
+                self.viewers = [viewer(idle_seconds=idle)]
+                self.assertIs(self.reply()["hermes"]["desktop_active"], False)
+        # quiet_while_active respects the skew clamp.
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        self.viewers = [viewer(idle_seconds=-2.0)]
+        before = len(self.sent)
+        finish_turn(self.adapter, "local-1", "Done.", "desktop")
+        self.assertEqual(self.sent[before:], [])
+        self.viewers = [viewer(idle_seconds=-5.1)]
+        self.assertIs(self.reply()["hermes"]["desktop_active"], False)
+
+    def test_platform_settings_reload_on_config_yaml_change_and_hook_only_path(self):
+        config = self.home / "config.yaml"
+        # Hook-only path: PushAdapter.__init__ was never called.
+        config.write_text(
+            "platforms:\n  push:\n    active_seconds: 45\n    quiet_while_active: true\n"
+            "    install_key: super-secret-key\n",
+            encoding="utf-8",
+        )
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (45.0, True))
+        self.assertNotIn("super-secret-key", repr(self.adapter._platform_settings))
+
+        # Unchanged file does not re-parse YAML.
+        with patch.object(self.adapter, "_read_config_presence_settings",
+                          wraps=self.adapter._read_config_presence_settings) as spy:
+            self.assertEqual(self.adapter._active_seconds(), 45.0)
+            self.assertEqual(spy.call_count, 0)
+
+        # Same-size edit with bumped mtime reloads cleanly.
+        config.write_text(
+            "platforms:\n  push:\n    active_seconds: 90\n    quiet_while_active: true\n"
+            "    install_key: super-secret-key\n",
+            encoding="utf-8",
+        )
+        st = config.stat()
+        os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(self.adapter._active_seconds(), 90.0)
+
+        # Also supports gateway.platforms.push, top-level push:, and nested extra:.
+        config.write_text("gateway:\n  platforms:\n    push:\n      active_seconds: 75\n", encoding="utf-8")
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (75.0, False))
+        config.write_text("push:\n  extra:\n    active_seconds: 30\n    quiet_while_active: true\n", encoding="utf-8")
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (30.0, True))
+
+        # Invalid YAML preserves prior valid settings and logs DEBUG once without leaking values.
+        config.write_text("platforms: [unclosed-secret-yaml-value\n", encoding="utf-8")
+        with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+            self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (30.0, True))
+        self.assertEqual(len(logs.records), 1)
+        self.assertNotIn("unclosed-secret-yaml-value", logs.records[0].getMessage())
+
+        # Deleting config.yaml reverts to defaults.
+        config.unlink()
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (300, False))
+
+    def test_settings_home_is_normalized_for_symlinks_and_case(self):
+        real_home = self.home / "RealHome"
+        real_home.mkdir()
+        link_home = self.home / "LinkHome"
+        try:
+            link_home.symlink_to(real_home, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks unavailable on this platform")
+        self.constants.get_hermes_home = lambda: real_home
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 77, "quiet_while_active": True}))
+        self.constants.get_hermes_home = lambda: link_home
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (77.0, True))
+
+        with patch.object(os.path, "normcase", side_effect=lambda p: p.lower()):
+            self.constants.get_hermes_home = lambda: str(real_home).upper()
+            upper_key = self.adapter._settings_home()
+            self.constants.get_hermes_home = lambda: str(real_home).lower()
+            lower_key = self.adapter._settings_home()
+            self.assertEqual(upper_key, lower_key)
+
+    def test_explicit_push_adapter_overrides_survive_config_yaml_create_edit_and_delete(self):
+        config = self.home / "config.yaml"
+        # 1. Init with no config.yaml -> create unrelated config.yaml -> keep (75, True).
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 75, "quiet_while_active": True}))
+        config.write_text("model: gpt-5\n", encoding="utf-8")
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (75.0, True))
+        # Editing config.yaml to another value still respects explicit overrides.
+        config.write_text("platforms:\n  push:\n    active_seconds: 15\n    quiet_while_active: false\n",
+                          encoding="utf-8")
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (75.0, True))
+
+        # 2. Init with existing config.yaml (differing/absent) -> delete config.yaml -> keep (75, True).
+        self.adapter._on_unload()
+        config.write_text("platforms:\n  push:\n    active_seconds: 30\n", encoding="utf-8")
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 75, "quiet_while_active": True}))
+        config.unlink()
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (75.0, True))
+
+        # 3. Config-backed init (matching config.yaml) -> edit config.yaml -> reloads 60.0.
+        self.adapter._on_unload()
+        config.write_text("platforms:\n  push:\n    active_seconds: 75\n    quiet_while_active: true\n",
+                          encoding="utf-8")
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 75, "quiet_while_active": True}))
+        config.write_text("platforms:\n  push:\n    active_seconds: 60\n    quiet_while_active: true\n",
+                          encoding="utf-8")
+        st = config.stat()
+        os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (60.0, True))
+        # Deleting a config-backed file reverts to defaults.
+        config.unlink()
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (300, False))
+
+        # 4. Partial override: mismatched key stays pinned, matching key reloads from config.yaml.
+        self.adapter._on_unload()
+        config.write_text("platforms:\n  push:\n    active_seconds: 60\n    quiet_while_active: false\n",
+                          encoding="utf-8")
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"active_seconds": 75, "quiet_while_active": False}))
+        config.write_text("platforms:\n  push:\n    active_seconds: 90\n    quiet_while_active: true\n",
+                          encoding="utf-8")
+        self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (75.0, True))
+
+    def test_sync_platform_settings_skips_stale_write_on_unload_remember_or_concurrent_edit(self):
+        config = self.home / "config.yaml"
+        config.write_text("platforms:\n  push:\n    active_seconds: 25\n", encoding="utf-8")
+        real_read = self.adapter._read_config_presence_settings
+
+        # Race 1: _on_unload() executes while _read_config_presence_settings is in flight.
+        def read_then_unload(home):
+            data = real_read(home)
+            self.adapter._on_unload()
+            return data
+
+        with patch.object(self.adapter, "_read_config_presence_settings", side_effect=read_then_unload):
+            self.assertEqual(self.adapter._active_seconds(), 300)
+        self.assertEqual(self.adapter._platform_settings, {})
+
+        # Race 2: _remember_platform_settings() runs while _read_config_presence_settings is in flight.
+        fired = False
+        def read_then_remember(home):
+            nonlocal fired
+            data = real_read(home)
+            if not fired:
+                fired = True
+                self.adapter._remember_platform_settings({"active_seconds": 99})
+            return data
+
+        with patch.object(self.adapter, "_read_config_presence_settings", side_effect=read_then_remember):
+            self.assertEqual(self.adapter._active_seconds(), 99.0)
+        self.assertEqual(self.adapter._active_seconds(), 99.0)
+
+        # Race 3: config.yaml changes while _read_config_presence_settings is in flight.
+        self.adapter._on_unload()
+        def read_then_edit(home):
+            data = real_read(home)
+            config.write_text("platforms:\n  push:\n    active_seconds: 120\n", encoding="utf-8")
+            st = config.stat()
+            os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            return data
+
+        with patch.object(self.adapter, "_read_config_presence_settings", side_effect=read_then_edit):
+            self.assertEqual(self.adapter._active_seconds(), 300)
+        # Subsequent read picks up the newer file (stale stat was not cached).
+        self.assertEqual(self.adapter._active_seconds(), 120.0)
+
+    def test_fallback_config_precedence_matches_gateway_order(self):
+        config = self.home / "config.yaml"
+        cases = [
+            ("empty_gw_plat_plus_plat",
+             "gateway:\n  platforms:\n    push: {}\nplatforms:\n  push:\n    active_seconds: 42\n", (42.0, False)),
+            ("gw_plat_vs_plat",
+             "gateway:\n  platforms:\n    push:\n      active_seconds: 10\n      quiet_while_active: true\n"
+             "platforms:\n  push:\n    active_seconds: 20\n", (20.0, True)),
+            ("plat_vs_gw_shorthand",
+             "platforms:\n  push:\n    active_seconds: 20\ngateway:\n  push:\n    active_seconds: 30\n", (30.0, False)),
+            ("toplevel_push_wins",
+             "platforms:\n  push:\n    active_seconds: 20\npush:\n  active_seconds: 99\n", (99.0, False)),
+            ("extra_beats_sibling",
+             "platforms:\n  push:\n    active_seconds: 10\n    extra:\n      active_seconds: 55\n", (55.0, False)),
+            ("extra_deep_merge",
+             "gateway:\n  platforms:\n    push:\n      extra:\n        active_seconds: 11\n"
+             "        quiet_while_active: true\nplatforms:\n  push:\n    extra:\n      active_seconds: 22\n",
+             (22.0, True)),
+        ]
+        for idx, (label, text, expected) in enumerate(cases, start=1):
+            with self.subTest(label):
+                config.write_text(text, encoding="utf-8")
+                st = config.stat()
+                os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + idx * 2_000_000_000))
+                self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), expected)
+
+    def test_plugin_version_is_2_0_4_across_all_manifests(self):
+        self.assertEqual(load_yaml(PLUGIN_ROOT / "plugin.yaml")["version"], "2.0.4")
+        with (PLUGIN_ROOT / "pyproject.toml").open("rb") as fh:
+            self.assertEqual(tomllib.load(fh)["project"]["version"], "2.0.4")
+        self.assertEqual(json.loads((DASHBOARD_DIR / "manifest.json").read_text(encoding="utf-8"))["version"], "2.0.4")
+        bridge = load_device_module("device_bridge_version_check", "bridge.py")
+        self.assertEqual(bridge.VERSION, "2.0.4")
+        self.assertEqual(self.adapter.PLUGIN_VERSION, "2.0.4")
+        self.assertEqual(self.adapter.USER_AGENT, "hermes-mobile-app-connector/2.0.4")
+
+
+def _has_gateway_config_loader():
+    try:
+        from gateway.config import PlatformConfig
+        from gateway.config_loader import platform_blocks, read_yaml_layers
+    except Exception:  # noqa: BLE001 -- probe for optional Hermes checkout
+        return False
+    return (callable(platform_blocks) and callable(read_yaml_layers)
+            and callable(getattr(PlatformConfig, "from_dict", None)))
+
+
+@unittest.skipUnless(_has_gateway_config_loader(), "needs a Hermes checkout with gateway.config_loader on PYTHONPATH")
+class HermesConfigLoaderParityTests(unittest.TestCase):
+    """Real ``gateway.config_loader.platform_blocks`` + ``PlatformConfig.from_dict`` precedence parity."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.adapter = load_module("adapter.py")
+        import hermes_constants
+        patcher = patch.object(hermes_constants, "get_hermes_home", lambda: self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.adapter._on_unload)
+
+    def _write(self, text, bump_s):
+        config = self.home / "config.yaml"
+        config.write_text(text, encoding="utf-8")
+        st = config.stat()
+        os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns + bump_s * 1_000_000_000))
+
+    def test_precedence_env_expansion_unrelated_edit_and_no_env_mutation(self):
+        env_before = dict(os.environ)
+        with patch.dict(os.environ, {"HM53_TEST_ACTIVE": "84", "HM53_TEST_QUIET": "true"}):
+            cases = [
+                ("empty_gw_plat_plus_plat",
+                 "gateway:\n  platforms:\n    push: {}\nplatforms:\n  push:\n    active_seconds: 42\n", (42.0, False)),
+                ("gw_plat_vs_plat",
+                 "gateway:\n  platforms:\n    push:\n      active_seconds: 10\n      quiet_while_active: true\n"
+                 "platforms:\n  push:\n    active_seconds: 20\n", (20.0, True)),
+                ("plat_vs_gw_shorthand",
+                 "platforms:\n  push:\n    active_seconds: 20\ngateway:\n  push:\n    active_seconds: 30\n",
+                 (30.0, False)),
+                ("toplevel_push_only", "push:\n  active_seconds: 99\n", (99.0, False)),
+                ("toplevel_vs_platforms",
+                 "platforms:\n  push:\n    active_seconds: 20\npush:\n  active_seconds: 99\n", (99.0, False)),
+                ("extra_beats_sibling",
+                 "platforms:\n  push:\n    active_seconds: 10\n    extra:\n      active_seconds: 55\n", (55.0, False)),
+                ("extra_deep_merge",
+                 "gateway:\n  platforms:\n    push:\n      extra:\n        active_seconds: 11\n"
+                 "        quiet_while_active: true\nplatforms:\n  push:\n    extra:\n      active_seconds: 22\n",
+                 (22.0, True)),
+                ("env_expand_and_bridged_key",
+                 "require_mention: true\nplatforms:\n  push:\n    active_seconds: ${HM53_TEST_ACTIVE}\n"
+                 "    quiet_while_active: ${HM53_TEST_QUIET}\n", (84.0, True)),
+            ]
+            for idx, (label, text, expected) in enumerate(cases, start=1):
+                with self.subTest(label):
+                    self._write(text, idx * 2)
+                    self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), expected)
+            # Appending an unrelated key does not flip live settings.
+            self._write("gateway:\n  platforms:\n    push: {}\nplatforms:\n  push:\n    active_seconds: 42\n"
+                        "model: gpt-5\n", 100)
+            self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (42.0, False))
+            # Malformed YAML keeps prior valid settings and logs DEBUG without quoting values.
+            self._write("platforms: [unclosed-secret-yaml-token\n", 102)
+            with self.assertLogs(self.adapter.logger, "DEBUG") as logs:
+                self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), (42.0, False))
+            self.assertEqual(len(logs.records), 1)
+            self.assertNotIn("unclosed-secret-yaml-token", logs.records[0].getMessage())
+            self.assertNotIn("TELEGRAM_REQUIRE_MENTION", os.environ)
+        self.assertEqual(dict(os.environ), env_before)
 
 
 if __name__ == "__main__":

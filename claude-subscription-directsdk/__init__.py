@@ -311,6 +311,11 @@ profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
 # This provider serves Claude Code's login, so Hermes' built-in `anthropic` provider stops borrowing it while the
 # plugin is enabled: no second "Claude" entry signed in through it, no requests billed to its extra usage.
 profile.serves_cli_logins = ("claude_code",)
+# Native places this route's cache markers and picks their 5m/1h tier, so Hermes' payload carries none. Declaring the
+# spec they follow puts the process:// route on core's Anthropic clock (a read restarts the tier, the window ends)
+# instead of an assumed OpenAI 30-minute renewal on a local host that never ends (hermes-agent#163323). A plain
+# attribute like those above: a core that predates it ignores it.
+profile.prompt_cache_spec = 'anthropic_spec'
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

@@ -381,24 +381,29 @@ class GrokBotImporter(AgentImporter):
                 self.record("export", None, None, "skipped", "No bot or agent matches --bot")
                 return self.build_report()  # a mistyped name imports nothing, shared items included
         for path, bot in bots:
+            start = len(self.items)
             self._import_bot(path, bot, single=len(bots) == 1)
             if self.execute:
-                self._record_applied(path, str(bot["name"]).strip())
+                # Only this Bot's own items: an error recorded without a source (an unreadable
+                # config.yaml) still counts, and another Bot's error never does.
+                failed = any(i.get("status") == "error" for i in self.items[start:])
+                self._record_applied(path, str(bot["name"]).strip(), failed)
         self.import_shared()
         return self.build_report()
 
-    def _record_applied(self, path: Path, name: str) -> None:
+    def _record_applied(self, path: Path, name: str, failed: bool) -> None:
         """Note in the target profile that this Bot's import was applied, so ``--status`` can tell an
-        imported Bot from one that is only exported. A Bot whose import reported an error is left
-        out: it still needs attention."""
-        prefix = f"{path.name}: {name}"
-        if any(i.get("status") == "error" and str(i.get("source") or "").startswith(prefix) for i in self.items):
-            return
+        imported Bot from one that is only exported. A Bot whose import reported an error still
+        needs attention: it is recorded as failed (an earlier successful import is kept), so the
+        import note its routines left in ``MEMORY.md`` does not count as an import either."""
         from datetime import datetime, timezone
         ledger = applied_ledger_path(self.target_root, self.AGENT)
         bots = read_applied_ledger(ledger)
-        bots[name.lower()] = {"name": name, "export": path.name,
-                              "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        if failed:
+            bots.setdefault(name.lower(), {"name": name, "failed": True})
+        else:
+            bots[name.lower()] = {"name": name, "export": path.name,
+                                  "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         ledger.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(ledger, json.dumps({"version": 1, "bots": bots}, indent=2, ensure_ascii=False) + "\n")
 

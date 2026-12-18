@@ -5,6 +5,7 @@
 ### Fixed
 
 - With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.
+- A `get_usage` plan window at 1% reads as 1%, not 100% used: windows that carry `utilization_precise` (Claude Code 2.1.340+) send whole percents, so a nearly empty session no longer benches a pooled login or trips `extra_usage: ask`/`stop` when the answer has no `limits[]`.
 
 ## [0.5.5] - 2026-12-13
 

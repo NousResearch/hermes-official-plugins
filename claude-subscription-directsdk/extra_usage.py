@@ -125,10 +125,11 @@ def usage_percent(value, fraction=False):
 
 def window_percent(window):
     """A legacy ``five_hour``-style window's ``utilization`` as a percent; one with ``utilization_precise`` is
-    already in whole percents, so 1 there means 1%, not 100%."""
+    already in whole percents, so 1 there means 1%, not 100%. The key decides, not its value: Claude Code sends
+    ``utilization_precise: null`` when it does not know the decimal, and ``utilization`` is still 0-100 then."""
     if not isinstance(window, dict):
         return None
-    return usage_percent(window.get("utilization"), fraction=window.get("utilization_precise") is None)
+    return usage_percent(window.get("utilization"), fraction="utilization_precise" not in window)
 
 
 def reserve_percent(setting):

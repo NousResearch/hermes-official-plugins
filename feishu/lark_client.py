@@ -11,6 +11,7 @@ from .adapter import (
     PLATFORM_NAME,
     _build_lark_client,
     _lark_sdk_installed,
+    _load_lark_oapi,
     _sdk_domain,
     app_credentials,
 )
@@ -21,8 +22,8 @@ from .adapter import (
 # events each run in their own context, so they never see each other's client.
 current_client: contextvars.ContextVar = contextvars.ContextVar("feishu_lark_client", default=None)
 
-# The tools only work inside a comment run, so their toolsets default on for the Feishu platform alone
-# (elsewhere they would be dead weight in every request); ``hermes tools`` can still turn them on anywhere.
+# These toolsets default on for the Feishu platform alone (elsewhere they would be dead weight in
+# every request); ``hermes tools`` can still turn them on anywhere.
 DEFAULT_PLATFORMS = (PLATFORM_NAME,)
 
 
@@ -39,11 +40,10 @@ def build_client_from_env():
     adapter connects with (``FEISHU_APP_ID`` / ``FEISHU_APP_SECRET`` / ``FEISHU_DOMAIN``
     or the profile's ``platforms.feishu`` config).
     """
-    if not _lark_sdk_installed():
-        return None
     extra = _profile_extra()
     app_id, app_secret = app_credentials(extra)
-    if not app_id or not app_secret:
+    # A process that never connected the adapter (CLI, cron) has not bound the SDK yet.
+    if not app_id or not app_secret or not _load_lark_oapi():
         return None
     from gateway.platforms._shared import extra_or_secret
 

@@ -800,7 +800,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         multiplexed secondary bot's lane). For group chats, prefers the real ``session_key`` recorded
         by ``send_update_prompt`` (carrying the requester segment) when available."""
         if event.scene in {"group", "guild"}:
-            recorded = getattr(self, "_update_prompt_sessions", {}).get(chat)
+            recorded = self._update_prompt_sessions.get(chat)
             if recorded:
                 return recorded
         return self._source_session_key(self.build_source(chat_id=chat, chat_type=event.scene))
@@ -808,10 +808,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     @staticmethod
     def _has_pending_update_authority_for_chat(chat: str) -> bool:
         """True when a pending ``/update`` marker targets this QQ chat and records requester authority."""
-        try:
-            home = get_process_hermes_home()
-        except Exception:
-            return False
+        home = get_process_hermes_home()
         for name in (".update_pending.claimed.json", ".update_pending.json"):
             try:
                 marker = json.loads((home / name).read_text(encoding="utf-8-sig"))
@@ -833,7 +830,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         operator = str(event.operator_openid or "").strip()
         if not chat or not operator:
             return False
-        extra = getattr(getattr(self, "config", None), "extra", None)
+        extra = self.config.extra
         from gateway.approval_actor import update_prompt_refusal
         if update_prompt_refusal(operator, extra=extra) is not None:
             return False
@@ -887,7 +884,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     "[%s] Rejected unauthorized update prompt click (operator=%s)", self._log_tag, event.operator_openid
                 )
                 return
-            getattr(self, "_update_prompt_sessions", {}).pop(chat, None)
+            self._update_prompt_sessions.pop(chat, None)
             self._write_update_response(update_answer, event.operator_openid)
             return
 
@@ -1698,10 +1695,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         are written to ``~/.hermes/.update_response`` by the interaction callback."""
         del metadata  # present for contract parity only.
         if session_key and self._parse_gateway_session_key(session_key):
-            sessions = getattr(self, "_update_prompt_sessions", None)
-            if sessions is None:
-                sessions = self._update_prompt_sessions = {}
-            sessions[chat_id] = session_key
+            self._update_prompt_sessions[chat_id] = session_key
         default_hint = f" (default: {default})" if default else ""
         content = f"☤ **Update Needs Your Input**\n\n{prompt}{default_hint}"
         return await self.send_with_keyboard(

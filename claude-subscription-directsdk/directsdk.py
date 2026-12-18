@@ -1910,7 +1910,7 @@ class Client:
                                 # Native reads its stdin in order, so the steer is queued when the results arrive and
                                 # goes up with them in one request (as its own row; the relay puts it back where Hermes
                                 # has it).
-                                native.send(request, how[2], timeout)
+                                native.send(request, _queried(how[2]), timeout)
                             native.deliver(how[1])
                     except TimeoutError:
                         raise  # the step's own deadline passed while native would not read: no replay after it

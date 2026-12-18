@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Session mode: a `/steer` handed to a kept process carries the same not-typed mark, as a kept process's new turn and every frame of a launch's replay already do, so an `@word` or a command name in it reaches Claude as per-call sends it (#852).
 - Session mode: a kept process's place against `max_sessions` is taken under the lock before the launch, so agents
   starting together can no longer all pass the check and keep more processes than the cap (with `max_sessions: 1`,
   three agents kept three). The place is given back however the launch ends, a relay that cannot start included. A

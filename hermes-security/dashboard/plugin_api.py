@@ -37,6 +37,7 @@ SecurityService = importlib.import_module('.service', _PACKAGE_NAME).SecuritySer
 resolve_data_dir = importlib.import_module('.config', _PACKAGE_NAME).resolve_data_dir
 SecurityError = importlib.import_module('.errors', _PACKAGE_NAME).SecurityError
 ValidationError = importlib.import_module('.errors', _PACKAGE_NAME).ValidationError
+TargetRefused = importlib.import_module('.errors', _PACKAGE_NAME).TargetRefused
 redact_secrets = importlib.import_module('.target', _PACKAGE_NAME).redact_secrets
 
 _services = {}
@@ -50,10 +51,10 @@ _ERRORS = {
     'conflict': (409, 'The current record state does not permit this action.'),
     'sealed': (409, 'This scan is sealed.'),
     'policy_denied': (403, 'This action is not authorized by the safety policy.'),
-    # A folder the plugin refuses (the home directory, the filesystem root, one that is not there) is
-    # a fixable request, not a server fault: the reason is logged, the client gets the mapped 4xx.
-    'target_error': (400, 'The selected folder cannot be scanned.'),
 }
+# A folder the plugin refuses (the home directory, the filesystem root, one that is not there) is a
+# fixable request. Other target errors (Git unable to run, an unreadable tree) stay server faults.
+_REFUSED_TARGET = (400, 'The selected folder cannot be scanned.')
 
 
 def get_service():
@@ -100,12 +101,14 @@ class SecurityRoute(APIRoute):
                 return response
             except RequestValidationError:
                 return _error('invalid_input')
+            except TargetRefused as exc:
+                # The client gets the 4xx; the fixed-string reason goes to the gateway log.
+                _log.info('%s %s refused its target: %s', request.method, request.url.path, str(exc))
+                status, message = _REFUSED_TARGET
+                return JSONResponse({'error': {'code': exc.code, 'message': message}}, status_code=status)
             except SecurityError as exc:
-                if exc.code == 'target_error':
-                    # A refused target is a fixable request, not a server fault: the client gets the
-                    # mapped 4xx and the reason goes to the gateway log. These messages are fixed
-                    # strings from target validation, so they carry no user data.
-                    _log.info('%s %s refused its target: %s', request.method, request.url.path, str(exc))
+                if exc.code not in _ERRORS:
+                    _log.error('%s %s failed:\n%s', request.method, request.url.path, _redacted_traceback())
                 return _error(exc.code)
             except Exception:
                 # The client only sees a generic message; the gateway log keeps the cause.

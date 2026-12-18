@@ -6,7 +6,7 @@ import os
 import subprocess
 import tempfile
 from ..canonical import canonical_json, sha256_hex
-from ..errors import TargetError
+from ..errors import TargetError, TargetRefused
 
 # Line-ending settings change how Git compares working-tree bytes, but never run
 # anything. Installers put them in system/global config (Git for Windows ships
@@ -111,11 +111,11 @@ def resolve_target(path, *, scope=None, base=None, head=None, mode='standard'):
     try:
         root = Path(path).expanduser().resolve(strict=True)
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        raise TargetError('Target must be an existing directory') from exc
+        raise TargetRefused('Target must be an existing directory') from exc
     if not root.is_dir() or root == Path(root.anchor) or root == Path.home().resolve():
-        raise TargetError('Refusing non-directory, filesystem root, or home directory')
+        raise TargetRefused('Refusing non-directory, filesystem root, or home directory')
     if scope is not None and (not isinstance(scope, list) or any(not isinstance(p, str) or not p or p.startswith('/') or '..' in p.split('/') for p in scope)):
-        raise TargetError('Scope must contain relative globs')
+        raise TargetRefused('Scope must contain relative globs')
     top = git_bytes(root, 'rev-parse', '--show-toplevel', optional=True)
     # A nested directory retains its explicit scope rather than scanning its parent.
     kind = 'git' if top and Path(os.fsdecode(top.rstrip(b'\n'))).resolve() == root else 'directory'
@@ -126,10 +126,13 @@ def resolve_target(path, *, scope=None, base=None, head=None, mode='standard'):
         revision = rev.decode('ascii').strip() if rev else None
         dirty = bool(git_bytes(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'))
     if (base is not None or head is not None or mode == 'diff') and kind != 'git':
-        raise TargetError('Diff requires a Git repository')
+        # Git that cannot run answers no repository too; that is a server fault, not the user's folder.
+        if top is None and git_bytes(root, 'version', optional=True) is None:
+            raise TargetError('Git operation unavailable')
+        raise TargetRefused('Diff requires a Git repository')
     def commit(value):
         if not isinstance(value, str) or not value or value.startswith('-') or '\x00' in value:
-            raise TargetError('Invalid revision')
+            raise TargetRefused('Invalid revision')
         return git_bytes(root, 'rev-parse', '--verify', '--end-of-options', value + '^{commit}').decode('ascii').strip()
     if base is None and mode == 'diff':
         base = _default_base(root, dirty, revision)

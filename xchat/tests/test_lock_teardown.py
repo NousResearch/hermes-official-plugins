@@ -1,95 +1,42 @@
-"""Tests for gateway scoped-lock release during xchat adapter teardown."""
+"""The gateway's scoped lock on the X Chat token is released on teardown, through core's real lock
+files, including after a token rotation changed the token the lock was keyed on."""
 
 from __future__ import annotations
 
 import asyncio
-import sys
-import types
-from unittest.mock import AsyncMock
 
-import pytest
+from gateway.config import PlatformConfig
+from xchat_plugin import adapter as xchat_adapter
 
-
-def _install_fake_gateway_locks(monkeypatch):
-    released: list[tuple[str, str]] = []
-    acquired: list[tuple[str, str]] = []
-
-    gateway_mod = types.ModuleType("gateway")
-    status_mod = types.ModuleType("gateway.status")
-    locks_mod = types.ModuleType("gateway.status_scoped_locks")
-
-    def acquire_scoped_lock(scope: str, key: str):
-        acquired.append((scope, key))
-        return True, None
-
-    def release_scoped_lock(scope: str, key: str):
-        released.append((scope, key))
-
-    status_mod.acquire_scoped_lock = acquire_scoped_lock
-    locks_mod.release_scoped_lock = release_scoped_lock
-    gateway_mod.status = status_mod
-    gateway_mod.status_scoped_locks = locks_mod
-
-    monkeypatch.setitem(sys.modules, "gateway", gateway_mod)
-    monkeypatch.setitem(sys.modules, "gateway.status", status_mod)
-    monkeypatch.setitem(sys.modules, "gateway.status_scoped_locks", locks_mod)
-    return acquired, released
+TOKEN = "original-token-123456"
 
 
-def _extract_teardown(adapter_path):
-    import ast
-
-    tree = ast.parse(adapter_path.read_text(encoding="utf-8"))
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "XChatAdapter")
-    teardown = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_teardown")
-    disconnect = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "disconnect")
-    ns = {"asyncio": asyncio, "logger": types.SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)}
-    moved = ast.ClassDef(name="StubAdapter", bases=[], keywords=[], body=[disconnect, teardown], decorator_list=[])
-    ast.fix_missing_locations(moved)
-    exec(compile(ast.Module(body=[moved], type_ignores=[]), str(adapter_path), "exec"), ns)
-    return ns["StubAdapter"]
+def _adapter(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("XCHAT_ACCESS_TOKEN", TOKEN)
+    monkeypatch.setenv("XCHAT_USER_ID", "999")
+    monkeypatch.setattr(xchat_adapter, "_read_key_blob", lambda: "blob")
+    return xchat_adapter.XChatAdapter(PlatformConfig(enabled=True, token="", extra={}))
 
 
-def test_teardown_releases_captured_lock_key_after_token_rotation(monkeypatch):
-    from pathlib import Path
+def test_failed_connect_after_a_rotation_releases_the_acquired_lock(monkeypatch, tmp_path):
+    adapter = _adapter(monkeypatch, tmp_path)
 
-    _, released = _install_fake_gateway_locks(monkeypatch)
-    StubAdapter = _extract_teardown(Path(__file__).resolve().parents[1] / "adapter.py")
+    def rotate_then_fail():
+        adapter._access_token = "rotated-token-654321"
+        raise RuntimeError("no crypto")
 
-    adapter = StubAdapter()
-    adapter._api = types.SimpleNamespace(aclose=AsyncMock())
-    adapter._stream_task = None
-    adapter._poll_task = None
-    adapter._stream = None
-    adapter._running = True
-    adapter._lock_acquired = True
-    adapter._lock_scope = "xchat"
-    adapter._lock_key = "original_token_1"
-    # Simulate token rotation changing _access_token after lock acquisition
-    adapter._access_token = "rotated_token_99999999"
+    monkeypatch.setattr(xchat_adapter, "XChatCrypto", rotate_then_fail)
 
+    assert asyncio.run(adapter.connect()) is False
+    assert list(tmp_path.glob("*.lock")) == []
+
+
+def test_disconnect_after_a_rotation_releases_the_acquired_lock(monkeypatch, tmp_path):
+    adapter = _adapter(monkeypatch, tmp_path)
+    assert adapter._acquire_platform_lock("xchat", TOKEN[:16], "X Chat access token")
+    assert list(tmp_path.glob("*.lock"))
+
+    adapter._access_token = "rotated-token-654321"
     asyncio.run(adapter.disconnect())
-
-    assert released == [("xchat", "original_token_1")]
-    assert adapter._lock_acquired is False
-    assert adapter._lock_scope is None
-    assert adapter._lock_key is None
-
-
-def test_teardown_releases_lock_on_failed_startup(monkeypatch):
-    from pathlib import Path
-
-    _, released = _install_fake_gateway_locks(monkeypatch)
-    StubAdapter = _extract_teardown(Path(__file__).resolve().parents[1] / "adapter.py")
-
-    adapter = StubAdapter()
-    adapter._api = types.SimpleNamespace(aclose=AsyncMock())
-    adapter._lock_acquired = True
-    adapter._lock_scope = "xchat"
-    adapter._lock_key = "startup_key_1234"
-    adapter._access_token = "startup_key_1234_full"
-
-    asyncio.run(adapter._teardown())
-
-    assert released == [("xchat", "startup_key_1234")]
-    assert adapter._lock_acquired is False
+    assert list(tmp_path.glob("*.lock")) == []

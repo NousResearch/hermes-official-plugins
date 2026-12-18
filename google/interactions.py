@@ -64,14 +64,7 @@ _AUDIO_MIME_TYPES = frozenset({
     "audio/ogg", "audio/flac", "audio/m4a", "audio/mp4", "audio/l16",
     "audio/opus", "audio/alaw", "audio/mulaw", "audio/webm",
 })
-_AUDIO_FORMAT_TO_MIME: dict[str, str] = {
-    "mp3": "audio/mpeg", "mpeg": "audio/mpeg", "wav": "audio/wav",
-    "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/opus",
-    "flac": "audio/flac", "aac": "audio/aac", "m4a": "audio/mp4",
-    "mp4": "audio/mp4", "webm": "audio/webm", "aiff": "audio/aiff",
-    "aif": "audio/aiff", "pcm": "audio/l16", "l16": "audio/l16",
-}
-_AUDIO_PART_TYPES = frozenset({"audio", "audio_url", "input_audio"})
+_AUDIO_PART_TYPES = frozenset({"audio", "audio_url"})
 _DOCUMENT_MIME_TYPES = frozenset({
     "application/pdf",
     "text/csv",
@@ -197,19 +190,10 @@ def _norm_audio_mime(mime: str) -> str:
 
 
 def _audio_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``audio`` content for ``audio``/``audio_url``/``input_audio`` carrying base64 data."""
+    """``audio`` content for ``audio``/``audio_url`` carrying base64 data (``input_audio`` uses #736)."""
     part_type = item.get("type")
     if part_type not in _AUDIO_PART_TYPES:
         return None
-    if part_type == "input_audio":
-        ia = item.get("input_audio")
-        if isinstance(ia, dict):
-            raw_data = ia.get("data")
-            fmt = str(ia.get("format") or "").strip().lower()
-            mime = _AUDIO_FORMAT_TO_MIME.get(fmt) or _norm_audio_mime(fmt)
-            if isinstance(raw_data, str) and mime in _AUDIO_MIME_TYPES:
-                cleaned = _clean_strict_b64(raw_data)
-                return {"type": "audio", "mime_type": mime, "data": cleaned} if cleaned else None
     if part_type == "audio" and isinstance(item.get("data"), str):
         mime = _norm_audio_mime(str(item.get("mime_type") or item.get("media_type") or ""))
         if mime in _AUDIO_MIME_TYPES:

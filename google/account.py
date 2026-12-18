@@ -233,7 +233,6 @@ google_ai_ultra = GoogleAccountProfile(
     supports_health_check=False,
     supports_model_listing=False,
     supports_vision=True,
-    models_dev_id="google",
     fallback_models=FALLBACK_MODELS,
     default_aux_model="gemini-flash-lite-latest",
     setup_reasoning_efforts=_setup_efforts,

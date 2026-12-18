@@ -198,9 +198,6 @@ def test_parallel_tool_calls_with_youtube_file_data_merge_into_one_user_turn(nat
 
 def test_native_adapter_audio_pdf_anthropic_doc_and_empty_turn_alternation(native_adapter):
     assert native_adapter._inline_data_part(
-        {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "wav"}}
-    ) == {"inlineData": {"mimeType": "audio/wav", "data": _TINY_WAV_B64}}
-    assert native_adapter._inline_data_part(
         {"type": "audio", "mime_type": "audio/x-wav", "data": _TINY_WAV_B64}
     ) == {"inlineData": {"mimeType": "audio/wav", "data": _TINY_WAV_B64}}
     assert native_adapter._inline_data_part(
@@ -335,9 +332,6 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
         {"type": "input_image", "image_url": _TINY_1X1_PNG_URL}
     ) == {"type": "image", "mime_type": "image/png", "data": _TINY_1X1_PNG_B64}
 
-    assert interactions._audio_content(
-        {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": "mp3"}}
-    ) == {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}
     assert interactions._audio_content(
         {"type": "audio", "mime_type": "audio/x-wav", "data": _TINY_WAV_B64}
     ) == {"type": "audio", "mime_type": "audio/wav", "data": _TINY_WAV_B64}

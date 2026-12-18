@@ -261,16 +261,9 @@ def _coerce_content_to_text(content: Any) -> str:
 
 _MEDIA_URL_PART_TYPES = frozenset({
     "image_url", "input_image", "video_url", "input_video",
-    "audio_url", "audio", "input_audio",
+    "audio_url", "audio",
     "document", "document_url", "file", "input_file",
 })
-_AUDIO_FORMAT_TO_MIME: dict[str, str] = {
-    "mp3": "audio/mpeg", "mpeg": "audio/mpeg", "wav": "audio/wav",
-    "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/opus",
-    "flac": "audio/flac", "aac": "audio/aac", "m4a": "audio/mp4",
-    "mp4": "audio/mp4", "webm": "audio/webm", "aiff": "audio/aiff",
-    "aif": "audio/aiff", "pcm": "audio/l16", "l16": "audio/l16",
-}
 _AUDIO_MIME_ALIASES: dict[str, str] = {
     "audio/x-wav": "audio/wav",
     "audio/wave": "audio/wav",
@@ -324,16 +317,6 @@ def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     part_type = item.get("type")
     if part_type not in _MEDIA_URL_PART_TYPES:
         return None
-    # OpenAI input_audio shape: {"type": "input_audio", "input_audio": {"data": "<raw_b64>", "format": "mp3"}}
-    if part_type == "input_audio":
-        ia = item.get("input_audio")
-        if isinstance(ia, dict):
-            raw_data = ia.get("data")
-            fmt = str(ia.get("format") or "").strip().lower()
-            mime = _AUDIO_FORMAT_TO_MIME.get(fmt) or (normalize_audio_mime(fmt) if fmt.startswith("audio/") else "")
-            if isinstance(raw_data, str) and mime:
-                cleaned = _clean_strict_base64(raw_data)
-                return {"inlineData": {"mimeType": mime, "data": cleaned}} if cleaned else None
     # Direct {type: "audio"|"document", mime_type: ..., data: <raw_b64>} or Anthropic document source shape
     if part_type in ("audio", "document"):
         if isinstance(item.get("data"), str):

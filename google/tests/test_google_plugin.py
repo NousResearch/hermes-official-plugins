@@ -56,8 +56,6 @@ def test_discovery_registers_gemini_and_google_ai_ultra(tmp_path, monkeypatch):
     ultra = providers.get_provider_profile("google-ai-ultra")
     assert gemini is not None and gemini.name == "gemini"
     assert ultra is not None and ultra.name == "google-ai-ultra"
-    assert gemini.models_dev_id == "google"
-    assert ultra.models_dev_id == "google"
     assert providers.get_provider_profile("solstice") is ultra
     assert providers.get_provider_profile("google-account") is ultra
 

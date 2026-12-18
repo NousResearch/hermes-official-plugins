@@ -103,15 +103,15 @@ def _pid_is_recorded_bot(pid: int, record: dict[str, Any]) -> bool:
     return argv[1:] in (_bot_argv()[1:], ["-m", "plugins.google_meet.meet_bot"])
 
 
-def _caption_language() -> str:
-    """Read the caption language from the profile running Chromium."""
+def plugin_setting(key: str) -> str:
+    """A string setting from the active profile's ``plugins.entries.google-meet.settings`` ("" when unset)."""
     from hermes_cli.config import load_config_readonly
 
     value = load_config_readonly()
-    for key in ("plugins", "entries", "google-meet", "settings", "caption_language"):
+    for part in ("plugins", "entries", "google-meet", "settings", key):
         if not isinstance(value, dict):
             return ""
-        value = value.get(key)
+        value = value.get(part)
     return value.strip() if isinstance(value, str) else ""
 
 
@@ -139,7 +139,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     from tools.environments.local import served_profile_child_env
     env = {**served_profile_child_env(), "HERMES_MEET_URL": url, "HERMES_MEET_OUT_DIR": str(out),
            "HERMES_MEET_GUEST_NAME": guest_name}
-    env["_HERMES_MEET_CAPTION_LANGUAGE"] = _caption_language()
+    env["_HERMES_MEET_CAPTION_LANGUAGE"] = plugin_setting("caption_language")
     if os.environ.get("PYTHONPATH"):
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     for value, var in (

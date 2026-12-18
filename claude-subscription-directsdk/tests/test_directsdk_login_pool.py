@@ -433,3 +433,53 @@ def test_an_account_added_from_the_app_keeps_the_profile_login_in_use(profile, t
                                                       keep_profile_login=True))
     rows = [(row.label, row.extra.get("login_dir")) for row in load_pool(PLUGIN_NAME).entries()]
     assert rows == [(".claude@example.com", str(own)), ("account-1@example.com", str(added))]
+
+
+def test_a_login_signed_in_again_outside_hermes_rejoins_rotation_without_a_reset(profile, tmp_path, monkeypatch):
+    # The failure this guards: the only pooled login hit its time limit (DEAD), was signed in again with
+    # `claude auth login`, and the next scheduled run still refused "Every login ... is signed out" until a manual
+    # `hermes auth reset`. Core now asks the plugin before refusing, and the fixed login serves the request.
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+    try:
+        from agent.credential_pool_plugin import external_process_login, revive_signed_back_in  # noqa: F401
+    except ImportError:
+        pytest.skip("core without the recheck_signed_out seam")
+    from agent.credential_pool import STATUS_DEAD, load_pool
+    from hermes_cli.auth_constants import AuthError
+    monkeypatch.setattr(sys.modules["agent.credential_pool_plugin"], "_LAST_RECHECK", {})
+    script = tmp_path / "claude.py"
+    script.write_text(FAKE_STATUS, encoding="utf-8")
+    monkeypatch.setattr(login_pool, "_resolve", lambda command, env: [sys.executable, str(script)])
+    main = tmp_path / "main"
+    main.mkdir()
+    (main / "signed-in").write_text("")
+    profile.auth_handler("add", SimpleNamespace(api_key=str(main), label="main", priority=None))
+    (main / "signed-in").unlink()  # the login hits its time limit; a request on it is refused signed out
+    row = load_pool(PLUGIN_NAME).entries()[0]
+    load_pool(PLUGIN_NAME).mark_exhausted_and_rotate(status_code=401, credential_id=row.id, error_context={
+        "reason": "invalid_token", "message": "Claude login signed out"})
+    assert load_pool(PLUGIN_NAME).entries()[0].last_status == STATUS_DEAD  # out of rotation
+    with pytest.raises(AuthError, match="Every login in this profile"):
+        external_process_login(PLUGIN_NAME, mode="select")
+
+    (main / "signed-in").write_text("")  # `CLAUDE_CONFIG_DIR=main claude auth login`
+    sys.modules["agent.credential_pool_plugin"]._LAST_RECHECK.clear()
+    picked = external_process_login(PLUGIN_NAME, mode="select")
+    assert picked is not None and picked.api_key == "claude-config-dir:" + str(main)
+    assert load_pool(PLUGIN_NAME).entries()[0].last_status != STATUS_DEAD
+
+
+def test_the_recheck_revives_only_a_signed_in_subscription_login(profile, tmp_path, monkeypatch):
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="sk-ant-oat01-dead")) is False
+    monkeypatch.setattr(login_pool, "login_status", lambda login: {"known": False, "logged_in": False, "plan": "",
+                                                                   "metered": None, "detail": "no answer"})
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="claude-config-dir:" + str(tmp_path))) is False
+    monkeypatch.setattr(login_pool, "login_status", lambda login: {"known": True, "logged_in": True, "plan": "",
+                                                                   "metered": "Console API key", "detail": ""})
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="claude-config-dir:" + str(tmp_path))) is False
+    monkeypatch.setattr(login_pool, "login_status", lambda login: {"known": True, "logged_in": True, "plan": "max",
+                                                                   "metered": None, "detail": ""})
+    assert profile.recheck_signed_out(SimpleNamespace(access_token="claude-config-dir:" + str(tmp_path))) is True

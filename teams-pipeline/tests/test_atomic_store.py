@@ -59,3 +59,20 @@ def test_independent_store_instances_preserve_concurrent_job_updates(monkeypatch
     for i in range(5):
         assert f"gw-{i}" in final_jobs
         assert f"cli-{i}" in final_jobs
+
+
+def test_windows_lock_keeps_waiting_past_lk_lock_timeout(monkeypatch, tmp_path):
+    import errno
+
+    calls = []
+
+    def locking(fd, mode, nbytes):
+        calls.append(mode)
+        if mode == fake.LK_LOCK and calls.count(fake.LK_LOCK) < 3:
+            raise OSError(errno.EDEADLOCK, "Resource deadlock avoided")
+
+    fake = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=locking)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    Store = _load_store(monkeypatch, tmp_path)
+    Store(tmp_path / "store.json")
+    assert calls == [1, 1, 1, 0]

@@ -10,12 +10,14 @@ discovery.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import logging
 import shutil
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -267,7 +269,8 @@ def test_describe_shows_tool_verdicts_only_when_enabled(monkeypatch):
         if "localhost:8080" in line or "localhost:8081" in line:
             assert "[" not in line
 
-    # Per-route opt-in without backend-level flag shows verdict only for that route.
+    # Per-route opt-in without a backend-level flag shows a verdict only for that route,
+    # on its own line, off the summary ``parse_show`` reads.
     per_route_opts = [
         {"name": "checked", "description": "Checked.", "provider": "openrouter",
          "model": "perplexity/sonar-pro", "require_tools": True},
@@ -276,8 +279,58 @@ def test_describe_shows_tool_verdicts_only_when_enabled(monkeypatch):
     ]
     per_route_text = store.describe(_config(options=per_route_opts))
     assert "Tool support check: required" not in per_route_text
-    assert "require tools  [no tools]" in per_route_text
     assert per_route_text.count("[no tools]") == 1
+    assert any(line.strip() == "[no tools]" for line in per_route_text.splitlines())
+    assert all("[" not in line and "require tools" not in line
+               for line in per_route_text.splitlines() if "\u00b7" in line)
+
+
+def _load_route_ledger():
+    script = Path(__file__).resolve().parents[1] / "skills" / "model-routing" / "scripts" / "route_ledger.py"
+    spec = importlib.util.spec_from_file_location("route_ledger_tool_guard", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_show_tool_verdicts_round_trip_through_parse_show(monkeypatch):
+    """OpenRouter ``--show`` verdicts stay off the line ``route_ledger.parse_show`` reads.
+
+    ``(default)  [no tools]`` and ``· tool check off  [tool check off]`` on that line are parsed as
+    the reasoning effort and the service tier, which changes route fingerprints.
+    """
+    caps = {"perplexity/sonar-pro": False, "google/gemini-2.5-flash": True}
+    monkeypatch.setattr(tool_support, "supports_tools", caps.get)
+    options = [
+        {"name": "search", "description": "No tools.", "provider": "openrouter",
+         "model": "perplexity/sonar-pro", "reasoning_effort": "high"},
+        {"name": "coder", "description": "Tool-capable.", "provider": "openrouter",
+         "model": "google/gemini-2.5-flash", "reasoning_effort": "high", "service_tier": "fast"},
+        {"name": "optout", "description": "Explicit opt-out.", "provider": "openrouter",
+         "model": "google/gemini-2.5-flash", "reasoning_effort": "medium", "require_tools": False},
+    ]
+    text = store.describe(_config(options=options, require_tools=True, default="search"))
+    assert any(line.strip() == "[no tools]" for line in text.splitlines())
+    assert any(line.strip() == "[tools OK]" for line in text.splitlines())
+    assert any(line.strip() == "[tool check off]" for line in text.splitlines())
+    for line in text.splitlines():
+        if "\u00b7" in line:
+            assert "[" not in line
+            assert "tool check off" not in line
+    assert "tool check off" not in store.route_summary(options[2])
+    assert "require tools" not in store.route_summary({**options[0], "require_tools": True})
+
+    by_name = {route["name"]: route for route in _load_route_ledger().parse_show(text)}
+    assert by_name["search"]["description"] == "No tools."
+    assert by_name["search"]["reasoning_effort"] == "high"
+    assert "service_tier" not in by_name["search"]
+    assert by_name["search"]["fingerprint"] == "openrouter:perplexity/sonar-pro@high"
+    assert by_name["coder"]["reasoning_effort"] == "high"
+    assert by_name["coder"]["service_tier"] == "fast"
+    assert by_name["coder"]["fingerprint"] == "openrouter:google/gemini-2.5-flash@high+fast"
+    assert by_name["optout"]["reasoning_effort"] == "medium"
+    assert "service_tier" not in by_name["optout"]
+    assert by_name["optout"]["fingerprint"] == "openrouter:google/gemini-2.5-flash@medium"
 
 
 def test_presets_and_save_routes_preserve_require_tools(tmp_path):

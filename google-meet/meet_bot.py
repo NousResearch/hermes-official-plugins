@@ -594,7 +594,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             if captions is True:
                 state.set(captions_on=True, captions_enabled_attempted=True, caption_error=None)
             elif captions is False:
-                captions_clicked = True
+                if not captions_clicked:  # count confirmation polls from the first click, not from join
+                    captions_clicked, captions_attempts = True, 1
                 err = (
                     "Clicked captions toggle but Meet never confirmed captions are on"
                     if captions_attempts >= 3 else None

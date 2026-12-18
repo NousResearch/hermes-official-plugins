@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -705,9 +706,12 @@ def _store_unreadable_error(stores: Iterable[GoogleAccountStore]) -> Optional[Au
         if os.name == "nt":
             remedy = f'from an elevated prompt run: icacls "{path.parent}" /reset /t'
         else:
+            # Shell-quote the path so a folder name with spaces, `$` or quotes reaches chown intact;
+            # text follows it so the sentence's full stop is never read as part of the path.
             remedy = (
-                f"give the folder back to your user with your system's admin tools, e.g. from your own "
-                f'login shell run chown -R "$(id -un)" "{path.parent}" with administrator rights'
+                f'run chown -R "$(id -un)" {shlex.quote(str(path.parent))} from your own login shell, '
+                "giving administrator rights to that chown alone (not from a root shell, where "
+                "$(id -un) names root)"
             )
         logger.warning("Google account store at %s is not readable by this process: %s", path, exc)
         return _err(

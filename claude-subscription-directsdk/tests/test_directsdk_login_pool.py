@@ -150,10 +150,12 @@ def test_hermes_auth_status_names_the_login_in_use_and_a_benched_one(profile, tm
 @pytest.mark.parametrize("usage, lifted", [
     ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 40}]}, True),
     ({"five_hour": {"utilization": 0.3}, "seven_day": {"utilization": 0.5}}, True),  # legacy 0..1 fractions
+    # Whole percents beside utilization_precise (null when Claude Code has no decimal): 1 is 1%, not a full window.
+    ({"five_hour": {"utilization": 1, "utilization_precise": None}, "seven_day": {"utilization": 64}}, True),
     ({"limits": [{"kind": "session", "percent": 12}, {"kind": "weekly_all", "percent": 100}]}, False),
     ({"limits": []}, False),  # names no account-wide window: nothing says the limit reopened
     (None, False),  # get_usage gave no answer
-], ids=["open", "legacy-open", "weekly-full", "no-windows", "unanswered"])
+], ids=["open", "legacy-open", "percent-open", "weekly-full", "no-windows", "unanswered"])
 def test_hermes_auth_status_lifts_a_bench_whose_plan_limit_reopened_early(profile, tmp_path, monkeypatch, capsys,
                                                                           usage, lifted):
     """#690: a reset credit or an early reset reopens the account before the bench's reset time; `auth status` asks

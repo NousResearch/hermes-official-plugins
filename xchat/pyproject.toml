@@ -1,6 +1,6 @@
 [project]
 name = "hermes-xchat"
-version = "0.1.2"
+version = "0.1.3"
 description = "X Chat (end-to-end encrypted X DMs) gateway platform for Hermes Agent (official plugin)"
 readme = "README.md"
 license = { text = "MIT" }

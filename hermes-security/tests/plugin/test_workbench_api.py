@@ -1071,3 +1071,64 @@ def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(po
     assert client.get(PREFIX + '/scans/' + sid).status_code == 200
     # A refused request stops nothing: the open scan was not canceled on the way.
     assert client.get(PREFIX + '/scans/' + open_scan).json()['status'] == 'awaiting_analysis'
+def test_scan_list_stays_within_the_route_cap_for_a_large_plan(populated):
+    """A scan's options hold the frozen plan of every file in the target.
+
+    One scan over a whole project directory reached 39.8 MB, over the route's 2 MB
+    cap, so the list answered 500 and the page showed nothing at all. A row is a
+    summary; the record itself stays on the scan's own route.
+    """
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+    paths = ['src/generated/area_%06d/file_with_a_long_name.py' % i for i in range(60000)]
+    with service.store._connection() as conn:
+        options = json.loads(conn.execute('SELECT options FROM scans WHERE scan_id=?', (sid,)).fetchone()[0])
+        options['standardAreas'] = {'areas': [paths], 'risks': [0.1, 0.2]}
+        conn.execute('UPDATE scans SET options=? WHERE scan_id=?', (json.dumps(options), sid))
+    response = client.get(PREFIX + '/scans')
+    assert response.status_code == 200
+    assert len(response.content) < module.MAX_JSON_BYTES
+    item = next(row for row in response.json()['items'] if row['scan_id'] == sid)
+    assert item['root'] == str(root) and item['mode'] == 'standard'
+    assert 'options' not in item and 'target' not in item
+    assert set(item) >= {'scan_id', 'status', 'created_at', 'sealed_at', 'counts', 'stall', 'timing'}
+
+
+def test_scan_list_reads_no_next_step(populated, monkeypatch):
+    """The list must not derive a next step per row: it rebuilds the packet plan and
+    reads the target's whole inventory, which is tens of seconds per open scan on a
+    large repository. A scan's own page still derives it."""
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+    calls = []
+    real = service.next_step
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service, 'next_step', counted)
+    open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    calls.clear()
+    assert client.get(PREFIX + '/scans').status_code == 200
+    assert calls == []
+    assert client.get(PREFIX + '/scans/' + open_sid + '?section=next').status_code == 200
+    assert calls != []
+
+
+def test_scan_list_marks_an_idle_scan_stalled_without_a_live_worker(populated, monkeypatch):
+    from datetime import datetime, timezone
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+    open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
+    assert rows[open_sid]['stall'] is None
+    with service.store._connection() as conn:
+        conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (open_sid,))
+    rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
+    assert rows[open_sid]['stall']['why'] == 'Code review has not finished and no worker is running.'
+    running = {'status': 'running',
+               'dispatched_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+    monkeypatch.setattr(service.store, 'dispatches', lambda scan_id: [running])
+    rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
+    assert rows[open_sid]['stall'] is None

@@ -168,3 +168,29 @@ def test_export_steps_are_labelled_per_bot_and_a_mismatched_export_writes_nothin
     with pytest.raises(SystemExit):
         _run(["grok-bot", "--source", str(other), "--bot", "Revisor de PRs"])
     assert _tree(tmp_path) == before
+
+
+def test_a_bot_whose_import_failed_is_not_reported_imported(tmp_path, capsys):
+    """Anna's app server cannot be written (the profile's config.yaml does not parse), though her
+    routine became a job and left its import note in MEMORY.md; Ann, in the same export, imported
+    cleanly. ``--status`` lists Anna as not imported, even on a re-run, and Ann as imported."""
+    home = tmp_path / ".hermes"
+    export = tmp_path / "Downloads" / "grok-bot-export.json"
+    export.parent.mkdir(parents=True)
+    routine = {"name": "Morning", "instruction": "Say good morning.", "trigger": "schedule",
+               "schedule_cron": "0 7 * * *"}
+    export.write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
+        {"name": "Anna", "routines": [routine], "apps": [{"name": "Notes", "mcp_url": "https://example.com/mcp"}]},
+        {"name": "Ann", "routines": [dict(routine, name="Evening")]}]}), encoding="utf-8")
+    (home / "config.yaml").write_text("mcp_servers: [\n", encoding="utf-8")
+
+    for _ in range(2):
+        with pytest.raises(SystemExit):
+            _run(["grok-bot", "--source", str(export), "-y"])
+    assert "Bot 'Anna' routines" in (home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    _run(["grok-bot", "--status", "--source", str(export)])
+    rows = _status_rows(capsys.readouterr().out)
+    assert "exported, not imported" in rows["Anna"] and "--bot Anna" in rows["Anna"]
+    assert "imported" in rows["Ann"] and "profile 'default'" in rows["Ann"]

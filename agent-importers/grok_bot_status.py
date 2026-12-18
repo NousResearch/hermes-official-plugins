@@ -68,12 +68,14 @@ def applied_imports(homes: Sequence[tuple[str, Path]]) -> dict[str, tuple[str, l
     """Bot name (lowercase) → (its spelling, every profile its import was applied to)."""
     found: dict[str, tuple[str, list[Applied]]] = {}
     for profile, home in homes:
+        ledger = read_applied_ledger(applied_ledger_path(home, AGENT))
         records = {key: (str(r.get("name") or key), str(r.get("imported_at") or "")[:10])
-                   for key, r in read_applied_ledger(applied_ledger_path(home, AGENT)).items()}
+                   for key, r in ledger.items() if not r.get("failed")}
         memory = home / "memories" / "MEMORY.md"
         if memory.is_file():
             for match in _LEGACY_NOTE_RE.finditer(read_text(memory)):
-                records.setdefault(match["name"].lower(), (match["name"], match["date"]))
+                if match["name"].lower() not in ledger:  # a failed import's note is not an import
+                    records.setdefault(match["name"].lower(), (match["name"], match["date"]))
         for key, (name, when) in records.items():
             found.setdefault(key, (name, []))[1].append(Applied(profile, when))
     return found

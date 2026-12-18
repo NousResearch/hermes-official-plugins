@@ -20,7 +20,7 @@ for eval in evals/directsdk_admission.py evals/directsdk_cache_wire.py; do
 done
 # The session tests skip without a Claude Code on PATH, so the plugin suite alone never runs them. Run them on the pin.
 echo "::group::session tests"
-CLAUDE_CODE_BIN="$claude" python -m pytest -q tests/test_directsdk_session.py tests/test_directsdk_session_lifecycle.py tests/test_directsdk_session_parked.py tests/test_directsdk_session_steer.py tests/test_directsdk_session_doubt.py tests/test_directsdk_session_version.py tests/test_directsdk_session_memory.py tests/test_directsdk_session_bytes.py \
+CLAUDE_CODE_BIN="$claude" DIRECTSDK_TESTS_NEED_CLI=1 python -m pytest -q tests/test_directsdk_session_cli_named.py tests/test_directsdk_session.py tests/test_directsdk_session_lifecycle.py tests/test_directsdk_session_parked.py tests/test_directsdk_session_steer.py tests/test_directsdk_session_doubt.py tests/test_directsdk_session_version.py tests/test_directsdk_session_memory.py tests/test_directsdk_session_bytes.py \
   tests/test_directsdk_session_login.py tests/test_directsdk_session_command_text.py tests/test_directsdk_session_workdir.py \
   tests/test_directsdk_session_tool_args.py tests/test_directsdk_session_transport_retry.py
 echo "::endgroup::"

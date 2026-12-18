@@ -50,8 +50,13 @@ def _run_as_on_a_machine_without_claude_code():
     fixture runs."""
     # The plugin's pin, Claude Code's login folder and token, Anthropic keys and endpoints, and what Claude Code sets
     # for a pytest run from inside it. A test that needs one sets it.
+    # One name stays: the Claude Code a run names on purpose for the real-CLI session tests (evals/ci.sh's pin). The
+    # plugin never reads it, and a Claude Code found on the machine is still hidden below.
+    named = os.environ.get("CLAUDE_CODE_BIN")
     for name in [name for name in os.environ if name.startswith(("CLAUDE", "ANTHROPIC_"))]:
         del os.environ[name]
+    if named:
+        os.environ["CLAUDE_CODE_BIN"] = named
     homes = {name: os.environ.get(name, "") for name in ("HOME", "USERPROFILE")}
     scratch = tempfile.mkdtemp(prefix="directsdk-tests-")
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)  # before core is imported, so after its exit handlers

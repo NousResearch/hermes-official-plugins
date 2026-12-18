@@ -375,11 +375,23 @@ class GoogleAccountStore:
             backend.delete_password(service, account)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        lock = _path_lock(self.store_path)
+    def refresh_lock(self) -> Iterator[None]:
+        """Serialize token rotation for this store across threads AND processes.
+
+        Google refresh tokens are single-use: two processes sharing this store (gateway, CLI, cron,
+        another profile inheriting the root login) that refresh at once both send the same token,
+        and the loser gets ``invalid_grant``. Take this before re-reading the account and hold it
+        until the rotated pair is written. Order: ``refresh_lock()`` then ``_locked()``, never reverse.
+        """
+        with self._locked(suffix=".refresh.lock"):
+            yield
+
+    @contextlib.contextmanager
+    def _locked(self, *, suffix: str = ".lock") -> Iterator[None]:
+        lock_path = self.store_path.parent / f".{self.store_path.name}{suffix}"
+        lock = _path_lock(lock_path)
         with lock:
             _ensure_private_dir(self.store_path.parent)
-            lock_path = self.store_path.parent / f".{self.store_path.name}.lock"
             if os.name == "posix":
                 import fcntl
 

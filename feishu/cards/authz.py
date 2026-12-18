@@ -12,9 +12,138 @@ The adapter-taking functions read its ``_admins``, ``_allowed_group_users``, ``_
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def operator_actor_ids(open_id: str, *, user_id: str = "", union_id: str = "") -> tuple[str, ...]:
+    """Distinct non-empty Feishu ID forms for a card operator, primary first."""
+    return tuple(dict.fromkeys(
+        x for x in (str(user_id or "").strip(), str(union_id or "").strip(), str(open_id or "").strip()) if x
+    ))
+
+
+def resolve_operator_refusal(
+    refusal_fn: Callable[[str], Optional[str]],
+    *,
+    open_id: str,
+    user_id: str = "",
+    union_id: str = "",
+) -> tuple[Optional[str], str]:
+    """Try *refusal_fn* against every Feishu ID form of the operator (user_id, union_id, open_id).
+
+    ``im.message.receive_v1`` omits tenant ``user_id`` without ``contact:user.employee_id:readonly``
+    while ``card.action.trigger`` often includes it anyway, so a prompt opened under ``open_id``
+    or ``union_id`` fails an exact check on ``user_id`` alone.
+    Returns ``(None, matched_actor_id)`` when any form is permitted, else ``(refusal_name, primary)``.
+    """
+    candidates = operator_actor_ids(open_id, user_id=user_id, union_id=union_id)
+    if not candidates:
+        return refusal_fn(""), ""
+    first_refusal: Optional[str] = None
+    for candidate in candidates:
+        refusal = refusal_fn(candidate)
+        if refusal is None:
+            return None, candidate
+        if first_refusal is None:
+            first_refusal = refusal
+    return first_refusal, candidates[0]
+
+
+def _candidate_gateway_verdict(
+    adapter: Any, candidate: str, *, chat_id: str = "", chat_type: str = "group",
+) -> Optional[bool]:
+    if getattr(adapter, "_authorization_check", None) is None:
+        return None
+    check = getattr(adapter, "_is_sender_authorized", None)
+    if not callable(check):
+        return None
+    verdict = check(candidate, chat_type or "group", str(chat_id or "") or None)
+    return None if verdict is None else bool(verdict)
+
+
+def _candidate_allowlist_verdict(adapter: Any, candidate: str) -> Optional[bool]:
+    allowed_ids = set(getattr(adapter, "_admins", ()) or ()) | set(getattr(adapter, "_allowed_group_users", ()) or ())
+    if not allowed_ids:
+        return None
+    if "*" in allowed_ids:
+        return True
+    return candidate in allowed_ids
+
+
+def _is_candidate_admitted(
+    adapter: Any, candidate: str, *, chat_id: str = "", chat_type: str = "group",
+) -> Optional[bool]:
+    gw = _candidate_gateway_verdict(adapter, candidate, chat_id=chat_id, chat_type=chat_type)
+    if gw is not None:
+        return gw
+    return _candidate_allowlist_verdict(adapter, candidate)
+
+
+def resolve_operator_source_user_id(
+    adapter: Any,
+    *,
+    open_id: str,
+    user_id: str = "",
+    union_id: str = "",
+    chat_id: str = "",
+    chat_type: str = "group",
+    preferred_id: str = "",
+    command: str = "",
+    fallback: str = "",
+) -> str:
+    """Pick the operator ID form that satisfies gateway admission / slash access for synthetic events.
+
+    ``card.action.trigger`` often includes tenant ``user_id`` even when inbound messages, the
+    pairing store, ``FEISHU_ALLOWED_USERS`` or ``allow_admin_from`` record only ``open_id``
+    (or ``union_id``). Emitting a synthetic ``MessageEvent`` with the unrecognized form would be
+    rejected by gateway ingress auth or admin gating even though the card tap itself passed.
+    """
+    candidates = operator_actor_ids(open_id, user_id=user_id, union_id=union_id)
+    if not candidates:
+        return str(fallback or "")
+
+    preferred = str(preferred_id or "").strip()
+    preferred_admitted = bool(
+        preferred and preferred in candidates
+        and _is_candidate_admitted(adapter, preferred, chat_id=chat_id, chat_type=chat_type) is not False
+    )
+
+    # 1. If slash access gates *command* to admins, prefer an admitted form permitted to run it.
+    # This must run before returning *preferred*: the opener may have recorded open_id while
+    # allow_admin_from lists only their tenant user_id (or vice versa). When no form satisfies
+    # both admission and slash gating, fall through so core's slash gate still denies fail-closed.
+    extra = getattr(getattr(adapter, "config", None), "extra", None)
+    if command and isinstance(extra, dict):
+        try:
+            from gateway.slash_access import policy_for_chat_type
+            policy = policy_for_chat_type(extra, chat_type)
+        except Exception:
+            policy = None
+        if policy is not None and policy.enabled:
+            if preferred_admitted and policy.can_run(preferred, command):
+                return preferred
+            for candidate in candidates:
+                if (
+                    _is_candidate_admitted(adapter, candidate, chat_id=chat_id, chat_type=chat_type) is not False
+                    and policy.can_run(candidate, command)
+                ):
+                    return candidate
+
+    # 2. Prefer the prompt opener's own recorded ID when this clicker owns it and is still admitted.
+    if preferred_admitted:
+        return preferred
+
+    # 3. Prefer a form explicitly admitted by gateway auth, then adapter allowlist match.
+    for candidate in candidates:
+        if _candidate_gateway_verdict(adapter, candidate, chat_id=chat_id, chat_type=chat_type) is True:
+            return candidate
+    for candidate in candidates:
+        if _candidate_allowlist_verdict(adapter, candidate) is True:
+            return candidate
+
+    return str(fallback or candidates[0])
 
 
 def is_operator_authorized(

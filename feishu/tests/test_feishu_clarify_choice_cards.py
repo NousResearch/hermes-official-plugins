@@ -28,6 +28,7 @@ CHAT = "oc_chat"
 class _Resp:
     def __init__(self):
         self.card = None
+        self.toast = None
 
 
 class _Card:
@@ -197,3 +198,59 @@ async def test_a_newer_picker_in_the_chat_retires_the_older_one_and_both_are_sha
     for _ in range(3):
         await asyncio.sleep(0)
     assert applied == ["low"]
+
+
+@pytest.mark.asyncio
+async def test_clarify_and_choice_picker_allow_opener_when_callback_carries_tenant_user_id(adapter, monkeypatch):
+    """When opener_authority recorded open_id while card.action.trigger also carries tenant user_id,
+    both clarify and choice picker accept the opener and still refuse another member."""
+    class _Toast:
+        type = content = None
+
+    monkeypatch.setattr(feishu_module, "CallBackToast", _Toast)
+    adapter._loop = asyncio.get_running_loop()
+    adapter._allowed_group_users = {"ou_ok", "ou_other"}
+
+    # 1. Clarify card with requester_id = ou_ok
+    cg.register("c_dual", "sess", "Pick one", ["A", "B"])
+    cg._entries["c_dual"].authority = {"requester_id": "ou_ok", "requester_name": "Test User", "chat_type": "group", "approvers": []}
+    assert (await adapter.send_clarify(CHAT, "Pick one", ["A", "B"], "c_dual", "sess")).success
+    clarify_card = json.loads(adapter._feishu_send_with_retry.call_args.kwargs["payload"])
+    c_values = [b["value"] for b in clarify_card["elements"][1]["actions"]]
+
+    def _raw_click(val, *, open_id, user_id=""):
+        return adapter._on_card_action_trigger(SimpleNamespace(event=SimpleNamespace(
+            token="tok", context=SimpleNamespace(open_chat_id=CHAT),
+            operator=SimpleNamespace(open_id=open_id, user_id=user_id, union_id=""),
+            action=SimpleNamespace(tag="button", value=val),
+        )))
+
+    other_resp = _raw_click(c_values[0], open_id="ou_other", user_id="u_other")
+    assert other_resp.toast is not None and other_resp.card is None
+
+    ok_resp = _raw_click(c_values[0], open_id="ou_ok", user_id="u_tenant_01")
+    assert ok_resp.toast is None and ok_resp.card is not None
+    assert cg._entries["c_dual"].response == "A"
+
+    # 2. Choice picker (/reasoning style) with prompt_authority requester_id = ou_ok
+    applied = []
+
+    async def on_choice(chat_id, value):
+        applied.append((chat_id, value))
+        return f"set to {value}"
+
+    on_choice.prompt_authority = {"requester_id": "ou_ok", "requester_name": "Test User", "chat_type": "group", "approvers": []}
+    adapter.send = AsyncMock()
+    choices = [{"value": "low", "label": "Low", "is_current": True}, {"value": "high", "label": "High"}]
+    assert (await adapter.send_choice_picker(CHAT, "Reasoning", choices, "sess", on_choice)).success
+    picker_card = json.loads(adapter._feishu_send_with_retry.call_args.kwargs["payload"])
+    p_values = [b["value"] for b in picker_card["elements"][1]["actions"]]
+
+    other_pick = _raw_click(p_values[1], open_id="ou_other", user_id="u_other")
+    assert other_pick.toast is not None and other_pick.card is None
+
+    ok_pick = _raw_click(p_values[1], open_id="ou_ok", user_id="u_tenant_01")
+    assert ok_pick.toast is None and ok_pick.card is not None
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert applied == [(CHAT, "high")]

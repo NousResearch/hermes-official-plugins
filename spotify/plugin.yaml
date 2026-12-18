@@ -1,7 +1,7 @@
 name: spotify
 label: Spotify
 kind: standalone
-version: 2.2.1
+version: 2.2.2
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/spotify
 description: >

@@ -2688,15 +2688,16 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := operator_refusal(
+        requester, actor_id = operator_refusal(
             lambda actor: approval_refusal(state["session_key"], actor, extra=self.config.extra,
                                            request_id=state.get("request_id"), choice=choice),
             open_id, user_id=user_id, union_id=union_id,
-        ):
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         if not self._submit_on_loop(loop, self._resolve_approval(
                 approval_id=approval_id, choice=choice, user_name=user_name, open_id=open_id, chat_id=chat_id,
-                user_id=user_id, union_id=union_id)):
+                user_id=user_id, union_id=union_id, actor_id=actor_id)):
             return self._card_response()
         return self._card_response(self._build_resolved_approval_card(choice=choice, user_name=user_name, body=state.get("body")))
 
@@ -2718,10 +2719,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := operator_refusal(
+        requester, _ = operator_refusal(
             lambda actor: update_prompt_refusal(actor, extra=self.config.extra),
             open_id, user_id=user_id, union_id=union_id,
-        ):
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # not the /update sender or an admin: card stays open
         coro = self._resolve_update_prompt(prompt_id, answer, user_name, open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id)
         if not self._submit_on_loop(loop, coro):
@@ -2743,8 +2745,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := slash_confirm_refusal(state["session_key"], str(confirm_id), user_id or open_id,
-                                              extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: slash_confirm_refusal(state["session_key"], str(confirm_id), actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         coro = self._resolve_slash_confirm(
             confirm_id=confirm_id, choice=choice, user_name=user_name,
@@ -2756,9 +2761,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     async def _resolve_approval(
         self, approval_id: Any, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
-        user_id: str = "", union_id: str = "",
+        user_id: str = "", union_id: str = "", actor_id: str = "",
     ) -> None:
-        """Pop approval state and unblock the waiting agent thread."""
+        """Pop approval state and unblock the waiting agent thread. *actor_id* is the operator ID form the
+        click's refusal check accepted; core re-checks the actor against the pending entry with it."""
         state = pop_validated_prompt_state(
             self, states=self._approval_state, ident=approval_id, label="Approval", open_id=open_id, chat_id=chat_id,
             unauthorized_fmt="[Feishu] Unauthorized approval click by %s for approval %s",
@@ -2768,11 +2774,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return
         try:
             from tools.approval import resolve_gateway_approval_card
+            actor_id = actor_id or user_id or open_id
             count = resolve_gateway_approval_card(state["session_key"], choice, state.get("request_id"),
-                                                  actor_id=user_id or open_id, extra=self.config.extra)
+                                                  actor_id=actor_id, extra=self.config.extra)
             logger.info(
                 "Feishu button resolved %d approval(s) for session %s (choice=%s, user=%s)",
-                count, state["session_key"], choice, user_id or open_id,
+                count, state["session_key"], choice, actor_id,
             )
             if not count and choice != "deny":
                 # The card already reads "Approved" (synchronous callback), but nothing was

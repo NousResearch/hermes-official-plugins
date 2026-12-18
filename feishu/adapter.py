@@ -472,6 +472,13 @@ _BOLD_PAIR_RE = re.compile(
     r"`[^`\n]*`"
     r"|\*\*(?=\S)((?:`[^`\n]*`|`(?![^`\n]*`)|(?<!\*)\*(?!\*)|[^*`\n])+?)(?<=\S)\*\*"
 )
+# Code spans (closed by a backtick run of the same length) and link destinations are masked before
+# pairing, and no code character or link bracket/destination is ever moved out of a bold span.
+_MD_ATOM_RE = re.compile(
+    r"(?<!`)(?P<tick>`+)(?!`)(?P<code>.+?)(?<!`)(?P=tick)(?!`)"
+    r"|(?:(?P<open>\[)[^\[\]\n]*)?(?P<close>\]\((?P<dest>(?:[^()\s]|\([^()\s]*\))*)\))"
+)
+_MD_MASK = "\ue000"
 # Any indent (fences inside list items are code too) and inside blockquotes.
 _BOLD_FENCE_RE = re.compile(r"^(?:\s*>)*\s*(`{3,}|~{3,})")
 
@@ -495,12 +502,20 @@ def _fix_bold_span(text: str) -> str:
     touching punctuation on its inner side must touch whitespace or punctuation on its outer side.
     Only delimiters that would actually fail are rewritten, e.g. ``**结论**：正文``.
     """
+    chars, atoms = list(text), []
+    for a in _MD_ATOM_RE.finditer(text):
+        g = "code" if a.group("tick") else "dest"
+        chars[a.start(g):a.end(g)] = _MD_MASK * (a.end(g) - a.start(g))
+        atoms += [a.span()] if a.group("tick") else [a.span(k) for k in ("open", "close") if a.group(k)]
+    fills = [text[i] for i, c in enumerate(chars) if c == _MD_MASK]
+    masked = "".join(chars)
+
     def _repl(m: re.Match) -> str:
         inner = m.group(1)
         if inner is None:  # a standalone inline code span
             return m.group(0)
-        before = text[m.start() - 1] if m.start() > 0 else ""
-        after = text[m.end()] if m.end() < len(text) else ""
+        before = masked[m.start() - 1] if m.start() > 0 else ""
+        after = masked[m.end()] if m.end() < len(masked) else ""
         def _run(s: str, ok, from_end: bool) -> int:
             n = 0
             while n < len(s) and ok(s[-1 - n] if from_end else s[n]):
@@ -522,11 +537,17 @@ def _fix_bold_span(text: str) -> str:
         if not fix_trail and not any(opener(c) for c in inner[:n_lead]):
             n_trail = 0
         core = inner[n_lead:len(inner) - n_trail]
+        lead_end, trail_start = m.start(1) + n_lead, m.end(1) - n_trail
+        if any(n_lead and a0 < lead_end and a1 > m.start(1) or n_trail and a0 < m.end(1) and a1 > trail_start
+               for a0, a1 in atoms):
+            return m.group(0)
         if not core.strip() or core != core.strip():
             return m.group(0)
         return f"{inner[:n_lead]}**{core}**{inner[len(inner) - n_trail:]}"
 
-    return _BOLD_PAIR_RE.sub(_repl, text)
+    out = _BOLD_PAIR_RE.sub(_repl, masked)
+    restore = iter(fills)  # only "**" is ever inserted or removed, so masked characters keep their order
+    return re.sub(_MD_MASK, lambda _: next(restore), out)
 
 
 def _normalize_feishu_bold(content: str) -> str:

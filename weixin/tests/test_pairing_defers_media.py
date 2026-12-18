@@ -1,49 +1,66 @@
-"""Tests that unapproved Weixin DM senders do not trigger media downloads or durable token writes (#718)."""
+"""Unapproved Weixin DM senders trigger no media downloads or durable context writes (#718)."""
 
 from __future__ import annotations
 
-import ast
-import sys
-import types
-from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from weixin_plugin import adapter as weixin
 
 
-def _extract_approved_check():
-    path = Path(__file__).resolve().parents[1] / "adapter.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "WeixinAdapter")
-    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_is_dm_sender_approved")
-    moved = ast.ClassDef(name="StubWeixin", bases=[], keywords=[], body=[fn], decorator_list=[])
-    ast.fix_missing_locations(moved)
-    ns: dict = {}
-    exec(compile(ast.Module(body=[moved], type_ignores=[]), str(path), "exec"), ns)
-    return ns["StubWeixin"]
+def _adapter(authorized):
+    adapter = weixin.WeixinAdapter(
+        weixin.PlatformConfig(enabled=True, token="test-token", extra={"account_id": "test-account"})
+    )
+    adapter.set_authorization_check(lambda *_a, **_kw: authorized)
+    adapter._poll_session = object()
+    adapter._token = ""
+    adapter._download_media = AsyncMock(return_value=("/tmp/x.png", "image/png"))
+    adapter._token_store.set = AsyncMock()
+    adapter._fetch_typing_ticket = AsyncMock()
+    adapter.events = []
+    adapter.handle_message = AsyncMock(side_effect=adapter.events.append)
+    adapter._enqueue_text_event = adapter.events.append
+    return adapter
 
 
-def test_pairing_gate_blocks_unapproved_and_allows_approved(monkeypatch):
-    Stub = _extract_approved_check()
-    a = Stub()
-    a._dm_policy = "pairing"
-    a._allow_from = ["allowlisted-user"]
-    a.platform = types.SimpleNamespace(value="weixin")
+_IMAGE_DM = {
+    "from_user_id": "stranger",
+    "message_id": "m-1",
+    "context_token": "ctx-1",
+    "item_list": [{"type": weixin.ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": "q"}}}],
+}
 
-    approved_set = {"paired-user"}
-    gw = types.ModuleType("gateway")
-    pairing = types.ModuleType("gateway.pairing")
 
-    class FakePairingStore:
-        def is_approved(self, platform, uid):
-            return uid in approved_set
+@pytest.mark.asyncio
+async def test_unapproved_sender_gets_no_media_work_and_the_pairing_reply_keeps_its_token():
+    adapter = _adapter(False)
 
-    pairing.PairingStore = FakePairingStore
-    gw.pairing = pairing
-    monkeypatch.setitem(sys.modules, "gateway", gw)
-    monkeypatch.setitem(sys.modules, "gateway.pairing", pairing)
+    await adapter._process_message(dict(_IMAGE_DM))
 
-    assert a._is_dm_sender_approved("stranger") is False
-    assert a._is_dm_sender_approved("paired-user") is True
-    assert a._is_dm_sender_approved("allowlisted-user") is True
+    adapter._download_media.assert_not_called()
+    adapter._token_store.set.assert_not_called()
+    adapter._fetch_typing_ticket.assert_not_called()
+    assert len(adapter.events) == 1 and adapter.events[0].media_urls == []
 
-    # Non-pairing policy allows directly
-    a._dm_policy = "open"
-    assert a._is_dm_sender_approved("stranger") is True
+    sent = []
+
+    async def _chunk(**kw):
+        sent.append(kw["context_token"])
+
+    adapter._send_session, adapter._token = object(), "test-token"
+    adapter._send_text_chunk = _chunk
+    await adapter.send("stranger", "Your pairing code is 123456")
+    assert sent == ["ctx-1"]
+
+
+@pytest.mark.asyncio
+async def test_approved_sender_media_and_context_are_processed():
+    adapter = _adapter(True)
+
+    await adapter._process_message(dict(_IMAGE_DM))
+
+    adapter._download_media.assert_called()
+    adapter._token_store.set.assert_awaited_once_with("test-account", "stranger", "ctx-1")
+    assert len(adapter.events) == 1 and adapter.events[0].media_urls == ["/tmp/x.png"]

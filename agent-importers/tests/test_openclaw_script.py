@@ -833,5 +833,17 @@ def test_messaging_settings_handles_invalid_utf8_in_telegram_allowlist(tmp_path:
     assert "123456789" in env_text
 
 
-
-
+@pytest.mark.parametrize(("dotenv", "json_env"), [
+    ("OPENAI_API_KEY=\n", {"OPENAI_API_KEY": "fixture-only"}),
+    ("", {"OPENAI_API_KEY": "", "vars": {"OPENAI_API_KEY": "fixture-only"}}),
+])
+def test_blank_env_entry_does_not_hide_a_lower_precedence_key(tmp_path, dotenv, json_env):
+    mod = load_module()
+    source, target = tmp_path / "openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    (source / "openclaw.json").write_text(json.dumps({"env": json_env}), encoding="utf-8")
+    (source / ".env").write_text(dotenv, encoding="utf-8")
+    mod.Migrator(source_root=source, target_root=target, workspace_target=None, execute=True,
+                 overwrite=False, migrate_secrets=True, output_dir=None,
+                 selected_options={"provider-keys"}).migrate()
+    assert mod.parse_env_file(target / ".env") == {"OPENAI_API_KEY": "fixture-only"}

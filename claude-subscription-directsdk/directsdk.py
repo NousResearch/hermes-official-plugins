@@ -741,25 +741,44 @@ def _rate_limit_summary(event) -> "dict | None":
     ``overageStatus: "allowed"`` only means overage is permitted, not in use;
     paid use is ``isUsingOverage`` true or the ``overage`` window type.
     Subscription windows (``five_hour``, ``seven_day``, ``seven_day_opus``,
-    ``seven_day_sonnet``, ``seven_day_overage_included``) are not paid use."""
+    ``seven_day_sonnet``, ``seven_day_overage_included``) are not paid use.
+    ``windows`` keeps each reported window's utilization, reset and status;
+    ``utilization`` is the fuller of the 5-hour and weekly ones."""
     info = event.get('rate_limit_info') if isinstance(event, dict) else None
     if not isinstance(info, dict):
         return None
     window = str(info.get('rateLimitType') or '')
     summary = {'window': window, 'overage_status': str(info.get('overageStatus') or ''),
                'using_overage': bool(info.get('isUsingOverage')) or window == 'overage'}
+    for key, source in (('status', 'status'), ('overage_disabled_reason', 'overageDisabledReason')):
+        if isinstance(info.get(source), str) and info[source]:
+            summary[key] = info[source]
     # Epoch seconds: when the plan window frees up, and when the extra-usage allowance does.
     for key, source in (('resets_at', 'resetsAt'), ('overage_resets_at', 'overageResetsAt')):
-        value = info.get(source)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            summary[key] = value
-    # The fuller account-wide plan window (0..1 fractions in unifiedWindows), for an extra_usage reserve (#398).
-    windows = info.get('unifiedWindows') if isinstance(info.get('unifiedWindows'), dict) else {}
-    used = [w.get('utilization') for name, w in windows.items() if name in ('five_hour', 'seven_day') and isinstance(w, dict)]
-    used = [u for u in used if isinstance(u, (int, float)) and not isinstance(u, bool)]
+        if _finite(info.get(source)):
+            summary[key] = info[source]
+    # Every plan window native reports (unifiedWindows: five_hour, seven_day, ...), each kept on its own.
+    windows, raw_windows = {}, info.get('unifiedWindows')
+    for name, raw in (raw_windows.items() if isinstance(raw_windows, dict) else ()):
+        if not isinstance(name, str) or not isinstance(raw, dict):
+            continue
+        entry = {key: raw[source] for key, source in (('utilization', 'utilization'), ('resets_at', 'resetsAt'))
+                 if _finite(raw.get(source))}
+        if isinstance(raw.get('status'), str) and raw['status']:
+            entry['status'] = raw['status']
+        if entry:
+            windows[name] = entry
+    if windows:
+        summary['windows'] = windows
+    # The fuller account-wide window (0..1 fraction), for an extra_usage reserve (#398).
+    used = [windows[name]['utilization'] for name in ('five_hour', 'seven_day') if 'utilization' in windows.get(name, {})]
     if used:
         summary['utilization'] = max(used)
     return summary
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _rejected_rate_limit(event):

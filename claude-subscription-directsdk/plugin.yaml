@@ -76,6 +76,15 @@ config_schema:
       Optional, for example 97. In ask and stop, a request is refused once the session or weekly plan window
       reaches this percent and extra usage is on, so the request that would first be billed is never sent.
       Empty, invalid, 0 or above 100 means 100 (refuse only once extra usage has started).
+  plan_history_days:
+    type: int
+    default: 30
+    label: Days of plan-limit history to keep
+    description: >-
+      Claude Code reports the account's 5-hour and weekly plan windows with every request. Each change is appended
+      to plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl in this profile's Hermes home: the
+      time, a one-way hash of the Claude login, each window's utilization, reset and status, and the extra-usage
+      state. No message text; nothing is sent anywhere. Files older than this many days are deleted. 0 turns it off.
   upstream_url:
     type: string
     default: ""

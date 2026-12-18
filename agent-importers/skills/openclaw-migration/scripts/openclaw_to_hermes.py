@@ -1769,12 +1769,13 @@ class Migrator:
         self.migrate_provider_keys(config)
 
     def provider_source_env(self, config: dict[str, Any]) -> dict[str, str]:
-        # The .env file takes precedence over env.<name> and env.vars.<name>.
+        # The .env file takes precedence over env.<name> and env.vars.<name>; a blank entry falls
+        # through to the next source instead of hiding its key.
         json_env = config.get("env")
         json_env = json_env if isinstance(json_env, dict) else {}
         nested = json_env.get("vars")
         sources = [nested if isinstance(nested, dict) else {}, json_env, self.load_openclaw_env()]
-        return {k: v for source in sources for k, v in source.items() if isinstance(v, str)}
+        return {k: v for source in sources for k, v in source.items() if isinstance(v, str) and v.strip()}
 
     def migrate_provider_keys(self, config: dict[str, Any]) -> None:
         secret_additions: dict[str, str] = {}

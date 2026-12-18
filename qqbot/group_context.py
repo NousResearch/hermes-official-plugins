@@ -82,6 +82,14 @@ class GroupContextBuffer:
         buf.append(HistoryEntry(sender=sender or "unknown", text=body.strip(), msg_id=msg_id))
         self._buffers.move_to_end(group_openid)
 
+    def discard(self, group_openid: str, msg_id: str) -> None:
+        buf = self._buffers.get(group_openid)
+        if buf and msg_id:
+            kept = [e for e in buf if e.msg_id != msg_id]
+            if len(kept) != len(buf):
+                buf.clear()
+                buf.extend(kept)
+
     def drain(self, group_openid: str) -> list[HistoryEntry]:
         buf = self._buffers.pop(group_openid, None)
         return list(buf) if buf else []

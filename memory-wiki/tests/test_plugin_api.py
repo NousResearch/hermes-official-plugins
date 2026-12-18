@@ -124,6 +124,44 @@ def test_local_day_at_midnight_is_listed_and_openable(hermes_home, plugin_api, m
         time.tzset()
 
 
+def test_day_endpoint_with_spanning_sessions_and_budget(hermes_home, plugin_api, monkeypatch):
+    import sqlite3
+    from datetime import datetime
+
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    import hermes_state
+
+    db_path = hermes_home / "state.db"
+    sessions = {"spanning": [9, 11], "matching": [10]}
+    with hermes_state.SessionDB(db_path=db_path) as db:
+        for session, days in sessions.items():
+            db.create_session(session, "cli")
+            for day in days:
+                db.append_message(session, "user", session, timestamp=datetime(2026, 5, day, 12).timestamp())
+    with sqlite3.connect(db_path) as fixture_db:
+        for session, days in sessions.items():
+            started, last = (datetime(2026, 5, day, 12).timestamp() for day in (days[0], days[-1]))
+            fixture_db.execute(
+                "UPDATE sessions SET started_at = ?, last_activity_at = ? WHERE id = ?",
+                (started, last, session),
+            )
+
+    core = plugin_api._core()
+    get_daily_log = core.get_daily_log
+    monkeypatch.setattr(core, "get_daily_log", lambda db, date, cache: get_daily_log(
+        db, date, max_sessions=1, max_messages=5,
+    ))
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/memory-wiki")
+    response = TestClient(app).get("/api/plugins/memory-wiki/days/2026-05-10")
+    assert response.status_code == 200
+    day = response.json()["daily_log"]
+    assert [session["id"] for session in day["sessions"]] == ["matching"]
+    assert "truncated" not in day
+
+
 def test_fresh_profile_without_state_db_returns_empty_overview(hermes_home, plugin_api):
     from fastapi import FastAPI
     from starlette.testclient import TestClient
@@ -159,6 +197,7 @@ def test_open_db_uses_the_storage_interface_with_sessiondb_rows(hermes_home, plu
             assert db.list_sessions_rich(**kwargs) == old.list_sessions_rich(**kwargs)
         for session_id in ("s-memory", "s-fastapi"):
             assert db.get_messages(session_id) == old.get_messages(session_id)
+            assert db.get_messages(session_id, limit=1) == old.get_messages(session_id, limit=1)
     finally:
         db.close()
         old.close()

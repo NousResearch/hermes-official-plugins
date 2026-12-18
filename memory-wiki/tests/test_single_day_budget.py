@@ -17,54 +17,60 @@ def _load_core():
     return mod
 
 
-def test_get_daily_log_filters_by_date_and_enforces_session_and_message_budgets(monkeypatch):
+class _Reader:
+    def __init__(self, sessions):
+        self.rows = {}
+        self.sessions = []
+        self.reads = []
+        for name, days, reported_count in sessions:
+            stamps = [datetime(2026, 5, d, 12).timestamp() for d in days]
+            self.rows[name] = [{"timestamp": ts, "role": "user", "content": name} for ts in stamps]
+            self.sessions.append({
+                "id": name, "source": "cron", "started_at": stamps[0],
+                "last_active": stamps[-1], "message_count": reported_count,
+            })
+
+    def list_sessions_rich(self, *, limit, **kwargs):
+        return self.sessions[:limit]
+
+    def get_messages(self, session_id, *, limit=None):
+        self.reads.append((session_id, limit))
+        return self.rows[session_id][:limit]
+
+
+def test_only_sessions_with_day_activity_count_toward_session_cap():
     core = _load_core()
-    t_target = datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc).timestamp()
-    t_other = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc).timestamp()
+    db = _Reader([("spanning", [9, 11], 2), ("matching", [10], 1)])
+    result = core.get_daily_log(db, "2026-05-10", max_sessions=1, max_messages=5)
+    assert result is not None
+    assert [session["id"] for session in result["sessions"]] == ["matching"]
+    assert "truncated" not in result
 
-    all_sessions = [
-        {"id": "other-day", "started_at": t_other, "last_active": t_other, "message_count": 5},
-        {"id": "s1", "started_at": t_target, "last_active": t_target + 60, "message_count": 10},
-        {"id": "s2", "started_at": t_target + 120, "last_active": t_target + 180, "message_count": 10},
-        {"id": "s3", "started_at": t_target + 240, "last_active": t_target + 300, "message_count": 10},
-    ]
 
-    loaded_ids: list[str] = []
+def test_over_budget_transcript_does_not_hide_later_matching_session():
+    core = _load_core()
+    db = _Reader([("big", [9, 9, 11], 3), ("matching", [10], 1)])
+    result = core.get_daily_log(db, "2026-05-10", max_messages=2)
+    assert [session["id"] for session in result["sessions"]] == ["matching"]
+    assert result["truncated"] is True
+    assert db.reads == [("matching", 3)]
 
-    monkeypatch.setattr(core, "_recent_sessions", lambda db, **kw: all_sessions)
 
-    def fake_units(db, sessions, cache):
-        loaded_ids.extend(s["id"] for s in sessions)
-        return [
-            {
-                "session": core._session_info(s),
-                "days": [
-                    {
-                        "day_key": "2026-05-10",
-                        "started_at": s["started_at"],
-                        "last_active": s["last_active"],
-                        "message_count": s["message_count"],
-                        "candidates": [],
-                        "work_items": [],
-                    }
-                ],
-            }
-            for s in sessions
-        ]
+def test_stale_count_cannot_turn_an_incomplete_day_into_a_404():
+    core = _load_core()
+    db = _Reader([("big", [10, 10, 10, 10], 1)])
+    result = core.get_daily_log(db, "2026-05-10", max_messages=2)
+    assert result["truncated"] is True
+    assert result["session_count"] == result["message_count"] == 0
+    assert db.reads == [("big", 3)]
 
-    monkeypatch.setattr(core, "_session_units", fake_units)
 
-    day = core.get_daily_log(object(), "2026-05-10", max_sessions=2, max_messages=25)
-    assert day is not None
-    assert day["date"] == "2026-05-10"
-    assert loaded_ids == ["s1", "s2"]
-    assert "other-day" not in loaded_ids
-
-    # Message budget stops after first session when second would exceed budget
-    loaded_ids.clear()
-    day2 = core.get_daily_log(object(), "2026-05-10", max_sessions=10, max_messages=15)
-    assert day2 is not None
-    assert loaded_ids == ["s1"]
+def test_session_cap_marks_partial_only_when_another_unit_matches():
+    core = _load_core()
+    db = _Reader([("matching", [10], 1), ("spanning", [9, 11], 2), ("second", [10], 1)])
+    result = core.get_daily_log(db, "2026-05-10", max_sessions=1)
+    assert result["session_count"] == 1
+    assert result["truncated"] is True
 
 
 def test_invalid_date_returns_not_found_before_session_discovery(monkeypatch, memory_wiki_core):

@@ -919,6 +919,22 @@ def test_unreadable_store_is_not_reported_as_a_legacy_credential(tmp_path, monke
     assert is_terminal_plugin_refresh_error(exc) is False
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX chown hint; Windows suggests icacls")
+def test_unreadable_store_hint_quotes_the_folder_for_the_shell(tmp_path, monkeypatch):
+    import shlex
+
+    auth = load_plugin_module("account_auth")
+    acct_store = _unreadable_store(tmp_path / "My $USER Folder", monkeypatch)
+    folder = str(Path(acct_store.store_path).parent)
+
+    msg = str(auth._store_unreadable_error([acct_store]))
+    lexer = shlex.shlex(msg.split("chown -R ", 1)[1], posix=True)
+    lexer.whitespace_split = True
+    assert [next(lexer), next(lexer)] == ["$(id -un)", folder]
+    # A shell expands `$` inside double quotes; only the single-quoted form keeps the real path.
+    assert shlex.quote(folder) in msg
+
+
 def test_missing_store_still_asks_for_a_new_sign_in(tmp_path, monkeypatch):
     auth = load_plugin_module("account_auth")
     store = load_plugin_module("account_store")

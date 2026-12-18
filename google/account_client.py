@@ -11,6 +11,7 @@ Request building, thought signature replay, stream translation, and error policy
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import random
 import re
@@ -90,6 +91,26 @@ class GoogleAccountClient(GeminiNativeClient):
         self._explicit_account_scope = str(account_scope or "").strip() or None
         self._sleep = sleep if sleep is not None else time.sleep
         self._jitter = jitter if jitter is not None else _default_jitter
+        # The account owning this client's bearer, read while the store still holds it: a later 401
+        # refreshes that account only, never whichever one is still signed in.
+        self._owner_sub: Optional[str] = None
+        if str(getattr(self, "api_key", "") or "").startswith("ya29."):
+            with contextlib.suppress(Exception):
+                self._owner_sub = self._stored_owner_sub(self.api_key)
+
+    @staticmethod
+    def _stored_owner_sub(bearer: str) -> Optional[str]:
+        """The stored account holding *bearer*. Access tokens live in the store file, so this reads it
+        without the store lock or the keychain (client construction must not wait on a refresh)."""
+        from .account_store import GoogleAccountStore
+
+        store = GoogleAccountStore()
+        for candidate in (store, store.inherited_root_store()):
+            accounts = candidate._read_raw()["accounts"] if candidate is not None else {}
+            for sub, entry in accounts.items():
+                if isinstance(entry, dict) and entry.get("access_token") == bearer:
+                    return sub
+        return None
 
     def _account_scope(self) -> str:
         if self._explicit_account_scope:
@@ -263,11 +284,9 @@ class GoogleAccountClient(GeminiNativeClient):
             from .account_store import GoogleAccountStore
 
             store, _ = GoogleAccountStore().resolve_effective_store()
-            accounts = store.list_accounts()
-            owner = next((a for a in accounts if a.access_token == baseline), None)
-            if owner is None and len(accounts) > 1:
-                return token  # the bearer's account is unknown: never resend on another account
-            sub = owner.sub if owner else None
+            sub = self._stored_owner_sub(baseline) or self._owner_sub
+            if sub is None or store.get_account(sub) is None:
+                return token  # the bearer's account is unknown or signed out: never resend on another account
             for force in (False, True):
                 fresh = ensure_fresh_access_token(store=store, sub=sub, force=force).get("access_token")
                 if fresh and fresh != baseline:

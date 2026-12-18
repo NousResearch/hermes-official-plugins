@@ -76,6 +76,8 @@ PLATFORM_NAME = "qqbot"
 # Shared STT client default (seconds), the value core's ``tools.transcription_common`` uses: a
 # self-hosted model's cold start is not cut off at 30s (#112939).
 DEFAULT_STT_TIMEOUT = 60.0
+DEFAULT_FFMPEG_TIMEOUT = 30.0
+FFMPEG_TERMINATE_GRACE_SECONDS = 5.0
 
 
 def _config_number(cfg: dict, key: str, default, cast=float):
@@ -1303,23 +1305,59 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug("[%s] raw PCM fallback failed: %s", self._log_tag, exc)
             return None
 
+    @staticmethod
+    async def _terminate_and_reap(
+        proc: asyncio.subprocess.Process,
+        *,
+        grace_seconds: Optional[float] = None,
+    ) -> None:
+        """Terminate *proc* (escalating to kill after *grace_seconds*) and always reap it."""
+        grace = FFMPEG_TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+            except TimeoutError:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                await proc.wait()
+        else:
+            await proc.wait()
+
     async def _convert_ffmpeg_to_wav(self, src_path: str, wav_path: str) -> Optional[str]:
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "ffmpeg", "-y", "-i", src_path, "-ar", "16000", "-ac", "1", wav_path,
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-            await asyncio.wait_for(proc.wait(), timeout=30)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_FFMPEG_TIMEOUT)
             if proc.returncode != 0:
-                stderr = await proc.stderr.read() if proc.stderr else b""
+                self._unlink_quiet(wav_path)
                 logger.warning(
                     "[%s] ffmpeg failed for %s: %s",
-                    self._log_tag, Path(src_path).name, stderr[:200].decode(errors="replace"))
+                    self._log_tag, Path(src_path).name, (stderr or b"")[:200].decode(errors="replace"))
                 return None
-        except (TimeoutError, FileNotFoundError) as exc:
+        except TimeoutError:
+            if proc is not None:
+                await self._terminate_and_reap(proc)
+            self._unlink_quiet(wav_path)
+            logger.warning(
+                "[%s] ffmpeg timed out after %ss for %s",
+                self._log_tag, DEFAULT_FFMPEG_TIMEOUT, Path(src_path).name)
+            return None
+        except asyncio.CancelledError:
+            if proc is not None:
+                await self._terminate_and_reap(proc)
+            self._unlink_quiet(wav_path)
+            raise
+        except FileNotFoundError as exc:
             logger.warning("[%s] ffmpeg conversion error: %s", self._log_tag, exc)
             return None
 
         if not self._wav_ok(wav_path):
+            self._unlink_quiet(wav_path)
             logger.warning("[%s] ffmpeg produced no/small output for %s", self._log_tag, Path(src_path).name)
             return None
         logger.debug(

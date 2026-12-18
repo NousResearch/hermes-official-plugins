@@ -4263,8 +4263,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # Only a real Feishu message id can be a reply target. A turn admitted from a local surface
         # (Desktop / CLI) into a Feishu-keyed session carries its admission id (32 hex chars) as
         # ``message_id``; quoting it makes the send API reject with 99992354 and the prompt never
-        # reaches the chat. Drop the anchor instead of failing the whole send: a topic send then
-        # falls through to its thread anchor / thread_id create path and stays in the topic.
+        # reaches the chat. Drop the anchor instead of failing the whole send (the retry helper
+        # already re-anchored topic sends on a real in-thread message when one exists).
         if effective_reply_to and not _is_feishu_message_id(effective_reply_to):
             logger.warning(
                 "[Feishu] Reply target %s is not a Feishu message id; sending without quoting (thread=%s)",
@@ -4491,14 +4491,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         last_error: Optional[Exception] = None
-        active_reply_to = reply_to
+        # A local-surface admission id (32 hex, not om_…) is never a reply target: drop it here so
+        # a topic send re-anchors on a real message in the thread instead of spending a 99992354.
+        active_reply_to = reply_to if _is_feishu_message_id(reply_to) else None
+        if reply_to and not active_reply_to:
+            logger.warning("[Feishu] Reply target %s is not a Feishu message id; sending without quoting", reply_to)
         thread_id = (metadata or {}).get("thread_id")
         if thread_id and not active_reply_to:
             # Resolve the topic anchor here (not inside _send_raw_message) so a withdrawn
             # cached anchor flows through the re-anchor path below instead of being re-picked
             # by the plain-text fallback and lost a second time.
+            metadata_anchor = (metadata or {}).get("reply_to_message_id")
             active_reply_to = (
-                (metadata or {}).get("reply_to_message_id")
+                (metadata_anchor if _is_feishu_message_id(metadata_anchor) else None)
                 or await self._thread_anchor_for(thread_id)
             )
             if not active_reply_to:

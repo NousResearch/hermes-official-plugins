@@ -1517,7 +1517,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.warning("[%s] %s delivery failed for %s: %s", self.name, label, path, exc)
             # Image tags reach send() only from send_message/cron (core's reply paths deliver them first):
             # send each natively (send_image falls back to the URL as text), and keep the tag as text
-            # when that fails, so the image is never silently lost.
+            # when that fails, so the image is never silently lost. Their ids seed the text chunks' delivered list.
+            delivered: list[str] = []
             for url, alt in images.items():
                 try:
                     result = await self.send_image(chat_id, url, alt, metadata=metadata)
@@ -1525,7 +1526,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     logger.warning("[%s] image delivery failed for %s: %s", self.name, url, exc)
                     continue
                 if result.success:
-                    last_message_id = result.message_id or last_message_id
+                    if result.message_id:
+                        delivered.append(result.message_id)
                     for pattern in _image_tag_patterns(url):
                         final_content = pattern.sub("", final_content)
                     final_content = re.sub(r"\n{3,}", "\n\n", final_content).strip()
@@ -1534,7 +1536,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return self._send_failure("send", chat_id, exc)
         # One client_id per chunk, fixed up front: a resumed tail re-sends its chunks under the same ids.
         pending = [(chunk, f"hermes-weixin-{uuid.uuid4().hex}") for chunk in chunks]
-        return await self._send_text_chunks(chat_id, context_token, pending, [])
+        return await self._send_text_chunks(chat_id, context_token, pending, delivered)
 
     async def _send_text_chunks(
         self, chat_id: str, context_token: Optional[str], pending: list[tuple[str, str]], delivered: list[str],

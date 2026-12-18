@@ -569,6 +569,25 @@ class SecurityService:
         except SecurityError:
             return None
 
+    def stall_idle(self, scan, now=None):
+        """``stall`` from stored facts only, for a page of rows.
+
+        ``stall`` needs the scan's next step, which rebuilds the packet plan and reads
+        the target's whole inventory. The workbench list asks once per open scan, so on
+        a large repository that is tens of seconds per row. The next step only picks the
+        wording; the verdict comes from a live worker and the last progress event.
+        """
+        if scan['sealed_at'] or scan['status'] not in stall.OPEN:
+            return None
+        from datetime import datetime, timezone
+        now = now or datetime.now(timezone.utc)
+        ignore = tuple(k for k in self.NON_PROGRESS_EVENTS if k != 'scan.blocked')
+        try:
+            return stall.derive_idle(scan, self.store.last_event(scan['scan_id'], ignore=ignore),
+                                      self.store.dispatches(scan['scan_id']), now)
+        except SecurityError:
+            return None
+
     def _deep_stop(self, scan, attempts, packets):
         """Deep mode stops after consecutive passes with no new root cause (same rule as resume)."""
         known, counts = set(), []
@@ -1121,8 +1140,18 @@ class SecurityService:
         result = self.store.list_scans(**filters)
         return {**result, 'items': [self._summarized(item, excluded_limit=0) for item in result['items']]}
 
+    # What a list row carries: the record's own columns, never the target or options.
+    LIST_FIELDS = ('scan_id', 'repo_key', 'root', 'mode', 'safety_level', 'status', 'created_at', 'sealed_at',
+                   'snapshot_digest', 'reason')
+
     def workbench_scans(self, *, q=None, status=None, mode=None, repo_key=None, limit=50, offset=0):
-        """Read-only SQL pagination including the desktop's scan-mode and repository filters."""
+        """Read-only SQL pagination including the desktop's scan-mode and repository filters.
+
+        A row summarises its scan. ``target`` and ``options`` carry the frozen plan of every
+        file in the target, so sending them per row made one large scan a 39.8 MB response:
+        over the route's JSON cap, so the whole list answered 500. The full record stays on
+        ``get_scan``, which is what a scan's own page reads.
+        """
         self._filters(dict(q=q, status=status, mode=mode, repo_key=repo_key, limit=limit, offset=offset),
                       {'q', 'status', 'mode', 'repo_key', 'limit', 'offset'})
         terms, args = [], []
@@ -1134,8 +1163,9 @@ class SecurityService:
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
         with self.store._connection() as conn:
             total = conn.execute('SELECT count(*) FROM scans' + where, args).fetchone()[0]
-            ids = conn.execute('SELECT scan_id FROM scans' + where + ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
-            items = [self.store._scan(conn, row[0]) for row in ids]
+            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) + ' FROM scans' + where +
+                                ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
+            items = [dict(row) for row in rows]
             for item in items:
                 # Findings are indexed at seal time; unsealed scans have no counts yet.
                 item['counts'] = None if not item['sealed_at'] else {
@@ -1144,7 +1174,7 @@ class SecurityService:
                         (item['scan_id'],))}
         now = self._now()
         for item in items:
-            item['stall'] = self.stall(item)
+            item['stall'] = self.stall_idle(item)
             item['timing'] = timing.scan_timing(item, now)
         return {'items': [self._workbench_scan_row(item) for item in items], 'total': total}
 

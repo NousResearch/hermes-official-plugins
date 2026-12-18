@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(not CLAUDE, reason='needs the Claude Code CLI')
 
 class Resetting(Upstream):
     """The session suite's upstream; the POSTs numbered in ``server.resets`` get their 200 headers, then a reset
-    before the first body byte (main's "reset mid-stream")."""
+    before the first body byte (main's "reset mid-stream"); with ``server.no_headers``, a reset before any byte."""
 
     def finish(self):
         try:
@@ -38,10 +38,14 @@ class Resetting(Upstream):
         self.server.posts += 1
         if self.server.posts in self.server.resets or self.server.posts >= self.server.reset_from:
             self.server.dropped.append(self.rfile.read(int(self.headers['Content-Length'])))
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.end_headers()
-            self.wfile.flush()
+            if not self.server.no_headers:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.flush()
+                # The relay reads the headers before the reset comes. Windows drops bytes a reader has not taken yet
+                # when a reset arrives, so a reset at once reached the relay there as one before any byte.
+                time.sleep(.5)
             self.close_connection = True
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
             self.connection.close()
@@ -55,7 +59,7 @@ def upstream():
     import threading
     server = ThreadingHTTPServer(('127.0.0.1', 0), Resetting)
     server.bodies, server.slow, server.posts, server.resets, server.dropped = [], 0, 0, set(), []
-    server.reset_from = float('inf')
+    server.reset_from, server.no_headers = float('inf'), False
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -107,3 +111,16 @@ def test_an_upstream_that_keeps_resetting_fails_the_kept_step_as_per_call(home, 
     assert kept_error == per_call_error
     assert upstream.dropped == [per_call[0]] + per_call
     assert time.monotonic() - started < 30
+
+
+def test_a_reset_before_any_response_byte_fails_the_kept_step_as_per_call(home, upstream, monkeypatch):
+    """No status line reaches the relay, so Claude Code gets no response at all and does not retry: per-call fails the
+    step after one request, and the kept step fails the same way after the same one."""
+    upstream.reset_from, upstream.no_headers = 3, True
+    per_call_error = run(client(home, upstream, monkeypatch, session=False))
+    per_call = list(upstream.dropped)
+    assert per_call_error and 'status None' in per_call_error and len(per_call) == 1
+
+    upstream.bodies, upstream.dropped, upstream.posts = [], [], 0
+    kept_error = run(client(home, upstream, monkeypatch, session=True))
+    assert kept_error == per_call_error and upstream.dropped == per_call

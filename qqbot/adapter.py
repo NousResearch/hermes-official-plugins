@@ -1384,20 +1384,34 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         *,
         grace_seconds: Optional[float] = None,
     ) -> None:
-        """Terminate *proc* (escalating to kill after *grace_seconds*) and always reap it."""
+        """Terminate *proc* (escalating to kill after *grace_seconds*) and reap it."""
         grace = FFMPEG_TERMINATE_GRACE_SECONDS if grace_seconds is None else grace_seconds
-        if proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=grace)
-            except TimeoutError:
-                if proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                await proc.wait()
-        else:
+        if proc.returncode is not None:
+            return
+
+        async def _drain_and_wait() -> None:
+            async def _drain(stream: asyncio.StreamReader) -> None:
+                with contextlib.suppress(OSError):
+                    while await stream.read(65536):
+                        pass
+
+            streams = [s for s in (proc.stdout, proc.stderr) if s is not None]
+            if streams:
+                await asyncio.gather(*(_drain(s) for s in streams))
             await proc.wait()
+
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(_drain_and_wait(), timeout=grace)
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(_drain_and_wait(), timeout=grace)
 
     async def _convert_ffmpeg_to_wav(self, src_path: str, wav_path: str) -> Optional[str]:
         proc: Optional[asyncio.subprocess.Process] = None
@@ -1413,17 +1427,21 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._log_tag, Path(src_path).name, (stderr or b"")[:200].decode(errors="replace"))
                 return None
         except TimeoutError:
-            if proc is not None:
-                await self._terminate_and_reap(proc)
-            self._unlink_quiet(wav_path)
+            try:
+                if proc is not None:
+                    await self._terminate_and_reap(proc)
+            finally:
+                self._unlink_quiet(wav_path)
             logger.warning(
                 "[%s] ffmpeg timed out after %ss for %s",
                 self._log_tag, DEFAULT_FFMPEG_TIMEOUT, Path(src_path).name)
             return None
         except asyncio.CancelledError:
-            if proc is not None:
-                await self._terminate_and_reap(proc)
-            self._unlink_quiet(wav_path)
+            try:
+                if proc is not None:
+                    await self._terminate_and_reap(proc)
+            finally:
+                self._unlink_quiet(wav_path)
             raise
         except FileNotFoundError as exc:
             logger.warning("[%s] ffmpeg conversion error: %s", self._log_tag, exc)

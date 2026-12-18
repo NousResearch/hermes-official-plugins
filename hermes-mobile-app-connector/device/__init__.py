@@ -310,7 +310,7 @@ def register(ctx):
     log_entries = {"type": "array", "minItems": 1, "maxItems": 20, "description": "Entries saved at the same time. Units are fixed: water mL, caffeine mg, sodium mg, dietary_energy kcal, protein/carbohydrates/fat/sugar/fiber g, weight kg, body_fat percent (e.g. 21.5), mindful_minutes minutes (the session ends at date).",
                    "items": {"type": "object", "additionalProperties": False, "required": ["metric", "value"],
                              "properties": {"metric": {"type": "string", "enum": sorted(HEALTH_WRITE_METRICS)}, "value": {"type": "number", "exclusiveMinimum": 0}}}}
-    meal_type = {"type": "string", "enum": sorted(HEALTH_MEAL_TYPES), "description": "Optional meal category for nutrition entries (breakfast, lunch, dinner, snack)."}
+    meal_type = {"type": "string", "enum": sorted(HEALTH_MEAL_TYPES), "description": "Optional meal category for nutrition entries (breakfast, lunch, dinner, snack). A hint only: Apple Health has no meal category, and Android saves it to Health Connect only if the app version supports it. Do not claim the category was saved."}
     day = {"type": "string", "description": "A date as YYYY-MM-DD: an all-day reminder, with no time and no alert"}
     reminder_list = {"type": "string", "description": "The title of a Reminders list, matched case-insensitively. Use list_id when a list result named it."}
     reminder_list_id = {"type": "string", "description": "The id of a Reminders list from lists in a mobile_reminders_list result"}

@@ -261,6 +261,29 @@ def test_a_link_inside_a_skill_does_not_reach_the_rest_of_the_hermes_home(scratc
     assert SECRET not in out
 
 
+@pytest.mark.parametrize("hidden", ["file", "skill", "skills"])
+def test_an_operator_hide_inside_the_skills_dir_still_hides(scratch, hidden):
+    """The skills bind must not show again what the hide setting names: a file, a skill or the whole dir."""
+    from hermes_constants import get_hermes_home
+
+    home, _shared = scratch
+    skills = get_hermes_home() / "skills"
+    secret = skills / "private" / "notes.txt"
+    secret.parent.mkdir(parents=True)
+    secret.write_text(f"{SECRET}\n")
+    (skills / "public").mkdir()
+    (skills / "public" / "notes.txt").write_text("public skill\n")
+    path = {"file": secret, "skill": secret.parent, "skills": skills}[hidden]
+    env = BubblewrapEnvironment(cwd=str(home / "project"), timeout=30,
+                                config=load_bubblewrap_config({"profile": "network", "hide": [str(path)]}))
+    try:
+        out = env.execute(f"cat {secret} {skills}/public/notes.txt 2>&1")["output"]
+    finally:
+        env.cleanup()
+    assert SECRET not in out
+    assert ("public skill" in out) == (hidden != "skills")
+
+
 def test_a_staging_dir_linked_into_the_rest_of_the_hermes_home_is_not_bound(scratch):
     """A link from HERMES_HOME/attachments to another hidden part of the home must not show that part."""
     from hermes_constants import get_hermes_home

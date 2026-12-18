@@ -851,6 +851,7 @@ def _late_mounts(
     sandbox_root: str | None,
     sandbox_views: Sequence[str] = (),
     staged_inputs: Sequence[tuple[str, str]] = (),
+    hidden_paths: Sequence[str] = (),
 ) -> list[tuple[str, ...]]:
     """The mounts that go on top of every overlay, in order: the sandbox dir, trust anchors, scratch, staged inputs, the profile home, the state dir."""
     late: list[tuple[str, ...]] = []
@@ -878,6 +879,17 @@ def _late_mounts(
     # What the user attached in a chat, staged under the hidden HERMES_HOME
     # (STAGED_INPUT_DIRS): read-only at the path the prompt names.
     late += [("--ro-bind-try", src, dest) for src, dest in staged_inputs]
+    # Those binds cover the overlays, so a hidden path inside one (an
+    # operator hide of a skill) is hidden again on top of it.
+    for src, dest in staged_inputs:
+        for path in hidden_paths:
+            if not _is_within(path, src) or os.path.islink(path):
+                continue
+            target = os.path.normpath(os.path.join(dest, os.path.relpath(path, src)))
+            if os.path.isdir(path):
+                late.append(("--tmpfs", target))
+            elif os.path.exists(path):
+                late.append(("--ro-bind", empty_file_path(state_dir), target))
     # Under home_mode=profile the subprocess HOME is HERMES_HOME/home
     # (hermes_constants.get_subprocess_home), so bind it back read-write on
     # top of the overlay, from the directory it resolved to at construction
@@ -1017,6 +1029,7 @@ def build_bwrap_args(
         sandbox_root=sandbox_root,
         sandbox_views=sandbox_dir_views(sandbox_root, binds) if sandbox_root else (),
         staged_inputs=staged_inputs,
+        hidden_paths=hidden_paths,
     )
 
     if home_root is None:

@@ -589,3 +589,55 @@ def test_account_client_401_adopts_fresh_token_and_force_refreshes_once(monkeypa
     assert exc_stream.value.status_code == 401
     assert calls_fail == 1
 
+
+
+def test_account_client_401_refresh_stays_on_the_bearers_account(monkeypatch, tmp_path):
+    """A 401 on account A's bearer must never resend the request with account B's token."""
+    ac = load_plugin_module("account_client")
+    auth = load_plugin_module("account_auth")
+    store_mod = load_plugin_module("account_store")
+    dpop = load_plugin_module("dpop")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = store_mod.GoogleAccountStore(
+        store_path=tmp_path / "credentials" / "google_accounts.json", auto_detect_keychain=False
+    )
+    for sub in ("A", "B"):  # B signs in last, so B is the active account
+        store.save_account(store_mod.GoogleAccountRecord(
+            sub=sub, email=f"{sub}@example.com", client_id="cid", access_token=f"ya29.{sub}-old",
+            refresh_token=f"rt-{sub}", expires_at=4_000_000_000, dpop_jwk_private=dpop.generate_dpop_keypair()))
+    refreshed: list[tuple] = []
+
+    def fake_ensure(*, sub=None, force=False, **_):
+        refreshed.append((sub, force))
+        return {"access_token": f"ya29.{sub}-new" if force else f"ya29.{sub}-old"}
+
+    monkeypatch.setattr(auth, "ensure_fresh_access_token", fake_ensure)
+
+    def run(api_key):
+        sent: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request.headers["authorization"])
+            if len(sent) == 1:
+                return httpx.Response(401, json={"error": {"code": 401, "message": "expired"}})
+            return httpx.Response(200, json={
+                "id": "i", "status": "completed",
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "pong"}]}],
+            })
+
+        client = ac.GoogleAccountClient(
+            api_key=api_key, http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+            sleep=lambda _: None, jitter=lambda: 0.0,
+        )
+        try:
+            client.chat.completions.create(model="gemini-4-hydrogen", messages=[{"role": "user", "content": "hi"}])
+        except Exception as exc:
+            assert getattr(exc, "status_code", None) == 401
+        return sent
+
+    assert run("ya29.A-old") == ["Bearer ya29.A-old", "Bearer ya29.A-new"]
+    assert refreshed == [("A", False), ("A", True)]
+
+    refreshed.clear()  # a bearer that matches no stored account: surface the 401, never guess
+    assert run("ya29.unknown") == ["Bearer ya29.unknown"]
+    assert refreshed == []

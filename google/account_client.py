@@ -260,16 +260,20 @@ class GoogleAccountClient(GeminiNativeClient):
             return token
         try:
             from .account_auth import ensure_fresh_access_token
+            from .account_store import GoogleAccountStore
 
-            fresh = ensure_fresh_access_token(force=False).get("access_token")
-            if fresh and fresh != baseline:
-                self.api_key = fresh
-                return fresh
-            fresh = ensure_fresh_access_token(force=True).get("access_token")
-            if fresh and fresh != baseline:
-                self.api_key = fresh
-                return fresh
-        except Exception:
+            store, _ = GoogleAccountStore().resolve_effective_store()
+            accounts = store.list_accounts()
+            owner = next((a for a in accounts if a.access_token == baseline), None)
+            if owner is None and len(accounts) > 1:
+                return token  # the bearer's account is unknown: never resend on another account
+            sub = owner.sub if owner else None
+            for force in (False, True):
+                fresh = ensure_fresh_access_token(store=store, sub=sub, force=force).get("access_token")
+                if fresh and fresh != baseline:
+                    self.api_key = fresh
+                    return fresh
+        except Exception:  # a failed refresh surfaces the original 401
             pass
         return token
 

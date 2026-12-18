@@ -9,9 +9,9 @@ OK="${GREEN}✔${NC}"; FAIL="${RED}✘${NC}"; WARN="${YELLOW}⚠${NC}"
 # Pinned twozero component release (#727). Maintainers update TWOZERO_VERSION,
 # TWOZERO_URL, and TWOZERO_SHA256 together when qualifying a new upstream release
 # (see touchdesigner/README.md -> "Updating the twozero pin").
-TWOZERO_VERSION="${TWOZERO_VERSION:-latest-pinned}"
-TWOZERO_URL="${TWOZERO_URL:-https://www.404zero.com/pisang/twozero.tox}"
-TWOZERO_SHA256="${TWOZERO_SHA256:-}"
+TWOZERO_VERSION="${TWOZERO_VERSION:-4.097}"
+TWOZERO_URL="${TWOZERO_URL:-https://wablabuda.com/plugin/twozero/versions/twozero_install_4_097.tox}"
+TWOZERO_SHA256="${TWOZERO_SHA256:-b369db16df27000dcbc791d88194f575da1e11f253a5b449963647b865e673c2}"
 TOX_PATH="$HOME/Downloads/twozero.tox"
 HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_CFG="${HERMES_HOME_DIR}/config.yaml"
@@ -40,18 +40,23 @@ verify_tox_artifact() {
         echo -e " ${FAIL} Downloaded artifact looks like an HTML error page, not a .tox component"
         return 1
     fi
-    if [[ -n "$TWOZERO_SHA256" ]]; then
-        local actual
-        if ! actual="$(compute_sha256 "$file")"; then
-            echo -e " ${FAIL} Neither sha256sum nor shasum is available to verify TWOZERO_SHA256"
-            return 1
-        fi
-        if [[ "${actual,,}" != "${TWOZERO_SHA256,,}" ]]; then
-            echo -e " ${FAIL} Checksum mismatch for twozero.tox (expected ${TWOZERO_SHA256}, got ${actual})"
-            return 1
-        fi
-        echo -e " ${OK} Verified SHA-256 checksum (${actual})"
+    if [[ ! "$TWOZERO_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo -e " ${FAIL} TWOZERO_SHA256 is missing or malformed; refusing to trust twozero.tox"
+        return 1
     fi
+    local actual expected
+    if ! actual="$(compute_sha256 "$file")"; then
+        echo -e " ${FAIL} Neither sha256sum nor shasum is available to verify TWOZERO_SHA256"
+        return 1
+    fi
+    # tr, not ${var,,}: macOS ships Bash 3.2.
+    actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+    expected="$(printf '%s' "$TWOZERO_SHA256" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$actual" != "$expected" ]]; then
+        echo -e " ${FAIL} Checksum mismatch for twozero.tox (expected ${expected}, got ${actual})"
+        return 1
+    fi
+    echo -e " ${OK} Verified SHA-256 checksum (${actual})"
     return 0
 }
 
@@ -73,16 +78,12 @@ fi
 
 # ── 2. Ensure twozero.tox exists ──
 if [[ -f "$TOX_PATH" ]]; then
-    if verify_tox_artifact "$TOX_PATH"; then
-        echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
-    else
-        echo -e " ${WARN} Existing ${TOX_PATH} failed verification"
-        manual_steps+=("Replace ${TOX_PATH} with a verified twozero.tox from ${TWOZERO_URL}")
-    fi
+    # A file already there is the user's own copy (possibly a newer twozero); leave it alone.
+    echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
 else
     echo -e " ${WARN} twozero.tox not found — downloading (${TWOZERO_VERSION})..."
     mkdir -p "$(dirname "$TOX_PATH")"
-    tmp_tox="$(mktemp "${TOX_PATH}.XXXXXX.tmp")"
+    tmp_tox="$(mktemp "${TOX_PATH}.XXXXXX")"
     trap 'rm -f "${tmp_tox:-}"' EXIT
     if curl -fSL --proto '=https' --tlsv1.2 --max-time 60 -o "$tmp_tox" "$TWOZERO_URL" 2>/dev/null \
         && verify_tox_artifact "$tmp_tox"; then

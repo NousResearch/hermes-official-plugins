@@ -26,7 +26,7 @@ hermes plugins enable td                 # manifest name (kept short: see below)
 
 Then, once per machine, inside TouchDesigner (2025.32280+, Windows/macOS):
 
-1. Download <https://www.404zero.com/pisang/twozero.tox>
+1. Download <https://twozero.ai/download/twozero.tox>
 2. Drag `twozero.tox` into the TD network editor and click **Install**.
 3. twozero icon → Settings → mcp → "auto start MCP" → **Yes**.
 
@@ -67,11 +67,11 @@ loaded twice.
 
 ## Updating the twozero pin
 
-`skills/touchdesigner-mcp/scripts/setup.sh` downloads `twozero.tox` into a temporary file, enforces HTTPS/TLS 1.2, rejects empty or HTML error responses, and verifies `TWOZERO_SHA256` before moving the artifact into `~/Downloads/twozero.tox`.
+`skills/touchdesigner-mcp/scripts/setup.sh` downloads a pinned twozero release (`TWOZERO_VERSION`/`TWOZERO_URL`) into a temporary file over HTTPS and moves it to `~/Downloads/twozero.tox` only when its SHA-256 matches `TWOZERO_SHA256`. A `twozero.tox` already in `~/Downloads` is left as is.
 
 To update the pinned `twozero.tox` release:
 
-1. Download the qualified upstream `twozero.tox` release from `https://www.404zero.com/pisang/twozero.tox` (or the versioned release URL) and compute its checksum:
+1. `https://twozero.ai/download/twozero.tox` redirects to the current versioned file (`https://wablabuda.com/plugin/twozero/versions/twozero_install_<major>_<minor>.tox`). Download that versioned URL and compute its checksum:
    ```sh
    sha256sum twozero.tox   # or: shasum -a 256 twozero.tox
    ```

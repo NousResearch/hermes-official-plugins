@@ -39,6 +39,17 @@ LIMIT_LABELS = {'session': 'Current session', 'weekly_all': 'Current week'}
 # The older top-level windows, for a response without `limits` (core's Anthropic fetcher reads these).
 LEGACY_WINDOWS = (('five_hour', 'Current session'), ('seven_day', 'Current week'),
                   ('seven_day_opus', 'Opus week'), ('seven_day_sonnet', 'Sonnet week'))
+# The legacy windows that cap one model family, as core's Anthropic fetcher marks them.
+LEGACY_MODEL_WINDOWS = frozenset({'seven_day_opus', 'seven_day_sonnet'})
+
+
+def _window(model_only=False, **fields):
+    """A /usage window; ``model_only`` marks one that caps a single model family (scope ``model``), so core never
+    reads it as the whole login used up (#985). A core before ``AccountUsageWindow.scope`` gets the window as is."""
+    from agent.account_usage import AccountUsageWindow
+    if model_only and 'scope' in getattr(AccountUsageWindow, '__dataclass_fields__', {}):
+        fields['scope'] = 'model'
+    return AccountUsageWindow(**fields)
 
 
 def _reset_at(value):
@@ -63,7 +74,6 @@ def _money(value):
 
 def _usage_details(payload, windows):
     """Extra usage, spend, per-surface and per-model lines; shown whatever shape the windows came in."""
-    from agent.account_usage import AccountUsageWindow
     details = []
     extra = payload.get('extra_usage') if isinstance(payload.get('extra_usage'), dict) else None
     if extra is not None:
@@ -92,14 +102,13 @@ def _usage_details(payload, windows):
     for row in payload.get('model_scoped') if isinstance(payload.get('model_scoped'), list) else ():
         name = row.get('display_name') if isinstance(row, dict) else None
         if isinstance(name, str) and name and f'{name} week' not in shown:
-            windows.append(AccountUsageWindow(label=f'{name} week', used_percent=_percent(row.get('utilization')),
-                                              reset_at=_reset_at(row.get('resets_at'))))
+            windows.append(_window(True, label=f'{name} week', used_percent=_percent(row.get('utilization')),
+                                   reset_at=_reset_at(row.get('resets_at'))))
     return details
 
 
 def usage_windows(payload):
     """Plan-limits body (Claude Code's `get_usage` `rate_limits`, the `/api/oauth/usage` shape) -> (windows, detail lines). Untrusted shapes degrade, never raise."""
-    from agent.account_usage import AccountUsageWindow
     limits = payload.get('limits')
     limits = [entry for entry in limits if isinstance(entry, dict)] if isinstance(limits, list) else []
     windows = []
@@ -110,14 +119,15 @@ def usage_windows(payload):
         name = model.get('display_name')
         label = (LIMIT_LABELS.get(kind) if isinstance(kind, str) else None) or (
             f'{name} week' if isinstance(name, str) and name else str(kind or 'unknown'))
-        windows.append(AccountUsageWindow(label=label, used_percent=_percent(entry.get('percent')),
-                                          reset_at=_reset_at(entry.get('resets_at'))))
+        windows.append(_window(bool(model), label=label, used_percent=_percent(entry.get('percent')),
+                               reset_at=_reset_at(entry.get('resets_at'))))
     if not limits:
         for key, label in LEGACY_WINDOWS:
             window = payload.get(key)
             used = _percent(window.get('utilization'), fraction=True) if isinstance(window, dict) else None
             if used is not None:
-                windows.append(AccountUsageWindow(label=label, used_percent=used, reset_at=_reset_at(window.get('resets_at'))))
+                windows.append(_window(key in LEGACY_MODEL_WINDOWS, label=label, used_percent=used,
+                                       reset_at=_reset_at(window.get('resets_at'))))
     return windows, _usage_details(payload, windows)
 
 

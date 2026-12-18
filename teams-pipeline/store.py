@@ -19,13 +19,13 @@ try:
     import msvcrt as _msvcrt  # type: ignore
 
     def _acquire_fd_lock(fd: int) -> None:
-        # LK_LOCK gives up with EDEADLOCK after ~10 s; keep waiting like flock does.
+        # LK_LOCK gives up with EDEADLOCK (== EDEADLK) after ~10 s; keep waiting like flock does.
         while True:
             try:
                 _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
                 return
             except OSError as exc:
-                if exc.errno != errno.EDEADLOCK:
+                if exc.errno != errno.EDEADLK:
                     raise
 
     def _release_fd_lock(fd: int) -> None:

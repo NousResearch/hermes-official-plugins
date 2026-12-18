@@ -86,12 +86,19 @@ def _server_url(srv: dict[str, Any]) -> Optional[str]:
 
 
 class AntigravityImporter(AgentImporter):
-    """Personal scope (``project=False``, source = ``~/.gemini``) or one project folder."""
+    """Personal scope (``project=False``, source = ``~/.gemini``) or one project folder.
+
+    ``fresh``: the target is a project profile this import creates with ``profile create --clone``.
+    Its ``terminal.cwd``, same-named MCP servers and ``antigravity-imports`` skills are copies of
+    the profile running the import, not the user's settings for this project, so the project's own
+    values replace them, as the preview (run before the profile exists) promised. A same-named skill
+    in another category stays a conflict: two skills with one name are ambiguous."""
 
     def __init__(self, source_root: Path, target_root: Path, *, project: bool = False,
-                 execute: bool = False, overwrite: bool = False) -> None:
+                 execute: bool = False, overwrite: bool = False, fresh: bool = False) -> None:
         super().__init__(AGENT, source_root, target_root, execute=execute, overwrite=overwrite)
         self.project = project
+        self.fresh = fresh
 
     def run(self) -> dict[str, Any]:
         if not self.source_root.is_dir():
@@ -123,6 +130,9 @@ class AntigravityImporter(AgentImporter):
         self._import_instructions("project-rules", root,
                                   [root / "GEMINI.md", agents / "AGENTS.md", agents / "GEMINI.md"])
         self._import_rules([agents / "rules", root / ".agent" / "rules"])
+        if self.fresh:  # the clone's copy of a skill this project brings is refreshed, not a conflict
+            skills = agents / "skills"
+            self.sync_skills = {p.name: None for p in skills.iterdir() if p.is_dir()} if skills.is_dir() else {}
         self.import_skills(agents / "skills")
         self._import_mcp(agents / "mcp_config.json")
         self._report_workflows([agents / "workflows"])
@@ -176,7 +186,11 @@ class AntigravityImporter(AgentImporter):
             mapped[name] = {**{k: v for k, v in srv.items() if k not in ("serverUrl", "httpUrl")},
                             **({"url": url} if url else {})}
         if mapped:
-            self.import_mcp_servers(mapped, kind="mcp-servers")
+            overwrite, self.overwrite = self.overwrite, self.overwrite or self.fresh
+            try:
+                self.import_mcp_servers(mapped, kind="mcp-servers")
+            finally:
+                self.overwrite = overwrite
 
     @staticmethod
     def _mcp_blocker(srv: Any) -> str:
@@ -248,7 +262,7 @@ class AntigravityImporter(AgentImporter):
             self.record("project-folder", self.source_root, destination, "skipped",
                         "terminal.cwd already points at this folder")
             return
-        if current not in ("", ".") and not self.overwrite:
+        if current not in ("", ".") and not (self.overwrite or self.fresh):
             self.record("project-folder", self.source_root, destination, "conflict",
                         f"terminal.cwd is already {current}")
             return

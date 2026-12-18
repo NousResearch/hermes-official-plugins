@@ -231,7 +231,9 @@ personal customizations go into the profile running the import; **each project f
 (`antigravity-<folder name>`, then `-2`, `-3` when two folders share a name), so two projects with a
 `deploy` skill each keep theirs. The preview lists every destination before anything is created, and the
 profiles (a clone of the current one, like `hermes profile create --clone`) are made only once you confirm.
-Re-running reuses the profile whose `terminal.cwd` is that folder.
+In a profile the import just created, the project's folder, MCP servers and skills replace the copies the
+clone brought along. Re-running reuses the profile whose `terminal.cwd` is that folder, and keeps any
+changes you made there since.
 
 | Antigravity | Hermes |
 |---|---|

@@ -560,7 +560,7 @@ def import_agent_command(args) -> None:
             return
         if not prompt_yes_no("Proceed with import?", default=True):
             print_info("Import cancelled.")
-            if any(target is not None for target in targets):
+            if agent != ANTIGRAVITY and any(target is not None for target in targets):
                 print_info("The profiles created above stay; nothing was imported into them.")
             return
     source_digest = None
@@ -616,7 +616,7 @@ def _antigravity_source(args, hermes_home: Path):
     from .antigravity import DEFAULT_DIR, AntigravityImporter, plan_project_profiles
 
     personal = Path(args.source or Path.home() / DEFAULT_DIR).expanduser().resolve()
-    folders = [Path(p).expanduser().resolve() for p in (args.project or [])]
+    folders = list(dict.fromkeys(Path(p).expanduser().resolve() for p in (args.project or [])))
     missing = [f for f in folders if not f.is_dir()]
     if missing or not (personal.is_dir() or folders):
         print()
@@ -625,6 +625,7 @@ def _antigravity_source(args, hermes_home: Path):
         print_info("Point at it: hermes import-agent antigravity --source ~/.gemini --project <folder>")
         raise SystemExit(1)
     plans = plan_project_profiles(folders, _profile_home, get_default_hermes_root() / "profiles")
+    new_profiles = {p.profile for p in plans if not p.exists}
     targets: list[Optional[_BotTarget]] = [None] if personal.is_dir() else []
     targets += [_BotTarget(bot=str(p.folder), profile=p.profile, home=p.home) for p in plans]
 
@@ -633,12 +634,12 @@ def _antigravity_source(args, hermes_home: Path):
             return AntigravityImporter(personal, hermes_home.resolve(), execute=execute,
                                        overwrite=args.overwrite)
         return AntigravityImporter(Path(target.bot), target.home, project=True, execute=execute,
-                                   overwrite=args.overwrite)
+                                   overwrite=args.overwrite, fresh=target.profile in new_profiles)
 
     label = _tilde(personal) if personal.is_dir() else "(no ~/.gemini; project folders only)"
     label += "".join(f"\n  Project:     {_tilde(p.folder)} → profile '{p.profile}'"
                      + ("" if p.exists else " (created when you confirm)") for p in plans)
-    return make_importer, label, targets, {p.profile for p in plans if not p.exists}
+    return make_importer, label, targets, new_profiles
 
 
 def _create_project_profiles(targets: list[Optional[_BotTarget]],

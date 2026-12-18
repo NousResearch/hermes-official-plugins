@@ -141,14 +141,16 @@ _MAX_RELAY_RESPONSE_BYTES = 64 * 1024  # 64 KiB cap for relay /notify responses 
 
 
 def _read_bounded_response(resp, *, max_bytes: int = _MAX_RELAY_RESPONSE_BYTES, deadline: float | None = None) -> bytes:
-    """Read an HTTP response in bounded chunks, enforcing both a byte cap and a total deadline."""
+    """Cap response body bytes and check the deadline between reads."""
     chunks: list[bytes] = []
     total = 0
     while True:
         if deadline is not None and time.monotonic() > deadline:
             raise TimeoutError("Relay response exceeded total deadline")
         to_read = min(8192, max_bytes - total + 1)
-        chunk = resp.read(to_read)
+        chunk = resp.read1(to_read)
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("Relay response exceeded total deadline")
         if not chunk:
             break
         total += len(chunk)

@@ -513,9 +513,9 @@ class DesktopActiveTests(PresenceTestCase):
         posted = []
         response = MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = b'{"status": "sent"}'
 
         def urlopen(request, timeout):
+            response.read1.side_effect = [b'{"status": "sent"}', b""]
             posted.append(json.loads(request.data))
             return response
 
@@ -525,10 +525,12 @@ class DesktopActiveTests(PresenceTestCase):
                 with self.subTest(sealing=sealing, kind=kind), \
                         patch.object(self.adapter.privacy, "load_key", load_key), \
                         patch.object(self.adapter.privacy, "_home", lambda: self.home), \
+                        patch.object(self.adapter, "SendResult", types.SimpleNamespace), \
                         patch.object(self.adapter.pairing, "open_relay_request", urlopen):
                     posted.clear()
                     metadata = {"kind": kind, "source": "gui", "session_id": "s", "desktop_active": True}
-                    asyncio.run(relay.send("chat", "Hello", metadata=metadata))
+                    result = asyncio.run(relay.send("chat", "Hello", metadata=metadata))
+                    self.assertTrue(result.success, getattr(result, "error", None))
                     [body] = posted
                     self.assertEqual(body["kind"], kind)
                     self.assertNotIn("desktop_active", body["hermes"])

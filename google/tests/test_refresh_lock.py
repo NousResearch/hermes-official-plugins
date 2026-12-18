@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 import sys
 import threading
 import time
+import types
 
 import httpx
 import pytest
@@ -64,3 +67,34 @@ def test_refresh_waits_for_a_peer_process_rotation(tmp_path, force):
 
     assert posted == (["rt-v2"] if force else [])  # the spent rt-v1 is never sent
     assert result["access_token"] == ("at-v3" if force else "at-v2")
+
+
+def test_windows_lock_retries_contention_but_raises_permanent_errors(tmp_path, monkeypatch):
+    store_mod = load_plugin_module("account_store")
+    store = store_mod.GoogleAccountStore(store_path=tmp_path / "google_accounts.json", auto_detect_keychain=False)
+    errors: list[int] = []
+    calls: list[int] = []
+
+    def locking(_fd, mode, _nbytes):
+        if mode == fake.LK_NBLCK:
+            calls.append(mode)
+            if len(calls) > 20:  # bounded stand-in for "spins forever"
+                raise RuntimeError("still retrying a permanent lock error")
+            if errors:
+                raise OSError(errors.pop(0), "injected")
+
+    fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(os, "name", "nt")
+
+    errors[:] = [errno.EACCES, errno.EDEADLK]  # another process holds the byte: wait, then lock
+    with store._locked():
+        pass
+    assert len(calls) == 3
+
+    calls.clear()
+    errors[:] = [errno.EBADF] * 30  # permanent: surface at once, never spin
+    with pytest.raises(OSError) as exc:
+        with store._locked():
+            pass
+    assert exc.value.errno == errno.EBADF and len(calls) == 1

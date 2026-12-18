@@ -33,6 +33,8 @@ _TIES_NAME = ".ties.json"
 _NAME_RE = re.compile(r"[^A-Za-z0-9 _\-]+")
 _IMPORT_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 _ties_lock = threading.Lock()
+# A parked import is fetched within minutes; one left by a killed gateway is swept on the next import.
+_IMPORT_MAX_AGE_S = 3600
 
 
 class LibraryError(ValueError):
@@ -248,6 +250,7 @@ def save_import(payload: str) -> str:
     key = secrets.token_hex(16)
     folder = _imports_dir()
     folder.mkdir(parents=True, exist_ok=True)
+    prune(folder, "*.json", _IMPORT_MAX_AGE_S)
     _atomic_write(folder / f"{key}.json", payload.encode("utf-8"))
     return key
 
@@ -267,6 +270,17 @@ def read_import(key: object) -> str:
 
 def drop_import(key: object) -> None:
     _import_path(key).unlink(missing_ok=True)
+
+
+def prune(folder: Path, pattern: str, max_age_s: float) -> None:
+    """Delete the files in ``folder`` matching ``pattern`` that were last written over ``max_age_s`` ago."""
+    cutoff = time.time() - max_age_s
+    for path in folder.glob(pattern):
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:  # in use (Windows) or already gone: the next sweep gets it
+            pass
 
 
 def _read_ties() -> dict[str, str]:

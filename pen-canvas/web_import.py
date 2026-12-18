@@ -7,10 +7,10 @@ itself and gets one built from a request queue this module services over the tas
 
 - ``eval``: a script the capture could not run in the page itself (a CSP without ``'unsafe-eval'``),
   sent with ``Runtime.evaluate``, which CSP does not apply to; its value is handed back in the page.
-- ``fetch``: an image or font, loaded by the browser's own network stack with the page's cookies
-  (``Network.loadNetworkResource``), so cross-origin assets need no CORS. That load obeys the page's
-  CSP ``connect-src``; an asset it refuses is downloaded here instead, without cookies. Private and
-  internal addresses are refused either way (every redirect hop too), the boundary the browser tools keep.
+- ``fetch``: an image or font, downloaded here (no CORS applies) without the page's cookies. Every
+  hop, redirects included, is checked first: private and internal addresses are refused, the boundary
+  the browser tools keep. (The browser's own loader follows redirects out of sight, so a public asset
+  could bounce it to a local address with the page's cookies; it is not used.)
 - ``cdp``: ``Page.captureScreenshot`` for canvases, videos and cross-origin media the crawl cannot read.
 
 The result is the payload pen.dev's editor accepts as a browser import (``browser-import`` on its
@@ -56,7 +56,7 @@ def page_session(task_id: str) -> Any:
         raise CaptureError("Web import needs this plugin to run inside Hermes: set plugins.isolation to "
                            "in_process (the default) and restart Hermes.")
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from browser.supervisor import SUPERVISOR_REGISTRY
     except ImportError as exc:  # a Hermes without the published CDP seam
         raise CaptureError("This Hermes cannot reach the agent's browser from a plugin: update Hermes.") from exc
     supervisor = SUPERVISOR_REGISTRY.get(task_id) if task_id else None
@@ -85,7 +85,6 @@ class _Page:
     def __init__(self, cdp: Any):
         self.cdp, self.session = cdp, cdp.page_session_id
         self._global_id: Optional[str] = None
-        self._frame_id: Optional[str] = None
 
     def call(self, method: str, params: dict, timeout: float = _CALL_TIMEOUT_S) -> dict:
         reply = self.cdp.call(method, params, session_id=self.session, timeout=timeout)
@@ -97,18 +96,24 @@ class _Page:
             raise CaptureError(f"the page refused the capture script: {_exception_text(result)}")
         return (result.get("result") or {}).get("value")
 
+    def release(self, object_id: Optional[str]) -> None:
+        """Let the page's V8 heap drop an object CDP handed us a reference to."""
+        if object_id:
+            try:
+                self.call("Runtime.releaseObject", {"objectId": object_id})
+            except Exception:  # health: allow BLE001 -- gone with its page or context either way
+                pass
+
+    def close(self) -> None:
+        self.release(self._global_id)
+        self._global_id = None
+
     def call_in_page(self, function: str, *args: dict, timeout: float = _CALL_TIMEOUT_S) -> None:
         if self._global_id is None:
             remote = self.call("Runtime.evaluate", {"expression": "globalThis"}).get("result") or {}
             self._global_id = remote.get("objectId")
         self.call("Runtime.callFunctionOn", {"functionDeclaration": function, "objectId": self._global_id,
                                              "arguments": list(args)}, timeout)
-
-    def frame_id(self) -> str:
-        if self._frame_id is None:
-            tree = self.call("Page.getFrameTree", {})
-            self._frame_id = str(((tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
-        return self._frame_id
 
 
 def _exception_text(result: dict) -> str:
@@ -162,6 +167,7 @@ def capture(task_id: str, *, selector: Optional[str] = None, width: int = DESKTO
                 page.call("Emulation.clearDeviceMetricsOverride", {})
         except Exception:  # health: allow BLE001 -- the page may have navigated; nothing left to restore
             pass
+        page.close()
     return {"payload": payload, "url": url, "title": str(info.get("title") or ""), "warnings": warnings}
 
 
@@ -188,7 +194,7 @@ def _serve(page: _Page, request: dict) -> None:
         if kind == "eval":
             _serve_eval(page, rid, str(request.get("code") or ""))
         elif kind == "fetch":
-            answer = _fetch(page, str(request.get("url") or ""), str(request.get("method") or "GET"))
+            answer = _fetch(str(request.get("url") or ""), str(request.get("method") or "GET"))
             page.call_in_page(f"function (v) {{ {GLOBAL}.settle({rid}, v) }}", {"value": answer}, timeout=60.0)
         elif kind == "cdp" and request.get("method") == _SCREENSHOT:
             result = page.call(_SCREENSHOT, dict(request.get("params") or {}), timeout=60.0)
@@ -214,29 +220,18 @@ def _serve_eval(page: _Page, rid: int, code: str) -> None:
         argument = {"value": remote["value"]}
     else:
         argument = {}
-    page.call_in_page(f"function (v) {{ {GLOBAL}.settle({rid}, v) }}", argument, timeout=60.0)
+    try:
+        page.call_in_page(f"function (v) {{ {GLOBAL}.settle({rid}, v) }}", argument, timeout=60.0)
+    finally:
+        page.release(remote.get("objectId"))  # the capture holds the value now; CDP's handle can go
 
 
-def _fetch(page: _Page, url: str, method: str) -> dict:
+def _fetch(url: str, method: str) -> dict:
     if method.upper() != "GET":
         raise CaptureError(f"only GET downloads are supported, not {method}")
     if not url.lower().startswith(("http://", "https://")) or _private_url(url):
         raise CaptureError(f"refused to download {url[:120]} (not a public web address)")
-    try:
-        loaded = page.call("Network.loadNetworkResource", {
-            "frameId": page.frame_id(), "url": url,
-            "options": {"disableCache": False, "includeCredentials": True}}, timeout=60.0)
-    except RuntimeError as exc:
-        if "CSP" not in str(exc):
-            raise
-        return _direct_fetch(url)
-    resource = loaded.get("resource") or {}
-    if not resource.get("success"):
-        raise CaptureError(f"download failed: {resource.get('netErrorName') or resource.get('httpStatusCode')}")
-    body = _read_stream(page, str(resource.get("stream") or "")) if resource.get("stream") else b""
-    headers = {str(k).lower(): str(v) for k, v in (resource.get("headers") or {}).items()}
-    return {"status": int(resource.get("httpStatusCode") or 200), "headers": headers,
-            "base64": base64.b64encode(body).decode("ascii")}
+    return _direct_fetch(url)
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
@@ -247,7 +242,7 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def _direct_fetch(url: str) -> dict:
-    """An asset the page's CSP kept the browser from loading for us: a plain GET from here."""
+    """A page asset: a plain GET from here, every redirect hop checked."""
     opener = urllib.request.build_opener(_CheckedRedirects)
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Hermes pen-canvas web import)"})
     try:
@@ -259,26 +254,6 @@ def _direct_fetch(url: str) -> dict:
     if len(body) > _MAX_ASSET_BYTES:
         raise CaptureError("asset larger than 32 MB")
     return {"status": status, "headers": headers, "base64": base64.b64encode(body).decode("ascii")}
-
-
-def _read_stream(page: _Page, handle: str) -> bytes:
-    chunks, total = [], 0
-    try:
-        while True:
-            part = page.call("IO.read", {"handle": handle, "size": 1 << 20}, timeout=60.0)
-            data = str(part.get("data") or "")
-            blob = base64.b64decode(data) if part.get("base64Encoded") else data.encode("utf-8")
-            total += len(blob)
-            if total > _MAX_ASSET_BYTES:
-                raise CaptureError("asset larger than 32 MB")
-            chunks.append(blob)
-            if part.get("eof"):
-                return b"".join(chunks)
-    finally:
-        try:
-            page.call("IO.close", {"handle": handle})
-        except Exception:  # health: allow BLE001 -- the stream is gone with its page either way
-            pass
 
 
 def _private_url(url: str) -> bool:

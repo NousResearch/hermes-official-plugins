@@ -72,3 +72,24 @@ test('answers the editor from the host, then runs its tools once it is ready', a
   editor.close()
   await assert.rejects(bridge.callTool('execute', {}), /not connected/)
 })
+
+test('a reload or close fails what was waiting on the old editor at once, not at its timeout', { timeout: 5000 }, async () => {
+  const bridge = new PenBridge(DOC, { onSelection: () => undefined }, () => 'light')
+  const first = editorWindow()
+
+  bridge.connect(first)
+  first.seen.port.postMessage({ kind: 'ready' })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const inFlight = bridge.callTool('execute', { input: 'Print(1)' })
+
+  bridge.connect(editorWindow()) // the editor re-posted pen:ready
+  await assert.rejects(inFlight, /reloaded/)
+
+  const loading = bridge.whenReady(60_000)
+
+  bridge.dispose()
+  await assert.rejects(loading, /closed/)
+  await assert.rejects(bridge.whenReady(60_000), /closed/)
+  first.seen.port.close()
+})

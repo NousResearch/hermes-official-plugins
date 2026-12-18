@@ -3,8 +3,8 @@
 // drives it: the capturer expects an Electron WebContents, so it gets one built from a request queue the
 // Python side polls. Scripts run in the page directly (the capture's own crawl); when the page's CSP
 // forbids eval they go through CDP instead (Runtime.evaluate is exempt). Asset downloads always go
-// through the browser's network stack from the Python side (Network.loadNetworkResource: the page's
-// cookies, no CORS), and screenshots of canvases and cross-origin media through Page.captureScreenshot.
+// through the Python side (a plain download, every redirect hop checked against private addresses, no
+// CORS), and screenshots of canvases and cross-origin media through Page.captureScreenshot.
 // Nothing here touches the page beyond what the capture reads; `dispose()` removes the global.
 import { PenCapturer } from '@pen.dev/sdk/electron'
 
@@ -114,6 +114,10 @@ function install() {
       }
 
       waiters.clear()
+      // A cancelled or timed-out capture can hold a large payload: let it go with the page's handle.
+      payload = ''
+      queue.length = 0
+      warnings.length = 0
       delete (window as unknown as Record<string, unknown>)[GLOBAL]
     },
     fail(id: number, message: string) {

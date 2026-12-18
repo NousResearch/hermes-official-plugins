@@ -50,14 +50,25 @@ interface PortLike {
 const SAVE_OK = new Set([0, 1])
 export const TOOL_TIMEOUT_MS = 120_000
 const READY_TIMEOUT_MS = 45_000
+const SAVE_TIMEOUT_MS = 15_000
 const AGENT_CURSOR: [number, number, number] = [0.98, 0.76, 0.2]
+
+/** Reject and forget every waiter in `waiters` (a Map of requests or a Set of ready waiters). */
+function settle(waiters: Map<string, Pending> | Set<Pending>, reason: string): void {
+  for (const waiter of waiters.values()) {
+    clearTimeout(waiter.timer)
+    waiter.reject(new Error(reason))
+  }
+
+  waiters.clear()
+}
 
 export class PenBridge {
   readonly doc: PenDoc
   private port: PortLike | null = null
   private pending = new Map<string, Pending>()
   private counter = 0
-  private readyWaiters: Array<() => void> = []
+  private readyWaiters = new Set<Pending>()
   private isReady = false
   private disposed = false
   toolNames: string[] = []
@@ -79,7 +90,8 @@ export class PenBridge {
       return
     }
 
-    this.port?.close()
+    // Requests sent over the old channel get no answer on the new one: fail them now, not at their timeout.
+    this.closePort('The canvas reloaded; try again.')
     this.isReady = false
     this.port = channel.port1 as unknown as PortLike
     this.port.onmessage = event => void this.receive(event.data)
@@ -110,13 +122,21 @@ export class PenBridge {
       return Promise.resolve()
     }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('The canvas did not finish loading in time.')), timeoutMs)
+    if (this.disposed) {
+      return Promise.reject(new Error('The canvas closed.'))
+    }
 
-      this.readyWaiters.push(() => {
-        clearTimeout(timer)
-        resolve()
-      })
+    return new Promise((resolve, reject) => {
+      const waiter: Pending = {
+        reject,
+        resolve: () => resolve(),
+        timer: setTimeout(() => {
+          this.readyWaiters.delete(waiter)
+          reject(new Error('The canvas did not finish loading in time.'))
+        }, timeoutMs)
+      }
+
+      this.readyWaiters.add(waiter)
     })
   }
 
@@ -154,13 +174,13 @@ export class PenBridge {
   }
 
   /** Flush pending edits (they arrive as a storage-write). False when nothing could be saved. */
-  async save(): Promise<boolean> {
+  async save(timeoutMs = SAVE_TIMEOUT_MS): Promise<boolean> {
     if (!this.isReady) {
       return true
     }
 
     try {
-      return SAVE_OK.has(Number(await this.request('save', undefined, 15_000)))
+      return SAVE_OK.has(Number(await this.request('save', undefined, timeoutMs)))
     } catch {
       return false
     }
@@ -172,15 +192,18 @@ export class PenBridge {
 
   dispose(): void {
     this.disposed = true
+    this.closePort('The canvas closed.')
+    settle(this.readyWaiters, 'The canvas closed.')
+  }
 
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer)
-      pending.reject(new Error('The canvas closed.'))
+  private closePort(reason: string): void {
+    settle(this.pending, reason)
+
+    if (this.port) {
+      this.port.onmessage = null
+      this.port.close()
+      this.port = null
     }
-
-    this.pending.clear()
-    this.port?.close()
-    this.port = null
   }
 
   private async receive(message: unknown): Promise<void> {
@@ -189,7 +212,13 @@ export class PenBridge {
     switch (msg?.kind) {
       case 'ready':
         this.isReady = true
-        this.readyWaiters.splice(0).forEach(fn => fn())
+
+        for (const waiter of this.readyWaiters) {
+          clearTimeout(waiter.timer)
+          waiter.resolve(undefined)
+        }
+
+        this.readyWaiters.clear()
 
         return
       case 'response': {

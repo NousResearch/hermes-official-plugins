@@ -23,6 +23,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { PenBridge, type PenDoc, type PenHost } from './bridge.ts'
 import { asBytes, fromBase64, toBase64 } from './bytes.ts'
+import { type Live as LiveOf, LiveCanvas } from './live.ts'
 
 const PLUGIN_ID = 'pen-canvas'
 const WORKSPACE_ID = 'pen-canvas'
@@ -30,6 +31,8 @@ const EDITOR_URL = 'https://app.pen.dev/new?embed'
 const EDITOR_ORIGIN = 'https://app.pen.dev'
 // Under the tool's own 300 s wait: the editor converts a large page (images, fonts, many nodes) in seconds.
 const IMPORT_TIMEOUT_MS = 280_000
+// Plugin teardown makes one short save attempt; the editor autosaves every few seconds anyway.
+const TEARDOWN_SAVE_MS = 3_000
 
 interface LibraryItem extends PenDoc {
   created_at: number
@@ -37,12 +40,7 @@ interface LibraryItem extends PenDoc {
   updated_at: number
 }
 
-interface Live {
-  bridge: PenBridge
-  doc: PenDoc
-  epoch: number
-  sessionId: null | string
-}
+type Live = LiveOf<PenBridge>
 
 type Listener = () => void
 
@@ -76,8 +74,11 @@ function errorText(error: unknown): string {
 }
 
 function createCanvas(ctx: PluginContext) {
-  let live: Live | null = null
-  let epoch = 0
+  // A failed save keeps the canvas live and says so (live.ts); doing the same thing again retries.
+  const canvas = new LiveCanvas<PenBridge>(
+    next => new PenBridge(next.doc, penHost(() => next.doc), themeNow),
+    message => host.notify({ kind: 'error', message })
+  )
   let frame: HTMLIFrameElement | null = null
   let closeWorkspace: (() => void) | null = null
   const listeners = new Set<Listener>()
@@ -86,96 +87,99 @@ function createCanvas(ctx: PluginContext) {
   const rest = <T,>(path: string, body?: unknown) =>
     ctx.rest<T>(path, body === undefined ? undefined : { body, method: 'POST', timeoutMs: 60_000 })
 
-  const themeNow = (): 'dark' | 'light' =>
-    typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  function themeNow(): 'dark' | 'light' {
+    return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  }
 
-  const penHost = (doc: () => PenDoc): PenHost => ({
-    hasAsset: async (d, key) => (await rest<{ exists: boolean }>('/asset/has', { key, path: d.path })).exists,
-    listDocuments: async () => {
-      const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
+  function penHost(doc: () => PenDoc): PenHost {
+    return {
+      hasAsset: async (d, key) => (await rest<{ exists: boolean }>('/asset/has', { key, path: d.path })).exists,
+      listDocuments: async () => {
+        const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
 
-      return items.map(item => ({
-        kind: 0,
-        name: item.name,
-        preview: { kind: 0 },
-        timestamps: { createdAt: item.created_at, lastEditedAt: item.updated_at, lastOpenedAt: item.updated_at },
-        uri: item.uri
-      }))
-    },
-    load: d => rest('/load', { path: d.path }),
-    onSelection: () => emit(),
-    openDocument: async uri => {
-      const sessionId = live?.sessionId ?? null
+        return items.map(item => ({
+          kind: 0,
+          name: item.name,
+          preview: { kind: 0 },
+          timestamps: { createdAt: item.created_at, lastEditedAt: item.updated_at, lastOpenedAt: item.updated_at },
+          uri: item.uri
+        }))
+      },
+      load: d => rest('/load', { path: d.path }),
+      onSelection: () => emit(),
+      openDocument: async uri => {
+        const sessionId = canvas.current?.sessionId ?? null
 
-      if (!uri) {
-        await openDoc(sessionId, await rest<PenDoc>('/create', { name: 'Untitled' }))
+        if (!uri) {
+          await openDoc(sessionId, () => rest<PenDoc>('/create', { name: 'Untitled' }))
 
-        return
-      }
-
-      const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
-      const found = items.find(item => item.uri === uri)
-
-      if (!found) {
-        throw new Error('That canvas is no longer in the library.')
-      }
-
-      await openDoc(sessionId, found)
-    },
-    openLink: async url => {
-      const parsed = new URL(url)
-
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        throw new Error(`not a web link: ${url}`)
-      }
-
-      if (!(await ctx.os.openExternal(parsed.href))) {
-        window.open(parsed.href, '_blank', 'noopener,noreferrer')
-      }
-    },
-    previews: async uris => {
-      const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
-      const byUri = new Map(items.map(item => [item.uri, item.path]))
-      const paths = uris.map(uri => byUri.get(uri)).filter((p): p is string => Boolean(p))
-      const { previews } = await rest<{ previews: Record<string, string> }>('/previews', { paths })
-      const out: Record<string, Uint8Array> = {}
-
-      for (const item of items) {
-        const data = previews[item.path]
-
-        if (data && uris.includes(item.uri)) {
-          out[item.uri] = fromBase64(data)
+          return
         }
-      }
 
-      return out
-    },
-    readAsset: async (d, key) => {
-      const { data } = await rest<{ data: null | string }>('/asset', { key, path: d.path })
+        const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
+        const found = items.find(item => item.uri === uri)
 
-      return data ? fromBase64(data) : undefined
-    },
-    removeDocuments: async (uris, removal) => {
-      if (removal !== 1) {
-        return []
-      }
-
-      const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
-      const removed: string[] = []
-
-      for (const item of items) {
-        if (uris.includes(item.uri) && item.path !== doc().path) {
-          await rest('/delete', { path: item.path })
-          removed.push(item.uri)
+        if (!found) {
+          throw new Error('That canvas is no longer in the library.')
         }
-      }
 
-      return removed
-    },
-    save: async (d, content) => void (await rest('/save', { content, path: d.path })),
-    savePreview: async (d, image) => void (await rest('/preview', { data: toBase64(asBytes(image)), path: d.path })),
-    writeAsset: async (d, key, data) => void (await rest('/asset/write', { data: toBase64(asBytes(data)), key, path: d.path }))
-  })
+        await openDoc(sessionId, found)
+      },
+      openLink: async url => {
+        const parsed = new URL(url)
+
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          throw new Error(`not a web link: ${url}`)
+        }
+
+        if (!(await ctx.os.openExternal(parsed.href))) {
+          window.open(parsed.href, '_blank', 'noopener,noreferrer')
+        }
+      },
+      previews: async uris => {
+        const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
+        const byUri = new Map(items.map(item => [item.uri, item.path]))
+        const paths = uris.map(uri => byUri.get(uri)).filter((p): p is string => Boolean(p))
+        const { previews } = await rest<{ previews: Record<string, string> }>('/previews', { paths })
+        const out: Record<string, Uint8Array> = {}
+
+        for (const item of items) {
+          const data = previews[item.path]
+
+          if (data && uris.includes(item.uri)) {
+            out[item.uri] = fromBase64(data)
+          }
+        }
+
+        return out
+      },
+      readAsset: async (d, key) => {
+        const { data } = await rest<{ data: null | string }>('/asset', { key, path: d.path })
+
+        return data ? fromBase64(data) : undefined
+      },
+      removeDocuments: async (uris, removal) => {
+        if (removal !== 1) {
+          return []
+        }
+
+        const { items } = await ctx.rest<{ items: LibraryItem[] }>('/library')
+        const removed: string[] = []
+
+        for (const item of items) {
+          if (uris.includes(item.uri) && item.path !== doc().path) {
+            await rest('/delete', { path: item.path })
+            removed.push(item.uri)
+          }
+        }
+
+        return removed
+      },
+      save: async (d, content) => void (await rest('/save', { content, path: d.path })),
+      savePreview: async (d, image) => void (await rest('/preview', { data: toBase64(asBytes(image)), path: d.path })),
+      writeAsset: async (d, key, data) => void (await rest('/asset/write', { data: toBase64(asBytes(data)), key, path: d.path }))
+    }
+  }
 
   function showWorkspace() {
     if (typeof host.openWorkspace !== 'function') {
@@ -189,56 +193,43 @@ function createCanvas(ctx: PluginContext) {
       onClose: () => {
         // The tab is already gone: its editor cannot flush any more (it autosaves every few seconds).
         closeWorkspace = null
-        closeDoc()
+        frame = null
+        canvas.drop()
+        emit()
       },
       render: () => <CanvasWorkspace canvas={api} />,
       surface: 'tool-panel',
       tabLead: () => <sdk.Codicon name="paintcan" size={14} />,
-      title: live ? `Canvas · ${live.doc.name}` : 'Canvas'
+      title: canvas.current ? `Canvas · ${canvas.current.doc.name}` : 'Canvas'
     })
   }
 
-  /** Make `doc` this window's live canvas for `sessionId` (saving the one it replaces) and show it. */
-  async function openDoc(sessionId: null | string, doc: PenDoc): Promise<Live> {
-    if (live && live.doc.path === doc.path) {
-      live.sessionId = sessionId ?? live.sessionId
-    } else {
-      if (live) {
-        await live.bridge.save()
-        live.bridge.dispose()
-      }
-
-      epoch += 1
-      const next: Live = { bridge: null as unknown as PenBridge, doc, epoch, sessionId }
-
-      next.bridge = new PenBridge(doc, penHost(() => next.doc), themeNow)
-      live = next
-    }
+  /**
+   * Make `doc` (or the new canvas `make()` returns) this window's live canvas for `sessionId` and show
+   * it. The canvas it replaces is saved first; when that save fails it stays live and this throws.
+   */
+  async function openDoc(sessionId: null | string, doc: PenDoc | (() => Promise<PenDoc>)): Promise<Live> {
+    const current = await canvas.open(sessionId, doc)
 
     if (sessionId) {
-      await rest('/tie', { path: doc.path, session: sessionId }).catch(() => undefined)
+      await rest('/tie', { path: current.doc.path, session: sessionId }).catch(() => undefined)
     }
 
     showWorkspace()
     emit()
 
-    return live
+    return current
   }
 
-  function closeDoc() {
-    const current = live
-
-    live = null
+  /**
+   * Save the live canvas, then put its tab away (the file stays in the library). A failed save keeps
+   * it open and throws, unless `force` (plugin teardown).
+   */
+  async function saveAndClose(force = false) {
+    await canvas.close(force, force ? TEARDOWN_SAVE_MS : undefined)
     frame = null
-    current?.bridge.dispose()
-    emit()
-  }
-
-  /** Save the live canvas, then put its tab away (the file stays in the library). */
-  async function saveAndClose() {
-    await live?.bridge.save()
     closeWorkspace?.()
-    closeDoc()
+    emit()
   }
 
   async function tieFor(sessionId: string): Promise<PenDoc | null> {
@@ -251,6 +242,8 @@ function createCanvas(ctx: PluginContext) {
 
   /** The live canvas for `sessionId`, reopening the chat's tied canvas when this window has none. */
   async function liveFor(sessionId: string, allowOpen: boolean): Promise<Live> {
+    const live = canvas.current
+
     if (live && live.sessionId === sessionId) {
       return live
     }
@@ -295,7 +288,7 @@ function createCanvas(ctx: PluginContext) {
       return openDoc(sessionId, tied)
     }
 
-    return openDoc(sessionId, await rest<PenDoc>('/create', { name: name || 'Untitled' }))
+    return openDoc(sessionId, () => rest<PenDoc>('/create', { name: name || 'Untitled' }))
   }
 
   async function toolList(bridge: PenBridge) {
@@ -308,6 +301,7 @@ function createCanvas(ctx: PluginContext) {
   async function onToolRequest(request: PluginRequest): Promise<unknown> {
     const { action, args = {} } = (request.payload ?? {}) as { action?: string; args?: Record<string, unknown> }
     const sessionId = request.sessionId
+    const live = canvas.current
     const ours = Boolean(live && live.sessionId === sessionId)
 
     // The host asks one window at a time. Another profile's chat is never ours to act on (its canvases
@@ -384,6 +378,7 @@ function createCanvas(ctx: PluginContext) {
 
   function onWindowMessage(event: MessageEvent) {
     const data = event.data as { type?: unknown } | null
+    const live = canvas.current
 
     if (!live || !frame || event.source !== frame.contentWindow || data?.type !== 'pen:ready') {
       return
@@ -396,13 +391,19 @@ function createCanvas(ctx: PluginContext) {
     live.bridge.connect(event.source as Window)
   }
 
+  /** The OS switched between light and dark: tell the live editor. */
+  function onThemeChange() {
+    canvas.current?.bridge.notifyTheme(themeNow())
+  }
+
   const api = {
     attachFrame,
-    closeDoc: saveAndClose,
-    current: () => live,
+    // Plugin teardown: one short save attempt, then the tab goes regardless.
+    closeDoc: () => saveAndClose(true),
+    current: () => canvas.current,
     library: async () => (await ctx.rest<{ items: LibraryItem[] }>('/library')).items,
-    newCanvas: async (name = 'Untitled') => openDoc(focusedSession(), await rest<PenDoc>('/create', { name })),
-    open: (doc: PenDoc) => openDoc(focusedSession() ?? live?.sessionId ?? null, doc),
+    newCanvas: async (name = 'Untitled') => openDoc(focusedSession(), () => rest<PenDoc>('/create', { name })),
+    open: (doc: PenDoc) => openDoc(focusedSession() ?? canvas.current?.sessionId ?? null, doc),
     showLibrary: () => showWorkspace(),
     subscribe: (fn: Listener) => {
       listeners.add(fn)
@@ -412,7 +413,7 @@ function createCanvas(ctx: PluginContext) {
     supportsSiteOrigin
   }
 
-  return { api, onToolRequest, onWindowMessage }
+  return { api, onThemeChange, onToolRequest, onWindowMessage }
 }
 
 type CanvasApi = ReturnType<typeof createCanvas>['api']
@@ -530,9 +531,14 @@ const plugin: HermesPlugin = {
   id: PLUGIN_ID,
   name: 'Pen Canvas',
   register(ctx) {
-    const { api, onToolRequest, onWindowMessage } = createCanvas(ctx)
+    const { api, onThemeChange, onToolRequest, onWindowMessage } = createCanvas(ctx)
+    const scheme = window.matchMedia?.('(prefers-color-scheme: dark)')
 
     ctx.addEventListener(window, 'message', onWindowMessage as EventListener)
+
+    if (scheme) {
+      ctx.addEventListener(scheme, 'change', onThemeChange)
+    }
 
     if (typeof ctx.onRequest === 'function') {
       ctx.onRequest('canvas', onToolRequest)

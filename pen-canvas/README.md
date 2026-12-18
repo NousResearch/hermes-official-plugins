@@ -54,10 +54,10 @@ The bundled `pen-canvas` skill walks the agent through pen's workflow.
   `capture/pen-capture.js`) inside the page the agent's browser shows, over the task's CDP connection
   (`SUPERVISOR_REGISTRY.capture`, the published handle onto `browser_exec`'s browser). The capturer
   expects an Electron `WebContents`; it gets one built from a request queue the tool services: scripts
-  the page's CSP would block go through `Runtime.evaluate`, images and fonts load through the browser's
-  network stack (`Network.loadNetworkResource`, the page's cookies, no CORS), and canvases and
-  cross-origin media through `Page.captureScreenshot`. Private and internal addresses are never
-  downloaded. The payload is parked under a one-time key; the Desktop half fetches it and hands it to
+  the page's CSP would block go through `Runtime.evaluate`, images and fonts are downloaded by the tool
+  (no CORS, and without the page's cookies, so a picture only a signed-in visitor can load comes
+  through as a warning), and canvases and cross-origin media through `Page.captureScreenshot`.
+  Private and internal addresses are never downloaded, redirect hops included. The payload is parked under a one-time key; the Desktop half fetches it and hands it to
   the editor's own `browser-import`. Needs `plugins.isolation: in_process` (the default).
 - The Desktop half (`src/` → `desktop/plugin.js`) embeds the editor in the SDK's `SandboxedFrame` with
   `siteOrigin` (the editor needs its own origin's storage; it still cannot reach the app) and speaks

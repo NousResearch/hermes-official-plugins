@@ -11,7 +11,7 @@ description: >
   tools, take screenshots and see what you selected. Pictures come from the image model you already use
   in Hermes (`hermes tools` → Image Generation), saved next to the canvas. Every canvas is a real `.pen`
   file in your Hermes home (`pens/`).
-requires_hermes: ">=1.0.0"
+requires_hermes: ">=1.0.3"
 provides_tools:
   - pen_canvas
 provides_hooks: []

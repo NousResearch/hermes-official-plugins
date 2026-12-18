@@ -43,6 +43,8 @@ _MAX_GUIDE_CHARS = 160_000
 _IMAGE_EXTENSIONS = {b"\x89PNG\r\n\x1a\n": "png", b"\xff\xd8\xff": "jpg", b"RIFF": "webp", b"GIF8": "gif"}
 _ASPECTS = ("landscape", "square", "portrait")
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_\-:/.]{1,128}$")
+# Screenshots are for the agent to look at in the turn that took them; a week covers a resumed chat.
+_SCREENSHOT_MAX_AGE_S = 7 * 24 * 3600
 
 SCHEMA = {
     "name": TOOL,
@@ -199,6 +201,7 @@ def _save_screenshot(data: str, mime: str) -> str | None:
     suffix = {"image/jpeg": "jpg", "image/webp": "webp"}.get(mime, "png")
     folder = get_hermes_home() / "cache" / "pen-canvas"
     folder.mkdir(parents=True, exist_ok=True)
+    _library().prune(folder, "screenshot-*", _SCREENSHOT_MAX_AGE_S)
     path = folder / f"screenshot-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.{suffix}"
     path.write_bytes(blob)
     return str(path)

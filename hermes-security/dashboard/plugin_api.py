@@ -68,10 +68,14 @@ def get_service():
         return _services[directory]
 
 
+def _redacted(text):
+    result = redact_secrets(text)
+    return result[0] if isinstance(result, tuple) else result
+
+
 def _redacted_traceback():
     """The current exception's traceback with secrets masked: messages can quote target text."""
-    result = redact_secrets(traceback.format_exc())
-    return result[0] if isinstance(result, tuple) else result
+    return _redacted(traceback.format_exc())
 
 
 def _error(code):
@@ -108,7 +112,10 @@ class SecurityRoute(APIRoute):
                 return JSONResponse({'error': {'code': exc.code, 'message': message}}, status_code=status)
             except SecurityError as exc:
                 if exc.code not in _ERRORS:
-                    _log.error('%s %s failed:\n%s', request.method, request.url.path, _redacted_traceback())
+                    # Our messages are fixed strings; a traceback or the cause's text would quote paths.
+                    cause = exc.__cause__ or exc.__context__
+                    _log.error('%s %s failed: %s: %s%s', request.method, request.url.path, type(exc).__name__,
+                               _redacted(str(exc)), f' (caused by {type(cause).__name__})' if cause else '')
                 return _error(exc.code)
             except Exception:
                 # The client only sees a generic message; the gateway log keeps the cause.

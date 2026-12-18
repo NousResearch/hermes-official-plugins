@@ -44,6 +44,7 @@ def _fake_decoder(monkeypatch, tmp_path, body: str):
 def test_streaming_decode_aborts_when_decoded_bytes_exceed_budget(monkeypatch, tmp_path):
     sfx = _load_sfx_tool()
     monkeypatch.setattr(sfx, "_MAX_PCM_BYTES", 1024)
+    monkeypatch.setattr(sfx, "_TIMEOUT", 5)  # a rejection that waited for the decoder would read ffmpeg_failed
     _fake_decoder(monkeypatch, tmp_path, "sys.stdout.buffer.write(b'\\0' * 200000); sys.stdout.flush(); time.sleep(60)")
     with pytest.raises(sfx.Failure) as exc_info:
         sfx._pcm_frames("ffmpeg", Path("bomb.opus"), channels=2, rate=48000)
@@ -57,6 +58,22 @@ def test_decoder_flooding_stderr_neither_hangs_nor_loses_the_error_code(monkeypa
     with pytest.raises(sfx.Failure) as exc_info:
         sfx._pcm_frames("ffmpeg", Path("broken.mp3"), channels=2, rate=48000)
     assert exc_info.value.code == "bad_input"
+
+
+def test_a_noisy_decoder_that_succeeds_does_not_have_its_stderr_loaded(monkeypatch, tmp_path):
+    import tracemalloc
+
+    sfx = _load_sfx_tool()
+    _fake_decoder(monkeypatch, tmp_path, "sys.stderr.write('warning\\n' * 3_000_000); "
+                                          "sys.stdout.buffer.write(b'\\1\\0' * 1000)")
+    tracemalloc.start()
+    try:
+        samples = sfx._pcm_frames("ffmpeg", Path("noisy.mp3"), channels=2, rate=48000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert list(samples) == [1] * 1000
+    assert peak < 2 * 2**20  # the 24 MB of stderr stays in its file
 
 
 def test_stalled_decoder_times_out(monkeypatch, tmp_path):

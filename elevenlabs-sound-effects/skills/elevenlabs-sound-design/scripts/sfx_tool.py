@@ -321,7 +321,8 @@ def _pcm_frames(ffmpeg: str, src: Path, channels: int, rate: int, *, seek: list[
     """Decode SRC (or the stretch SEEK picks, e.g. ``["-t", "10"]``) to interleaved int16 samples."""
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *(seek or []), "-i", str(src), "-vn",
            "-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
-    chunks: list[bytes] = []
+    samples = array.array("h")  # filled as the audio streams in, so no second whole copy is ever held
+    pending = b""
     total = 0
     timed_out = threading.Event()
     with tempfile.TemporaryFile() as errors:  # a file never fills up and blocks ffmpeg the way a pipe can
@@ -342,7 +343,10 @@ def _pcm_frames(ffmpeg: str, src: Path, channels: int, rate: int, *, seek: list[
                 if total > _MAX_PCM_BYTES:  # refused mid-stream, never cut short or buffered whole
                     raise Failure("bad_input", f"{src.name} is too long to process as one loop "
                                                f"(over {_MAX_PCM_BYTES // 2**20} MiB of audio)")
-                chunks.append(chunk)
+                chunk = pending + chunk
+                even = len(chunk) - len(chunk) % 2
+                samples.frombytes(chunk[:even])
+                pending = chunk[even:]
             proc.wait()
         finally:
             timer.cancel()
@@ -352,11 +356,10 @@ def _pcm_frames(ffmpeg: str, src: Path, channels: int, rate: int, *, seek: list[
             proc.stdout.close()
         if timed_out.is_set():
             raise Failure("ffmpeg_failed", f"{Path(cmd[0]).name} did not finish within {_TIMEOUT} s")
-        errors.seek(0)
-        _check_exit(cmd, proc.returncode, errors.read())
-    raw = b"".join(chunks)
-    samples = array.array("h")
-    samples.frombytes(raw[: len(raw) - len(raw) % (2 * channels)])
+        if proc.returncode:  # only the last lines are reported, so read a bounded tail and only on failure
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4096))
+            _check_exit(cmd, proc.returncode, errors.read())
+    del samples[len(samples) - len(samples) % channels:]
     if sys.byteorder == "big":
         samples.byteswap()
     return samples

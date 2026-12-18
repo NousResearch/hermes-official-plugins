@@ -590,14 +590,21 @@ class GoogleAccountStore:
         refresh_token: Optional[str] = None,
         refresh_token_expires_at: Optional[int] = None,
         dpop_nonce: Optional[str] = None,
+        expected_refresh_token: Optional[str] = None,
     ) -> Optional[GoogleAccountRecord]:
-        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*."""
+        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*.
+
+        With *expected_refresh_token*, write only while the stored grant is still that refresh
+        token (checked under the store lock); a newer sign-in is left untouched and ``None`` returned.
+        """
         with self._locked():
             state = self._read_raw()
             raw_entry = state["accounts"].get(sub)
             if not isinstance(raw_entry, Mapping):
                 return None
             current = self._hydrate(sub, raw_entry)
+            if expected_refresh_token is not None and current.refresh_token != expected_refresh_token:
+                return None
             updated = GoogleAccountRecord(
                 sub=current.sub,
                 email=current.email,
@@ -622,13 +629,22 @@ class GoogleAccountStore:
             self._write_raw(state)
             return self._hydrate(sub, serialized)
 
-    def delete_account(self, sub: str) -> bool:
-        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts."""
+    def delete_account(self, sub: str, *, expected_refresh_token: Optional[str] = None) -> bool:
+        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts.
+
+        With *expected_refresh_token*, delete only while the stored grant is still that refresh token.
+        """
         with self._locked():
             state = self._read_raw()
-            entry = state["accounts"].pop(sub, None)
+            entry = state["accounts"].get(sub)
             if not isinstance(entry, Mapping):
                 return False
+            if (
+                expected_refresh_token is not None
+                and self._hydrate(sub, entry).refresh_token != expected_refresh_token
+            ):
+                return False
+            del state["accounts"][sub]
             self._keychain_delete_ref(entry.get("refresh_token_ref"))
             self._keychain_delete_ref(entry.get("dpop_private_key_ref"))
             # Also clean deterministic account names in case refs were omitted or migrated.

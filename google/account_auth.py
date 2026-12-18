@@ -488,6 +488,23 @@ def _pool_refresh_pointer(record: GoogleAccountRecord) -> Optional[str]:
     return record.refresh_token
 
 
+def _stored_grant(record: GoogleAccountRecord, now_fn: Callable[[], float]) -> dict[str, Any]:
+    """The refresh result for a grant already in the store (a sign-in that won a race)."""
+    return {
+        "access_token": record.access_token,
+        "refresh_token": record.refresh_token,
+        "pool_refresh_token": _pool_refresh_pointer(record),
+        "expires_in": max(1, int((record.expires_at or 0) - now_fn())),
+        "expires_at": record.expires_at,
+        "refresh_token_expires_at": record.refresh_token_expires_at,
+        "token_type": "Bearer",
+        "sub": record.sub,
+        "email": record.email,
+        "dpop_nonce": record.dpop_nonce,
+        "storage_backend": record.storage_backend,
+    }
+
+
 def exchange_authorization_code(
     *,
     code: str,
@@ -779,35 +796,21 @@ def refresh_access_token(
                     else latest.refresh_token_expires_at
                 )
                 persisted_nonce = response_nonce or current_nonce
-                # Guard write-back against concurrent reauthorization (#719): only overwrite if
-                # the stored account still holds the refresh grant we actually refreshed.
-                current = owning_store.get_account(latest.sub)
-                if current is not None and current.refresh_token != real_refresh_token:
-                    return {
-                        "access_token": current.access_token or access_token,
-                        "refresh_token": current.refresh_token,
-                        "pool_refresh_token": _pool_refresh_pointer(current),
-                        "expires_in": max(0, int((current.expires_at or expires_at) - int(now_fn()))),
-                        "expires_at": current.expires_at or expires_at,
-                        "refresh_token_expires_at": current.refresh_token_expires_at,
-                        "token_type": str(body.get("token_type") or "Bearer"),
-                        "sub": current.sub,
-                        "email": current.email,
-                        "dpop_nonce": current.dpop_nonce or persisted_nonce,
-                        "storage_backend": current.storage_backend,
-                    }
-                saved = (
-                    owning_store.update_tokens(
-                        latest.sub,
-                        access_token=access_token,
-                        expires_at=expires_at,
-                        refresh_token=rotated_rt,
-                        refresh_token_expires_at=rt_expires_at,
-                        dpop_nonce=persisted_nonce,
-                    )
-                    if current is not None
-                    else None
+                # Compare-and-swap under the store lock (#719): a sign-in that replaced the grant while
+                # this request was in flight is kept, never overwritten with the old grant's tokens.
+                saved = owning_store.update_tokens(
+                    latest.sub,
+                    access_token=access_token,
+                    expires_at=expires_at,
+                    refresh_token=rotated_rt,
+                    refresh_token_expires_at=rt_expires_at,
+                    dpop_nonce=persisted_nonce,
+                    expected_refresh_token=real_refresh_token,
                 )
+                if saved is None:
+                    newer = owning_store.get_account(latest.sub)
+                    if newer is not None:
+                        return _stored_grant(newer, now_fn)
                 return {
                     "access_token": access_token,
                     "refresh_token": rotated_rt,
@@ -854,10 +857,12 @@ def refresh_access_token(
                 continue
 
             if response.status_code == 400 and err_code in _TERMINAL_REFRESH_ERRORS:
-                # Only delete if the account still holds the revoked grant; preserve concurrent reauth (#719).
-                current = owning_store.get_account(latest.sub)
-                if current is not None and current.refresh_token == real_refresh_token:
-                    owning_store.delete_account(latest.sub)
+                # Delete only while the account still holds the revoked grant (#719); a newer sign-in
+                # stored meanwhile is kept and used instead of asking the user to sign in again.
+                if not owning_store.delete_account(latest.sub, expected_refresh_token=real_refresh_token):
+                    newer = owning_store.get_account(latest.sub)
+                    if newer is not None and newer.access_token and newer.refresh_token != real_refresh_token:
+                        return _stored_grant(newer, now_fn)
                 raise _err(
                     "Your Google AI Ultra session has expired or was revoked "
                     f"({err_code}). Sign in again with Google.",

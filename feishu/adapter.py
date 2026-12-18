@@ -2238,7 +2238,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return await self._send_interactive_card(
                 chat_id, card, metadata, "send_slash_confirm failed",
                 state_map=self._slash_confirm_state, state_id=confirm_id, session_key=session_key,
-                extra_state={"thread_id": str((metadata or {}).get("thread_id") or "")},
             )
         except Exception as exc:
             logger.warning("[Feishu] send_slash_confirm failed: %s", shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc))
@@ -2797,37 +2796,29 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         )
         if not state:
             return
+        result = None
         try:
             from approval.slash_confirm import resolve as _resolve_slash_confirm_mod
             result = await _resolve_slash_confirm_mod(
                 session_key=state["session_key"], confirm_id=confirm_id, choice=choice,
             )
-            if result:
-                logger.info(
-                    "Feishu slash-confirm resolved for session %s (choice=%s): %s",
-                    state["session_key"], choice, result,
-                )
-                # Send the handler's result message to the user, like WhatsApp does. Without this
-                # the "✨ Session reset! Current model: ..." banner disappears silently after card
-                # confirmation.
-                _chat = str(state.get("chat_id", "") or chat_id or "")
-                if _chat:
-                    try:
-                        await self._feishu_send_with_retry(
-                            chat_id=_chat, msg_type="text",
-                            payload=json.dumps({"text": result}, ensure_ascii=False),
-                            reply_to=None,
-                            metadata={"thread_id": state["thread_id"]} if state.get("thread_id") else None,
-                        )
-                    except Exception as send_exc:
-                        logger.warning("[Feishu] Failed to send slash-confirm resolution message: %s", send_exc)
-            else:
-                logger.info(
-                    "Feishu slash-confirm resolved for session %s (choice=%s) — stale or no-op",
-                    state["session_key"], choice,
-                )
         except Exception as exc:
             logger.error("Failed to resolve slash confirm from Feishu button: %s", exc)
+        logger.info("Feishu slash-confirm for session %s (choice=%s): %s", state["session_key"], choice, result or "stale or no-op")
+        # The card already reads "Approved" (synchronous callback). Send the handler's result banner
+        # ("✨ Session reset! ..."), or, when nothing ran (expired, superseded, answered by text),
+        # correct the record so the user doesn't believe the command ran. Same topic as the card.
+        text = result or (t("platform.shared.approval_expired") if choice != "cancel" else "")
+        _chat = str(state.get("chat_id", "") or chat_id or "")
+        if text and _chat:
+            try:
+                await self._feishu_send_with_retry(
+                    chat_id=_chat, msg_type="text",
+                    payload=json.dumps({"text": text}, ensure_ascii=False),
+                    reply_to=None, metadata=state.get("thread_metadata"),
+                )
+            except Exception as send_exc:
+                logger.warning("[Feishu] Failed to send slash-confirm resolution message: %s", send_exc)
 
     def _is_card_action_duplicate(self, token: str) -> bool:
         """Return True if this card action token was already processed within the dedup window."""

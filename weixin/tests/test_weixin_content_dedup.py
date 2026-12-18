@@ -352,3 +352,23 @@ async def test_quote_only_media_retains_existing_content_dedup_boundary(monkeypa
     await adapter._process_message(message("quoted-1", "quote-one"))
     await adapter._process_message(message("quoted-2", "quote-two"))
     assert [call.args[0].message_id for call in adapter.handle_message.await_args_list] == ["quoted-1"]
+
+
+@pytest.mark.asyncio
+async def test_same_attachment_redelivered_under_new_message_id_is_deduplicated():
+    adapter = _make_adapter()
+    adapter._poll_session = object()
+    adapter._is_dm_intake_allowed = lambda _sender_id: True
+    adapter.handle_message = AsyncMock()
+    adapter._download_media = AsyncMock(return_value=("/tmp/one.jpg", "image/jpeg"))
+    base = {
+        "from_user_id": "wxid-redelivery",
+        "item_list": [
+            {"type": weixin.ITEM_TEXT, "text_item": {"text": "same caption"}},
+            {"type": weixin.ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": "one"}}},
+        ],
+    }
+    await adapter._process_message({**base, "message_id": "redeliver-1"})
+    await adapter._process_message({**base, "message_id": "redeliver-2"})
+    assert [call.args[0].message_id for call in adapter.handle_message.await_args_list] == ["redeliver-1"]
+    adapter._download_media.assert_awaited_once()

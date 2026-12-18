@@ -452,7 +452,11 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier]`` for one route."""
+    """``provider · model [· reasoning X] [· tier] [· daybreak]`` for one route.
+
+    Cost-cap exemption is omitted. ``route_ledger.parse_show`` splits this string into reasoning
+    effort and tier, and ``--show`` prints ``[exempt]`` on its own line when a cap is configured.
+    """
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):
@@ -461,8 +465,6 @@ def route_summary(route: Mapping[str, Any]) -> str:
         parts.append(_text(route.get("service_tier")))
     if route.get("daybreak") is True:
         parts.append("daybreak")
-    if route.get("cost_cap_exempt") is True:
-        parts.append("cost-cap exempt")
     return " · ".join(p for p in parts if p)
 
 
@@ -505,10 +507,14 @@ def describe(section: Mapping[str, Any]) -> str:
         for option in options:
             name = _text(option.get("name"))
             mark = "  (default)" if name == default else ""
-            verdict = _route_cost_verdict(option, cap) if cap is not None else ""
-            suffix = f"  [{verdict}]" if verdict else ""
             lines.append(f"    {name.ljust(width)}  {_text(option.get('description'))}")
-            lines.append(f"    {''.ljust(width)}  {route_summary(option)}{mark}{suffix}")
+            # The verdict is its own indented line. ``route_ledger.parse_show`` splits the summary
+            # above; a ``[$2.00/M in · OVER cap]`` suffix on that line is read as reasoning/tier.
+            lines.append(f"    {''.ljust(width)}  {route_summary(option)}{mark}")
+            if cap is not None:
+                verdict = _route_cost_verdict(option, cap)
+                if verdict:
+                    lines.append(f"    {''.ljust(width)}  [{verdict}]")
         if not options:
             lines.append("    (none yet: run `hermes delegation config`)")
     elif mode == "profile_routes":

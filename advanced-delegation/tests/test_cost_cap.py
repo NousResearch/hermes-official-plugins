@@ -255,10 +255,14 @@ def test_describe_shows_cost_cap_verdicts_only_when_cap_configured(monkeypatch):
     assert "Input cost cap: $0.75/M (OpenRouter)" in text
     assert "[$0.10/M in · OK]" in text
     assert "[$2.00/M in · OVER cap]" in text
-    assert "cost-cap exempt  [exempt]" in text
+    assert any(line.strip() == "[exempt]" for line in text.splitlines())
+    assert "cost-cap exempt" not in text
     assert "[cost unknown]" in text
-    # Direct provider and custom base_url routes get no bracketed OpenRouter verdict.
+    # Verdicts are their own lines. The summary ``parse_show`` splits stays free of them, and
+    # direct-provider / custom base_url routes get no OpenRouter verdict at all.
     for line in text.splitlines():
+        if " · " in line and not line.strip().startswith("["):
+            assert "[" not in line
         if "claude-opus-5" in line and "anthropic ·" in line:
             assert "[" not in line
         if "localhost:8080" in line or "localhost:8081" in line:

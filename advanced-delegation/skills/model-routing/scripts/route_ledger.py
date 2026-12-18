@@ -176,8 +176,10 @@ def parse_show(text: str, warnings: Optional[List[str]] = None) -> List[Dict[str
 
     Layout (advanced-delegation ``store.describe``): a ``  Model routes (N)...:`` header, then per route
     a 4-space-indented ``name  description`` line and a deeper-indented
-    ``provider-or-url · model [· reasoning X] [· tier] [· daybreak]  [(default)]`` line. Malformed
-    routes are skipped and reported in *warnings*, as in ``parse_options_json``."""
+    ``provider-or-url · model [· reasoning X] [· tier] [· daybreak]  [(default)]`` line.
+    A following indented cost-cap verdict (``[OK]``, ``[OVER cap]``, ``[exempt]``, ``[cost unknown]``)
+    is display-only and ignored. Malformed routes are skipped and reported in *warnings*, as in
+    ``parse_options_json``."""
     warnings = [] if warnings is None else warnings
     lines = text.replace("\r\n", "\n").split("\n")
     start = next((i for i, l in enumerate(lines) if re.match(r"^\s*Model routes \(\d+\)", l)), None)

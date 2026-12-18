@@ -651,7 +651,12 @@ class _MeetPage:
         waiting = "Asking to join… You'll join the call when someone lets you in"
         return _Toggle(self, lambda: self.phase() == "lobby" and bool(text.search(waiting)), text)
 
-    def locator(self, sel):  # guest-name box (pre-join) and the realtime mic toggles
+    def locator(self, sel):  # guest-name box (pre-join), captions state probes, realtime mic toggles
+        if "aria-pressed" in sel:
+            pressed = 'aria-pressed="true"' in sel
+            return _Toggle(self, lambda: self.phase() == "call" and self.captions_on == pressed, sel)
+        if sel.startswith('[role="region"]'):
+            return _Toggle(self, lambda: False, sel)
         if "name" in sel:
             box = _Toggle(self, lambda: self.phase() == "prejoin", sel)
             box.fill = lambda *_a, **_k: None
@@ -895,6 +900,7 @@ class _CallPage:
         home = self.shows() in {"ended", "removed"} and name == "Return to home screen"
         return _Toggle(self, lambda: home, name)
 
+    def locator(self, sel): return _Toggle(self, lambda: False, sel)  # no caption controls here
     def evaluate(self, _js): return []  # caption drain: nothing new
     def is_closed(self): return False
 
@@ -1303,3 +1309,45 @@ def test_call_loop_records_caption_error_when_toggle_never_visible(tmp_path, mon
     assert status["captionsEnabledAttempted"] is True
     assert status["captionsOn"] is False
     assert status["captionError"] and "not visible" in status["captionError"]
+
+
+def test_caption_error_not_reported_on_the_first_click_of_a_late_toggle(tmp_path, monkeypatch):
+    """The toggle shows up on the third poll: that first click must not already read as a failure."""
+    from google_meet_plugin import meet_bot
+
+    clock, stop = [10.0], {"stop": False}
+    results = iter([None, None, False, True])
+    seen = []
+
+    def fake_enable(_page):
+        seen.append(state.caption_error)  # status left by the previous poll
+        return next(results)
+
+    def fake_sleep(_dt):
+        clock[0] += 6.0
+        stop["stop"] = clock[0] > 40.0
+
+    monkeypatch.setattr(meet_bot, "_enable_captions", fake_enable)
+    monkeypatch.setattr(meet_bot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(meet_bot.time, "sleep", fake_sleep)
+
+    class _Empty:
+        first = property(lambda self: self)
+        def count(self): return 0
+        def is_visible(self): return False
+
+    class _Page:
+        def get_by_role(self, *a, **kw): return _Empty()
+        def get_by_text(self, *a, **kw): return _Empty()
+        def locator(self, *a, **kw): return _Empty()
+        def evaluate(self, _js): return []
+        def is_closed(self): return False
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    state.set(in_call=True, captioning=True)
+    cfg = meet_bot._BotConfig(url="https://meet.google.com/abc-defg-hij", mode="transcribe",
+                              duration_s=None, lobby_timeout=180.0, guest_name="Hermes")
+    meet_bot._drain_loop(_Page(), cfg, state, {"enabled": False, "session": None}, stop)
+
+    assert seen[3] is None  # after the first click (poll 3), no "never confirmed" error yet
+    assert state.captions_on is True and state.caption_error is None

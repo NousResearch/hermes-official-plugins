@@ -87,7 +87,11 @@ def git_bytes(root, *args, optional=False, not_repo=None):
         if optional: return None
         raise TargetError('Git operation unavailable') from exc
     if proc.returncode:
-        if not_repo is not None and b'not a git repository' in proc.stderr: return not_repo
+        # Only Git's own verdict counts: exit 128 with its final line being the C-locale
+        # diagnostic. Other refusals (e.g. dubious ownership) can quote a path containing those words.
+        last = proc.stderr.rstrip().rsplit(b'\n', 1)[-1]
+        if not_repo is not None and proc.returncode == 128 and last.startswith(b'fatal: not a git repository'):
+            return not_repo
         if optional: return None
         raise TargetError('Git operation failed')
     return proc.stdout
@@ -135,8 +139,10 @@ def resolve_target(path, *, scope=None, base=None, head=None, mode='standard'):
     if scope is not None and (not isinstance(scope, list) or any(not isinstance(p, str) or not p or p.startswith('/') or '..' in p.split('/') for p in scope)):
         raise TargetRefused('Scope must contain relative globs')
     # False = proven outside any repository; None = Git could not tell (not installed, unreadable metadata).
+    # The folder must list without .git both before and after Git answers: a change in between is indeterminate.
+    plain_before = _readable_without_git_dir(root)
     top = git_bytes(root, 'rev-parse', '--show-toplevel', optional=True, not_repo=False)
-    if top is False and not _readable_without_git_dir(root):
+    if top is False and not (plain_before and _readable_without_git_dir(root)):
         top = None
     # A nested directory retains its explicit scope rather than scanning its parent.
     kind = 'git' if top and Path(os.fsdecode(top.rstrip(b'\n'))).resolve() == root else 'directory'

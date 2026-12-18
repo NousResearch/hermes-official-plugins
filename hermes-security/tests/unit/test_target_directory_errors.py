@@ -65,3 +65,26 @@ def test_unreadable_subtree_keeps_otherwise_closed_coverage_partial():
     assert coverage['files']['excluded'] == excluded
     assert coverage['completeness'] == 'partial'
     assert coverage['gaps'] == ['Excluded database/data: unreadable']
+
+
+def test_a_git_refusal_quoting_not_a_git_repository_is_not_a_refused_target(tmp_path, monkeypatch):
+    # Git's dubious-ownership refusal quotes the path; a folder named after the
+    # not-a-repository diagnostic must still be a server fault (500), not a 400 refusal.
+    from hermes_security.errors import TargetRefused
+    from hermes_security.target import resolve as resolve_mod
+    target = tmp_path / 'not a git repository' / 'nested'
+    target.mkdir(parents=True)
+    real_run = resolve_mod.subprocess.run
+
+    def run(argv, **kw):
+        if 'rev-parse' in argv:
+            return resolve_mod.subprocess.CompletedProcess(argv, 128, b'', (
+                f"fatal: detected dubious ownership in repository at '{target.parent}'\n"
+                f"To add an exception for this directory, call:\n\n"
+                f"\tgit config --global --add safe.directory '{target.parent}'\n").encode())
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(resolve_mod.subprocess, 'run', run)
+    with pytest.raises(TargetError) as info:
+        resolve_target(str(target), mode='diff')
+    assert not isinstance(info.value, TargetRefused)

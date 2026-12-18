@@ -63,3 +63,33 @@ async def test_listen_loop_keeps_probing_after_budget_exhausted(monkeypatch):
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await task
+
+
+async def test_slow_probe_is_not_mistaken_for_system_sleep(monkeypatch, caplog):
+    """With the production 300s values, the slow probe's own sleep must not trip the
+    sleep/wake detector (SLEEP_RESUME_THRESHOLD_SECONDS) and reset the backoff to the fast curve."""
+    adapter = _make_adapter()
+    monkeypatch.setattr(qa, "MAX_RECONNECT_ATTEMPTS", 2)
+    wall_now = [1000.0]
+    monkeypatch.setattr(qa.time, "time", lambda: wall_now[0])
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+        wall_now[0] += seconds + 0.05  # connect overhead, no suspend
+        if len(delays) >= 5:
+            adapter._running = False
+
+    async def fail() -> None:
+        raise RuntimeError("connect refused")
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(adapter, "_open_gateway_ws", fail)
+    monkeypatch.setattr(adapter, "_read_events", fail)
+
+    adapter._running = True
+    with caplog.at_level("WARNING"):
+        await adapter._listen_loop()
+
+    assert delays == [2, 5, 300, 300, 300]
+    assert sum("Reconnect budget exhausted" in r.getMessage() for r in caplog.records) == 1

@@ -23,7 +23,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import { PenBridge, type PenDoc, type PenHost } from './bridge.ts'
 import { asBytes, fromBase64, toBase64 } from './bytes.ts'
-import { type Live as LiveOf, LiveCanvas } from './live.ts'
+import { type Live as LiveOf, LiveCanvas, SaveFailedError } from './live.ts'
 
 const PLUGIN_ID = 'pen-canvas'
 const WORKSPACE_ID = 'pen-canvas'
@@ -71,6 +71,13 @@ function errorText(error: unknown): string {
   }
 
   return text
+}
+
+/** Tell the user an action failed, once: a failed save already said so when it happened (live.ts). */
+function notifyError(reason: unknown) {
+  if (!(reason instanceof SaveFailedError)) {
+    host.notify({ kind: 'error', message: errorText(reason) })
+  }
 }
 
 function createCanvas(ctx: PluginContext) {
@@ -489,7 +496,7 @@ function Library({ canvas }: { canvas: CanvasApi }) {
             Design together with Hermes on a pen.dev canvas. Each canvas is a .pen file in your Hermes home.
           </div>
         </div>
-        <sdk.Button onClick={() => void canvas.newCanvas().catch(reason => host.notify({ kind: 'error', message: errorText(reason) }))} size="sm">
+        <sdk.Button onClick={() => void canvas.newCanvas().catch(notifyError)} size="sm">
           New canvas
         </sdk.Button>
       </div>
@@ -503,7 +510,7 @@ function Library({ canvas }: { canvas: CanvasApi }) {
         <button
           data-pen-canvas-item={item.name}
           key={item.path}
-          onClick={() => void canvas.open(item).catch(reason => host.notify({ kind: 'error', message: errorText(reason) }))}
+          onClick={() => void canvas.open(item).catch(notifyError)}
           style={{
             alignItems: 'baseline',
             background: 'transparent',
@@ -544,7 +551,6 @@ const plugin: HermesPlugin = {
       ctx.onRequest('canvas', onToolRequest)
     }
 
-    const notifyError = (reason: unknown) => host.notify({ kind: 'error', message: errorText(reason) })
 
     ctx.registerMany([
       {

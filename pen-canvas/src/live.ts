@@ -5,6 +5,11 @@
 
 import type { PenDoc } from './bridge.ts'
 
+/** A save failed and the canvas stayed live; the user was already told (`onSaveFailed`). */
+export class SaveFailedError extends Error {
+  override name = 'SaveFailedError'
+}
+
 export interface SavingBridge {
   save: (timeoutMs?: number) => Promise<boolean>
   dispose: () => void
@@ -114,7 +119,7 @@ export class LiveCanvas<B extends SavingBridge> {
       const message = `Could not save "${live.doc.name}". It is still open with your edits; try again.`
 
       this.onSaveFailed(message)
-      throw new Error(message)
+      throw new SaveFailedError(message)
     }
   }
 

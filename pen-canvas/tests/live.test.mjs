@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { LiveCanvas } from '../src/live.ts'
+import { LiveCanvas, SaveFailedError } from '../src/live.ts'
 
 const doc = name => ({ name, path: `/h/pens/${name}/${name}.pen`, uri: `file:///h/pens/${name}/${name}.pen` })
 
@@ -33,7 +33,7 @@ test('a failed save keeps the canvas live through a switch, a new canvas and clo
   let created = 0
 
   saves.push(false, false, false)
-  await assert.rejects(canvas.open('s1', doc('Flyer')), /Could not save "Poster"\. It is still open/)
+  await assert.rejects(canvas.open('s1', doc('Flyer')), SaveFailedError)
   await assert.rejects(canvas.open('s1', async () => (created++, doc('Untitled'))), /Could not save "Poster"/)
   await assert.rejects(canvas.close(), /Could not save "Poster"/)
 
@@ -41,7 +41,7 @@ test('a failed save keeps the canvas live through a switch, a new canvas and clo
   assert.equal(made.length, 1)
   assert.equal(made[0].disposed, false)
   assert.equal(created, 0, 'a refused switch creates no empty canvas')
-  assert.equal(errors.length, 3, 'the user hears about every failed save')
+  assert.deepEqual(errors, Array(3).fill('Could not save "Poster". It is still open with your edits; try again.'))
 
   const flyer = await canvas.open('s1', doc('Flyer')) // the save works now
 

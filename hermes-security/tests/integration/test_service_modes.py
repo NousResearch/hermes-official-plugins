@@ -89,6 +89,33 @@ def test_diff_all_paths_attribution_and_full_shas(tmp_path):
     assert final['manifest']['target']['head'] == head
 
 
+def test_diff_scan_plans_before_its_inventory(tmp_path):
+    """The Workbench starts every scan in the background, where the inventory comes later. A diff scan
+    must still be planned from its manifest at start, and a scan saved without one (as a previous
+    release wrote it) must still plan, since build_packets recomputes it from the target."""
+    root = tmp_path / 'repo'; root.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git', '-c', 'user.name=Local test', '-c', 'user.email=test@example.invalid', '-C', str(root), *args], stderr=subprocess.DEVNULL).decode().strip()
+    git('init')
+    (root / 'app.py').write_text('print(1)\n')
+    (root / 'untouched.py').write_text('print(0)\n')
+    git('add', '.'); git('commit', '-m', 'base')
+    (root / 'app.py').write_text('print(2)\n')
+    git('add', '.'); git('commit', '-m', 'head')
+    service = SecurityService(tmp_path / 'data')
+    plan = service.start_scan(path=str(root), mode='diff', background=True)
+    assert plan['diff']['changed'] == ['app.py']
+    assert [packet['role'] for packet in plan['packets']] == ['diff']
+    assert {path for packet in plan['packets'] for path in packet['files']} == {'app.py'}
+    # The start launched a background inventory: let it finish before reading the record back.
+    thread = service._dependency_threads.get(plan['scanId'])
+    if thread:
+        thread.join(10)
+    without_manifest = service.store.get_scan(plan['scanId'])
+    without_manifest['options'].pop('diff')
+    assert service._plan(without_manifest)['packets']
+
+
 def test_validation_authority_and_real_local_controls(tmp_path):
     root, service, plan = setup(tmp_path)
     service.submit_worker_result(worker(plan, [candidate_for(root)]))

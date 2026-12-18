@@ -191,7 +191,8 @@ class SecurityService:
         if scan['mode'] == 'deep':
             packets = deep.build_packets(scan['scan_id'], inventory, profiles, scan['options']['deep_passes'])
         elif scan['mode'] == 'diff':
-            packets, _ = diff.build_packets(scan['scan_id'], scan['target'], profiles, manifest=scan['options']['diff'])
+            # A scan saved before its inventory ran has no recorded manifest yet; build_packets recomputes it from the target.
+            packets, _ = diff.build_packets(scan['scan_id'], scan['target'], profiles, manifest=scan['options'].get('diff'))
         else:
             # Scans keep the planner they started with, so packet identities never shift mid-scan.
             planner = scan['options'].get('planner', 1)
@@ -327,6 +328,9 @@ class SecurityService:
             # and next_step holds review until both are saved.
             options = {**opts, 'deep_passes': passes, 'surfaces': [], 'excluded': [], 'truncated': False,
                        'preparing': True, 'dependenciesPending': True,
+                       # The inventory runs later; the diff manifest needs none, so a diff scan can be
+                       # planned and answered now, like standard and deep.
+                       **({'diff': target.diff_manifest(resolved)} if mode == 'diff' else {}),
                        # The inventory runs later, so the planner it builds for is chosen now.
                        **({'planner': planner} if mode == 'standard' else {})}
             scan = self.store.create_scan(mode=mode, safety_level=safety, target=resolved, inventory=[], options=options)

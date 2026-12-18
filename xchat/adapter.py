@@ -467,9 +467,6 @@ class XChatAdapter(BasePlatformAdapter):
         # (their envelope ids differ): False while dispatching, True once delivered.
         self._message_claims: Dict[str, bool] = {}
         self._running = False
-        self._lock_acquired = False
-        self._lock_scope: Optional[str] = None
-        self._lock_key: Optional[str] = None
 
         # Per-conversation cursors + dedup. Cursors persist across restarts
         # (~/.hermes/xchat/cursors.json) — they are the primary duplicate /
@@ -545,21 +542,10 @@ class XChatAdapter(BasePlatformAdapter):
             return False
 
         # One credential = one gateway. Prevents two profiles polling (and
-        # double-replying) on the same bot account.
-        try:
-            from gateway.status import acquire_scoped_lock
-
-            lock_scope = "xchat"
-            lock_key = self._access_token[:16]
-            ok, holder = acquire_scoped_lock(lock_scope, lock_key)
-            if not ok:
-                logger.error("[xchat] credential already in use by another gateway: %s", holder)
-                return False
-            self._lock_acquired = True
-            self._lock_scope = lock_scope
-            self._lock_key = lock_key
-        except Exception:
-            logger.debug("[xchat] scoped lock unavailable; continuing", exc_info=True)
+        # double-replying) on the same account. The base helper remembers the key it took, so
+        # teardown releases that lock even after a token rotation changed _access_token.
+        if not self._acquire_platform_lock("xchat", self._access_token[:16], "X Chat access token"):
+            return False
 
         self._api = XChatApi(
             self._access_token,
@@ -629,20 +615,7 @@ class XChatAdapter(BasePlatformAdapter):
         if self._api is not None:
             await self._api.aclose()
             self._api = None
-        if self._lock_acquired:
-            try:
-                from gateway.status_scoped_locks import release_scoped_lock
-
-                release_scoped_lock(
-                    self._lock_scope or "xchat",
-                    self._lock_key if self._lock_key is not None else self._access_token[:16],
-                )
-            except Exception:
-                logger.warning("[xchat] failed to release scoped lock", exc_info=True)
-            finally:
-                self._lock_acquired = False
-                self._lock_scope = None
-                self._lock_key = None
+        self._release_platform_lock()
 
     async def _persist_rotated_tokens(self, access_token: str, refresh_token: str) -> None:
         """X rotates the refresh token on every renewal — persist both to .env."""

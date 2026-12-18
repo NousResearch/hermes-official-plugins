@@ -528,6 +528,39 @@ class TestWeixinOutboundMedia:
         asyncio.run(run())
         assert lengths == [4096, 4096]
 
+    def test_standalone_send_upload_is_bounded_by_its_size_scaled_wait_not_aiohttp_default(self, monkeypatch):
+        """Out-of-process sends (cron, `hermes send`) open their own session. aiohttp's default 300 s total
+        timeout (shrunk here to 0.5 s) must not cut an upload short of _upload_ciphertext's size-scaled wait."""
+        import aiohttp.client
+        from aiohttp import ClientTimeout, web
+
+        monkeypatch.setattr(aiohttp.client, "DEFAULT_TIMEOUT", ClientTimeout(total=0.5))
+
+        async def upload(request):
+            await request.read()
+            await asyncio.sleep(2.0)
+            return web.Response(status=200, headers={"x-encrypted-param": "enc"})
+
+        async def run():
+            app = web.Application()
+            app.router.add_post("/upload", upload)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/upload"
+
+            async def deliver(adapter, *_a):
+                return {"success": True, "param": await weixin._upload_ciphertext(adapter._send_session, ciphertext=b"x" * 4096, upload_url=url)}
+
+            monkeypatch.setattr(weixin, "_deliver_direct", deliver)
+            try:
+                return await weixin.send_weixin_direct(extra={"account_id": "acct"}, token="tok", chat_id="wxid_1", message="hi")
+            finally:
+                await runner.cleanup()
+
+        assert asyncio.run(run()) == {"success": True, "param": "enc"}
+
 
 class TestWeixinRemoteMediaSafety:
     def test_download_remote_media_blocks_unsafe_urls(self):

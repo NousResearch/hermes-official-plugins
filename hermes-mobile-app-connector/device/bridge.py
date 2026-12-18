@@ -355,7 +355,7 @@ class Store:
             if not isinstance(arguments.get("id"), str) or not arguments["id"].strip():
                 raise BridgeError("Updating needs the id of a reminder from mobile_reminders_list or mobile_reminder_create")
             changes = {"title", "notes", "due", "due_date", "clear_due", "list_id", "list", "priority", "completed"}
-            if not set(arguments) & changes:
+            if all(arguments.get(name) is None for name in changes):
                 raise BridgeError("Name at least one field to change")
             if "clear_due" in arguments and arguments["clear_due"] is not True:
                 raise BridgeError("clear_due is true to remove the due date")

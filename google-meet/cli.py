@@ -72,7 +72,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["install"].add_argument("--yes", "-y", action="store_true",
                               help="Answer yes to all prompts (use with care: system packages get installed without asking).")
     p["join"].add_argument("url", help="https://meet.google.com/...")
-    p["join"].add_argument("--guest-name", default="Hermes Agent")
+    p["join"].add_argument("--guest-name", default="")
     p["join"].add_argument("--duration", default=None, help="e.g. 30m, 2h, 90s")
     p["join"].add_argument("--headed", action="store_true", help="show browser")
     p["join"].add_argument("--mode", choices=("transcribe", "realtime"), default="transcribe",
@@ -266,6 +266,7 @@ def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: boo
     if not _is_safe_meet_url(url):
         print(f"refusing: not a meet.google.com URL: {url}")
         return 2
+    guest_name = (guest_name or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"
     if node:
         return _remote(node, "start_bot", lambda c: c.start_bot(
             url=url, guest_name=guest_name, duration=duration, headed=headed, mode=mode))

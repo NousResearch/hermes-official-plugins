@@ -61,7 +61,7 @@ MEET_JOIN_SCHEMA = _schema(
               "description": ("transcribe (default): listen-only, scrape captions. "
                               "realtime: also enable agent speech via meet_say "
                               "(requires OpenAI Realtime key + platform audio bridge).")},
-     "guest_name": _str("Display name to use when joining as guest. Defaults to 'Hermes Agent'."),
+     "guest_name": _str("Display name to use when joining as guest. Omit to use the configured default."),
      "duration": _str("Optional max duration before auto-leave (e.g. '30m', "
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
      "headed": {"type": "boolean",
@@ -138,25 +138,6 @@ def _dispatch(node: Optional[str], op: str, remote, local) -> str:
     return _json({"success": bool(res.get("ok")), "node": node_name, **res})
 
 
-def _default_guest_name() -> str:
-    """Resolve configured guest_name (google_meet.guest_name or plugin settings), else 'Hermes Agent'."""
-    try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
-    except Exception:
-        cfg = {}
-    if isinstance(cfg, dict):
-        gm = cfg.get("google_meet")
-        if isinstance(gm, dict) and str(gm.get("guest_name") or "").strip():
-            return str(gm["guest_name"]).strip()
-        plugin_settings = (
-            (cfg.get("plugins") or {}).get("entries", {}).get("google-meet", {}).get("settings", {})
-        )
-        if isinstance(plugin_settings, dict) and str(plugin_settings.get("guest_name") or "").strip():
-            return str(plugin_settings["guest_name"]).strip()
-    return "Hermes Agent"
-
-
 def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     url = (args.get("url") or "").strip()
     if not url:
@@ -170,7 +151,7 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     node = args.get("node")
     if use_saved_auth and node:
         return _err("use_saved_auth is not supported with remote nodes yet — omit `node` to join locally")
-    guest_name = str(args.get("guest_name") or "").strip() or _default_guest_name()
+    guest_name = str(args.get("guest_name") or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"
     common: dict[str, Any] = dict(
         url=url, guest_name=guest_name,
         duration=str(args.get("duration")) if args.get("duration") else None,

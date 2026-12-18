@@ -89,8 +89,11 @@ def git_bytes(root, *args, optional=False, not_repo=None):
     if proc.returncode:
         # Only Git's own verdict counts: exit 128 with its final line being the C-locale
         # diagnostic. Other refusals (e.g. dubious ownership) can quote a path containing those words.
-        last = proc.stderr.rstrip().rsplit(b'\n', 1)[-1]
-        if not_repo is not None and proc.returncode == 128 and last.startswith(b'fatal: not a git repository'):
+        # On another filesystem Git appends one fixed line after the verdict.
+        lines = proc.stderr.rstrip().split(b'\n')
+        if len(lines) > 1 and lines[-1].startswith(b'Stopping at filesystem boundary'):
+            lines.pop()
+        if not_repo is not None and proc.returncode == 128 and lines[-1].startswith(b'fatal: not a git repository'):
             return not_repo
         if optional: return None
         raise TargetError('Git operation failed')

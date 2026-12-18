@@ -2990,6 +2990,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
             or getattr(message, "root_id", None) or None
         )
+        # Feishu stamps every message in a topic with the topic root as parent/root; that is
+        # thread membership, not the user quoting the root. The topic history already holds the
+        # root, so quoting it again (and re-fetching its media) only repeats it every turn.
+        if thread_id and reply_to_message_id == getattr(message, "root_id", None):
+            reply_to_message_id = None
         if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
             r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
                 reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,

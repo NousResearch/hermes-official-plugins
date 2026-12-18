@@ -2416,6 +2416,65 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
         adapter.build_source.assert_called_once()
         self.assertEqual(adapter.build_source.call_args.kwargs["thread_id"], "omt_thread")
 
+    def test_topic_message_does_not_quote_thread_root(self):
+        adapter = self._build_adapter()
+        adapter._fetch_message_text = AsyncMock(return_value="root text")
+        message = SimpleNamespace(
+            content=json.dumps({"text": "follow-up in topic"}),
+            message_type="text",
+            message_id="m8",
+            mentions=[],
+            chat_id="oc_chat",
+            parent_id="om_root",
+            upper_message_id=None,
+            root_id="om_root",
+            thread_id="omt_thread",
+        )
+
+        asyncio.run(
+            adapter._process_inbound_message(
+                data=message,
+                message=message,
+                sender_id=None,
+                chat_type="group",
+                message_id="m8",
+            )
+        )
+
+        event = adapter._dispatch_inbound_event.call_args.args[0]
+        self.assertIsNone(event.reply_to_message_id)
+        self.assertIsNone(event.reply_to_text)
+        adapter._fetch_message_text.assert_not_awaited()
+
+    def test_topic_reply_to_nested_message_keeps_quote(self):
+        adapter = self._build_adapter()
+        adapter._fetch_message_text = AsyncMock(return_value="nested text")
+        message = SimpleNamespace(
+            content=json.dumps({"text": "quote inside topic"}),
+            message_type="text",
+            message_id="m9",
+            mentions=[],
+            chat_id="oc_chat",
+            parent_id="om_nested",
+            upper_message_id=None,
+            root_id="om_root",
+            thread_id="omt_thread",
+        )
+
+        asyncio.run(
+            adapter._process_inbound_message(
+                data=message,
+                message=message,
+                sender_id=None,
+                chat_type="group",
+                message_id="m9",
+            )
+        )
+
+        event = adapter._dispatch_inbound_event.call_args.args[0]
+        self.assertEqual(event.reply_to_message_id, "om_nested")
+        self.assertEqual(event.reply_to_text, "nested text")
+
 class TestFeishuFetchMessageText(unittest.TestCase):
     def _build_adapter(self):
         from feishu_plugin.adapter import FeishuAdapter

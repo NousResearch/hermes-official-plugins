@@ -466,9 +466,15 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
 
 # --- Post payload builders and parsers ---
 
-_BOLD_PAIR_RE = re.compile(r"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*")
-_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]*`)")
-_BOLD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")  # any indent: fences inside list items are code too
+# One left-to-right scan per line: a standalone code span is consumed whole (never rewritten), and a
+# bold pair may contain code spans and single ``*`` emphasis, so a span's closer is never mistaken
+# for the next span's opener.
+_BOLD_PAIR_RE = re.compile(
+    r"`[^`\n]*`"
+    r"|\*\*(?=\S)((?:`[^`\n]*`|`(?![^`\n]*`)|(?<!\*)\*(?!\*)|[^*`\n])+?)(?<=\S)\*\*"
+)
+# Any indent (fences inside list items are code too) and inside blockquotes.
+_BOLD_FENCE_RE = re.compile(r"^(?:\s*>)*\s*(`{3,}|~{3,})")
 
 
 def _md_punct(ch: str) -> bool:
@@ -477,6 +483,10 @@ def _md_punct(ch: str) -> bool:
 
 def _md_word(ch: str) -> bool:
     return bool(ch) and not ch.isspace() and not _md_punct(ch)
+
+
+def _md_movable(ch: str) -> bool:
+    return _md_punct(ch) and ch not in "`*"  # never pull a code/emphasis marker out of the span
 
 
 def _fix_bold_span(text: str) -> str:
@@ -488,6 +498,8 @@ def _fix_bold_span(text: str) -> str:
     """
     def _repl(m: re.Match) -> str:
         inner = m.group(1)
+        if inner is None:  # a standalone inline code span
+            return m.group(0)
         before = text[m.start() - 1] if m.start() > 0 else ""
         after = text[m.end()] if m.end() < len(text) else ""
         def _run(s: str, ok, from_end: bool) -> int:
@@ -502,8 +514,8 @@ def _fix_bold_span(text: str) -> str:
             return m.group(0)
         opener = lambda c: unicodedata.category(c) in ("Ps", "Pi")
         closer = lambda c: unicodedata.category(c) in ("Pe", "Pf")
-        n_lead = _run(inner, _md_punct if fix_lead else opener, False)
-        n_trail = _run(inner, _md_punct if fix_trail else closer, True)
+        n_lead = _run(inner, _md_movable if fix_lead else opener, False)
+        n_trail = _run(inner, _md_movable if fix_trail else closer, True)
         # Keep paired quotes/brackets together: only pull the other side's opener/closer out too
         # when this side actually moved a matching bracket.
         if not fix_lead and not any(closer(c) for c in inner[len(inner) - n_trail:]):
@@ -538,8 +550,7 @@ def _normalize_feishu_bold(content: str) -> str:
         if "**" not in line:
             out.append(line)
             continue
-        parts = _INLINE_CODE_SPLIT_RE.split(line)
-        out.append("".join(p if i % 2 else _fix_bold_span(p) for i, p in enumerate(parts)))
+        out.append(_fix_bold_span(line))
     return "\n".join(out)
 
 

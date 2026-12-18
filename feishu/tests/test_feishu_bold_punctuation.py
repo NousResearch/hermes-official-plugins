@@ -44,6 +44,10 @@ def test_failing_bold_edges_are_repaired(source, expected):
         "   ```\n**x：**y\n   ```",
         "- 步骤\n    ```\n    **x：**y\n    ```",
         "没有粗体。",
+        # a span's closer must never pair with the next span's opener
+        "**运行 `npm test` 命令**，然后**提交**",
+        "**重要 *提示* 内容**，请查看**文档**",
+        "> ```\n> **x：**y\n> ```",
     ],
 )
 def test_valid_or_code_bold_is_untouched(source):

@@ -1067,8 +1067,12 @@ class XChatAdapter(BasePlatformAdapter):
         message_id = str(event.get("id") or "")
         if message_id in self._sent_ids:
             return False
-        # Cron / `hermes send` deliveries come from other processes: re-read their record.
-        self._sent_ids = set(_load_sent_ids())
+        # Cron / `hermes send` deliveries come from other processes: re-read their record. A file
+        # that cannot be read right now keeps the ids we already hold instead of forgetting them.
+        try:
+            self._sent_ids = set(_read_sent_ids())
+        except OSError:
+            logger.debug("[xchat] sent-id file unreadable; keeping the ids already loaded", exc_info=True)
         return bool(message_id) and message_id not in self._sent_ids
 
     def resolved_allowlist_user_ids(self) -> Set[str]:

@@ -310,7 +310,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         self._running = False
         self._mark_disconnected()
-        await cancel_task(self._listen_task)
+        if self._listen_task is not asyncio.current_task():
+            await cancel_task(self._listen_task)
         await cancel_task(self._heartbeat_task)
         self._listen_task = self._heartbeat_task = None
         await self._cleanup()
@@ -410,9 +411,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         last_loop_wall = time.time()
 
         async def reconnect() -> None:
-            nonlocal backoff_idx, quick_disconnect_count
+            nonlocal backoff_idx
             if await self._reconnect(backoff_idx):
-                backoff_idx = quick_disconnect_count = 0
+                backoff_idx = 0
             else:
                 backoff_idx += 1
                 if backoff_idx == MAX_RECONNECT_ATTEMPTS:
@@ -445,6 +446,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 code = exc.code
                 logger.warning("[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
 
+                desc = self._FATAL_CLOSE_CODES.get(code)
+                if desc:
+                    self._fail_pending("Connection closed")
+                    logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
+                    self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
+                    await self._notify_fatal_error()
+                    return
+
                 # Quick disconnect detection (permission issues, misconfiguration)
                 duration = time.monotonic() - connect_time
                 if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
@@ -453,6 +462,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         "[%s] Quick disconnect (%.1fs), count: %d", self._log_tag, duration, quick_disconnect_count
                     )
                     if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
+                        self._fail_pending("Connection closed")
                         logger.error(
                             "[%s] Too many quick disconnects. "
                             "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
@@ -460,18 +470,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         self._set_fatal_error(
                             "qq_quick_disconnect", "Too many quick disconnects — check bot permissions", retryable=True
                         )
+                        await self._notify_fatal_error()
                         return
                 else:
                     quick_disconnect_count = 0
 
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection closed")
-
-                desc = self._FATAL_CLOSE_CODES.get(code)
-                if desc:
-                    logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
-                    self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
-                    return
 
                 if code == 4008:
                     logger.info("[%s] Rate limited (4008), waiting %ds", self._log_tag, RATE_LIMIT_DELAY)
@@ -494,6 +499,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except Exception as exc:
                 if not self._running:
                     return
+                if connect_time > 0 and time.monotonic() - connect_time >= QUICK_DISCONNECT_THRESHOLD:
+                    quick_disconnect_count = 0
                 logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")

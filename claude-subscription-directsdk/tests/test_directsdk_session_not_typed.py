@@ -37,21 +37,27 @@ def unmarked(sent):
 @pytest.mark.parametrize('text', [AT, '/help me'], ids=['at_word', 'command_name'])
 def test_a_kept_follow_up_turn_reaches_upstream_as_per_call(home, upstream, monkeypatch, frames, text):
     turns = ('go', text)
-    one_shot = client(home, upstream, monkeypatch, session=False)
-    try:
-        s.converse(one_shot, turns=turns)
-    finally:
-        one_shot.close()
+
+    def run(c, on_step=None):
+        try:
+            s.converse(c, turns=turns, on_step=on_step)
+        except RuntimeError as error:
+            return str(error)
+        finally:
+            c.close()
+    per_call_error = run(client(home, upstream, monkeypatch, session=False))
     expected, upstream.bodies = list(upstream.bodies), []
     kept, pids = client(home, upstream, monkeypatch, session=True), []
-    try:
-        s.converse(kept, turns=turns, on_step=lambda: pids.append(session_pids(kept)))
-    finally:
-        kept.close()
+    kept_error = run(kept, on_step=lambda: pids.append(session_pids(kept)))
     sent = b''.join(expected)
     assert b'mentioned' not in sent and b'local-command-stdout' not in sent
-    assert len(expected) == 12 and upstream.bodies == expected
     assert unmarked(frames) == []
+    if per_call_error:
+        # A Claude Code that does not honour the mark (2.1.292) runs the command name per-call: the kept step the same.
+        assert text.startswith('/') and 'Incomplete native response' in per_call_error
+        assert kept_error == per_call_error and upstream.bodies == expected
+        return
+    assert kept_error is None and len(expected) == 12 and upstream.bodies == expected
 
 
 def test_a_steer_reaches_the_kept_process_marked(home, monkeypatch, frames, caplog):

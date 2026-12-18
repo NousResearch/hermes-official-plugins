@@ -297,15 +297,30 @@ def test_daybreak_false_is_a_plain_route(provider, daybreak_env):
     assert "request_overrides" not in route and daybreak_env["calls"] == []
 
 
-def test_route_instructions_and_toolset_cap_ride_the_route_and_fail_closed_on_an_older_core(provider, monkeypatch):
-    """A route's standing instructions and toolset cap reach core's route; a core that would drop the cap (so the
-    child got every parent tool) refuses the task instead."""
+def test_route_instructions_and_toolset_cap_ride_the_route_and_degrade_on_an_older_core(provider, monkeypatch, caplog):
+    """On a core that carries them, a route's standing instructions and toolset cap reach core's route (blank
+    instructions mean none; the cap is a copy). On an older core the brief is dropped with one warning, and a
+    toolset cap refuses its task (one warning) instead of running the subagent with every parent tool."""
     from agent import delegation_provider as dp
     scout = {"name": "scout", "description": "Read-only recon.", "provider": "openrouter", "model": "m",
              "instructions": "Never edit files.", "toolsets": ["file", "web"]}
-    if {"instructions", "toolsets"} <= dp.ROUTE_KEYS:  # a core that carries them (CI also runs against older cores)
-        route = provider.route_task({"goal": "g", "index": 0, "option": "scout"}, _config(options=[scout]))
-        assert route["instructions"] == "Never edit files." and route["toolsets"] == ["file", "web"]
+    task = {"goal": "g", "index": 0, "option": "scout"}
+    monkeypatch.setattr(dp, "ROUTE_KEYS", dp.ROUTE_KEYS | {"instructions", "toolsets"})
+    route = provider.route_task(task, _config(options=[scout]))
+    assert route["instructions"] == "Never edit files." and route["toolsets"] == ["file", "web"]
+    assert route["toolsets"] is not scout["toolsets"]
+    blank = provider.route_task(task, _config(options=[{**scout, "instructions": "  "}]))
+    assert "instructions" not in blank and blank["toolsets"] == ["file", "web"]
+
     monkeypatch.setattr(dp, "ROUTE_KEYS", dp.ROUTE_KEYS - {"toolsets", "instructions"})
-    with pytest.raises(dp.DelegationRouteError, match="does not support"):
-        provider.route_task({"goal": "g", "index": 0, "option": "scout"}, _config(options=[scout]))
+    brief_only = {k: v for k, v in scout.items() if k != "toolsets"}
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            route = provider.route_task(task, _config(options=[brief_only]))
+            assert "instructions" not in route and route["model"] == "m"
+        for option in (scout, {k: v for k, v in scout.items() if k != "instructions"}):
+            for _ in range(2):
+                with pytest.raises(dp.DelegationRouteError, match="does not support"):
+                    provider.route_task(task, _config(options=[option]))
+    warnings = [r.getMessage() for r in caplog.records if "does not support route" in r.getMessage()]
+    assert len([w for w in warnings if "instructions" in w]) == 1 and len([w for w in warnings if "toolsets" in w]) == 1

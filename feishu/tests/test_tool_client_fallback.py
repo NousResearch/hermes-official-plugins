@@ -8,6 +8,8 @@ answered "Feishu client not available (not in a Feishu comment context)".
 import json
 from unittest.mock import MagicMock
 
+import pytest
+
 
 def _raw_response(data: dict):
     resp = MagicMock()
@@ -35,7 +37,7 @@ def test_build_client_from_env_uses_profile_credentials(monkeypatch):
     monkeypatch.setenv("FEISHU_APP_ID", "cli_test_id")
     monkeypatch.setenv("FEISHU_APP_SECRET", "secret_test")
     monkeypatch.setenv("FEISHU_DOMAIN", "lark")
-    monkeypatch.setattr(lark_client, "_lark_sdk_installed", lambda: True)
+    monkeypatch.setattr(lark_client, "_load_lark_oapi", lambda: True)
     monkeypatch.setattr(lark_client, "_sdk_domain", lambda name: f"domain:{name}")
     captured = {}
 
@@ -52,7 +54,7 @@ def test_build_client_from_env_uses_profile_credentials(monkeypatch):
 def test_build_client_from_env_none_without_credentials(monkeypatch):
     from feishu_plugin import lark_client
 
-    monkeypatch.setattr(lark_client, "_lark_sdk_installed", lambda: True)
+    monkeypatch.setattr(lark_client, "_load_lark_oapi", lambda: True)
     assert lark_client.build_client_from_env() is None
 
 
@@ -76,3 +78,16 @@ def test_feishu_drive_handler_uses_env_client_outside_comment_run(monkeypatch):
 
     result = json.loads(feishu_drive_tool._handle_list_comments({"file_token": "doxcn"}))
     assert result == {"items": []}
+
+
+def test_env_client_loads_the_sdk_when_the_adapter_never_connected(monkeypatch):
+    """CLI / cron never ran connect(), so the adapter's SDK globals are still unbound."""
+    pytest.importorskip("lark_oapi")
+    from feishu_plugin import adapter, lark_client
+
+    monkeypatch.setenv("FEISHU_APP_ID", "cli_test_id")
+    monkeypatch.setenv("FEISHU_APP_SECRET", "secret_test")
+    for name, value in (("FEISHU_AVAILABLE", False), ("lark", None), ("FEISHU_DOMAIN", None), ("LARK_DOMAIN", None)):
+        monkeypatch.setattr(adapter, name, value)
+
+    assert lark_client.resolve_client() is not None

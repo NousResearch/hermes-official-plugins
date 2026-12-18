@@ -9,7 +9,6 @@ from .lark_client import (
     DEFAULT_PLATFORMS,
     _check_feishu,
     build_request,
-    get_client,
     raw_body,
     resolve_client)
 from tools.registry import tool_error, tool_result

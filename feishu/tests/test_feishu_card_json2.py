@@ -1436,3 +1436,29 @@ def test_remember_send_sig_evicts_at_1024():
     assert len(inst._preview_send_sigs) == 1024
     assert "mid_0" not in inst._preview_send_sigs
     assert "mid_1024" in inst._preview_send_sigs
+
+
+# --- Oversized single line and raised overflow sends ---
+
+
+def _card_payloads(built) -> list[str]:
+    return built if isinstance(built, list) else [built]
+
+
+def test_single_line_longer_than_card_limit_is_split_under_the_byte_budget():
+    """One unbroken line must never produce a card over the payload budget."""
+    content = "# " + "\U0001F4A1" * 7400  # 7,402 chars, ~29.6 KB as one line
+    cards = _card_payloads(_adapter._build_markdown_card_payload(content))
+    assert len(cards) > 1
+    assert all(len(c.encode("utf-8")) <= _adapter._CARD_PAYLOAD_MAX_BYTES for c in cards)
+    shown = "".join(
+        e["content"] for c in cards for e in json.loads(c)["body"]["elements"]
+    )
+    assert shown == content, "splitting a line must not drop or add characters"
+
+    code = "```python\n" + "x = 1; " * 3000 + "\n```"
+    for c in _card_payloads(_adapter._build_markdown_card_payload(code)):
+        assert len(c.encode("utf-8")) <= _adapter._CARD_PAYLOAD_MAX_BYTES
+        for e in json.loads(c)["body"]["elements"]:
+            assert len(e["content"]) <= _adapter._CARD_MD_ELEMENT_MAX_CHARS
+            assert e["content"].startswith("```python") and e["content"].endswith("```")

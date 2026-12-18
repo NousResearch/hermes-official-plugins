@@ -698,6 +698,14 @@ def _build_markdown_card_elements(content: str) -> List[Dict[str, Any]]:
             if code_seg and lines and lines[0].strip().startswith("```"):
                 fence_info = lines[0].strip()[3:].strip()
 
+            # A single line longer than the element budget is cut into pieces that
+            # each fit with the reopened/closing fence (cut on characters, so UTF-8
+            # stays valid); left whole it becomes one element, and one card, over
+            # the payload budget.
+            reserve = len(f"```{fence_info}") + len("```") + 2 if code_seg else 0
+            piece = _CARD_MD_ELEMENT_MAX_CHARS - 1 - reserve
+            lines = [ln[i:i + piece] for ln in lines for i in range(0, max(len(ln), 1), piece)]
+
             # Detect table header: scan for the first header + separator pair.
             # It may not be at lines[0] if the segment starts with a heading
             # or other non-table content.

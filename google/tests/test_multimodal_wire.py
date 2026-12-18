@@ -95,6 +95,7 @@ def test_build_gemini_request_translates_inline_video_and_youtube_file_data(nati
 
 def test_tool_result_video_inline_and_youtube_file_data_placement(native_adapter):
     inline_messages = [
+        {"role": "user", "content": "Analyze this video"},
         {
             "role": "assistant",
             "content": "",
@@ -113,14 +114,15 @@ def test_tool_result_video_inline_and_youtube_file_data_placement(native_adapter
         },
     ]
     req_g4 = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-4-argon")
-    assert req_g4["contents"][1]["parts"][0]["functionResponse"]["parts"] == [
+    assert req_g4["contents"][2]["parts"][0]["functionResponse"]["parts"] == [
         {"inlineData": {"mimeType": "video/mp4", "data": _TINY_VIDEO_B64}}
     ]
 
     req_g2 = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-2.5-flash")
-    assert "parts" not in req_g2["contents"][1]["parts"][0]["functionResponse"]
+    assert "parts" not in req_g2["contents"][2]["parts"][0]["functionResponse"]
 
     yt_messages = [
+        {"role": "user", "content": "Analyze this YouTube video"},
         {
             "role": "assistant",
             "content": "",
@@ -139,7 +141,7 @@ def test_tool_result_video_inline_and_youtube_file_data_placement(native_adapter
         },
     ]
     req_yt = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-3.8-flash")
-    turn_parts = req_yt["contents"][1]["parts"]
+    turn_parts = req_yt["contents"][2]["parts"]
     assert "functionResponse" in turn_parts[0]
     assert "parts" not in turn_parts[0]["functionResponse"]
     assert turn_parts[1] == {
@@ -147,20 +149,21 @@ def test_tool_result_video_inline_and_youtube_file_data_placement(native_adapter
     }
 
     req_yt_g2 = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-2.5-flash")
-    assert len(req_yt_g2["contents"][1]["parts"]) == 1
+    assert len(req_yt_g2["contents"][2]["parts"]) == 1
 
     req_latest_inline = native_adapter.build_gemini_request(messages=inline_messages, model="gemini-flash-latest")
-    assert req_latest_inline["contents"][1]["parts"][0]["functionResponse"]["parts"] == [
+    assert req_latest_inline["contents"][2]["parts"][0]["functionResponse"]["parts"] == [
         {"inlineData": {"mimeType": "video/mp4", "data": _TINY_VIDEO_B64}}
     ]
     req_latest_yt = native_adapter.build_gemini_request(messages=yt_messages, model="gemini-flash-latest")
-    assert req_latest_yt["contents"][1]["parts"][1] == {
+    assert req_latest_yt["contents"][2]["parts"][1] == {
         "fileData": {"fileUri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "mimeType": "video/mp4"}
     }
 
 
 def test_parallel_tool_calls_with_youtube_file_data_merge_into_one_user_turn(native_adapter):
     messages = [
+        {"role": "user", "content": "Analyze the video and read the file"},
         {
             "role": "assistant",
             "content": "",
@@ -186,9 +189,9 @@ def test_parallel_tool_calls_with_youtube_file_data_merge_into_one_user_turn(nat
         },
     ]
     req = native_adapter.build_gemini_request(messages=messages, model="gemini-3.8-flash")
-    assert len(req["contents"]) == 2
-    assert req["contents"][1]["role"] == "user"
-    parts = req["contents"][1]["parts"]
+    assert len(req["contents"]) == 3
+    assert req["contents"][2]["role"] == "user"
+    parts = req["contents"][2]["parts"]
     assert sum(1 for p in parts if "functionResponse" in p) == 2
     assert sum(1 for p in parts if "fileData" in p) == 1
 

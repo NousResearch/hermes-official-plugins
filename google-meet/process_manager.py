@@ -126,7 +126,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
         return {"ok": False, "error": "refusing: only https://meet.google.com/ URLs are allowed. got: " + repr(url)}
     if _pid_alive(int((_read_active() or {}).get("pid", 0))):
         stopped = stop(reason="replaced by new meet_join")
-        if not stopped.get("ok"):
+        if stopped.get("stillAlive"):
             return {
                 "ok": False,
                 "error": stopped.get("reason") or "previous meeting worker is still shutting down",
@@ -274,16 +274,16 @@ def stop(*, reason: str = "requested") -> dict[str, Any]:
                     if not _pid_is_recorded_bot(pid, active):
                         break
                     time.sleep(0.2)
-    if _pid_is_recorded_bot(pid, active):
-        # Retain active.json while the worker is still alive so overlapping start/stop calls keep tracking it (#720).
-        return {
-            "ok": False,
-            "stillAlive": True,
-            "pid": pid,
-            "reason": "active meeting worker did not exit before stop deadline",
-            "meetingId": active.get("meeting_id"),
-            "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None,
-        }
+                else:
+                    # Retain active.json while the worker is still alive so later start/stop calls keep tracking it (#720).
+                    return {
+                        "ok": False,
+                        "stillAlive": True,
+                        "pid": pid,
+                        "reason": "active meeting worker did not exit before stop deadline",
+                        "meetingId": active.get("meeting_id"),
+                        "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None,
+                    }
     _active_file().unlink(missing_ok=True)
     return {"ok": True, "reason": reason, "meetingId": active.get("meeting_id"),
             "transcriptPath": str(Path(out_dir) / "transcript.txt") if out_dir else None}

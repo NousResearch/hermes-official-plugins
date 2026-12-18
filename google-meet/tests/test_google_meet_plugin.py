@@ -1196,3 +1196,18 @@ def test_cmd_setup_distinguishes_auth_file_presence_from_validity(monkeypatch, c
     assert "google auth    : ok" not in out_present
     assert "validity not verified" in out_present
     assert sentinel not in out_present
+
+
+def test_start_refuses_while_previous_worker_is_alive(monkeypatch):
+    """A worker that outlived stop()'s deadline keeps its record, and start() spawns no second bot (#720)."""
+    from google_meet_plugin import process_manager as pm
+
+    pm._write_active({"pid": 12345, "pid_start_time": 1, "meeting_id": "abc-defg-hij"})
+    monkeypatch.setattr(pm, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(pm, "stop", lambda **_kw: {"ok": False, "stillAlive": True, "pid": 12345,
+                                                   "reason": "active meeting worker did not exit before stop deadline"})
+    with patch.object(pm.subprocess, "Popen") as popen:
+        res = pm.start("https://meet.google.com/abc-defg-hij")
+    assert res["ok"] is False and res["stillAlive"] is True
+    popen.assert_not_called()
+    assert pm._read_active()["pid"] == 12345

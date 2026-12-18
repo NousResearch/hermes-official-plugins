@@ -46,11 +46,15 @@ GOOGLE_PICKER_GROUP = ("google", "Google", "Google AI Ultra plan or Gemini API k
 FALLBACK_MODELS = RELEASE_MODELS
 
 # (allowed ``thinkingLevel`` values weakest first, default) per listed model. The levels differ
-# per model and any other one is an HTTP 400: Gemini 4 rejects ``minimal``, Carbon and Flash-Lite
-# reject ``xhigh``. Kept here, not in the shared Gemini helpers, which the gemini and vertex profiles use.
+# per model and any other one is an HTTP 400: Hydrogen/Neon/Carbon reject ``minimal`` (Helium allows
+# it), and Carbon and Flash-Lite reject ``xhigh``. Kept here, not in the shared Gemini helpers, which
+# the gemini and vertex profiles use.
+_HELIUM_LEVELS = (("minimal", "low", "medium", "high", "xhigh"), "high")
 _FLASH_LITE_LEVELS = (("minimal", "low", "medium", "high"), "low")
 _THINKING_LEVELS: dict[str, tuple[tuple[str, ...], str]] = {
     "gemini-4-hydrogen": (("low", "medium", "high", "xhigh"), "high"),
+    "gemini-helium": _HELIUM_LEVELS,
+    "gemini-4-helium": _HELIUM_LEVELS,
     "gemini-4-neon": (("low", "medium", "high", "xhigh"), "high"),
     "gemini-4-carbon": (("low", "medium", "high"), "medium"),
     "gemini-3.5-flash-lite": _FLASH_LITE_LEVELS,
@@ -148,12 +152,44 @@ ACCOUNT_CARD: dict[str, Any] = {
 }
 
 
+def _resolve_account_scope(api_key: Any) -> str | None:
+    """Return the stored Google account ``sub`` for *api_key* (or sole account), else None."""
+    try:
+        from .account_store import GoogleAccountStore
+
+        return GoogleAccountStore(auto_detect_keychain=False).resolve_account_sub(api_key)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 class GoogleAccountProfile(ProviderProfile):
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+        from .usage import account_usage
+
+        return account_usage()
+
+    def account_usage_policy(self) -> dict[str, Any]:
+        # A plain dict: older cores never call this hook and need no new import.
+        return {
+            "fetch_mode": "on_demand",
+            "display_mode": "persistent",
+            "precision": 1,
+            "warn_used_percent": 80.0,
+            "danger_used_percent": 95.0,
+            "show_in_status": True,
+            "show_unavailable": True,
+            "summary_label": "Google AI Ultra monthly allowance",
+        }
+
     def create_client(self, **client_kwargs: Any) -> Any:
         from .account_client import GoogleAccountClient
 
-        allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client"}
-        return GoogleAccountClient(**{k: v for k, v in client_kwargs.items() if k in allowed})
+        allowed = {"api_key", "base_url", "default_headers", "timeout", "http_client", "cooldown_tracker"}
+        kwargs = {k: v for k, v in client_kwargs.items() if k in allowed}
+        scope = str(client_kwargs.get("account_scope") or "").strip() or _resolve_account_scope(kwargs.get("api_key"))
+        if scope:
+            kwargs["account_scope"] = scope
+        return GoogleAccountClient(**kwargs)
 
     def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
         """Native ``thinking_config`` (the client reads only that key): the per-model table for a listed

@@ -257,31 +257,62 @@ var plugin = {
   description: "Pick the theme accent from an OKLCH color picker in the status bar; the palette re-derives live. The pick is saved and restored on the next launch.",
   defaultEnabled: false,
   register(ctx) {
+    let disposed = false;
+    let persisted = false;
+    let fileTimer;
+    let pendingDiskValue;
     const restore = (value) => {
       const hex = typeof value === "string" ? normalizeHex(value) : null;
       if (hex) {
         setAccentOverride(hex);
       }
     };
-    restore(ctx.storage.get(STORAGE_KEY, null));
-    void ctx.files.readText(ctx.files.dataFolder, FILE_NAME).then((result) => {
-      if (result.ok && !$accentOverride2.get()) {
-        restore(result.text.trim());
-      }
-    });
-    let fileTimer;
+    const stored = ctx.storage.get(STORAGE_KEY, void 0);
+    restore(stored);
+    if (stored === void 0) {
+      void ctx.files.readText(ctx.files.dataFolder, FILE_NAME).then((result) => {
+        if (!disposed && !persisted && result.ok && !$accentOverride2.get()) {
+          restore(result.text.trim());
+        }
+      });
+    }
     const persist = (value) => {
+      if (disposed) {
+        return;
+      }
       const hex = value === null ? null : normalizeHex(value);
       if (value !== null && !hex) {
         return;
       }
+      persisted = true;
       setAccentOverride(hex);
       ctx.storage.set(STORAGE_KEY, hex);
       clearTimeout(fileTimer);
-      fileTimer = setTimeout(() => void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, hex ?? ""), 400);
+      fileTimer = void 0;
+      if (hex === null) {
+        pendingDiskValue = void 0;
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, "");
+        return;
+      }
+      pendingDiskValue = hex;
+      fileTimer = setTimeout(() => {
+        fileTimer = void 0;
+        const next = pendingDiskValue;
+        pendingDiskValue = void 0;
+        if (next !== void 0) {
+          void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next);
+        }
+      }, 400);
     };
     ctx.onDispose(() => {
+      disposed = true;
       clearTimeout(fileTimer);
+      fileTimer = void 0;
+      if (pendingDiskValue !== void 0) {
+        const next = pendingDiskValue;
+        pendingDiskValue = void 0;
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next);
+      }
       setAccentOverride(null);
     });
     ctx.registerMany([

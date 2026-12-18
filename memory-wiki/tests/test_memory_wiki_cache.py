@@ -520,3 +520,62 @@ def test_default_cache_bounds_cover_daily_window(memory_wiki_core, memory_wiki_c
 
     assert memory_wiki_cache._DEFAULT_MAX_UNITS >= memory_wiki_core._DAILY_SESSION_CAP
     assert memory_wiki_cache.CACHE_FILENAME == "session_units-v4.json"
+
+
+def test_concurrent_flush_does_not_overwrite_newer_sidecar_with_stale_snapshot(
+    tmp_path, monkeypatch, memory_wiki_cache
+):
+    """Concurrent flushes must serialize disk replacement without blocking store()/lookup() (#918)."""
+
+    import os
+    import threading
+
+    mwc = memory_wiki_cache
+    sidecar = tmp_path / "concurrent-sidecar.json"
+    cache = mwc.SessionUnitCache(sidecar)
+
+    u1 = _unit("s-1", 10.0, "first")
+    u1["fingerprint"] = mwc.session_fingerprint(_row("s-1", 10.0))
+    cache.store(u1)
+
+    paused = threading.Event()
+    resume = threading.Event()
+    real_replace = os.replace
+    first_lock = threading.Lock()
+
+    def controlled_replace(src, dst):
+        if first_lock.acquire(blocking=False):
+            paused.set()
+            resume.wait(5)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mwc.os, "replace", controlled_replace)
+
+    thread_a = threading.Thread(target=cache.flush)
+    thread_a.start()
+    assert paused.wait(5), "first flush did not reach os.replace"
+
+    # Lookup and store must not block while a flush is performing disk I/O.
+    assert cache.lookup(_row("s-1", 10.0)) is not None
+    u2 = _unit("s-2", 20.0, "second")
+    u2["fingerprint"] = mwc.session_fingerprint(_row("s-2", 20.0))
+    cache.store(u2)
+
+    thread_b = threading.Thread(target=cache.flush)
+    thread_b.start()
+    # Give thread_b a moment to either race ahead (buggy) or queue behind thread_a (fixed).
+    thread_b.join(0.2)
+    resume.set()
+    thread_a.join(5)
+    thread_b.join(5)
+    assert not thread_a.is_alive() and not thread_b.is_alive()
+
+    # Even a follow-up flush cannot heal a stale sidecar if dirty was already cleared.
+    cache.flush()
+
+    reloaded = mwc.SessionUnitCache(sidecar)
+    assert cache.stats()["units"] == 2
+    assert cache.stats()["dirty"] is False
+    assert reloaded.stats()["units"] == 2
+    assert reloaded.lookup(_row("s-1", 10.0)) is not None
+    assert reloaded.lookup(_row("s-2", 20.0)) is not None

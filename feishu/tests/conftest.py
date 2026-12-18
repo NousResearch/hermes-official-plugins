@@ -112,3 +112,10 @@ def _isolated_hermes_home(tmp_path, monkeypatch):
     for name in [n for n in os.environ if n.startswith(_FEISHU_ENV_PREFIX)]:
         monkeypatch.delenv(name, raising=False)
     yield home
+
+
+@pytest.fixture(autouse=True)
+def _fresh_comment_dedup():
+    """The comment-callback dedup cache is module-level: one test's event must not mute the next's."""
+    importlib.import_module(f"{PACKAGE}.feishu_comment")._SEEN_COMMENT_EVENTS.clear()
+    yield

@@ -73,9 +73,9 @@ bash "${HERMES_SKILL_DIR}/scripts/setup.sh"
 2. **Enable MCP:** click twozero icon → Settings → mcp → "auto start MCP" → Yes
 3. **Restart Hermes session** to pick up the new MCP server
 
-After setup, verify:
+After setup, verify the hub endpoint returns `"hub": true` with a registered TouchDesigner instance (or re-run `setup.sh`):
 ```bash
-nc -z 127.0.0.1 40404 && echo "twozero MCP: READY"
+curl -fs http://localhost:40404/mcp
 ```
 
 > Migrating from the old manual setup: earlier versions of this skill wrote a
@@ -346,7 +346,7 @@ See `references/network-patterns.md` for complete build scripts + shader code.
 
 - MCP runs on localhost only (port 40404). No authentication — any local process can send commands.
 - `td_execute_python` has unrestricted access to the TD Python environment and filesystem as the TD process user.
-- `setup.sh` downloads twozero.tox from the official 404zero.com URL. Verify the download if concerned.
+- `setup.sh` downloads a pinned twozero.tox release and refuses it unless its SHA-256 matches the pin.
 - The skill never sends data outside localhost. All MCP communication is local.
 
 ## References

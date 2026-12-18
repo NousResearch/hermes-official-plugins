@@ -4,7 +4,7 @@
 
 > Part of the [Hermes Official Plugins](../README.md), Nous Research's official plugins for Hermes Agent. Formerly built into Hermes Agent core (`hermes_cli/agent_import.py`, and for OpenClaw `hermes_cli/claw.py` with the `openclaw-migration` optional skill).
 
-`hermes import-agent` brings an existing **OpenClaw** (`~/.openclaw`), **Claude Code** (`~/.claude`), **OpenAI Codex CLI** (`~/.codex`), **Cursor** (`~/.cursor`), **Grok Bot** or **OpenBot** setup into Hermes with one command. Every run shows a per-item preview first and `--dry-run` never touches disk. API keys and credentials are never imported, with one opt-in exception: OpenClaw's allowlisted secrets when you pass `--migrate-secrets`.
+`hermes import-agent` brings an existing **OpenClaw** (`~/.openclaw`), **Claude Code** (`~/.claude`), **OpenAI Codex CLI** (`~/.codex`), **Cursor** (`~/.cursor`), **Antigravity** (`~/.gemini` plus project folders), **Grok Bot** or **OpenBot** setup into Hermes with one command. Every run shows a per-item preview first and `--dry-run` never touches disk. API keys and credentials are never imported, with one opt-in exception: OpenClaw's allowlisted secrets when you pass `--migrate-secrets`.
 
 | Agent | Command | Default source |
 |---|---|---|
@@ -12,6 +12,7 @@
 | Claude Code | `hermes import-agent claude-code` | `~/.claude` |
 | Codex CLI | `hermes import-agent codex` | `~/.codex` |
 | Cursor | `hermes import-agent cursor` | `~/.cursor` |
+| Antigravity (App, CLI or IDE) | `hermes import-agent antigravity [--project <folder>]...` | `~/.gemini`, plus each `--project` folder |
 | Grok Bot | `hermes import-agent grok-bot` | an export the Bot writes (`~/Downloads/grok-bot-export*.json`) |
 | OpenBot (nightly-labs/openbot desktop app) | `hermes import-agent openbot` | its data folder: `~/Library/Application Support/OpenBot`, `~/.config/OpenBot` or `%APPDATA%\OpenBot` |
 
@@ -36,6 +37,7 @@ hermes import-agent openclaw           # import from ~/.openclaw (see "OpenClaw"
 hermes import-agent claude-code        # import from ~/.claude
 hermes import-agent codex              # import from ~/.codex
 hermes import-agent cursor             # import from ~/.cursor
+hermes import-agent antigravity --project ~/work/api --project ~/work/web  # ~/.gemini + two project profiles
 hermes import-agent claude-code --dry-run          # preview only
 hermes import-agent codex --source /path/to/.codex # custom location
 hermes import-agent claude-code --overwrite --yes  # replace conflicts, skip prompts
@@ -118,6 +120,12 @@ would do the work twice. Turn the routine off in Grok Bot, then `hermes cron res
 prints each id). `--activate-routines` creates them running instead. Cron output stays in Hermes
 until you pick a destination: `hermes cron edit <id> --deliver telegram` (or discord, slack, ...).
 
+Before the resume lines, the import checks each routine it just created, read back from this
+profile's cron store, and runs nothing: whether it can fire yet, when it would next run if resumed now
+(in its own time zone and in this computer's local time), where results would go, which of the Bot's
+apps are not connected here, and which skills the routine names that did not come over. The same
+check runs after an OpenBot import.
+
 Several Bots in one export are offered a profile each (recommended). Each Bot then gets its own
 profile, made with `hermes profile create <name> --clone` — cloned from the current one, so it can
 chat straight away — with its role in that profile's `SOUL.md` and only its own routines; the printed
@@ -129,13 +137,42 @@ explicitly and always imports into the current profile.
 | Flag | Meaning |
 |---|---|
 | `--source <path>` | An export file, a pasted reply, a folder of them, or `-` for stdin |
-| `--bot <name>` | Only this Bot from an export holding several (repeatable) |
+| `--bot <name>` | Only this Bot from an export holding several (repeatable). An export from a different Bot is refused |
 | `--activate-routines` | Create the cron jobs running instead of paused |
+| `--status` | Where the migration stands, per Bot; changes nothing |
+| `--export-prompt` | Print the export message and stop; with `--bot <name>`, labelled for that Bot |
 
 Run it once per Bot into the profile that should own that Bot's work: `hermes -p <profile> import-agent
 grok-bot --source <file>`. An export carrying credential-looking keys is refused whole, and
 token-shaped strings inside text are replaced with `[redacted]`. Re-running skips routines whose cron
 job already exists. Grok exports are one-off files, so they are not part of `--sync`.
+
+### Many Bots, over several days
+
+`hermes import-agent grok-bot --status` lists every Bot the Grok Bot app on this computer knows, every
+Bot an export holds and every Bot a profile has imported, each as one of:
+
+- **imported**, with the profile(s) it went into and the date;
+- **exported, not imported**: an export was found (in `~/Downloads`, or `--source <folder>`), but
+  no profile has applied it yet; the line shows the command that imports it;
+- **needs an export**: the line shows the command that prints that Bot's export steps.
+
+An export that cannot be read (cut off, a field of the wrong shape such as `routines` given as text,
+or refused for carrying credentials) is listed as a problem and does not move its Bot forward; the
+import refuses the same file. A Bot whose export came in several files lists them all, and its next
+step imports from the folder they are in, so no part is left out. A profile records each Bot when an import is applied to it, in
+`grok-bot-import/imported.json`; imports from before this version are recognised by the import note
+they left in `memories/MEMORY.md` (written for Bots with routines). `--status` reads the current
+profile, the default one and every other profile, and writes nothing.
+
+`hermes import-agent grok-bot --export-prompt --bot "<name>"` prints the export message with the Bot it
+is meant for named above it (and its place in the app's Bot list); the message itself is the same for
+every Bot. Its step 2 prints the commands that import the reply, with the same `--bot` selection:
+paste it into `hermes import-agent grok-bot --bot "<name>" --source -`, or save the file to
+`~/Downloads` and run `hermes import-agent grok-bot --bot "<name>"`. Importing with `--bot "<name>"` checks the export: one written by another Bot (pasted
+into the wrong chat, or a near-identical name) is named as a mismatch and nothing is imported. At an
+interactive prompt you can choose to import the export's own Bot instead; `-y` and non-interactive
+runs never take that choice for you and exit 1.
 
 ## OpenBot
 
@@ -191,9 +228,38 @@ Claude's `Bash(npm run test:*)` prefix rules become `npm run test*` globs. Non-`
 
 `.mdc` frontmatter (`description`, `globs`, `alwaysApply`) is Cursor routing metadata and is stripped; only the rule body is imported. A skill is the folder holding `SKILL.md`, so `skills/shipping/land-it/` imports as `cursor-imports/land-it/`; two skills with the same name in different folders are reported as a conflict.
 
+### Antigravity (`~/.gemini` and project folders)
+
+Antigravity keeps its customizations in plain files: personal ones under `~/.gemini`, a project's in the
+folder itself (`.agents/`, `GEMINI.md`). Its list of projects, their settings and permission grants live
+inside the app with no documented format, so name each project folder with `--project` (repeatable). Your
+personal customizations go into the profile running the import; **each project folder gets its own profile**
+(`antigravity-<folder name>`, then `-2`, `-3` when two folders share a name), so two projects with a
+`deploy` skill each keep theirs. The preview lists every destination before anything is created, and the
+profiles (a clone of the current one, like `hermes profile create --clone`) are made only once you confirm.
+In a profile the import just created, the project's folder, MCP servers and skills replace the copies the
+clone brought along. Re-running reuses the profile whose `terminal.cwd` is that folder, and keeps any
+changes you made there since.
+
+| Antigravity | Hermes |
+|---|---|
+| `~/.gemini/GEMINI.md`, `~/.gemini/AGENTS.md`, `~/.gemini/config/{GEMINI,AGENTS}.md` | Memory entries in `memories/MEMORY.md` |
+| `rules/*.md` with `trigger: always_on` (`~/.gemini/config/rules`, `.agents/rules`, legacy `.agent/rules`) | Memory entries in `memories/MEMORY.md` |
+| `rules/*.md` with `model_decision`, `glob` or `manual` triggers | Reported, not imported (a memory entry is always on) |
+| `skills/<name>/SKILL.md` (`~/.gemini/config/skills`, `.agents/skills`) | `skills/antigravity-imports/<name>/` |
+| `mcp_config.json` `mcpServers` (`serverUrl` becomes `url`) | `mcp_servers` in `config.yaml` |
+| MCP servers using Antigravity's Google sign-in (`authProviderType`), or disabled | Reported, not imported |
+| Project folder | The project profile's `terminal.cwd` |
+| Project `AGENTS.md` | Left in place: Hermes reads it from the folder |
+| Workflows (`global_workflows/`, `.agents/workflows/`) | Reported: run `/migrate-workflows` in the Antigravity App to turn them into skills, then import again |
+| Automations (`~/.gemini/config/sidecars/*/sidecar.json`) | Reported with their schedule, never turned into cron jobs; their access grants are never carried over |
+| Hooks, plugins, custom agents, CLI permission rules | Reported, not imported |
+
+Antigravity imports are one-off and not registered for `--sync`.
+
 ## What is never imported
 
-Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`) are never read, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
+Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`, anything under `~/.gemini` outside the customization files above) are never read, an Antigravity sidecar's `env` is never copied, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
 
 ## Behaviour
 
@@ -208,7 +274,7 @@ Every successful import registers its source in the profile's `import-sync.json`
 
 - The change check is a digest over exactly the files the importer reads; credential files never trigger a sync.
 - Skills previously imported are refreshed in place when the source copy changes, unless you edited the imported copy (then it is a conflict and left alone).
-- A run with errors keeps the old digest, so the next sync retries.
+- A run with errors removes the stored digest, so the next sync retries.
 
 `hermes profile create <name> --clone --sync-imports` carries the manifest into a new profile, so `hermes -p <name> import-agent --sync` keeps pulling from the same trees.
 

@@ -17,7 +17,7 @@ from ._i18n import t
 from gateway.platforms.helpers import prompt_id_counter
 from gateway.platforms.base import SendResult, describe_proxy_error, env_proxy_for_redaction
 
-from .cards import validate_card_action
+from .cards import operator_refusal, validate_card_action
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class FeishuChoiceCardsMixin:
         ("hermes_update_prompt_action", "_handle_update_prompt_card_action"),
         ("hermes_clarify_action", "_handle_clarify_card_action"),
         ("hermes_choice_picker_action", "_handle_choice_picker_card_action"),
+        ("hermes_slash_confirm", "_handle_slash_confirm_card_action"),
     )
 
     def _init_choice_card_state(self) -> None:
@@ -104,10 +105,13 @@ class FeishuChoiceCardsMixin:
         checked = validate_card_action(self, event=event, state=state, label="clarify", ident=clarify_id)
         if checked is None:
             return self._card_response()
-        open_id, _chat_id, user_name, user_id, _union_id = checked
+        open_id, _chat_id, user_name, user_id, union_id = checked
         from gateway.approval_actor import clarify_refusal, refusal_text
-        # SessionSource.user_id is the tenant user_id when the app can see it, else the open_id.
-        if requester := clarify_refusal(clarify_id, user_id or open_id, extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: clarify_refusal(clarify_id, actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         from tools import clarify_gateway
 
@@ -202,7 +206,11 @@ class FeishuChoiceCardsMixin:
         if checked is None:
             return self._card_response()
         from gateway.approval_actor import picker_refusal, refusal_text
-        if requester := picker_refusal(state["on_choice_selected"], checked[3] or checked[0], extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: picker_refusal(state["on_choice_selected"], actor, extra=self.config.extra),
+            checked[0], user_id=checked[3], union_id=checked[4],
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # another member's tap: only they see it, card stays open
         token = str(action_value.get("hermes_choice_picker_action") or "")
         choices = state["choices"]

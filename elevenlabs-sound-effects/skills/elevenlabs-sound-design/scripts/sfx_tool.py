@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import zipfile
 from pathlib import Path
@@ -80,12 +81,16 @@ def _run(cmd: list[str], *, binary: bool = False) -> subprocess.CompletedProcess
         raise Failure("ffmpeg_failed", f"{Path(cmd[0]).name} did not finish within {_TIMEOUT} s") from None
     except OSError as exc:
         raise Failure("ffmpeg_missing", f"could not run {cmd[0]}: {exc.strerror or exc}") from None
-    if proc.returncode != 0:
-        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+    _check_exit(cmd, proc.returncode, proc.stderr)
+    return proc
+
+
+def _check_exit(cmd: list[str], returncode: int, stderr: bytes) -> None:
+    if returncode != 0:
+        tail = stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         code = "bad_input" if any(s in " ".join(tail) for s in ("Invalid data", "could not find codec",
                                                                 "does not contain any stream")) else "ffmpeg_failed"
-        raise Failure(code, f"{Path(cmd[0]).name} failed: {' | '.join(tail) or 'exit ' + str(proc.returncode)}")
-    return proc
+        raise Failure(code, f"{Path(cmd[0]).name} failed: {' | '.join(tail) or 'exit ' + str(returncode)}")
 
 
 def probe(path: Path, ffprobe: str) -> dict:
@@ -301,15 +306,60 @@ def _loudness_note(target: float | None, measured: dict) -> str | None:
     return f"aimed at {target:g} LUFS, measured {got:g} LUFS: {why}"
 
 
+def _check_declared_pcm_budget(src: Path, duration: float | None, channels: int, rate: int) -> None:
+    """Reject inputs whose probed duration would exceed `_MAX_PCM_BYTES` when decoded to s16le."""
+    if duration is not None and duration > 0:
+        estimated_bytes = duration * rate * channels * 2
+        if estimated_bytes > _MAX_PCM_BYTES:
+            raise Failure(
+                "bad_input",
+                f"{src.name} is too long to process as one loop (over {_MAX_PCM_BYTES // 2**20} MiB of audio)",
+            )
+
+
 def _pcm_frames(ffmpeg: str, src: Path, channels: int, rate: int, *, seek: list[str] | None = None) -> array.array:
     """Decode SRC (or the stretch SEEK picks, e.g. ``["-t", "10"]``) to interleaved int16 samples."""
-    proc = _run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *(seek or []), "-i", str(src), "-vn",
-                 "-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"])
-    if len(proc.stdout) > _MAX_PCM_BYTES:  # refused, never cut short: a cut file would be judged at the wrong seam
-        raise Failure("bad_input", f"{src.name} is too long to process as one loop (over {_MAX_PCM_BYTES // 2**20} MiB of audio)")
-    raw = proc.stdout
-    samples = array.array("h")
-    samples.frombytes(raw[: len(raw) - len(raw) % (2 * channels)])
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *(seek or []), "-i", str(src), "-vn",
+           "-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
+    samples = array.array("h")  # filled as the audio streams in, so no second whole copy is ever held
+    pending = b""
+    total = 0
+    timed_out = threading.Event()
+    with tempfile.TemporaryFile() as errors:  # a file never fills up and blocks ffmpeg the way a pipe can
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors)
+        except OSError as exc:
+            raise Failure("ffmpeg_missing", f"could not run {cmd[0]}: {exc.strerror or exc}") from None
+
+        def expire() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(_TIMEOUT, expire)
+        timer.start()
+        try:
+            while chunk := proc.stdout.read(65536):
+                total += len(chunk)
+                if total > _MAX_PCM_BYTES:  # refused mid-stream, never cut short or buffered whole
+                    raise Failure("bad_input", f"{src.name} is too long to process as one loop "
+                                               f"(over {_MAX_PCM_BYTES // 2**20} MiB of audio)")
+                chunk = pending + chunk
+                even = len(chunk) - len(chunk) % 2
+                samples.frombytes(chunk[:even])
+                pending = chunk[even:]
+            proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        if timed_out.is_set():
+            raise Failure("ffmpeg_failed", f"{Path(cmd[0]).name} did not finish within {_TIMEOUT} s")
+        if proc.returncode:  # only the last lines are reported, so read a bounded tail and only on failure
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4096))
+            _check_exit(cmd, proc.returncode, errors.read())
+    del samples[len(samples) - len(samples) % channels:]
     if sys.byteorder == "big":
         samples.byteswap()
     return samples
@@ -328,6 +378,7 @@ def cmd_loopfix(args) -> dict:
     channels, rate = int(before["channels"] or 2), int(before["sample_rate"] or 48000)
     if out.suffix.lower() == ".opus":
         rate = 48000
+    _check_declared_pcm_budget(src, before["duration_seconds"], channels, rate)
     samples = _pcm_frames(ffmpeg, src, channels, rate)
     frames = len(samples) // channels
     n = int(rate * args.crossfade_ms / 1000)
@@ -600,7 +651,7 @@ def _fill_pack(folder: Path, sources: list[Path], prompts: dict, args, ffmpeg: s
         while target.name in used:
             target = target.with_name(f"{target.stem}-x{ext}")
         used.add(target.name)
-        if ffmpeg and src.suffix.lower() != ext:
+        if args.format and ffmpeg and src.suffix.lower() != ext:
             _encode(ffmpeg, src, target, [], None)
         else:
             shutil.copyfile(src, target)

@@ -86,6 +86,61 @@ class HermesSendPathTests(unittest.TestCase):
         self.assertEqual(delivered, report)
 
 
+@unittest.skipUnless(_hermes_send_path(), "needs a Hermes checkout on PYTHONPATH")
+class DeliverySessionTests(unittest.TestCase):
+    def setUp(self):
+        from gateway import session_context
+        self.context = session_context
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict("os.environ", HERMES_HOME=home, HERMES_SESSION_ID="stale",
+                                     HERMES_SESSION_PLATFORM="tui"))
+        self.enterContext(patch.object(session_context, "_session_context_engaged", True))
+        self.adapter, _ = load_push_adapter(Path(home))
+        self.turn = contextvars.Context()
+
+    def test_identical_unbound_sends_get_distinct_sessions_and_events(self):
+        config = types.SimpleNamespace(extra={"relay_url": "https://relay.example", "install_key": "key"})
+        self.adapter.privacy.load_key = lambda: bytes(32)
+        posted = []
+
+        def post(url, key, payload):
+            posted.append(self.adapter._private_payload(payload, key)["hermes"])
+            return 200, "{}"
+
+        self.adapter._post_notify = post
+        for _ in range(2):
+            self.turn.run(asyncio.run, self.adapter.PushAdapter(config).send("device", "Alert"))
+            self.turn.run(asyncio.run, self.adapter._standalone_send(config, "device", "Alert"))
+        self.assertEqual(len({p["session_id"] for p in posted if p["session_id"].startswith("push_delivery_")}), 4)
+        self.assertEqual(len({p["event_id"] for p in posted}), 4)
+
+    def test_manual_cron_does_not_borrow_the_calling_turn(self):
+        self.turn.run(self.context.set_session_vars, platform="telegram", session_id="turn")
+
+        def session(text, **meta):
+            return self.turn.run(self.adapter._build_payload, text, metadata=meta)["hermes"]["session_id"]
+
+        self.assertEqual(session("Hello"), "turn")
+        self.assertEqual(session("Report", job_id="job", session_id="run"), "run")
+        self.assertTrue(session("Report", job_id="job").startswith("push_delivery_"))
+        wrapped = "Cronjob Response: Daily\n(job_id: job)\n-------------\n\nReport"
+        self.assertTrue(session(wrapped).startswith("push_delivery_"))
+
+    def test_broken_bound_reader_never_uses_the_environment(self):
+        with patch.object(self.context, "bound_session_env", side_effect=RuntimeError):
+            origin = self.turn.run(self.adapter._origin_metadata, {}, use_context=True)
+        self.assertNotIn("session_id", origin)
+        self.assertNotIn("source", origin)
+
+    def test_cli_and_legacy_readers_keep_their_fallback(self):
+        with patch.object(self.context, "session_context_engaged", return_value=False):
+            origin = self.turn.run(self.adapter._origin_metadata, {}, use_context=True)
+            self.assertEqual((origin["session_id"], origin["source"]), ("stale", "tui"))
+        legacy = types.SimpleNamespace(get_session_env=lambda name, default: "legacy")
+        with patch.dict(sys.modules, {"gateway.session_context": legacy}), patch("gateway.session_context", legacy):
+            self.assertEqual(self.adapter._origin_metadata({}, use_context=True)["session_id"], "legacy")
+
+
 class WebhookSilenceTests(unittest.TestCase):
     """A webhook run that ends on a silence marker notifies nobody."""
 
@@ -162,8 +217,9 @@ class NotifyOutcomeTests(unittest.TestCase):
         return asyncio.run(both())
 
     def test_a_send_no_device_received_fails(self):
-        with self.assertLogs(self.adapter.logger, "WARNING"):
-            sent, standalone = self.deliver({"status": "failed", "sent": 0, "failed": 2, "pruned": 0, "filtered": 0})
+        with self.assertLogs(self.adapter.logger, "WARNING") as logs:
+            sent, standalone = self.deliver({"status": "failed", "sent": 0, "failed": 2, "preview": "private"})
+        self.assertNotIn("private", logs.output[0])
         self.assertFalse(sent["success"])
         self.assertIn("delivery failed", sent["error"])
         self.assertIn("delivery failed", standalone["error"])
@@ -171,10 +227,20 @@ class NotifyOutcomeTests(unittest.TestCase):
     def test_a_muted_filtered_or_duplicate_send_succeeds(self):
         for status in ["sent", "muted", "filtered", "skipped"]:
             with self.subTest(status=status):
-                sent, standalone = self.deliver({"status": status, "sent": int(status == "sent"),
-                                                 "failed": 0, "pruned": 0, "filtered": 0})
+                count = int(status == "sent")
+                with self.assertLogs(self.adapter.logger, "INFO") as logs:
+                    sent, standalone = self.deliver({"status": status, "sent": count, "failed": 0,
+                                                     "pruned": 1, "filtered": 2, "preview": "private"})
                 self.assertTrue(sent["success"])
                 self.assertTrue(standalone["success"])
+                expected = f"Push relay: status={status} sent={count} failed=0 pruned=1 filtered=2"
+                self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("INFO", expected)] * 2)
+
+    def test_unrecognized_answers_log_only_http_status(self):
+        for answer in ["private", {"status": "https://example.org", "sent": "private", "failed": True}]:
+            with self.assertLogs(self.adapter.logger, "INFO") as logs:
+                self.deliver(answer)
+            self.assertEqual([r.getMessage() for r in logs.records], ["Push relay: HTTP 200"] * 2)
 
 
 class BackgroundDeliveryTests(unittest.TestCase):

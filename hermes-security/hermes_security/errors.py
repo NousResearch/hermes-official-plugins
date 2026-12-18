@@ -38,3 +38,10 @@ class PolicyDenied(SecurityError):
 
 class TargetError(SecurityError):
     code = "target_error"
+
+
+class TargetRefused(TargetError):
+    """A target the user chose that the plugin refuses (fixable input, not a server fault).
+
+    Messages are fixed strings, so they never quote user data.
+    """

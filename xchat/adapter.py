@@ -49,7 +49,7 @@ from gateway.platforms.base import (
     SendResult,
 )
 
-from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited
+from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited, persist_rotated_tokens
 from .stream import ActivityStream
 from .crypto import (
     XChatCrypto,
@@ -207,12 +207,25 @@ def _sent_path() -> Path:
     return _state_dir() / "sent_message_ids.json"
 
 
-def _load_sent_ids() -> List[str]:
+def _read_sent_ids() -> List[str]:
+    """The recorded ids, ``[]`` when there is no file yet. A file that exists but cannot be read
+    right now raises: to a writer that is not an empty list it may overwrite."""
     try:
-        data = json.loads(_sent_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = _sent_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
         return []
     return [str(m) for m in data] if isinstance(data, list) else []
+
+
+def _load_sent_ids() -> List[str]:
+    try:
+        return _read_sent_ids()
+    except OSError:
+        return []
 
 
 def _remember_sent(message_id: str) -> None:
@@ -253,7 +266,18 @@ def _remember_sent(message_id: str) -> None:
                 else:
                     time.sleep(0.05 * (attempt + 1))
         try:
-            ids = [m for m in _load_sent_ids() if m != message_id] + [message_id]
+            # Windows refuses the read while another process replaces the file or a scanner holds
+            # it, the same sharing violation the replace below retries. Reading that as "no ids"
+            # would replace every recorded id with this one, so retry, then leave the file alone.
+            for attempt in range(5):
+                try:
+                    recorded = _read_sent_ids()
+                    break
+                except OSError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            ids = [m for m in recorded if m != message_id] + [message_id]
             path = _sent_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
@@ -443,7 +467,6 @@ class XChatAdapter(BasePlatformAdapter):
         # (their envelope ids differ): False while dispatching, True once delivered.
         self._message_claims: Dict[str, bool] = {}
         self._running = False
-        self._lock_acquired = False
 
         # Per-conversation cursors + dedup. Cursors persist across restarts
         # (~/.hermes/xchat/cursors.json) — they are the primary duplicate /
@@ -519,17 +542,10 @@ class XChatAdapter(BasePlatformAdapter):
             return False
 
         # One credential = one gateway. Prevents two profiles polling (and
-        # double-replying) on the same bot account.
-        try:
-            from gateway.status import acquire_scoped_lock
-
-            ok, holder = acquire_scoped_lock("xchat", self._access_token[:16])
-            if not ok:
-                logger.error("[xchat] credential already in use by another gateway: %s", holder)
-                return False
-            self._lock_acquired = True
-        except Exception:
-            logger.debug("[xchat] scoped lock unavailable; continuing", exc_info=True)
+        # double-replying) on the same account. The base helper remembers the key it took, so
+        # teardown releases that lock even after a token rotation changed _access_token.
+        if not self._acquire_platform_lock("xchat", self._access_token[:16], "X Chat access token"):
+            return False
 
         self._api = XChatApi(
             self._access_token,
@@ -599,27 +615,13 @@ class XChatAdapter(BasePlatformAdapter):
         if self._api is not None:
             await self._api.aclose()
             self._api = None
-        if self._lock_acquired:
-            try:
-                from gateway.status import release_scoped_lock
-
-                release_scoped_lock("xchat", self._access_token[:16])
-            except Exception:
-                pass
-            self._lock_acquired = False
+        self._release_platform_lock()
 
     async def _persist_rotated_tokens(self, access_token: str, refresh_token: str) -> None:
         """X rotates the refresh token on every renewal — persist both to .env."""
         self._access_token = access_token
         self._refresh_token = refresh_token
-        try:
-            from hermes_cli.config import save_env_value
-
-            save_env_value("XCHAT_ACCESS_TOKEN", access_token)
-            if refresh_token:
-                save_env_value("XCHAT_REFRESH_TOKEN", refresh_token)
-        except Exception:
-            logger.warning("[xchat] failed to persist rotated OAuth tokens", exc_info=True)
+        await persist_rotated_tokens(access_token, refresh_token)
 
     # -- Polling loop -----------------------------------------------------------
 
@@ -1043,8 +1045,12 @@ class XChatAdapter(BasePlatformAdapter):
         message_id = str(event.get("id") or "")
         if message_id in self._sent_ids:
             return False
-        # Cron / `hermes send` deliveries come from other processes: re-read their record.
-        self._sent_ids = set(_load_sent_ids())
+        # Cron / `hermes send` deliveries come from other processes: re-read their record. A file
+        # that cannot be read right now keeps the ids we already hold instead of forgetting them.
+        try:
+            self._sent_ids = set(_read_sent_ids())
+        except OSError:
+            logger.debug("[xchat] sent-id file unreadable; keeping the ids already loaded", exc_info=True)
         return bool(message_id) and message_id not in self._sent_ids
 
     def resolved_allowlist_user_ids(self) -> Set[str]:
@@ -1620,6 +1626,7 @@ async def _standalone_send(
 
     api = XChatApi(
         access_token,
+        on_token_refresh=persist_rotated_tokens,
         refresh_token=(extra.get("refresh_token") or os.getenv("XCHAT_REFRESH_TOKEN", "")).strip(),
         client_id=(extra.get("client_id") or os.getenv("XCHAT_CLIENT_ID", "")).strip(),
         client_secret=(extra.get("client_secret") or os.getenv("XCHAT_CLIENT_SECRET", "")).strip(),
@@ -1672,27 +1679,57 @@ async def _standalone_send(
                 crypto.set_signing_keys(signing_keys)
             try:
                 batch = crypto.decrypt_batch(events_b64)
+                verified_versions: Set[str] = set()
                 for m in batch.get("messages") or []:
-                    conv = (m.get("event") or {}).get("conversation_id")
-                    if conv:
+                    ev = m.get("event") or {}
+                    conv = ev.get("conversation_id")
+                    if conv and canonical == chat_id:
                         canonical = str(conv)
-                        break
+                    # chatxdk 0.4.x names the version ``key_version``, 0.8.x
+                    # ``conversation_key_version``.
+                    kc_version = ev.get("conversation_key_version") or ev.get("key_version")
+                    if ev.get("type") == "KeyChange" and ev.get("verified") is True and kc_version:
+                        verified_versions.add(str(kc_version))
                 conv_keys = (batch.get("conversation_keys") or {}).get("keys") or {}
+                # Only treat a backlog key as usable when decrypt_batch emitted
+                # a verified KeyChange event for it: chat_xdk returns raw keys
+                # in conversation_keys even when signature verification fails,
+                # while encrypt_text() only uses its verified-key cache.
+                verified_keys = {
+                    str(ver): key
+                    for ver, key in conv_keys.items()
+                    if key and str(ver) in verified_versions
+                }
                 latest = batch.get("latest_key_version")
-                if conv_keys:
-                    if latest and str(latest) in conv_keys:
+                if verified_keys:
+                    if latest and str(latest) in verified_keys:
                         raw_key_version = str(latest)
                     else:
                         try:
-                            raw_key_version = max(conv_keys, key=lambda v: int(v))
+                            raw_key_version = max(verified_keys, key=lambda v: int(v))
                         except (ValueError, TypeError):
-                            raw_key_version = next(iter(conv_keys))
-                    raw_key = conv_keys[raw_key_version]
+                            raw_key_version = next(iter(verified_keys))
+                    raw_key = verified_keys[raw_key_version]
             except Exception as e:
                 logger.debug("[xchat] standalone backlog decrypt: %s", e)
 
         explicit_key: Optional[bytes] = None
         explicit_key_version: Optional[str] = None
+
+        # Ensure a verified conversation key exists before encrypting/uploading
+        # media. For a bare user id with no verified backlog key, perform the
+        # conversation-key handshake upfront so attachments and the message
+        # both use the fresh key and canonical conversation id.
+        if raw_key is None and _is_bare_user_id(chat_id):
+            try:
+                init = await _initiate_conversation(api, crypto, user_id, chat_id)
+            except (XChatApiError, ValueError) as e:
+                return {"error": f"xchat: conversation-key handshake failed: {e}"}
+            canonical = init["conversation_id"] or chat_id
+            explicit_key = init["conversation_key"]
+            explicit_key_version = init["conversation_key_version"]
+            raw_key = explicit_key
+            raw_key_version = explicit_key_version
 
         # Encrypt + upload media attachments (needs the RAW conversation key).
         attachments: List[Dict[str, Any]] = []
@@ -1726,16 +1763,20 @@ async def _standalone_send(
         if media_errors:
             logger.warning("[xchat] standalone media skipped: %s", "; ".join(media_errors))
 
-        try:
+        if explicit_key is not None:
             body = crypto.encrypt_text(
-                canonical, message, attachments=attachments or None
+                canonical,
+                message,
+                attachments=attachments or None,
+                conversation_key=explicit_key,
+                conversation_key_version=explicit_key_version,
             )
-        except ValueError:
-            # No verified conversation key. For a bare recipient user id
-            # (brand-new 1:1), perform the conversation-key handshake:
-            # verify both parties' key bindings, wrap a fresh key for each,
-            # and POST it — then encrypt under the raw key directly.
-            if not _is_bare_user_id(chat_id):
+        else:
+            try:
+                body = crypto.encrypt_text(
+                    canonical, message, attachments=attachments or None
+                )
+            except ValueError:
                 return {
                     "error": (
                         "xchat: no verified conversation key — the target must have "
@@ -1743,28 +1784,20 @@ async def _standalone_send(
                         "recipient's bare user id to start a new one"
                     )
                 }
-            try:
-                init = await _initiate_conversation(api, crypto, user_id, chat_id)
-            except (XChatApiError, ValueError) as e:
-                return {"error": f"xchat: conversation-key handshake failed: {e}"}
-            canonical = init["conversation_id"] or chat_id
-            explicit_key = init["conversation_key"]
-            explicit_key_version = init["conversation_key_version"]
-            body = crypto.encrypt_text(
-                canonical,
-                message,
-                conversation_key=explicit_key,
-                conversation_key_version=explicit_key_version,
-            )
         _remember_sent(str(body.get("message_id") or ""))
         out = await api.send_message(canonical, body)
         data = out.get("data") or {}
-        return {
+        result: Dict[str, Any] = {
             "success": True,
             "platform": "xchat",
             "chat_id": canonical,
             "message_id": str(data.get("message_id") or body.get("message_id") or ""),
         }
+        if attachments:
+            result["media_delivered"] = True
+        if media_errors:
+            result["warnings"] = list(media_errors)
+        return result
     except XChatApiError as e:
         return {"error": f"xchat standalone send failed: {e}"}
     except Exception as e:

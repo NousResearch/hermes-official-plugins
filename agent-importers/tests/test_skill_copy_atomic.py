@@ -25,3 +25,42 @@ def test_failed_copy_keeps_the_previous_skill(tmp_path, monkeypatch):
 
     assert marker.exists() and marker.read_text(encoding="utf-8") == "keep me"
     assert any(i["status"] == "error" for i in second["items"]), second
+
+
+def test_directory_creation_failure_reports_partial_import(tmp_path):
+    source = tmp_path / "claude"
+    skill = source / "skills" / "example"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: example\n---\n\nbody\n", encoding="utf-8")
+    (source / "CLAUDE.md").write_text("- Always run tests before committing\n", encoding="utf-8")
+    home = tmp_path / "hermes"
+    home.mkdir()
+    (home / "skills").touch()
+
+    report = AgentImporter("claude-code", source, home, execute=True).run()
+    assert report["summary"]["imported"] == 1
+    assert report["summary"]["error"] == 1
+    assert any(i["kind"] == "skill" and i["status"] == "error" for i in report["items"])
+
+
+def test_failed_copy_restores_orphaned_previous_skill(tmp_path, monkeypatch):
+    import shutil
+    source = tmp_path / "claude"
+    skill = source / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: demo\n---\n\nnew\n", encoding="utf-8")
+    home = tmp_path / "hermes"
+    prev = home / "skills" / "claude-code-imports" / ".demo.previous"
+    prev.mkdir(parents=True)
+    (prev / "SKILL.md").write_text("---\nname: demo\n---\n\nold\n", encoding="utf-8")
+
+    def fail_copytree(*_args, **_kwargs):
+        raise PermissionError("unreadable source")
+
+    monkeypatch.setattr(shutil, "copytree", fail_copytree)
+    report = AgentImporter("claude-code", source, home, execute=True).run()
+    restored = home / "skills" / "claude-code-imports" / "demo" / "SKILL.md"
+    assert restored.is_file()
+    assert "old" in restored.read_text(encoding="utf-8")
+    assert not prev.exists()
+    assert any(i["kind"] == "skill" and i["status"] == "error" for i in report["items"])

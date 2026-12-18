@@ -12,8 +12,8 @@ from .lark_client import (
     DEFAULT_PLATFORMS,
     _check_feishu,
     build_request,
-    get_client,
-    lark_call)
+    lark_call,
+    resolve_client)
 from tools.registry import tool_error, tool_result
 
 TOOLSET = "feishu_drive"
@@ -28,10 +28,10 @@ def _comment_op(keys, missing_msg, label, method, uri, queries=None, body=None, 
     build the request pieces; ``flag_success`` adds ``success=True`` to the result (writes).
     """
     def _handler(args: dict, **kwargs) -> str:
-        client = get_client()
+        client = resolve_client()
         values = tuple(args.get(k, "").strip() for k in keys)
         if client is None:
-            return tool_error("Feishu client not available")
+            return tool_error("Feishu client not available (configure FEISHU_APP_ID / FEISHU_APP_SECRET)")
         if not all(values):
             return tool_error(missing_msg)
         code, msg, data = lark_call(

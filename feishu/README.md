@@ -488,11 +488,10 @@ platforms:
       reply_as_card: true   # default false
 ```
 
-When enabled, a finished markdown reply sent through the gateway's normal (non-streamed) reply path is sent as **one** card when it fits in one card, and never split across several cards:
+When enabled, a finished markdown reply sent through the gateway's normal (non-streamed) reply path is sent as **one** card only when the whole reply fits in a single card section, **at most 3,800 characters**. Nothing is ever cut or split across sections or cards:
 - Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
-- A reply fits one card when the card is at most 28 KB (counting the code fences reopened where a long code block is cut between card sections), holds at most 5 tables, and no line is longer than one section (3,800 characters)
-- A table is never cut between card sections: each table sits whole in one section. If any table is longer than one section, or a table has a separator row (`|---|---|`) anywhere but right under its header (a row of only dashes in the body, for example), the whole reply is not sent as a card
-- Anything else (a longer reply, a single very long line, plain text without markdown) is sent exactly as with cards off: the post/text path above
+- A longer reply (over 3,800 characters) is always sent exactly as with cards off: the post/text path above. So are replies with more than 5 tables, with a code fence that could be read two ways (an inline span such as ```` ```text``` ```` on its own line, an indented or `~~~` fence, a block left open), and plain text without markdown
+- The card shows every line of the reply exactly once, in order, and stays under Feishu's 28 KB card limit
 - If Feishu refuses the card, the whole reply is sent once through that post/text path instead; nothing of it was shown as a card
 
 Cards are used only for replies that are **not streamed**. Gateway streaming is off by default (`streaming.enabled: false`), so with default settings every finished markdown reply that fits is a card. With streaming on, streamed replies (the preview, its edits, and a reply split over several messages) are exactly what they are with cards off; cards then apply only when the gateway delivers a reply through its normal send instead, for example a turn it did not stream, or when it re-sends a reply whose streamed delivery failed or was incomplete. Cron deliveries, `send_message`, tool progress and other in-progress messages are never cards.

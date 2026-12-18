@@ -59,19 +59,21 @@ def test_default_path_unchanged_for_emoji_text():
     assert msg_type == "text", f"Expected 'text' but got '{msg_type}' — default path changed"
 
 
-# --- One card: long code blocks and tables stay inside it ---
+# --- One card section or the plain path: nothing is ever cut ---
 
 
-def test_long_code_block_closes_and_reopens_fence():
-    """A code block over _CARD_MD_ELEMENT_MAX_CHARS is cut at lines, each section fenced."""
-    lines = [f"line_{i} = 'x' * 100  # padding comment here to make this line long enough" for i in range(100)]
-    content = "```python\n" + "\n".join(lines) + "\n```"
-
-    elements, _ = _adapter._build_markdown_card_elements(content)
-    assert len(elements) >= 2, f"Expected split, got {len(elements)} element(s)"
-    for el in elements:
-        assert el["content"].startswith("```python") and el["content"].endswith("```")
-    assert _adapter._single_card_payload(content) is not None
+def test_reply_longer_than_one_section_is_never_a_card():
+    """Only a reply that fits ONE markdown section (3,800 chars) becomes a card; a longer one,
+    code block or table included, goes whole through the plain path instead of being cut."""
+    code = "```python\n" + "\n".join(f"line_{i} = 'x' * 100  # padding" for i in range(200)) + "\n```"
+    assert len(code) > _adapter._CARD_MD_ELEMENT_MAX_CHARS
+    assert _adapter._single_card_payload(code) is None
+    short = "# Title\n\n```python\nprint(1)\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |"
+    elements = json.loads(_adapter._single_card_payload(short))["body"]["elements"]
+    assert [e.get("text_size") for e in elements] == [None, "notation", None]
+    edge = "# " + "a" * (_adapter._CARD_MD_ELEMENT_MAX_CHARS - 2)
+    assert _adapter._single_card_payload(edge) is not None
+    assert _adapter._single_card_payload(edge + "a") is None
 
 
 # --- A fake Feishu chat: what is on screen after a reply ---
@@ -294,3 +296,45 @@ def test_readme_enable_snippet_turns_cards_on_and_default_is_off():
     extra = YAML(typ="safe").load(blocks[0])["platforms"]["feishu"]["extra"]
     assert _adapter.FeishuAdapter._load_settings(extra).reply_as_card is True
     assert _adapter.FeishuAdapter._load_settings({}).reply_as_card is False
+
+
+def _nonblank(text: str) -> list[str]:
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def test_card_shows_every_source_line_once_property():
+    """Randomized replies (tables with and without outer pipes, indented tables, separators in
+    the body, inline code spans that look like fences, real fences, headings, blank lines) around
+    the one-section limit: a card's sections hold the reply's non-blank lines exactly once and in
+    order, every table sits whole in one section, and anything else is sent through the plain path."""
+    import random
+
+    rng = random.Random(640)
+    counts = {"card": 0, "post": 0}
+    for i in range(400):
+        rows = [rng.choice(["| Product | Cost |", "Product | Cost", "  | Product | Cost |"]),
+                rng.choice(["|---|---|", "| :--- | ---: |", "--- | ---", "|:-:|-|"])]
+        for j in range(rng.choice([1, 4, 25])):
+            cell = rng.choice(["-", "   ", ":---:", r"a\|b", "`c|d`", BULB, "a"])
+            rows.append(f"| {cell} | row{j} |")
+        if i % 13 == 0:
+            rows.insert(3, "|---|---|")
+        table = "\n".join(rows)
+        prefix = rng.choice(["# title", "```invoice123```", "## intro\n\n```py\nprint(12)\n```",
+                             "```Invoice #1234```\n", "# heading\n\n", "  ```py\nx\n  ```", "~~~\n```\n~~~"])
+        filler = "Z" * rng.choice([0, 10, 2000, rng.randrange(3000, 3800)])
+        text = prefix + "\n" + filler + "\n\n" + table + "\n\nEnd."
+        chat = _Chat()
+        assert asyncio.run(_final_send(_wire(chat), text)).success
+        cards = chat.cards()
+        assert len(cards) <= 1 and len(chat.creates) == 1, chat.creates
+        if not cards:
+            counts["post"] += 1
+            continue
+        counts["card"] += 1
+        assert len(cards[0].encode("utf-8")) <= _adapter._CARD_PAYLOAD_MAX_BYTES
+        sections = [e["content"] for e in json.loads(cards[0])["body"]["elements"]]
+        assert sections and all(s.strip() and len(s) <= _adapter._CARD_MD_ELEMENT_MAX_CHARS for s in sections)
+        assert _nonblank("\n".join(sections)) == _nonblank(text), (prefix, [s[:30] for s in sections])
+        assert any(table in s for s in sections), (prefix, [s[:30] for s in sections])
+    assert counts["card"] > 50 and counts["post"] > 50, counts

@@ -152,8 +152,9 @@ _CARD_HINT_RE = re.compile(
     r"|(<(?:" + _FEISHU_CARD_TAGS + r")\b[^>]*?>)",
     re.MULTILINE,
 )
-# One cell of a table separator row: dashes with optional alignment colons.
-_TABLE_SEPARATOR_CELL_RE = re.compile(r"^\s*:?-+:?\s*$")
+# Any table separator row, with or without outer pipes or indentation (``|---|---|``, ``--- | ---``).
+# Counted conservatively (each one may start a table) against ``_CARD_MAX_TABLES``.
+_TABLE_SEPARATOR_LINE_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$")
 
 
 def _wants_card(content: str) -> bool:
@@ -168,7 +169,7 @@ def _wants_card(content: str) -> bool:
 
 
 # --- Card JSON 2.0 limits ---
-# Max characters per markdown element in a Card JSON 2.0 payload.
+# Max characters per markdown element in a Card JSON 2.0 payload: the longest reply sent as a card.
 _CARD_MD_ELEMENT_MAX_CHARS = 3800
 # Feishu Card JSON 2.0 total payload size limit (official ~30 KB, we use 28 KB).
 _CARD_PAYLOAD_MAX_BYTES = 28000
@@ -536,18 +537,14 @@ def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _is_table_separator(line: str) -> bool:
-    """A full separator row: ``|`` at both ends and every cell dashes with optional colons."""
-    row = line.rstrip()
-    return len(row) > 1 and row.startswith("|") and row.endswith("|") and all(
-        _TABLE_SEPARATOR_CELL_RE.match(cell) for cell in row[1:-1].split("|")
-    )
+def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
+    """Split *content* at code-fence lines into (segments, is_code), or None when a fence is ambiguous.
 
-
-def _code_segments(content: str) -> tuple[List[str], List[bool]]:
-    """Split *content* at code-fence boundaries: (segments, is_code)."""
-    if "```" not in content:
-        return [content], [False]
+    Only a flush-left fence line opens or closes a block.  Any other line starting with three
+    backticks (an inline span such as ```` ```Invoice #1234``` ````, an indented fence, an info string
+    on a would-be closer, a ``~~~`` fence) or a block left open could be read either way by the
+    client, so the reply is not sent as a card.  The segments together hold every source line exactly once.
+    """
     segments: List[str] = []
     is_code: List[bool] = []
     current: List[str] = []
@@ -558,128 +555,57 @@ def _code_segments(content: str) -> tuple[List[str], List[bool]]:
         segment = "\n".join(current)
         if segment.strip():
             segments.append(segment)
-            is_code.append(in_code_block or segment.lstrip().startswith("```"))
+            is_code.append(in_code_block)
         current = []
 
-    for raw_line in content.splitlines():
+    for line in content.split("\n"):
         fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
-        is_fence = bool(fence_re.match(raw_line.strip()))
+        is_fence = bool(fence_re.match(line)) and not line[:1].isspace()
+        if not is_fence and line.lstrip().startswith(("```", "~~~")):
+            return None
         if is_fence and not in_code_block:
             _flush()
-        current.append(raw_line)
-        if is_fence:
-            in_code_block = not in_code_block
-            if not in_code_block:
-                _flush()
-    _flush()
-    return (segments, is_code) if segments else ([content], [False])
-
-
-def _is_table_line(line: str) -> bool:
-    return line.startswith("|") and "|" in line[1:]
-
-
-def _table_runs(seg: str) -> Optional[Dict[int, int]]:
-    """Tables in *seg* as ``{first line: end line}``, or None when the separator grammar is ambiguous.
-
-    A table is a run of consecutive table lines whose second line is a full separator row.  A
-    separator row anywhere else in a run (a second separator, or one not right under the first
-    line) could be read as another table or as a data row, so the reply is not sent as a card.
-    """
-    lines = seg.split("\n")
-    runs: Dict[int, int] = {}
-    li = 0
-    while li < len(lines):
-        if not _is_table_line(lines[li]):
-            li += 1
+            in_code_block = True
+            current.append(line)
             continue
-        end = li
-        while end < len(lines) and _is_table_line(lines[end]):
-            end += 1
-        separators = [i for i in range(li, end) if _is_table_separator(lines[i])]
-        if separators == [li + 1]:
-            runs[li] = end
-        elif separators:
-            return None
-        li = end
-    return runs
+        current.append(line)
+        if is_fence:
+            _flush()
+            in_code_block = False
+    if in_code_block:
+        return None
+    _flush()
+    return segments, is_code
 
 
-def _chunk_segment(seg: str, code_seg: bool, tables: Dict[int, int]) -> List[str]:
-    """Cut one oversized segment into element texts at LINE boundaries only.
-
-    A cut code block is closed and reopened with its own info string.  A table (``tables``, from
-    ``_table_runs``) is never cut: it goes whole into one element.  A table or line longer than an
-    element makes an oversized element, which ``_single_card_payload`` refuses (the reply then goes
-    through the plain post/text path).
-    """
-    lines = seg.split("\n")
-    fence_info = lines[0].strip()[3:].strip() if code_seg and lines[0].strip().startswith("```") else ""
-    out: List[str] = []
-    chunk: List[str] = []
-    chunk_len = 0
-    close_cost = len("```") + 1 if code_seg else 0
-    li = 0
-    while li < len(lines):
-        end = li + 1 if code_seg else tables.get(li, li + 1)
-        unit = lines[li:end]
-        unit_len = sum(len(x) + 1 for x in unit)
-        if chunk and chunk_len + unit_len + close_cost > _CARD_MD_ELEMENT_MAX_CHARS:
-            if code_seg and chunk[-1].strip() != "```":
-                chunk.append("```")
-            out.append("\n".join(chunk))
-            chunk = [f"```{fence_info}"] if code_seg else []
-            chunk_len = sum(len(x) + 1 for x in chunk)
-        chunk.extend(unit)
-        chunk_len += unit_len
-        li = end
-    if chunk:
-        if code_seg and chunk[-1].strip() != "```":
-            chunk.append("```")
-        out.append("\n".join(chunk))
-    return out
-
-
-def _build_markdown_card_elements(content: str) -> Optional[tuple[List[Dict[str, Any]], int]]:
-    """Card JSON 2.0 markdown elements for *content* and its table count, or None when a table's
-    separator grammar is ambiguous.  Split at code fences, then at line boundaries (tables kept
-    whole) when a segment exceeds ``_CARD_MD_ELEMENT_MAX_CHARS``.  Code segments get
-    ``"text_size": "notation"``."""
-    segments, is_code = _code_segments(content)
-    elements: List[Dict[str, Any]] = []
-    table_count = 0
-    for seg, code_seg in zip(segments, is_code):
-        tables = _table_runs(seg)
-        if tables is None:
-            return None
-        table_count += len(tables)
-        texts = [seg] if len(seg) <= _CARD_MD_ELEMENT_MAX_CHARS else _chunk_segment(seg, code_seg, tables)
-        for text in texts:
-            element: Dict[str, Any] = {"tag": "markdown", "content": text}
-            if code_seg:
-                element["text_size"] = "notation"
-            elements.append(element)
-    return elements, table_count
+def _nonblank_lines(text: str) -> List[str]:
+    return [line for line in text.split("\n") if line.strip()]
 
 
 def _single_card_payload(content: str) -> Optional[str]:
-    """The Card JSON 2.0 payload showing *content* as ONE card, or None when it cannot.
+    """The Card JSON 2.0 payload showing *content* as ONE card section, or None when it cannot.
 
-    None sends the whole reply through the plain post/text path instead (the one used with
-    ``reply_as_card`` off): empty content, a table that does not fit in one markdown element or whose
-    separator rows are ambiguous, a line longer than one element (cutting it would break the link,
-    fence or word it sits in), more tables than one card renders, or a serialized card over the
-    payload budget.  Every check runs on the elements actually sent, reopened code fences included.
+    A card is built only when the whole reply fits one markdown section
+    (``_CARD_MD_ELEMENT_MAX_CHARS``): nothing is ever cut.  Code blocks become their own elements
+    (``"text_size": "notation"``), and the elements must hold the source's lines exactly once, in
+    order.  None sends the whole reply through the plain post/text path instead (the one used with
+    ``reply_as_card`` off): empty or longer content, an ambiguous code fence, more table separator
+    rows than one card renders, or a serialized card over the payload budget.
     """
-    if not content.strip():
+    if not content.strip() or len(content) > _CARD_MD_ELEMENT_MAX_CHARS:
         return None
-    built = _build_markdown_card_elements(content)
-    if built is None:
+    if sum(bool(_TABLE_SEPARATOR_LINE_RE.match(line)) for line in content.split("\n")) > _CARD_MAX_TABLES:
         return None
-    elements, table_count = built
-    if any(not e["content"].strip() or len(e["content"]) > _CARD_MD_ELEMENT_MAX_CHARS for e in elements):
+    split = _code_segments(content)
+    if split is None:
         return None
-    if table_count > _CARD_MAX_TABLES:
+    elements: List[Dict[str, Any]] = []
+    for seg, code_seg in zip(*split):
+        element: Dict[str, Any] = {"tag": "markdown", "content": seg}
+        if code_seg:
+            element["text_size"] = "notation"
+        elements.append(element)
+    if not elements or _nonblank_lines("\n".join(e["content"] for e in elements)) != _nonblank_lines(content):
         return None
     payload = json.dumps(_assemble_card(elements), ensure_ascii=False)
     return payload if len(payload.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES else None

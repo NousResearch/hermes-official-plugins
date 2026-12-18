@@ -647,6 +647,6 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 
 ### Toolset
 
-Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers the `feishu_doc` and `feishu_drive` toolsets, used by the document-comment replies above.
+Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers the `feishu_doc` and `feishu_drive` toolsets, used by the document-comment replies above and in chats. In chats they act with the app's own document permissions; the document-comment access rules do not apply. Turn them off for Feishu with `hermes tools` if you don't want that.
 
 Bugs and fixes: open an issue or PR on [hermes-official-plugins](https://github.com/NousResearch/hermes-official-plugins).

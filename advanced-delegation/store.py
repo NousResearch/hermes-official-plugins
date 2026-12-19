@@ -435,7 +435,7 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier]`` for one route."""
+    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route."""
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):
@@ -444,6 +444,10 @@ def route_summary(route: Mapping[str, Any]) -> str:
         parts.append(_text(route.get("service_tier")))
     if route.get("daybreak") is True:
         parts.append("daybreak")
+    if isinstance(route.get("toolsets"), list) and route["toolsets"]:
+        parts.append("tools " + ", ".join(str(t) for t in route["toolsets"]))
+    if isinstance(route.get("instructions"), str) and route["instructions"].strip():
+        parts.append("brief")
     return " · ".join(p for p in parts if p)
 
 

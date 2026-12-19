@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -705,7 +706,13 @@ def _store_unreadable_error(stores: Iterable[GoogleAccountStore]) -> Optional[Au
         if os.name == "nt":
             remedy = f'from an elevated prompt run: icacls "{path.parent}" /reset /t'
         else:
-            remedy = f'run: sudo chown -R "$(id -un)" "{path.parent}"'
+            # Shell-quote the path so a folder name with spaces, `$` or quotes reaches chown intact;
+            # text follows it so the sentence's full stop is never read as part of the path.
+            remedy = (
+                f'run chown -R "$(id -un)" {shlex.quote(str(path.parent))} from your own login shell, '
+                "giving administrator rights to that chown alone (not from a root shell, where "
+                "$(id -un) names root)"
+            )
         logger.warning("Google account store at %s is not readable by this process: %s", path, exc)
         return _err(
             f"The saved Google AI Ultra sign-in at {path} exists but this process cannot read it "

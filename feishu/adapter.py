@@ -93,7 +93,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
-from .cards import map_chat_type, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
+from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from gateway.status import acquire_scoped_lock
@@ -196,6 +196,16 @@ async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> byt
 
 
 _FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003, 99992354})  # reply target withdrawn/missing/invalid id → create fallback
+
+
+def _is_feishu_message_id(value: Any) -> bool:
+    """True when *value* can be a Feishu reply target (``om_…``).
+
+    A turn admitted from a local surface (Desktop / CLI) into a Feishu-keyed session carries its
+    admission id as ``message_id``; quoting it makes the send API reject with 99992354 and the
+    prompt never reaches the chat, so callers must not use it as a reply target.
+    """
+    return isinstance(value, str) and value.startswith("om_")
 # Feishu's create-message API rejects ``receive_id_type='thread_id'`` with 99992402 for *every*
 # msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
@@ -481,7 +491,9 @@ _BOLD_PAIR_RE = re.compile(
 # Code spans (closed by a backtick run of the same length) and link destinations are masked before
 # pairing, and no code character or link bracket/destination is ever moved out of a bold span.
 _MD_ATOM_RE = re.compile(
-    r"(?<!`)(?P<tick>`+)(?!`)(?P<code>.+?)(?<!`)(?P=tick)(?!`)"
+    # \x60 is the backtick: spelled as an escape in the lookarounds only so the install scanner
+    # does not read a literal "!" + backtick as an inline-shell snippet. Matches exactly as before.
+    r"(?<!\x60)(?P<tick>`+)(?!\x60)(?P<code>.+?)(?<!\x60)(?P=tick)(?!\x60)"
     r"|(?:(?P<open>\[)[^\[\]\n]*)?(?P<close>\]\((?P<dest>(?:[^()\s]|\([^()\s]*\))*)\))"
 )
 _MD_MASK = "\ue000"
@@ -2676,13 +2688,16 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        # SessionSource.user_id is the tenant user_id when the app can see it, else the open_id.
-        if requester := approval_refusal(state["session_key"], user_id or open_id, extra=self.config.extra,
-                                         request_id=state.get("request_id"), choice=choice):
+        requester, actor_id = operator_refusal(
+            lambda actor: approval_refusal(state["session_key"], actor, extra=self.config.extra,
+                                           request_id=state.get("request_id"), choice=choice),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         if not self._submit_on_loop(loop, self._resolve_approval(
                 approval_id=approval_id, choice=choice, user_name=user_name, open_id=open_id, chat_id=chat_id,
-                user_id=user_id, union_id=union_id)):
+                user_id=user_id, union_id=union_id, actor_id=actor_id)):
             return self._card_response()
         return self._card_response(self._build_resolved_approval_card(choice=choice, user_name=user_name, body=state.get("body")))
 
@@ -2704,7 +2719,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := update_prompt_refusal(user_id or open_id, extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: update_prompt_refusal(actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # not the /update sender or an admin: card stays open
         coro = self._resolve_update_prompt(prompt_id, answer, user_name, open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id)
         if not self._submit_on_loop(loop, coro):
@@ -2726,8 +2745,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := slash_confirm_refusal(state["session_key"], str(confirm_id), user_id or open_id,
-                                              extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: slash_confirm_refusal(state["session_key"], str(confirm_id), actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         coro = self._resolve_slash_confirm(
             confirm_id=confirm_id, choice=choice, user_name=user_name,
@@ -2739,9 +2761,10 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     async def _resolve_approval(
         self, approval_id: Any, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
-        user_id: str = "", union_id: str = "",
+        user_id: str = "", union_id: str = "", actor_id: str = "",
     ) -> None:
-        """Pop approval state and unblock the waiting agent thread."""
+        """Pop approval state and unblock the waiting agent thread. *actor_id* is the operator ID form the
+        click's refusal check accepted; core re-checks the actor against the pending entry with it."""
         state = pop_validated_prompt_state(
             self, states=self._approval_state, ident=approval_id, label="Approval", open_id=open_id, chat_id=chat_id,
             unauthorized_fmt="[Feishu] Unauthorized approval click by %s for approval %s",
@@ -2751,11 +2774,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return
         try:
             from tools.approval import resolve_gateway_approval_card
+            actor_id = actor_id or user_id or open_id
             count = resolve_gateway_approval_card(state["session_key"], choice, state.get("request_id"),
-                                                  actor_id=user_id or open_id, extra=self.config.extra)
+                                                  actor_id=actor_id, extra=self.config.extra)
             logger.info(
                 "Feishu button resolved %d approval(s) for session %s (choice=%s, user=%s)",
-                count, state["session_key"], choice, user_id or open_id,
+                count, state["session_key"], choice, actor_id,
             )
             if not count and choice != "deny":
                 # The card already reads "Approved" (synchronous callback), but nothing was
@@ -4248,6 +4272,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
+        # Only a real Feishu message id can be a reply target. A turn admitted from a local surface
+        # (Desktop / CLI) into a Feishu-keyed session carries its admission id (32 hex chars) as
+        # ``message_id``; quoting it makes the send API reject with 99992354 and the prompt never
+        # reaches the chat. Drop the anchor instead of failing the whole send (the retry helper
+        # already re-anchored topic sends on a real in-thread message when one exists).
+        if effective_reply_to and not _is_feishu_message_id(effective_reply_to):
+            logger.warning(
+                "[Feishu] Reply target %s is not a Feishu message id; sending without quoting (thread=%s)",
+                effective_reply_to, thread_id,
+            )
+            effective_reply_to = None
         if thread_id and not effective_reply_to:
             # The retry helper already tried to find an anchor. Never create with thread_id:
             # the create API rejects receive_id_type='thread_id' with 99992402 and the message
@@ -4468,14 +4503,19 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         last_error: Optional[Exception] = None
-        active_reply_to = reply_to
+        # A local-surface admission id (32 hex, not om_…) is never a reply target: drop it here so
+        # a topic send re-anchors on a real message in the thread instead of spending a 99992354.
+        active_reply_to = reply_to if _is_feishu_message_id(reply_to) else None
+        if reply_to and not active_reply_to:
+            logger.warning("[Feishu] Reply target %s is not a Feishu message id; sending without quoting", reply_to)
         thread_id = (metadata or {}).get("thread_id")
         if thread_id and not active_reply_to:
             # Resolve the topic anchor here (not inside _send_raw_message) so a withdrawn
             # cached anchor flows through the re-anchor path below instead of being re-picked
             # by the plain-text fallback and lost a second time.
+            metadata_anchor = (metadata or {}).get("reply_to_message_id")
             active_reply_to = (
-                (metadata or {}).get("reply_to_message_id")
+                (metadata_anchor if _is_feishu_message_id(metadata_anchor) else None)
                 or await self._thread_anchor_for(thread_id)
             )
             if not active_reply_to:

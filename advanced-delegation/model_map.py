@@ -17,6 +17,12 @@ Settings live in ``delegation.backends.model_map`` of config.yaml::
               model: claude-opus-5
               reasoning_effort: high
               service_tier: fast            # optional; core refuses the spawn if the route has no fast tier
+            - name: scout
+              description: Read-only recon; give it one question about the repo.
+              provider: openrouter
+              model: google/gemini-3-flash-preview
+              instructions: Never edit files. Answer with path:line anchors.   # child system prompt addendum
+              toolsets: [file, web]         # narrows the child's tools; never adds one
             - name: local
               description: Private; runs on this machine.
               base_url: http://localhost:8080/v1
@@ -57,6 +63,8 @@ PARAMETER = "option"
 #: Entry keys copied into the route (same meaning as the matching core route fields).
 ROUTE_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier")
 DAYBREAK_KEY = "daybreak"
+#: A route's standing instructions and toolset cap (core route keys ``instructions`` / ``toolsets``).
+PERSONA_FIELDS = ("instructions", "toolsets")
 _warned: set[str] = set()
 
 
@@ -122,6 +130,13 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
                  if isinstance(entry.get(key), str) and entry[key].strip()}
         if isinstance(entry.get("fallback_providers"), list):
             route["fallback_providers"] = list(entry["fallback_providers"])
+        # Standing instructions + a toolset cap (core validates their shape and narrows to the parent's tools). Blank
+        # instructions mean none (core reads them that way too); a malformed value still goes to core, which refuses.
+        for key in PERSONA_FIELDS:
+            value = entry.get(key)
+            if value is None or (key == "instructions" and isinstance(value, str) and not value.strip()):
+                continue
+            route[key] = list(value) if isinstance(value, list) else value
         options[name] = {"description": _text(entry, "description"), "route": route,
                          "daybreak": entry.get(DAYBREAK_KEY) is True}
     return options
@@ -170,6 +185,24 @@ def _daybreak_route(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
     extra_body = dict(overrides.get("extra_body") or {})
     extra_body["access_programs"] = {**dict(extra_body.get("access_programs") or {}), "cyber": DAYBREAK_PROGRAM}
     return {**route, "request_overrides": {**overrides, "extra_body": extra_body}}
+
+
+def _fit_route_to_core(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
+    """A core without route ``instructions``/``toolsets`` drops keys it does not know. Losing the brief only makes
+    the subagent less specialised, so it is dropped with one warning. Losing a toolset cap would give the subagent
+    every parent tool, so that task is refused (one warning, siblings still run) rather than run uncapped."""
+    from agent.delegation_provider import ROUTE_KEYS, DelegationRouteError
+    if "toolsets" in route and "toolsets" not in ROUTE_KEYS:
+        _warn_once("%s option %r: this Hermes does not support route toolsets yet; tasks on it are refused "
+                   "rather than run with every tool. Update Hermes or remove its toolsets.", SETTINGS_PATH, name)
+        raise DelegationRouteError(
+            f"Option {name!r} limits its tools (toolsets), which this Hermes does not support yet, so it is not run "
+            f"with every tool. Update Hermes or pick another option.")
+    if "instructions" in route and "instructions" not in ROUTE_KEYS:
+        _warn_once("%s option %r: this Hermes does not support route instructions yet; its subagents start "
+                   "without them. Update Hermes to use them.", SETTINGS_PATH, name)
+        route = {k: v for k, v in route.items() if k != "instructions"}
+    return dict(route)
 
 
 class ModelMapDelegationProvider(DelegationProvider):
@@ -233,7 +266,7 @@ class ModelMapDelegationProvider(DelegationProvider):
                 chosen = ""
         if not chosen:
             return {}  # the parent's route: delegation.model / delegation.provider are inactive in this mode
-        route = options[chosen]["route"]
+        route = _fit_route_to_core(chosen, options[chosen]["route"])
         if options[chosen]["daybreak"]:
             route = _daybreak_route(chosen, route)
         return {**route, "label": chosen}

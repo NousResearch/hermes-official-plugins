@@ -536,3 +536,12 @@ def test_skill_loads_through_the_real_plugin_manager(tmp_path, plugin_root):
         assert (Path(entry["path"]).parent / "scripts" / "route_ledger.py").is_file()
     finally:
         manager.unload()
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_separators_in_ledger_fields(rl, ledger, separator):
+    row = _row("fast")
+    row["task"] = f"one{separator}two"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert rl.load() == [row]

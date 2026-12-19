@@ -85,12 +85,20 @@ class ProfilesDelegationProvider(DelegationProvider):
         return "The agent runs a subagent as one of your Hermes profiles."
 
     def task_parameters(self, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-        profiles = configured_profiles(self.settings(config))
+        settings = self.settings(config)
+        profiles = configured_profiles(settings)
         if not profiles:
             return {}
+        # Say what route_task does with an omitted profile: the default only when it names a listed profile.
+        default = settings.get("default")
+        default = default.strip() if isinstance(default, str) else ""
+        if default in {name for name, _ in profiles}:
+            omit = f"Omit to run as the default profile, {default}."
+        else:
+            omit = "Omit to run on the parent's own model, not a profile."
         lines = [
             "Run this subagent as one of these Hermes profiles: it then uses that profile's own model, "
-            "skills, persona and credentials. Omit for the default subagent route.",
+            f"skills, persona and credentials. {omit}",
             *(f"{name}: {description}" if description else name for name, description in profiles),
         ]
         return {PARAMETER: {"type": "string", "enum": [name for name, _ in profiles],

@@ -17,18 +17,18 @@ import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
+                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
                                   apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                   powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
-    from .extra_usage import usage_percent
+    from .extra_usage import usage_percent, window_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _resolve,
+                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
-    from extra_usage import usage_percent
+    from extra_usage import usage_percent, window_percent
 
 BASE_URL = f"process://{PLUGIN_ID}"
 SOURCES = {"config_dir": "manual:claude_config_dir", "token": "manual:claude_setup_token"}
@@ -86,10 +86,17 @@ def _add_command():
 
 
 def _account(path):
-    """``(account id, email)`` Claude Code records for the login in config folder ``path``, else None (metadata only)."""
+    """``(account id, email)`` Claude Code records for the login in config folder ``path``, else None (metadata only).
+    Read where the login this row runs keeps it: Claude Code's default folder (``~/.claude``) runs with
+    ``CLAUDE_CONFIG_DIR`` unset (``_select_config_dir``), and then its account is in ``~/.claude.json``, not in a
+    ``~/.claude/.claude.json`` a sign-in with the folder exported left behind (#984)."""
     import json
+    env = dict(os.environ)
+    _select_config_dir(env, path)
+    state = os.path.join(env["CLAUDE_CONFIG_DIR"], ".claude.json") if env.get("CLAUDE_CONFIG_DIR") \
+        else str(_env_home(env) / ".claude.json")
     try:
-        account = json.loads(open(os.path.join(path, ".claude.json"), encoding="utf-8").read()).get("oauthAccount")
+        account = json.loads(open(state, encoding="utf-8").read()).get("oauthAccount")
     except (OSError, ValueError, AttributeError):
         return None
     if not isinstance(account, dict) or not account.get("accountUuid"):
@@ -288,7 +295,7 @@ def _account_windows_open(limits):
     used = [usage_percent(entry.get("percent")) for entry in limits.get("limits") or ()
             if isinstance(entry, dict) and entry.get("kind") in ("session", "weekly_all")]
     if not limits.get("limits"):
-        used = [usage_percent(limits[name].get("utilization"), fraction=True) for name in ("five_hour", "seven_day")
+        used = [window_percent(limits[name]) for name in ("five_hour", "seven_day")
                 if isinstance(limits.get(name), dict)]
     return bool(used) and all(percent is not None and percent < 100 for percent in used)
 

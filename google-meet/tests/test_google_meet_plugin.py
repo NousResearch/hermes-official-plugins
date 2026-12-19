@@ -651,7 +651,12 @@ class _MeetPage:
         waiting = "Asking to join… You'll join the call when someone lets you in"
         return _Toggle(self, lambda: self.phase() == "lobby" and bool(text.search(waiting)), text)
 
-    def locator(self, sel):  # guest-name box (pre-join) and the realtime mic toggles
+    def locator(self, sel):  # guest-name box (pre-join), captions state probes, realtime mic toggles
+        if "aria-pressed" in sel:
+            pressed = 'aria-pressed="true"' in sel
+            return _Toggle(self, lambda: self.phase() == "call" and self.captions_on == pressed, sel)
+        if sel.startswith('[role="region"]'):
+            return _Toggle(self, lambda: False, sel)
         if "name" in sel:
             box = _Toggle(self, lambda: self.phase() == "prejoin", sel)
             box.fill = lambda *_a, **_k: None
@@ -895,6 +900,7 @@ class _CallPage:
         home = self.shows() in {"ended", "removed"} and name == "Return to home screen"
         return _Toggle(self, lambda: home, name)
 
+    def locator(self, sel): return _Toggle(self, lambda: False, sel)  # no caption controls here
     def evaluate(self, _js): return []  # caption drain: nothing new
     def is_closed(self): return False
 
@@ -1196,3 +1202,167 @@ def test_cmd_setup_distinguishes_auth_file_presence_from_validity(monkeypatch, c
     assert "google auth    : ok" not in out_present
     assert "validity not verified" in out_present
     assert sentinel not in out_present
+
+
+def test_start_refuses_while_previous_worker_is_alive(monkeypatch):
+    """A worker that outlived stop()'s deadline keeps its record, and start() spawns no second bot (#720)."""
+    from google_meet_plugin import process_manager as pm
+
+    pm._write_active({"pid": 12345, "pid_start_time": 1, "meeting_id": "abc-defg-hij"})
+    monkeypatch.setattr(pm, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(pm, "stop", lambda **_kw: {"ok": False, "stillAlive": True, "pid": 12345,
+                                                   "reason": "active meeting worker did not exit before stop deadline"})
+    with patch.object(pm.subprocess, "Popen") as popen:
+        res = pm.start("https://meet.google.com/abc-defg-hij")
+    assert res["ok"] is False and res["stillAlive"] is True
+    popen.assert_not_called()
+    assert pm._read_active()["pid"] == 12345
+
+
+def test_enable_captions_wakes_hidden_toolbar_and_detects_aria_pressed():
+    from google_meet_plugin import meet_bot
+
+    class _Locator:
+        def __init__(self, visible_fn, on_click=None):
+            self._visible_fn = visible_fn
+            self._on_click = on_click
+            self.first = self
+
+        def count(self):
+            return 1 if self._visible_fn() else 0
+
+        def is_visible(self):
+            return bool(self._visible_fn())
+
+        def click(self, timeout=None):
+            if self._on_click:
+                self._on_click()
+
+    class _Mouse:
+        def __init__(self, page):
+            self._page = page
+
+        def move(self, x, y):
+            self._page.toolbar_awake = True
+
+    class _FakePage:
+        def __init__(self):
+            self.toolbar_awake = False
+            self.captions_on = False
+            self.clicked = 0
+            self.mouse = _Mouse(self)
+
+        def get_by_role(self, role, name=None, exact=False):
+            if name == meet_bot._CAPTIONS_OFF_RE:
+                return _Locator(lambda: False)
+            if name == meet_bot._CAPTIONS_ON_RE:
+                return _Locator(
+                    lambda: self.toolbar_awake and not self.captions_on,
+                    on_click=self._click_on,
+                )
+            return _Locator(lambda: False)
+
+        def locator(self, selector):
+            if 'aria-pressed="true"' in selector:
+                return _Locator(lambda: self.toolbar_awake and self.captions_on)
+            return _Locator(lambda: False)
+
+        def _click_on(self):
+            self.clicked += 1
+            self.captions_on = True
+
+    page = _FakePage()
+    # First call wakes the auto-hidden toolbar and clicks the toggle -> False (confirm next poll)
+    assert meet_bot._enable_captions(page) is False
+    assert page.toolbar_awake is True
+    assert page.clicked == 1
+    # Second call detects aria-pressed="true" -> True without clicking again
+    assert meet_bot._enable_captions(page) is True
+    assert page.clicked == 1
+
+
+def test_call_loop_records_caption_error_when_toggle_never_visible(tmp_path, monkeypatch):
+    from google_meet_plugin import meet_bot
+
+    clock = [10.0]
+    stop = {"stop": False}
+
+    def fake_time():
+        return clock[0]
+
+    def fake_sleep(_dt):
+        clock[0] += 6.0
+        if clock[0] > 35.0:
+            stop["stop"] = True
+
+    monkeypatch.setattr(meet_bot.time, "time", fake_time)
+    monkeypatch.setattr(meet_bot.time, "sleep", fake_sleep)
+
+    class _EmptyLocator:
+        first = None
+        def __init__(self):
+            self.first = self
+        def count(self): return 0
+        def is_visible(self): return False
+
+    class _EmptyPage:
+        def __init__(self):
+            self.mouse = type("_M", (), {"move": lambda self, x, y: None})()
+        def get_by_role(self, *a, **kw): return _EmptyLocator()
+        def get_by_text(self, *a, **kw): return _EmptyLocator()
+        def locator(self, *a, **kw): return _EmptyLocator()
+        def evaluate(self, _js): return []
+        def is_closed(self): return False
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    state.set(in_call=True, captioning=True)
+    cfg = meet_bot._BotConfig(url="https://meet.google.com/abc-defg-hij", mode="transcribe",
+                              duration_s=None, lobby_timeout=180.0, guest_name="Hermes")
+    meet_bot._drain_loop(_EmptyPage(), cfg, state, {"enabled": False, "session": None}, stop)
+
+    status = json.loads(state.status_path.read_text(encoding="utf-8"))
+    assert status["captionsEnabledAttempted"] is True
+    assert status["captionsOn"] is False
+    assert status["captionError"] and "not visible" in status["captionError"]
+
+
+def test_caption_error_not_reported_on_the_first_click_of_a_late_toggle(tmp_path, monkeypatch):
+    """The toggle shows up on the third poll: that first click must not already read as a failure."""
+    from google_meet_plugin import meet_bot
+
+    clock, stop = [10.0], {"stop": False}
+    results = iter([None, None, False, True])
+    seen = []
+
+    def fake_enable(_page):
+        seen.append(state.caption_error)  # status left by the previous poll
+        return next(results)
+
+    def fake_sleep(_dt):
+        clock[0] += 6.0
+        stop["stop"] = clock[0] > 40.0
+
+    monkeypatch.setattr(meet_bot, "_enable_captions", fake_enable)
+    monkeypatch.setattr(meet_bot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(meet_bot.time, "sleep", fake_sleep)
+
+    class _Empty:
+        first = property(lambda self: self)
+        def count(self): return 0
+        def is_visible(self): return False
+
+    class _Page:
+        def get_by_role(self, *a, **kw): return _Empty()
+        def get_by_text(self, *a, **kw): return _Empty()
+        def locator(self, *a, **kw): return _Empty()
+        def evaluate(self, _js): return []
+        def is_closed(self): return False
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    state.set(in_call=True, captioning=True)
+    cfg = meet_bot._BotConfig(url="https://meet.google.com/abc-defg-hij", mode="transcribe",
+                              duration_s=None, lobby_timeout=180.0, guest_name="Hermes")
+    meet_bot._drain_loop(_Page(), cfg, state, {"enabled": False, "session": None}, stop)
+
+    assert seen[3] is None  # after the first click (poll 3), no "never confirmed" error yet
+    assert state.captions_on is True and state.caption_error is None

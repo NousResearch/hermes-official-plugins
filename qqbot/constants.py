@@ -23,6 +23,11 @@ CONNECT_TIMEOUT_SECONDS = 20.0
 TRANSPORT_HEARTBEAT_SECONDS = 20.0
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 MAX_RECONNECT_ATTEMPTS = 100
+# Once the active backoff budget (MAX_RECONNECT_ATTEMPTS) is exhausted the adapter does NOT
+# stop: it degrades to probing at this slower cadence forever. A bot must outlive arbitrary
+# network hiccups — a one-off outage (e.g. a stale proxy left by an update) must not take the
+# channel down permanently, only make reconnects cheaper.
+SLOW_PROBE_INTERVAL = 300  # seconds
 SLEEP_RESUME_THRESHOLD_SECONDS = 300
 RATE_LIMIT_DELAY = 60  # seconds
 QUICK_DISCONNECT_THRESHOLD = 5.0  # seconds

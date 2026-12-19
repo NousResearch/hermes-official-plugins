@@ -118,6 +118,205 @@ class TestFeishuMessageNormalization(unittest.TestCase):
             "Build Failed\nService: payments-api\nBranch: main\nView Logs\nRetry\nActions: View Logs, Retry",
         )
 
+
+class TestFeishuCardQuoteContent(unittest.TestCase):
+
+    def test_message_get_requests_user_card_content(self):
+        from feishu_plugin.adapter import FeishuAdapter
+
+        request = FeishuAdapter._build_get_message_request("om_card")
+
+        self.assertEqual(request.card_msg_content_type, "user_card_content")
+        queries = getattr(request, "queries", None)
+        if queries is not None:
+            self.assertIn(("card_msg_content_type", "user_card_content"), queries)
+
+    def test_schema2_card_normalization_keeps_body_and_skips_structure_keys(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "config": {"summary": {"content": "摘要"}},
+                    "header": {
+                        "title": {"tag": "plain_text", "content": "DoraClaw"},
+                        "subtitle": {"tag": "plain_text", "content": "本轮回复结束"},
+                    },
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "**HFC 发现新版本**", "element_id": "main_content"},
+                            {"tag": "markdown", "content": "<text_tag color='green'>已完成</text_tag>", "element_id": "footer"},
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertIn("DoraClaw", normalized.text_content)
+        self.assertIn("**HFC 发现新版本**", normalized.text_content)
+        self.assertNotIn("main_content", normalized.text_content)
+        self.assertNotIn("footer", normalized.text_content)
+
+    def test_i18n_content_falls_back_to_a_single_locale(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        def extract(elements):
+            return normalize_feishu_message(
+                message_type="interactive",
+                raw_content=json.dumps({"schema": "2.0", "body": {"elements": elements}}),
+            ).text_content
+
+        self.assertEqual(extract([{"tag": "markdown", "i18n_content": {"zh_cn": "你好", "en_us": "Hello"}}]), "你好")
+        self.assertEqual(extract([{"tag": "markdown", "i18n_content": {"en_us": "Hello", "ja_jp": "こんにちは"}}]), "Hello")
+        self.assertEqual(
+            extract([
+                {
+                    "tag": "markdown",
+                    "i18n_content": {
+                        "zh_cn": {"tag": "plain_text", "content": "中文内容"},
+                        "en_us": {"tag": "plain_text", "content": "English"},
+                    },
+                }
+            ]),
+            "中文内容",
+        )
+        self.assertEqual(extract([{"tag": "markdown", "content": "Direct", "i18n_content": {"zh_cn": "本地化"}}]), "Direct")
+
+    def test_card_quote_omits_callback_values_and_style_strings(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "Hello", "text_align": "left", "text_size": "normal"},
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": "Approve"},
+                                "value": {"hermes_action": "approve_once"},
+                                "behaviors": [{"type": "callback", "value": {"action": "cb_payload"}}],
+                            },
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Hello\nApprove\nActions: Approve")
+
+    def test_headerless_card_quote_ignores_callback_titles_and_button_name(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": "Approve"},
+                                "name": "approve_btn",
+                                "behaviors": [{"type": "callback", "value": {"title": "internal"}}],
+                            }
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Approve\nActions: Approve")
+
+    def test_i18n_content_skips_blank_locale(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {"elements": [{"tag": "markdown", "i18n_content": {"zh_cn": "  ", "en_us": "Hello"}}]},
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.text_content, "Hello")
+
+    def test_select_static_quote_keeps_option_labels_only(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        options = [
+            {"text": {"tag": "plain_text", "content": f"Color {i}"}, "value": f"opt_{i}"}
+            for i in range(1, 7)
+        ]
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {"tag": "markdown", "content": "Hello"},
+                            {
+                                "tag": "select_static",
+                                "name": "color_id",
+                                "placeholder": {"tag": "plain_text", "content": "Choose"},
+                                "options": options,
+                            },
+                            {"tag": "markdown", "content": "After"},
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertIn("Color 1", normalized.text_content)
+        self.assertIn("After", normalized.text_content)
+        self.assertNotIn("opt_", normalized.text_content)
+        self.assertNotIn("color_id", normalized.text_content)
+        self.assertIn("Actions: Choose", normalized.text_content)
+        self.assertEqual(normalized.metadata["actions"], ["Choose"])
+
+    def test_select_static_action_label_uses_text_or_placeholder(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        normalized = normalize_feishu_message(
+            message_type="interactive",
+            raw_content=json.dumps(
+                {
+                    "schema": "2.0",
+                    "body": {
+                        "elements": [
+                            {
+                                "tag": "select_static",
+                                "name": "first_id",
+                                "text": {"tag": "plain_text", "content": "Pick one"},
+                                "options": [{"text": {"tag": "plain_text", "content": "A"}, "value": "a_value"}],
+                            },
+                            {
+                                "tag": "select_static",
+                                "name": "second_id",
+                                "placeholder": {"tag": "plain_text", "content": "Pick two"},
+                                "options": [{"text": {"tag": "plain_text", "content": "B"}, "value": "b_value"}],
+                            },
+                        ]
+                    },
+                }
+            ),
+        )
+
+        self.assertEqual(normalized.metadata["actions"], ["Pick one", "Pick two"])
+        self.assertNotIn("first_id", normalized.text_content)
+        self.assertNotIn("a_value", normalized.text_content)
+        self.assertNotIn("b_value", normalized.text_content)
+
+
 class TestFeishuAdapterMessaging(unittest.TestCase):
 
     def test_disconnect_sends_websocket_close_frame(self):

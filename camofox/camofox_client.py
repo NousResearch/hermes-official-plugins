@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import SplitResult, urlsplit, urlunsplit
@@ -383,6 +384,7 @@ def connection_error_message() -> str:
 # (profile home key, task_id) -> {"user_id", "tab_id", "session_key", "managed", "adopt_existing_tab"}
 _sessions: dict[tuple[str, str], dict[str, Any]] = {}
 _sessions_lock = threading.Lock()
+_tab_locks = weakref.WeakValueDictionary()
 
 
 def _session_key(task_id: Optional[str]) -> tuple[str, str]:
@@ -488,12 +490,17 @@ def ensure_tab(task_id: Optional[str], url: str = "about:blank") -> tuple[dict[s
     Returns ``(session, created)`` — ``created`` is the server's own ``POST /tabs`` payload
     (which navigates the new tab and reports the landed URL), or ``{}`` when the tab already
     existed. Never fabricate a success the server did not report."""
-    session = get_session(task_id)
-    if not session["tab_id"]:
-        data = create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
-        session["tab_id"] = data.get("tabId")
-        return session, data
-    return session, {}
+    # Serialize adoption and creation for this profile/task only. Waiters keep the lock alive.
+    key = _session_key(task_id)
+    with _sessions_lock:
+        lock = _tab_locks.setdefault(key, threading.Lock())
+    with lock:
+        session = get_session(task_id)
+        if not session["tab_id"]:
+            data = create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
+            session["tab_id"] = data.get("tabId")
+            return session, data
+        return session, {}
 
 
 def drop_session(task_id: Optional[str]) -> Optional[dict[str, Any]]:

@@ -1,6 +1,7 @@
 """Real profile-local workbench HTTP acceptance; no live Hermes required."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -8,6 +9,8 @@ import time
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from hermes_security.tools import encode_result
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = '/api/plugins/hermes-security'
@@ -162,6 +165,103 @@ def test_all_reads_triage_and_exports(populated):
         assert secret not in response.text
 
 
+def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatch):
+    module, client = api
+    root = tmp_path / 'repo'; (root / 'vendor_out_of_scope').mkdir(parents=True); (root / 'node_modules').mkdir()
+    (root / 'app.py').write_text('def get_invoice(invoice_id):\n    return invoices.get(invoice_id)\n')
+    (root / 'node_modules/left_pad.js').write_text('x = 1\n')
+    outside = [f'vendor_out_of_scope/module_with_a_rather_long_descriptive_name_{i:04d}.py' for i in range(1000)]
+    for path in outside:
+        (root / path).write_text('x = 1\n')
+    spec = importlib.util.spec_from_file_location('security_acceptance_helpers', ROOT / 'tests/integration/test_end_to_end_static.py')
+    helpers = importlib.util.module_from_spec(spec); spec.loader.exec_module(helpers)
+    service = module.get_service()
+    plan = service.start_scan(path=str(root), scope=['app.py'])
+    sid = plan['scanId']
+    candidate = helpers.candidate_for(root)
+    candidate['evidenceState'] = 'source_supported'
+    service.submit_worker_result(helpers.worker(plan, [candidate]))
+    service.finalize(sid)
+    fid = service.list_findings()['items'][0]['finding_id']
+    stored = service.store.get_scan(sid)['options']['excluded']
+    reasons = {}
+    for item in stored:
+        reasons[item['reason']] = reasons.get(item['reason'], 0) + 1
+    assert reasons.get('out_of_scope') == len(outside)
+    listed = [i for i in stored if i['reason'] != 'out_of_scope']
+    assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in listed
+    cap = 50000
+    assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
+    # List rows carry counts only; a single scan or finding also lists the non-out-of-scope paths.
+    reads = {'/scans': (lambda body: {r['scan_id']: r for r in body['items']}[sid], []),
+             '/scans/' + sid: (lambda body: body, listed), '/findings/' + fid: (lambda body: body['scan'], listed)}
+    for path, (scan_of, items) in reads.items():
+        response = client.get(PREFIX + path)
+        assert response.status_code == 200, (path, response.text[:200])
+        assert scan_of(response.json())['options']['excluded'] == {
+            'total': len(stored), 'byReason': reasons, 'items': items, 'itemsTruncated': path == '/scans'}
+        assert not any(p in response.text for p in outside)
+    full = service.coverage(sid)['files']['excluded']
+    by_reason = {}
+    for item in full:
+        by_reason[item['reason']] = by_reason.get(item['reason'], 0) + 1
+    for path in ['/scans/' + sid + '/coverage', '/scans/' + sid + '?section=coverage']:
+        response = client.get(PREFIX + path)
+        assert response.status_code == 200, (path, response.text[:200])
+        files = response.json()['files']
+        assert files['excludedTotal'] == len(full) and files['excludedByReason'] == by_reason
+        assert not any(i['reason'] == 'out_of_scope' for i in files['excluded'])
+        assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in files['excluded']
+        assert not any(p in response.text for p in outside)
+    # Agent tools and /security status read through the tool result cap.
+    for result in [service.list_scans(limit=10, offset=0), service.coverage_view(sid)]:
+        assert 'result_omitted' not in json.loads(encode_result(result))
+    assert service.store.get_scan(sid)['options']['excluded'] == stored
+
+
+def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):
+    module, _ = api
+    service = module.get_service()
+    root = tmp_path / 'repo'; (root / 'node_modules').mkdir(parents=True)
+    (root / 'app.py').write_text('x = 1\n')
+    clean = service.coverage_view(service.start_scan(path=str(root))['scanId'])['files']
+    assert 'excludedTotal' not in clean
+    for name in ['a.js', 'b.js']:
+        (root / 'node_modules' / name).write_text('x = 1\n')
+    files = service.coverage_view(service.start_scan(path=str(root))['scanId'])['files']
+    assert sorted(i['path'] for i in files['excluded']) == ['node_modules/a.js', 'node_modules/b.js']
+    assert files['excludedTotal'] == 2 and files['excludedByReason'] == {'vendored': 2}
+    assert files['excludedTruncated'] is False and 'excludedByDesign' not in files
+
+
+def test_coverage_tools_keep_counts_when_a_full_preview_overflows(api, tmp_path):
+    from hermes_security.tools import MAX_RESULT_CHARS, make_handler
+    module, _ = api
+    service = module.get_service()
+    root = tmp_path / 'repo'; root.mkdir()
+    (root / 'app.py').write_text('x = 1\n')
+    count = 400
+    for i in range(count):
+        path = root / f'node_modules/@acme/package-name-{i:04d}/dist/esm/internal/index.js'
+        path.parent.mkdir(parents=True); path.write_text('x = 1\n')
+    sid = service.start_scan(path=str(root))['scanId']
+    assert len(json.dumps({'ok': True, 'result': service.coverage_view(sid)})) > MAX_RESULT_CHARS
+    get = json.loads(make_handler('security_scan_get', lambda: service)({'scan_id': sid, 'section': 'coverage'}))
+    checkpoint = json.loads(make_handler('security_scan_checkpoint', lambda: service)({'scan_id': sid, 'coverage': []}))
+    for body, coverage in [(get, get.get('result')), (checkpoint, (checkpoint.get('result') or {}).get('coverage'))]:
+        assert 'result_omitted' not in body, body
+        files = coverage['files']
+        assert files['excluded'] == [] and files['excludedTruncated'] is True
+        assert files['excludedTotal'] == count and files['excludedByReason'] == {'vendored': count}
+
+
+def test_summarized_leaves_rows_without_an_exclusion_list_alone(api):
+    module, _ = api
+    for row in [{'scan_id': 'x'}, {'options': None}, {'options': []}, {'options': {}}, {'options': {'excluded': 'n/a'}}]:
+        assert module.get_service()._summarized(row) is row
+
+
 def test_scan_actions_policy_and_events(api, tmp_path, monkeypatch):
     import types
     module, client = api
@@ -276,6 +376,97 @@ def test_an_oversized_response_is_logged(populated, monkeypatch, caplog):
     with caplog.at_level('ERROR', logger='hermes_security.dashboard'):
         assert client.get(PREFIX + '/summary').status_code == 500
     assert 'exceeds the 10 byte cap' in caplog.text
+
+
+def test_a_refused_target_is_a_400_with_its_reason_in_the_log(api, caplog):
+    # A folder nobody can scan (the home directory, the filesystem root, one that is not there) is a
+    # fixable request, not a server fault: it must not read as "Security service request failed."
+    module, client = api
+    refused = [str(Path.home()), str(Path(Path.home().anchor)), str(Path.home() / 'no-such-folder')]
+    with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+        for path in refused:
+            response = client.post(PREFIX + '/scans', json={'path': path})
+            assert response.status_code == 400, (path, response.text)
+            assert response.json() == {'error': {'code': 'target_error',
+                                                 'message': 'The selected folder cannot be scanned.'}}
+    assert caplog.text.count('refused its target') == len(refused)
+    assert 'home directory' in caplog.text and 'existing directory' in caplog.text
+    # A refusal is decided before the scan is saved, so nothing is left behind.
+    assert client.get(PREFIX + '/scans').json()['items'] == []
+
+
+def test_git_failing_to_run_is_a_500_not_a_refused_target(api, tmp_path, monkeypatch, caplog):
+    # A valid repository on a server whose Git cannot run is a server fault: the operator must see
+    # it as one, so it is not answered as a folder the user picked wrong.
+    import subprocess
+    module, client = api
+    root = tmp_path / 'repo'; root.mkdir()
+    def git(*args):
+        subprocess.run(['git', '-c', 'user.name=Local test', '-c', 'user.email=test@example.invalid', '-C', str(root), *args], check=True)
+    git('init', '-q')
+    for n in (1, 2):
+        (root / 'app.py').write_text(f'print({n})\n')
+        git('add', '.'); git('commit', '-qm', str(n))
+    real_run = subprocess.run
+    def no_git(argv, *args, **kwargs):
+        if argv and argv[0] == 'git':
+            raise FileNotFoundError('git')
+        return real_run(argv, *args, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', no_git)
+    with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+        response = client.post(PREFIX + '/scans', json={'path': str(root), 'mode': 'diff'})
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'Git operation unavailable' in caplog.text and 'refused its target' not in caplog.text
+
+
+_NO_PERMISSIONS = os.name == 'nt' or (hasattr(os, 'geteuid') and os.geteuid() == 0)
+
+
+@pytest.mark.skipif(_NO_PERMISSIONS, reason='needs POSIX permissions that bind the test user')
+def test_unreadable_git_metadata_is_a_500_not_a_refused_target(api, tmp_path, caplog):
+    # Git reports a repository whose metadata it cannot read as "not a git repository"; that
+    # is a server-side permission fault, not a folder the user picked wrong.
+    import subprocess
+    module, client = api
+    root = tmp_path / 'repo'; root.mkdir()
+    def git(*args):
+        subprocess.run(['git', '-c', 'user.name=Local test', '-c', 'user.email=test@example.invalid', '-C', str(root), *args], check=True)
+    git('init', '-q')
+    for n in (1, 2):
+        (root / 'app.py').write_text(f'print({n})\n')
+        git('add', '.'); git('commit', '-qm', str(n))
+    head = root / '.git' / 'HEAD'
+    head.chmod(0)
+    try:
+        with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+            response = client.post(PREFIX + '/scans', json={'path': str(root), 'mode': 'diff'})
+    finally:
+        head.chmod(0o644)
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'refused its target' not in caplog.text
+    # The log names the fault, never the target's path or a traceback.
+    assert 'TargetError: Git operation unavailable' in caplog.text
+    assert str(tmp_path) not in caplog.text and 'Traceback' not in caplog.text
+
+
+@pytest.mark.skipif(_NO_PERMISSIONS, reason='needs POSIX permissions that bind the test user')
+def test_a_folder_the_server_cannot_reach_is_a_500_not_a_refused_target(api, tmp_path, caplog):
+    module, client = api
+    parent = tmp_path / 'locked'; target = parent / 'project'
+    target.mkdir(parents=True)
+    parent.chmod(0)
+    try:
+        with caplog.at_level('INFO', logger='hermes_security.dashboard'):
+            response = client.post(PREFIX + '/scans', json={'path': str(target)})
+    finally:
+        parent.chmod(0o755)
+    assert response.status_code == 500, response.text
+    assert response.json()['error']['code'] == 'internal_error'
+    assert 'refused its target' not in caplog.text
+    assert 'TargetError: Target cannot be inspected (caused by PermissionError)' in caplog.text
+    assert str(tmp_path) not in caplog.text and 'Traceback' not in caplog.text
 
 
 def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):

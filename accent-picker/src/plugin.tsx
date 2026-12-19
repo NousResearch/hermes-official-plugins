@@ -31,6 +31,11 @@ const plugin: HermesPlugin = {
     // The pick is the plugin's own saved setting, applied as the live override.
     // Disabling the plugin clears the override (the saved pick stays), so no
     // colour is stranded without a control; re-enabling restores it.
+    let disposed = false
+    let persisted = false
+    let fileTimer: ReturnType<typeof setTimeout> | undefined
+    let pendingDiskValue: string | undefined
+
     const restore = (value: unknown) => {
       const hex = typeof value === 'string' ? normalizeHex(value) : null
 
@@ -39,33 +44,68 @@ const plugin: HermesPlugin = {
       }
     }
 
-    restore(ctx.storage.get(STORAGE_KEY, null))
+    const stored = ctx.storage.get<null | string | undefined>(STORAGE_KEY, undefined)
+    restore(stored)
     // ctx.files is the disk copy, for shells whose localStorage did not survive.
-    void ctx.files.readText(ctx.files.dataFolder, FILE_NAME).then(result => {
-      if (result.ok && !$accentOverride.get()) {
-        restore(result.text.trim())
-      }
-    })
+    // Only fall back to it when the storage key is absent: a stored `null` means
+    // the user explicitly reset the accent and takes priority over a stale file.
+    if (stored === undefined) {
+      void ctx.files.readText(ctx.files.dataFolder, FILE_NAME).then(result => {
+        if (!disposed && !persisted && result.ok && !$accentOverride.get()) {
+          restore(result.text.trim())
+        }
+      })
+    }
 
     // A drag commits on every pointer move: write storage at once, the file
-    // once the pointer settles.
-    let fileTimer: ReturnType<typeof setTimeout> | undefined
-
+    // once the pointer settles. A reset writes the file immediately so a quick
+    // disable or quit cannot leave a stale colour on disk.
     const persist = (value: null | string) => {
+      if (disposed) {
+        return
+      }
+
       const hex = value === null ? null : normalizeHex(value)
 
       if (value !== null && !hex) {
         return
       }
 
+      persisted = true
       setAccentOverride(hex)
       ctx.storage.set(STORAGE_KEY, hex)
       clearTimeout(fileTimer)
-      fileTimer = setTimeout(() => void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, hex ?? ''), 400)
+      fileTimer = undefined
+
+      if (hex === null) {
+        pendingDiskValue = undefined
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, '')
+        return
+      }
+
+      pendingDiskValue = hex
+      fileTimer = setTimeout(() => {
+        fileTimer = undefined
+        const next = pendingDiskValue
+        pendingDiskValue = undefined
+
+        if (next !== undefined) {
+          void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+        }
+      }, 400)
     }
 
     ctx.onDispose(() => {
+      disposed = true
       clearTimeout(fileTimer)
+      fileTimer = undefined
+
+      if (pendingDiskValue !== undefined) {
+        const next = pendingDiskValue
+        pendingDiskValue = undefined
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+      }
+
       setAccentOverride(null)
     })
 

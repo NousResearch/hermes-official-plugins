@@ -32,6 +32,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -82,7 +83,7 @@ _lark_import_lock = threading.Lock()
 FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
 FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
 
-from gateway.approval_actor import approval_refusal, refusal_text, update_prompt_refusal
+from gateway.approval_actor import approval_refusal, refusal_text, slash_confirm_refusal, update_prompt_refusal
 from gateway.config import Platform, PlatformConfig
 from ._i18n import t
 from gateway.platforms.base import (
@@ -92,7 +93,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
-from .cards import map_chat_type, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
+from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from gateway.status import acquire_scoped_lock
@@ -194,7 +195,17 @@ async def _read_limited_feishu_webhook_body(request: Any, max_bytes: int) -> byt
     return body
 
 
-_FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003})  # reply target withdrawn/missing → create fallback
+_FEISHU_REPLY_FALLBACK_CODES = frozenset({230011, 231003, 99992354})  # reply target withdrawn/missing/invalid id → create fallback
+
+
+def _is_feishu_message_id(value: Any) -> bool:
+    """True when *value* can be a Feishu reply target (``om_…``).
+
+    A turn admitted from a local surface (Desktop / CLI) into a Feishu-keyed session carries its
+    admission id as ``message_id``; quoting it makes the send API reject with 99992354 and the
+    prompt never reaches the chat, so callers must not use it as a reply target.
+    """
+    return isinstance(value, str) and value.startswith("om_")
 # Feishu's create-message API rejects ``receive_id_type='thread_id'`` with 99992402 for *every*
 # msg_type — ``thread_id`` is not a documented receive_id_type (open_id/union_id/user_id/email/
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
@@ -255,6 +266,7 @@ _RICH_BLOCK_TAGS = {
 _SKIP_TEXT_KEYS = {
     "tag", "type", "msg_type", "message_type", "chat_id", "open_chat_id", "share_chat_id", "file_key", "image_key",
     "user_id", "open_id", "union_id", "url", "href", "link", "token", "template", "locale",
+    "element_id", "background_style", "border", "i18n_content", "behaviors", "value",
 }
 
 
@@ -342,6 +354,7 @@ class FeishuAdapterSettings:
     group_rules: dict[str, FeishuGroupRule] = field(default_factory=dict)
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
+    thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
 
@@ -354,6 +367,10 @@ class FeishuGroupRule:
     allowlist: set[str] = field(default_factory=set)
     blacklist: set[str] = field(default_factory=set)
     require_mention: Optional[bool] = None  # None = inherit global
+    # Applies to every topic (``omt_``) in this group, including ones created later.
+    # Independent of ``require_mention``: a group can keep its main chat gated while
+    # letting every topic answer without an @.
+    thread_require_mention: Optional[bool] = None
 
 
 @dataclass
@@ -464,8 +481,119 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
 
 # --- Post payload builders and parsers ---
 
+# One left-to-right scan per line: a standalone code span is consumed whole (never rewritten), and a
+# bold pair may contain code spans and single ``*`` emphasis, so a span's closer is never mistaken
+# for the next span's opener.
+_BOLD_PAIR_RE = re.compile(
+    r"`[^`\n]*`"
+    r"|\*\*(?=\S)((?:`[^`\n]*`|`(?![^`\n]*`)|(?<!\*)\*(?!\*)|[^*`\n])+?)(?<=\S)\*\*"
+)
+# Code spans (closed by a backtick run of the same length) and link destinations are masked before
+# pairing, and no code character or link bracket/destination is ever moved out of a bold span.
+_MD_ATOM_RE = re.compile(
+    # \x60 is the backtick: spelled as an escape in the lookarounds only so the install scanner
+    # does not read a literal "!" + backtick as an inline-shell snippet. Matches exactly as before.
+    r"(?<!\x60)(?P<tick>`+)(?!\x60)(?P<code>.+?)(?<!\x60)(?P=tick)(?!\x60)"
+    r"|(?:(?P<open>\[)[^\[\]\n]*)?(?P<close>\]\((?P<dest>(?:[^()\s]|\([^()\s]*\))*)\))"
+)
+_MD_MASK = "\ue000"
+# Any indent (fences inside list items are code too) and inside blockquotes.
+_BOLD_FENCE_RE = re.compile(r"^(?:\s*>)*\s*(`{3,}|~{3,})")
+
+
+def _md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in "PS"
+
+
+def _md_word(ch: str) -> bool:
+    return bool(ch) and not ch.isspace() and not _md_punct(ch)
+
+
+def _md_movable(ch: str) -> bool:
+    return _md_punct(ch) and ch not in "`*"  # never pull a code/emphasis marker out of the span
+
+
+def _fix_bold_span(text: str) -> str:
+    """Move edge punctuation outside ``**`` when CommonMark flanking would leave the stars literal.
+
+    ``**结论：**正文`` / ``正文**“引语”**`` render as raw asterisks in Feishu because a delimiter
+    touching punctuation on its inner side must touch whitespace or punctuation on its outer side.
+    Only delimiters that would actually fail are rewritten, e.g. ``**结论**：正文``.
+    """
+    chars, atoms = list(text), []
+    for a in _MD_ATOM_RE.finditer(text):
+        g = "code" if a.group("tick") else "dest"
+        chars[a.start(g):a.end(g)] = _MD_MASK * (a.end(g) - a.start(g))
+        atoms += [a.span()] if a.group("tick") else [a.span(k) for k in ("open", "close") if a.group(k)]
+    fills = [text[i] for i, c in enumerate(chars) if c == _MD_MASK]
+    masked = "".join(chars)
+
+    def _repl(m: re.Match) -> str:
+        inner = m.group(1)
+        if inner is None:  # a standalone inline code span
+            return m.group(0)
+        before = masked[m.start() - 1] if m.start() > 0 else ""
+        after = masked[m.end()] if m.end() < len(masked) else ""
+        def _run(s: str, ok, from_end: bool) -> int:
+            n = 0
+            while n < len(s) and ok(s[-1 - n] if from_end else s[n]):
+                n += 1
+            return n
+
+        fix_lead = _md_punct(inner[0]) and _md_word(before)
+        fix_trail = _md_punct(inner[-1]) and _md_word(after)
+        if not (fix_lead or fix_trail):
+            return m.group(0)
+        opener = lambda c: unicodedata.category(c) in ("Ps", "Pi")
+        closer = lambda c: unicodedata.category(c) in ("Pe", "Pf")
+        n_lead = _run(inner, _md_movable if fix_lead else opener, False)
+        n_trail = _run(inner, _md_movable if fix_trail else closer, True)
+        # Keep paired quotes/brackets together: only pull the other side's opener/closer out too
+        # when this side actually moved a matching bracket.
+        if not fix_lead and not any(closer(c) for c in inner[len(inner) - n_trail:]):
+            n_lead = 0
+        if not fix_trail and not any(opener(c) for c in inner[:n_lead]):
+            n_trail = 0
+        core = inner[n_lead:len(inner) - n_trail]
+        lead_end, trail_start = m.start(1) + n_lead, m.end(1) - n_trail
+        if any(n_lead and a0 < lead_end and a1 > m.start(1) or n_trail and a0 < m.end(1) and a1 > trail_start
+               for a0, a1 in atoms):
+            return m.group(0)
+        if not core.strip() or core != core.strip():
+            return m.group(0)
+        return f"{inner[:n_lead]}**{core}**{inner[len(inner) - n_trail:]}"
+
+    out = _BOLD_PAIR_RE.sub(_repl, masked)
+    restore = iter(fills)  # only "**" is ever inserted or removed, so masked characters keep their order
+    return re.sub(_MD_MASK, lambda _: next(restore), out)
+
+
+def _normalize_feishu_bold(content: str) -> str:
+    if "**" not in content:
+        return content
+    out: list[str] = []
+    fence = ""  # the open fence's marker run: ``` / ```` / ~~~ ...; closes on the same char, at least as long
+    for line in content.split("\n"):
+        marker = _BOLD_FENCE_RE.match(line)
+        if fence:
+            out.append(line)
+            if (marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)
+                    and not line[marker.end():].strip()):
+                fence = ""
+            continue
+        if marker and not (marker.group(1)[0] == "`" and "`" in line[marker.end():]):
+            fence = marker.group(1)
+            out.append(line)
+            continue
+        if "**" not in line:
+            out.append(line)
+            continue
+        out.append(_fix_bold_span(line))
+    return "\n".join(out)
+
+
 def _build_markdown_post_payload(content: str) -> str:
-    rows = _build_markdown_post_rows(content)
+    rows = _build_markdown_post_rows(_normalize_feishu_bold(content))
     return json.dumps({"zh_cn": {"content": rows}}, ensure_ascii=False)
 
 
@@ -760,8 +888,45 @@ def _normalize_share_chat_message(payload: dict[str, Any]) -> FeishuNormalizedMe
     )
 
 
+def _card_display_fields(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_card_display_fields(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    tag = str(node.get("tag") or node.get("type") or "").strip().lower()
+    button = tag == "button"
+    select_static = tag == "select_static"
+    cleaned: dict[str, Any] = {}
+    for key, item in node.items():
+        if key == "behaviors":
+            continue
+        if select_static and key in {"name", "value"}:
+            continue
+        if select_static and key == "options" and isinstance(item, list):
+            cleaned[key] = [
+                {"text": option["text"]} if isinstance(option, dict) and "text" in option else {}
+                for option in item
+            ]
+            continue
+        if key == "value" and (button or isinstance(item, (dict, list))):
+            continue
+        if button and key == "name":
+            continue
+        cleaned[key] = _card_display_fields(item)
+    return cleaned
+
+
+def _card_text_value(value: Any) -> str:
+    if isinstance(value, str):
+        return _normalize_feishu_text(value)
+    if isinstance(value, dict):
+        return _first_non_empty_text(value.get("content"), value.get("text"))
+    return ""
+
+
 def _normalize_interactive_message(message_type: str, payload: dict[str, Any]) -> FeishuNormalizedMessage:
     card_payload = payload.get("card") if isinstance(payload.get("card"), dict) else payload
+    card_payload = _card_display_fields(card_payload)
     title = _first_non_empty_text(
         _find_header_title(card_payload), payload.get("title"),
         _find_first_text(card_payload, keys=("title", "summary", "subtitle")),
@@ -822,7 +987,12 @@ def _collect_action_labels(payload: Any) -> list[str]:
         tag = str(item.get("tag", "") or item.get("type", "")).strip().lower()
         if tag not in {"button", "select_static", "overflow", "date_picker", "picker"}:
             continue
-        label = _first_text_field(item, "text", "name", "value", deep=("text", "content", "name", "value"))
+        if tag == "button":
+            label = _first_non_empty_text(*_collect_text_segments(item.get("text"), in_rich_block=True))
+        elif tag == "select_static":
+            label = _first_non_empty_text(_card_text_value(item.get("text")), _card_text_value(item.get("placeholder")))
+        else:
+            label = _first_text_field(item, "text", "name", "value", deep=("text", "content", "name", "value"))
         if label:
             labels.append(label)
     return _unique_lines(labels)
@@ -839,12 +1009,22 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     next_in_rich_block = in_rich_block or tag in _RICH_BLOCK_TAGS
     segments: list[str] = []
     if next_in_rich_block:
+        direct_text = False
         for key in _SUPPORTED_CARD_TEXT_KEYS:
             item = value.get(key)
             if isinstance(item, str) and _normalize_feishu_text(item):
                 segments.append(_normalize_feishu_text(item))
+                direct_text = True
+        if not direct_text:
+            i18n = value.get("i18n_content")
+            if isinstance(i18n, dict):
+                for loc in dict.fromkeys((*_PREFERRED_LOCALES, *i18n)):
+                    lines = _collect_text_segments(i18n.get(loc), in_rich_block=True)
+                    if any(lines):
+                        segments.extend(lines)
+                        break
     for key, item in value.items():
-        if key not in _SKIP_TEXT_KEYS:
+        if key not in _SKIP_TEXT_KEYS and isinstance(item, (dict, list)):
             segments.extend(_collect_text_segments(item, in_rich_block=next_in_rich_block))
     return segments
 
@@ -1024,37 +1204,12 @@ def _strip_edge_self_mentions(text: str, mentions: Sequence[FeishuMentionRef]) -
             return remaining
 
 
-# --- Multiplex isolation for the lark_oapi WebSocket client ---
-#
-# ``lark_oapi.ws.client`` keeps the asyncio loop in a *module-level global* (``loop``), and
-# Hermes monkey-patches ``websockets.connect`` on the shared module to inject ping settings.
-# In multiplex mode N profiles each run a WS client on their own thread, so they overwrite
-# each other's globals (last-write-wins): tasks land on a sibling's loop ("Future attached
-# to a different loop") or a client binds the wrong loop and goes deaf. Fix: install
-# process-wide, thread-dispatching shims exactly once —
-#   * ``ws_client_module.loop`` becomes a proxy forwarding to the loop registered by the
-#     *current thread* (all SDK reads happen on the loop-owning thread); unregistered
-#     threads fall back to the SDK's original loop.
-#   * ``websockets.connect`` becomes one dispatcher that merges the calling thread's
-#     registered ping overrides, so profiles stop racing over the global patch.
-
-# --------------------------------------------------------------------------- Multiplex isolation for the
-# lark_oapi WebSocket client (#73779)
-# --------------------------------------------------------------------------- ``lark_oapi.ws.client`` keeps
-# the asyncio loop used by ``Client.start()`` and every coroutine it spawns in a *module-level global*
-# (``loop``), and Hermes also monkey-patches ``websockets.connect`` on the shared ``websockets`` module to
-# inject per-adapter ping settings. In multiplex mode every profile runs its own WS client on a dedicated
-# thread, so the N threads overwrite each other's module globals (last-write-wins): a client ends up
-# scheduling tasks on a sibling profile's loop ("Future attached to a different loop" crashes) or binds to
-# the wrong loop at construction time and goes deaf from the start. The fix installs process-wide,
-# thread-dispatching shims exactly once: * ``ws_client_module.loop`` becomes a proxy that forwards every
-# attribute access to the loop registered by the *current thread*. All SDK reads of the global happen on the
-# thread that owns the loop (``start()`` blocks in ``run_until_complete`` and every ``create_task`` callback
-# runs on the loop's own thread), so each profile transparently sees its own loop. Threads that never
-# registered one (single-profile installs, CLI) fall back to the SDK's original module loop. *
-# ``websockets.connect`` becomes a single dispatcher that merges the per-thread ping overrides registered by
-# the calling profile, so profiles no longer race over the global patch or restore each other's hooks while
-# a sibling is still connected.
+# --- Multiplex isolation for the lark_oapi WebSocket client (#73779) ---
+# Each profile runs its SDK client on a dedicated thread, but the SDK uses a module-global
+# loop. Install the SDK shims once: the loop proxy uses the current thread's registered
+# loop (or the SDK's original loop), and the SDK-only connect dispatcher merges that
+# thread's ping overrides. Never replace connect on the shared websockets module: the
+# SDK awaits connect(), while other consumers may use it as an async context manager.
 _WS_ISOLATION_LOCK = threading.Lock()
 _WS_ISOLATION_INSTALLED = False
 _ws_isolation_state = threading.local()  # per WS thread: .loop and .connect_kwargs
@@ -1137,6 +1292,17 @@ class _ThreadLocalLoopProxy:
         return f"<ThreadLocalLoopProxy target={self._target()!r}>"
 
 
+class _LarkWebSockets:
+    """The SDK module's ``websockets`` binding, with its own connect dispatcher."""
+
+    def __init__(self, real_websockets: Any, connect: Any) -> None:
+        self._real = real_websockets
+        self.connect = connect
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 class _RequestsWithEndpointTimeout:
     """The SDK module's ``requests``, with a default timeout on ``post``.
 
@@ -1157,13 +1323,14 @@ class _RequestsWithEndpointTimeout:
 
 
 def _install_lark_ws_isolation(ws_client_module: Any) -> None:
-    """Install the thread-dispatching shims once per process (idempotent)."""
+    """Install the SDK-local, thread-dispatching shims once per process."""
     global _WS_ISOLATION_INSTALLED
     with _WS_ISOLATION_LOCK:
         if _WS_ISOLATION_INSTALLED:
             return
         ws_client_module.loop = _ThreadLocalLoopProxy(ws_client_module.loop)
-        real_connect = ws_client_module.websockets.connect
+        real_websockets = ws_client_module.websockets
+        real_connect = real_websockets.connect
 
         def _dispatch_connect(*args: Any, **kwargs: Any) -> Any:
             overrides = getattr(_ws_isolation_state, "connect_kwargs", None) or {}
@@ -1175,10 +1342,10 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
                 return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 
-        # Keep inspect.signature(websockets.connect) honest — the SDK probes it for ``proxy`` support.
+        # Preserve the signature the SDK inspects for proxy and header support.
         _dispatch_connect.__wrapped__ = real_connect
         _dispatch_connect.__name__ = getattr(real_connect, "__name__", "connect")
-        ws_client_module.websockets.connect = _dispatch_connect
+        ws_client_module.websockets = _LarkWebSockets(real_websockets, _dispatch_connect)
 
         # Rebinds the SDK module's name only; the process-wide ``requests`` stays untouched.
         real_requests = getattr(ws_client_module, "requests", None)
@@ -1437,7 +1604,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._dedup_persist_lock = asyncio.Lock()
         self._sender_name_cache: dict[str, tuple[str, float]] = {}  # sender_id → (name, expire_at)
         self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
-        self._webhook_anomaly_counts: dict[str, tuple[int, str, float]] = {}  # ip → (count, last_status, first_seen)
+        self._webhook_anomaly_counts: OrderedDict[str, tuple[int, str, float]] = OrderedDict()  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
         # thread_id → newest message_id in that topic (LRU). Feishu rejects
         # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
@@ -1460,11 +1627,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._media_batch_state = FeishuBatchState()
         self._pending_media_batches = self._media_batch_state.events
         self._pending_media_batch_tasks = self._media_batch_state.tasks
+        self._media_dispatch_tasks: set[asyncio.Task] = set()
         # Button-card state: id → {session_key, message_id, chat_id}
         self._approval_state: dict[int, dict[str, str]] = {}
         self._approval_counter = prompt_id_counter()
         self._update_prompt_state: dict[int, dict[str, str]] = {}
         self._update_prompt_counter = prompt_id_counter()
+        self._slash_confirm_state: dict[str, dict[str, str]] = {}
         self._init_choice_card_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
@@ -1510,6 +1679,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     blacklist=_id_set(rule_cfg.get("blacklist", [])),
                     # Only override when explicitly set — missing vs false must not collapse.
                     require_mention=_to_boolean(rule_cfg["require_mention"]) if "require_mention" in rule_cfg else None,
+                    thread_require_mention=(
+                        _to_boolean(rule_cfg["thread_require_mention"]) if "thread_require_mention" in rule_cfg else None
+                    ),
                 )
 
         # Scoped read: under multiplex a secondary profile's .env must govern its own adapter; yaml
@@ -1555,6 +1727,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
             reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
+            thread_require_mention=(
+                _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
+            ),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1690,6 +1865,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._ws_supervisor = None
         await self._cancel_pending_tasks(self._pending_text_batch_tasks)
         await self._cancel_pending_tasks(self._pending_media_batch_tasks)
+        dispatches = self._media_dispatch_tasks - {asyncio.current_task()}
+        for task in dispatches:
+            task.cancel()
+        if dispatches:
+            await asyncio.gather(*dispatches, return_exceptions=True)
         self._reset_batch_buffers()
         # ``_disable_websocket_auto_reconnect()`` nils ``_ws_client`` — capture first.
         # Send a WebSocket CLOSE frame to Feishu BEFORE tearing down the thread loop. Without this, Feishu's
@@ -1847,6 +2027,46 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
 
+    async def _send_plain_fallback(
+        self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any,
+    ) -> SendResult:
+        """Last-resort delivery as true plain text.
+
+        The base implementation re-enters send(), which re-detects markdown and rebuilds the
+        post payload that just failed — and truncates at 3500 chars, dropping the tail of long
+        reports. Instead: strip markdown, chunk at MAX_MESSAGE_LENGTH, and send every chunk
+        as ``text`` so the worst case still reaches the user in full."""
+        body = _strip_markdown_to_plain_text(content)
+        text = self.warning_text(
+            t("gateway.notify.plain_fallback_prefix", content=body), body, chat_id=chat_id, metadata=metadata,
+        ) or body
+        plain_chunks = self.truncate_message(text, self.MAX_MESSAGE_LENGTH) or [text]
+        last_response = None
+        undelivered: list[str] = []
+        for index, chunk in enumerate(plain_chunks):
+            payload = json.dumps({"text": chunk}, ensure_ascii=False)
+            try:
+                response = await self._feishu_send_with_retry(
+                    chat_id=chat_id, msg_type="text", payload=payload, reply_to=reply_to, metadata=metadata,
+                )
+            except Exception as exc:
+                undelivered.append(f"chunk {index + 1}/{len(plain_chunks)}: {exc}")
+                continue
+            if self._response_succeeded(response):
+                last_response = response
+            else:
+                undelivered.append(
+                    f"chunk {index + 1}/{len(plain_chunks)}: "
+                    f"[{getattr(response, 'code', '?')}] {getattr(response, 'msg', '') or 'unknown error'}"
+                )
+        if undelivered:
+            return SendResult(
+                success=False,
+                error="plain-text fallback failed — " + "; ".join(undelivered),
+                raw_response={"partial_overflow": last_response is not None},
+            )
+        return self._finalize_send_result(last_response, "plain-text fallback failed")
+
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """Edit a previously sent Feishu text/post message."""
         if not self._client:
@@ -1941,7 +2161,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     async def _send_interactive_card(
         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
-        state_map: dict[int, dict[str, str]], state_id: int, session_key: str, extra_state: Optional[dict[str, str]] = None,
+        state_map: dict[Any, dict[str, str]], state_id: Any, session_key: str, extra_state: Optional[dict[str, str]] = None,
     ) -> SendResult:
         """Send a button card and, on success, remember where it went (plus *extra_state*) so a click can be validated."""
         response = await self._feishu_send_with_retry(
@@ -1964,7 +2184,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
             if thread_metadata:
                 state["thread_metadata"] = thread_metadata
-                self._remember_thread_anchor(thread_metadata.get("thread_id"), result.message_id)
             state_map[state_id] = state
         return result
 
@@ -2011,6 +2230,53 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         title = t("platform.feishu.update_prompt.answered_title", icon="✅" if yes else "❌",
                   answer=t("platform.feishu.update_prompt.word_yes" if yes else "platform.feishu.update_prompt.word_no"))
         return _card(title, "green" if yes else "red", t("platform.feishu.update_prompt.answered_by", user=user_name))
+
+    @staticmethod
+    def _build_slash_confirm_card(*, title: str, message: str, confirm_id: str) -> dict[str, Any]:
+        def _btn(label: str, choice: str, btn_type: str) -> dict:
+            return _card_button(label, btn_type, {"hermes_slash_confirm": choice, "confirm_id": confirm_id})
+
+        actions = [
+            _btn(t("platform.feishu.slash_confirm.approve_once"), "once", "primary"),
+            _btn(t("platform.feishu.slash_confirm.always_approve"), "always", "default"),
+            _btn(t("platform.feishu.slash_confirm.cancel"), "cancel", "danger"),
+        ]
+        return _card(title, "orange", message, actions=actions)
+
+    async def send_slash_confirm(
+        self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Approve Once / Always / Cancel buttons; ``confirm_id`` is caller-supplied.
+
+        The buttons carry ``hermes_slash_confirm`` and ``confirm_id`` so the click callback
+        routes back through ``approval.slash_confirm.resolve``. Button-UI adapters resolve via
+        ``send_slash_confirm``; the gateway falls back to text prompts when this returns a
+        non-success ``SendResult``.
+        """
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        try:
+            card = self._build_slash_confirm_card(title=title, message=message, confirm_id=confirm_id)
+            return await self._send_interactive_card(
+                chat_id, card, metadata, "send_slash_confirm failed",
+                state_map=self._slash_confirm_state, state_id=confirm_id, session_key=session_key,
+            )
+        except Exception as exc:
+            logger.warning("[Feishu] send_slash_confirm failed: %s", shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc))
+            return SendResult(success=False, error=shown)
+
+    @staticmethod
+    def _build_resolved_slash_confirm_card(*, choice: str) -> dict[str, Any]:
+        """Raw card JSON shown in place of the buttons once a slash-confirm is resolved."""
+        icon = "✅" if choice in ("once", "always") else "❌"
+        label_key = {
+            "once": "platform.feishu.slash_confirm.resolved_once",
+            "always": "platform.feishu.slash_confirm.resolved_always",
+            "cancel": "platform.feishu.slash_confirm.resolved_cancel",
+        }.get(choice, "platform.feishu.slash_confirm.resolved_cancel")
+        label = t(label_key)
+        return _card(f"{icon} {label}", "green" if choice in ("once", "always") else "red", f"{icon} **{label}**")
 
     @staticmethod
     def _write_update_prompt_response(answer: str) -> None:
@@ -2422,13 +2688,16 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        # SessionSource.user_id is the tenant user_id when the app can see it, else the open_id.
-        if requester := approval_refusal(state["session_key"], user_id or open_id, extra=self.config.extra,
-                                         request_id=state.get("request_id"), choice=choice):
+        requester, actor_id = operator_refusal(
+            lambda actor: approval_refusal(state["session_key"], actor, extra=self.config.extra,
+                                           request_id=state.get("request_id"), choice=choice),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
         if not self._submit_on_loop(loop, self._resolve_approval(
                 approval_id=approval_id, choice=choice, user_name=user_name, open_id=open_id, chat_id=chat_id,
-                user_id=user_id, union_id=union_id)):
+                user_id=user_id, union_id=union_id, actor_id=actor_id)):
             return self._card_response()
         return self._card_response(self._build_resolved_approval_card(choice=choice, user_name=user_name, body=state.get("body")))
 
@@ -2450,18 +2719,52 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if checked is None:
             return self._card_response()
         open_id, chat_id, user_name, user_id, union_id = checked
-        if requester := update_prompt_refusal(user_id or open_id, extra=self.config.extra):
+        requester, _ = operator_refusal(
+            lambda actor: update_prompt_refusal(actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
             return self._card_toast(refusal_text(requester))  # not the /update sender or an admin: card stays open
         coro = self._resolve_update_prompt(prompt_id, answer, user_name, open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id)
         if not self._submit_on_loop(loop, coro):
             return self._card_response()
         return self._card_response(self._build_resolved_update_prompt_card(answer=answer, user_name=user_name))
 
+    def _handle_slash_confirm_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
+        """Schedule slash-confirm resolution and build the synchronous callback response."""
+        confirm_id = action_value.get("confirm_id")
+        choice = str(action_value.get("hermes_slash_confirm", "") or "")
+        if not confirm_id or choice not in {"once", "always", "cancel"}:
+            logger.debug("[Feishu] Card action has invalid slash-confirm choice=%r confirm_id=%r", choice, confirm_id)
+            return self._card_response()
+        state = self._slash_confirm_state.get(confirm_id)
+        if not state:
+            logger.debug("[Feishu] Slash-confirm %s already resolved or unknown", confirm_id)
+            return self._card_response()
+        checked = validate_card_action(self, event=event, state=state, label="slash confirm", ident=confirm_id)
+        if checked is None:
+            return self._card_response()
+        open_id, chat_id, user_name, user_id, union_id = checked
+        requester, _ = operator_refusal(
+            lambda actor: slash_confirm_refusal(state["session_key"], str(confirm_id), actor, extra=self.config.extra),
+            open_id, user_id=user_id, union_id=union_id,
+        )
+        if requester:
+            return self._card_toast(refusal_text(requester))  # only the clicker sees it; card unchanged
+        coro = self._resolve_slash_confirm(
+            confirm_id=confirm_id, choice=choice, user_name=user_name,
+            open_id=open_id, chat_id=chat_id, user_id=user_id, union_id=union_id,
+        )
+        if not self._submit_on_loop(loop, coro):
+            return self._card_response()
+        return self._card_response(self._build_resolved_slash_confirm_card(choice=choice))
+
     async def _resolve_approval(
         self, approval_id: Any, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
-        user_id: str = "", union_id: str = "",
+        user_id: str = "", union_id: str = "", actor_id: str = "",
     ) -> None:
-        """Pop approval state and unblock the waiting agent thread."""
+        """Pop approval state and unblock the waiting agent thread. *actor_id* is the operator ID form the
+        click's refusal check accepted; core re-checks the actor against the pending entry with it."""
         state = pop_validated_prompt_state(
             self, states=self._approval_state, ident=approval_id, label="Approval", open_id=open_id, chat_id=chat_id,
             unauthorized_fmt="[Feishu] Unauthorized approval click by %s for approval %s",
@@ -2471,11 +2774,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return
         try:
             from tools.approval import resolve_gateway_approval_card
+            actor_id = actor_id or user_id or open_id
             count = resolve_gateway_approval_card(state["session_key"], choice, state.get("request_id"),
-                                                  actor_id=user_id or open_id, extra=self.config.extra)
+                                                  actor_id=actor_id, extra=self.config.extra)
             logger.info(
                 "Feishu button resolved %d approval(s) for session %s (choice=%s, user=%s)",
-                count, state["session_key"], choice, user_id or open_id,
+                count, state["session_key"], choice, actor_id,
             )
             if not count and choice != "deny":
                 # The card already reads "Approved" (synchronous callback), but nothing was
@@ -2514,6 +2818,42 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
         except Exception as exc:
             logger.error("Failed to resolve Feishu update prompt: %s", exc)
+
+    async def _resolve_slash_confirm(
+        self, confirm_id: str, choice: str, user_name: str, *, open_id: str = "", chat_id: str = "",
+        user_id: str = "", union_id: str = "",
+    ) -> None:
+        """Pop slash-confirm state and resolve the pending confirm via ``approval.slash_confirm``."""
+        state = pop_validated_prompt_state(
+            self, states=self._slash_confirm_state, ident=confirm_id, label="Slash-confirm", open_id=open_id,
+            chat_id=chat_id, unauthorized_fmt="[Feishu] Unauthorized slash-confirm click by %s for %s",
+            operator_repr=open_id or "<unknown>", user_id=user_id, union_id=union_id,
+        )
+        if not state:
+            return
+        result = None
+        try:
+            from approval.slash_confirm import resolve as _resolve_slash_confirm_mod
+            result = await _resolve_slash_confirm_mod(
+                session_key=state["session_key"], confirm_id=confirm_id, choice=choice,
+            )
+        except Exception as exc:
+            logger.error("Failed to resolve slash confirm from Feishu button: %s", exc)
+        logger.info("Feishu slash-confirm for session %s (choice=%s): %s", state["session_key"], choice, result or "stale or no-op")
+        # The card already reads "Approved" (synchronous callback). Send the handler's result banner
+        # ("✨ Session reset! ..."), or, when nothing ran (expired, superseded, answered by text),
+        # correct the record so the user doesn't believe the command ran. Same topic as the card.
+        text = result or (t("platform.shared.approval_expired") if choice != "cancel" else "")
+        _chat = str(state.get("chat_id", "") or chat_id or "")
+        if text and _chat:
+            try:
+                await self._feishu_send_with_retry(
+                    chat_id=_chat, msg_type="text",
+                    payload=json.dumps({"text": text}, ensure_ascii=False),
+                    reply_to=None, metadata=state.get("thread_metadata"),
+                )
+            except Exception as send_exc:
+                logger.warning("[Feishu] Failed to send slash-confirm resolution message: %s", send_exc)
 
     def _is_card_action_duplicate(self, token: str) -> bool:
         """Return True if this card action token was already processed within the dedup window."""
@@ -2630,6 +2970,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 count, status, remote_ip, now - first_seen,
             )
         self._webhook_anomaly_counts[remote_ip] = (count, status, first_seen)
+        self._webhook_anomaly_counts.move_to_end(remote_ip)
+        if len(self._webhook_anomaly_counts) > _FEISHU_WEBHOOK_RATE_MAX_KEYS:
+            self._webhook_anomaly_counts.popitem(last=False)
 
     def _clear_webhook_anomaly(self, remote_ip: str) -> None:
         """Reset the anomaly counter for remote_ip after a successful request."""
@@ -2750,14 +3093,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     async def _enqueue_media_event(self, event: MessageEvent) -> None:
         key = self._media_batch_key(event)
         existing = self._pending_media_batches.get(key)
-        if existing is None:
+        if existing is None or not self._media_batch_is_compatible(existing, event):
             self._pending_media_batches[key] = event
             self._schedule_media_batch_flush(key)
-            return
-        if not self._media_batch_is_compatible(existing, event):
-            await self._flush_media_batch_now(key)
-            self._pending_media_batches[key] = event
-            self._schedule_media_batch_flush(key)
+            if existing is not None:
+                await self._handle_message_with_guards(existing)
             return
         existing.absorb_turn_input(event)
         existing.media_urls.extend(event.media_urls)
@@ -2779,13 +3119,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._pending_media_batch_tasks, key, self._media_batch_delay_seconds, self._flush_media_batch_now,
         )
 
-    @staticmethod
-    async def _delayed_flush(task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
+    async def _delayed_flush(self, task_map: dict[str, asyncio.Task], key: str, delay: float, flush_now: Any) -> None:
         """Sleep ``delay`` then flush; drop our own task handle from ``task_map`` (not a successor's)."""
         current_task = asyncio.current_task()
         try:
             await asyncio.sleep(delay)
-            await flush_now(key)
+            if current_task is None or task_map.get(key) is not current_task:
+                return
+            # Only the debounce sleep is replaceable, not an in-flight dispatch.
+            task_map.pop(key)
+            self._media_dispatch_tasks.add(current_task)
+            try:
+                await flush_now(key)
+            finally:
+                self._media_dispatch_tasks.discard(current_task)
         finally:
             if task_map.get(key) is current_task:
                 task_map.pop(key, None)
@@ -2999,26 +3346,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         chunk_len = len(event.text or "")
 
         def _start_batch() -> None:
+            # Publish the successor before dispatch can yield to another enqueue.
+            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             self._pending_text_batches[key] = event
             self._pending_text_batch_counts[key] = 1
             self._schedule_text_batch_flush(key)
 
         existing = self._pending_text_batches.get(key)
         if existing is None:
-            event._last_chunk_len = chunk_len  # type: ignore[attr-defined]
             _start_batch()
             return
         if not self._text_batch_is_compatible(existing, event):
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         next_count = self._pending_text_batch_counts.get(key, 1) + 1
         appended_text = event.text or ""
         next_text = f"{existing.text}\n{appended_text}" if existing.text and appended_text else (existing.text or appended_text)
         if next_count > self._text_batch_max_messages or len(next_text) > self._text_batch_max_chars:
-            await self._flush_text_batch_now(key)
             _start_batch()
+            await self._dispatch_text_batch(existing)
             return
 
         existing.text = next_text
@@ -3522,8 +3870,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         is_bot = _is_bot_sender(sender)
         is_group = getattr(message, "chat_type", "p2p") != "p2p"
         chat_id = getattr(message, "chat_id", "") or ""
+        thread_id = getattr(message, "thread_id", "") or ""
         if require_mention is None:
-            require_mention = self._require_mention_for(chat_id)
+            require_mention = self._require_mention_for(chat_id, thread_id)
         require_mention = is_group and require_mention
         # Defensive only — Feishu doesn't echo our outbound back as inbound,
         # and open_id is always populated on both sides.
@@ -3573,10 +3922,29 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._warned_empty_allowlist_deny = True
             logger.warning(text)  # health: allow HX017 -- operator remedy text, built from config, no user content
 
-    def _require_mention_for(self, chat_id: str) -> bool:
-        rule = self._group_rules.get(chat_id) if chat_id else None
-        if rule and rule.require_mention is not None:
-            return rule.require_mention
+    def _require_mention_for(self, chat_id: str, thread_id: str = "") -> bool:
+        """Resolve the mention gate for one inbound message.
+
+        Precedence: topic rule (``omt_``) → group thread policy → group rule →
+        platform thread policy → global. Only the mention gate is thread-scoped;
+        ``policy`` / ``allowlist`` / ``blacklist`` stay keyed by ``chat_id``, and a
+        group rule with no ``require_mention`` still inherits the global gate.
+        """
+        group_rule = self._group_rules.get(chat_id) if chat_id else None
+        if thread_id:
+            # A rule keyed by the topic's own ``omt_`` id wins outright.
+            topic_rule = self._group_rules.get(thread_id)
+            if topic_rule and topic_rule.require_mention is not None:
+                return topic_rule.require_mention
+            if group_rule and group_rule.thread_require_mention is not None:
+                return group_rule.thread_require_mention
+            if group_rule and group_rule.require_mention is not None:
+                return group_rule.require_mention
+            if self._thread_require_mention is not None:
+                return self._thread_require_mention
+            return self._require_mention
+        if group_rule and group_rule.require_mention is not None:
+            return group_rule.require_mention
         return self._require_mention
 
     def _allow_group_message(self, sender_id: Any, chat_id: str = "", *, is_bot: bool = False) -> bool:
@@ -3777,7 +4145,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             with open(file_path, "rb") as f:
                 data = f.read()
             pos = last_granule = 0
-            while pos < len(data) - 27:
+            while pos + 27 <= len(data):
                 pos = data.find(b"OggS", pos)
                 if pos == -1 or pos + 27 > len(data):
                     break
@@ -3786,7 +4154,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 last_granule = granule if granule > 0 else last_granule
                 if pos + 27 + num_segments > len(data):
                     break
-                pos += num_segments + sum(data[pos + 27 : pos + 27 + num_segments])
+                pos += 27 + num_segments + sum(data[pos + 27 : pos + 27 + num_segments])
             return int(last_granule / 48000 * 1000) if last_granule > 0 else 0
         except Exception:
             return 0
@@ -3904,10 +4272,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         uuid_value = uuid_value or str(uuid.uuid4())
         thread_id = (metadata or {}).get("thread_id")
         effective_reply_to = (reply_to or metadata.get("reply_to_message_id")) if thread_id else reply_to
+        # Only a real Feishu message id can be a reply target. A turn admitted from a local surface
+        # (Desktop / CLI) into a Feishu-keyed session carries its admission id (32 hex chars) as
+        # ``message_id``; quoting it makes the send API reject with 99992354 and the prompt never
+        # reaches the chat. Drop the anchor instead of failing the whole send (the retry helper
+        # already re-anchored topic sends on a real in-thread message when one exists).
+        if effective_reply_to and not _is_feishu_message_id(effective_reply_to):
+            logger.warning(
+                "[Feishu] Reply target %s is not a Feishu message id; sending without quoting (thread=%s)",
+                effective_reply_to, thread_id,
+            )
+            effective_reply_to = None
         if thread_id and not effective_reply_to:
-            # receive_id_type='thread_id' is rejected with 99992402 by the create API, so a topic
-            # send must be a reply anchored on a message already inside the thread.
-            effective_reply_to = await self._thread_anchor_for(thread_id)
+            # The retry helper already tried to find an anchor. Never create with thread_id:
+            # the create API rejects receive_id_type='thread_id' with 99992402 and the message
+            # would be silently lost. Deliver top-level to the chat instead — worst case the
+            # content lands outside the topic, it is never dropped on the floor.
+            logger.warning(
+                "[Feishu] Thread %s has no retrievable reply anchor; delivering %s as a "
+                "top-level chat message so the content is not silently lost", thread_id, msg_type,
+            )
+            thread_id = None
         if effective_reply_to:
             # ``reply_in_thread`` setting: thread every reply even when the trigger was a
             # top-level group message (root message creates a fresh thread on reply).
@@ -3917,10 +4302,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
             request = self._build_reply_message_request(effective_reply_to, body)
             return await self._run_blocking(self._client.im.v1.message.reply, request)
-        if thread_id:
-            # reply→create fallback inside a topic: thread_id as receive_id keeps it in the topic.
-            receive_id, receive_id_type = thread_id, "thread_id"
-        elif chat_id.startswith("feishu_user_id:"):
+        if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
         else:
             receive_id, receive_id_type = chat_id, "open_id" if chat_id.startswith("ou_") else "chat_id"
@@ -4121,7 +4503,24 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         last_error: Optional[Exception] = None
-        active_reply_to = reply_to
+        # A local-surface admission id (32 hex, not om_…) is never a reply target: drop it here so
+        # a topic send re-anchors on a real message in the thread instead of spending a 99992354.
+        active_reply_to = reply_to if _is_feishu_message_id(reply_to) else None
+        if reply_to and not active_reply_to:
+            logger.warning("[Feishu] Reply target %s is not a Feishu message id; sending without quoting", reply_to)
+        thread_id = (metadata or {}).get("thread_id")
+        if thread_id and not active_reply_to:
+            # Resolve the topic anchor here (not inside _send_raw_message) so a withdrawn
+            # cached anchor flows through the re-anchor path below instead of being re-picked
+            # by the plain-text fallback and lost a second time.
+            metadata_anchor = (metadata or {}).get("reply_to_message_id")
+            active_reply_to = (
+                (metadata_anchor if _is_feishu_message_id(metadata_anchor) else None)
+                or await self._thread_anchor_for(thread_id)
+            )
+            if not active_reply_to:
+                # Give a transient listing failure one more chance before sending outside the topic.
+                active_reply_to = await self._thread_anchor_for(thread_id)
         # One idempotency key per (send, target): backoff retries reuse it, the create fallback
         # after a withdrawn reply target is a different request and gets its own.
         send_uuids: dict[Optional[str], str] = {}
@@ -4137,7 +4536,6 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 response = await _raw(active_reply_to)
                 # receive_id_type='thread_id' is not valid (99992402): a topic send whose create
                 # path was still attempted has to be re-sent as a reply anchored in the thread.
-                thread_id = (metadata or {}).get("thread_id")
                 if (not self._response_succeeded(response)
                         and getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE):
                     if thread_id:
@@ -4159,11 +4557,27 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                 if active_reply_to and not self._response_succeeded(response):
                     code = getattr(response, "code", None)
                     if code in _FEISHU_REPLY_FALLBACK_CODES:
-                        if (metadata or {}).get("thread_id"):
+                        thread_key = str((metadata or {}).get("thread_id") or "")
+                        if thread_key:
+                            # Reply target withdrawn/missing/invalid: re-anchor on the topic's
+                            # latest message before giving up — dropping the send here is silent
+                            # loss, and the retry stays inside the topic either way.
+                            thread_anchor = await self._fetch_last_message_in_thread(thread_key)
+                            if thread_anchor and thread_anchor != active_reply_to:
+                                logger.warning(
+                                    "[Feishu] Reply to %s failed in thread %s (code %s); re-anchoring on %s",
+                                    active_reply_to, thread_key, code, thread_anchor,
+                                )
+                                active_reply_to = thread_anchor
+                                response = await _raw(thread_anchor)
+                                if self._response_succeeded(response):
+                                    self._remember_thread_anchor(
+                                        thread_key, self._extract_response_field(response, "message_id"))
+                                    return response
                             logger.warning(
                                 "[Feishu] Reply to %s failed in thread %s (code %s — message withdrawn/missing); "
                                 "skipping top-level fallback to avoid creating a new topic",
-                                active_reply_to, (metadata or {}).get("thread_id"), code,
+                                active_reply_to, thread_key, code,
                             )
                             return response
                         logger.warning(
@@ -4173,8 +4587,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                         )
                         active_reply_to = None
                         response = await _raw(None)
-                if self._response_succeeded(response) and thread_id:
+                if self._response_succeeded(response) and thread_id and active_reply_to:
                     # Keep the anchor fresh: the next send in this topic replies to this message.
+                    # Only a reply may be cached — a top-level fallback (active_reply_to None)
+                    # must never become the topic's anchor, or later topic sends would reply to
+                    # it with reply_in_thread and open a new topic in the parent chat.
                     self._remember_thread_anchor(thread_id, self._extract_response_field(response, "message_id"))
                 return response
             except Exception as exc:
@@ -4208,7 +4625,14 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
 
     @staticmethod
     def _build_get_message_request(message_id: str) -> Any:
-        return _sdk_build(GetMessageRequest, message_id=message_id)
+        # message.get returns a degraded placeholder for schema-2 cards by default;
+        # user_card_content returns the real card JSON, so a quoted card's text can
+        # carry its body instead of only the header.
+        return _sdk_build(
+            GetMessageRequest,
+            message_id=message_id,
+            card_msg_content_type="user_card_content",
+        )
 
     @staticmethod
     def _build_message_resource_request(*, message_id: str, file_key: str, resource_type: str) -> Any:

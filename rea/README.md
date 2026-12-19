@@ -16,7 +16,7 @@ This is a portable [Agent Plugins v1](https://agent-plugins.org) package. One
 install ships:
 
 - `mcp.json`: the REA MCP server (`rea`), launched as
-  `npx -y rea-agents@7.1.0 mcp` over stdio for every new session while the
+  `npx -y rea-agents@7.2.0 mcp` over stdio for every new session while the
   plugin is enabled. No `mcp_servers` edit in config.yaml.
 - `skills/reverse-engineer-anything/`: REA's own workflow skill (target
   routing, summary-first evidence paging, investigation planning), adapted for
@@ -50,7 +50,7 @@ Requirements:
 
 - Node.js 22.23.4+ (22.x), 24.22.1+ (24.x) or 26.12.1+ with `npx` on PATH
   (REA does not support Node 23 or 25; this is the `engines` range of
-  `rea-agents@7.1.0`, raised in REA 6.8.0). The first start downloads the
+  `rea-agents@7.2.0`, raised in REA 6.8.0). The first start downloads the
   pinned package into npm's cache.
 - Nothing else for static JavaScript/Electron/ASAR analysis, archive and
   package inventory, Go/Rust binary metadata, PE resources, .NET metadata and
@@ -65,9 +65,11 @@ Requirements:
   (`inspect_go_binary`), cargo-auditable Rust dependencies
   (`inspect_rust_binary`), Electron fuses (`inspect_electron_fuses`), Flutter
   and Dart AOT build facts, HarmonyOS package graphs, and the format readers
-  REA 6.8 to 7.1 added (PE/ELF tables, DWARF, Debian, NuGet, VSIX, OCI, UEFI,
-  firmware vector tables and more). `inspect_sqlite_database` needs Node.js 24
-  or 26 (REA refuses it on Node 22).
+  REA 6.8 to 7.2 added (PE/ELF tables, DWARF, Debian, Python wheels, NuGet,
+  VSIX, OCI, UEFI, firmware vector tables and more), printable strings of any
+  file (`inspect_file_strings`) and clustering of artifact inventories by
+  shared content (`cluster_artifacts`). `inspect_sqlite_database` needs
+  Node.js 24 or 26 (REA refuses it on Node 22).
 - Bring your own engine for the rest: Ghidra 12.2 or newer plus a JDK in that
   build's range (25+ for 12.2; REA 6.10 dropped older Ghidra), Hopper, IDA or Kuna for
   native decompilation; JADX and Java for Android code; Binwalk/Unblob for
@@ -126,11 +128,11 @@ label inferred names/types, and report missing symbols and analysis warnings.
 
 ## What you get
 
-285 tools from REA 7.1.0, registered as `mcp__rea__<tool>`
+288 tools from REA 7.2.0, registered as `mcp__rea__<tool>`
 (`mcp__rea__open_binary`, `mcp__rea__analyze_function`,
 `mcp__rea__analyze_javascript_application`, `mcp__rea__inspect_android_package`,
-...). REA 7.1.0 advertises compact input schemas and no output schemas by
-default, so the whole `tools/list` is about 460 KB. Hermes keeps them behind its
+...). REA 7.2.0 advertises compact input schemas and no output schemas by
+default, so the whole `tools/list` is about 480 KB. Hermes keeps them behind its
 on-demand tool search instead of the model's visible tool list: a session pays
 only for the tools it looks up. REA's six MCP prompts are available through
 the server's prompt tools.
@@ -161,7 +163,7 @@ change things, and Hermes does not prompt before them:
 - `start_build_computer`, `start_build_capture`, `act_on_build_computer`,
   `stop_build_capture`, `check_build_task`, `measure_build_task`,
   `close_build_computer` and `export_build_environment` (new in REA 6.8 to
-  7.1) start Docker build computers that download and install packages, drive
+  7.2) start Docker build computers that download and install packages, drive
   or close an app, send screenshots to a model endpoint, spend model budget or
   copy a bundle (with sign-in state if asked) onto the host. No override is
   needed: REA finds `agent-env` and `docker` on the `PATH` Hermes passes it,
@@ -194,7 +196,7 @@ solver runs send screenshots and prompts to your model endpoint.
 
 ## Version pinning
 
-`mcp.json` pins `rea-agents@7.1.0` (published to npm 2026-12-09) and the skill
+`mcp.json` pins `rea-agents@7.2.0` (published to npm 2026-12-17) and the skill
 is REA's `reverse-engineer-anything` skill from the same release, adapted for
 Hermes. Bumping
 either is a commit to this repo followed by a reviewed SHA bump in the

@@ -981,7 +981,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         await self._ingest(
             d, msg_id, content, attachments_raw, timestamp, verbose=True,
-            chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid, chat_type="dm")
+            chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid,
+            user_name=str(author.get("username", "")).strip() or None, chat_type="dm")
 
     async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
         group_openid = str(d.get("group_openid", ""))
@@ -990,7 +991,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         await self._ingest(
             d, msg_id, self._strip_at_mention(content), d.get("attachments"), timestamp,
-            chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group")
+            chat_id=group_openid, qq_chat_type="group", user_id=member,
+            user_name=(str(author.get("member_nickname", "")).strip()
+                       or str(author.get("username", "")).strip() or None), chat_type="group")
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
         channel_id = str(d.get("channel_id", ""))
@@ -1022,7 +1025,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         await self._ingest(
             d, msg_id, content, d.get("attachments"), timestamp,
-            chat_id=guild_id, qq_chat_type="dm", user_id=author_id, chat_type="dm",
+            chat_id=guild_id, qq_chat_type="dm", user_id=author_id,
+            user_name=str(author.get("username", "")).strip() or None, chat_type="dm",
             is_bot=bool(author.get("bot")))
 
     _INBOUND_HANDLERS = {

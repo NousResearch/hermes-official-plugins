@@ -901,6 +901,55 @@ class TestToolObservationKeying:
         assert bool(ended.get("status_message")) is bool(level)
 
 
+    @pytest.mark.parametrize("tool_name,hook_status,body,level,details", [
+        ("mcp__notion__API_retrieve_page_markdown", "ok",
+         {"object": "error", "status": 404, "code": "object_not_found"},
+         "ERROR", {"status_code": 404, "error_code": "object_not_found"}),
+        ("mcp__notion__API_retrieve_a_page", "",
+         {"object": "error", "status": 429, "code": "private-code"},
+         "ERROR", {"status_code": 429}),
+        ("mcp__notion__API_post_search", "ok",
+         {"object": "error", "status": 403, "code": "restricted_resource"},
+         "ERROR", {"status_code": 403, "error_code": "restricted_resource"}),
+        ("mcp__notion__API_retrieve_a_page", "ok",
+         {"object": "page", "status": 404, "code": "object_not_found"}, None, {}),
+        ("mcp__notion__API_retrieve_a_page", "ok",
+         {"object": "error", "status": "404", "code": "object_not_found"}, None, {}),
+        ("mcp__other__API_retrieve_a_page", "ok",
+         {"object": "error", "status": 404, "code": "object_not_found"}, None, {}),
+        ("mcp__notion__API_retrieve_a_page", "cancelled",
+         {"object": "error", "status": 404, "code": "object_not_found"}, "WARNING", {}),
+        ("mcp__notion__API_retrieve_a_page", "error",
+         {"object": "error", "status": 404, "code": "object_not_found"}, "ERROR", {}),
+    ])
+    def test_notion_tool_result_error_in_metadata_mode(
+        self, monkeypatch, tool_name, hook_status, body, level, details,
+    ):
+        mod = self._make_mod()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "metadata")
+        state = mod.TraceState(trace_id="t", root_span=None)
+        state.tools["call_1"] = object()
+        monkeypatch.setitem(mod._TRACE_STATE, mod._trace_key("task-1", "sess-1"), state)
+        ended = {}
+        monkeypatch.setattr(mod, "_end_observation", lambda o, **kw: ended.update(kw))
+
+        result = json.dumps({"result": json.dumps({
+            **body, "message": "private-message", "request_id": "private-request",
+        })})
+        mod.on_post_tool_call(tool_name=tool_name, args={}, result=result, status=hook_status,
+                              task_id="task-1", session_id="sess-1", tool_call_id="call_1")
+
+        assert ended["level"] == level
+        if details:
+            assert ended["status_message"] == "Notion API error"
+        assert ended["metadata"] == {
+            "tool_name": tool_name, "args": {"omitted": True, "type": "object", "keys": []},
+            **details,
+        }
+        assert ended["output"] == {"omitted": True, "type": "text", "chars": len(result)}
+        assert "private-" not in repr(ended)
+
+
     def test_threaded_post_calls_preserve_fifo_under_lock(self, monkeypatch):
         """The actual concurrency contract: when 8 threads race to drain
         the pending queue, no observation is consumed twice and none is

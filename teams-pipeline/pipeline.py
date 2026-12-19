@@ -520,7 +520,12 @@ def _parse_summary_json(content: str) -> dict[str, Any]:
     start, end = text.find("{"), text.rfind("}")
     if start >= 0 and end > start:
         text = text[start : end + 1]
-    payload = json.loads(text)
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return _heuristic_summary(content)
+    if not isinstance(payload, dict):
+        return _heuristic_summary(content)
     return {
         "summary": str(payload.get("summary") or "").strip(),
         **{key: _clean_items(payload.get(key, [])) for key in ("key_decisions", "action_items", "risks")},

@@ -194,7 +194,9 @@ def status() -> dict[str, Any]:
     bot_status: dict[str, Any] = {}
     if status_path.is_file():
         try:
-            bot_status = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            parsed = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                bot_status = parsed
         except Exception:
             pass
 

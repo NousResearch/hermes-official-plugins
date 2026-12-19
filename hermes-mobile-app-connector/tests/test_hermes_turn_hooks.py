@@ -300,11 +300,13 @@ class HermesTurnHookTests(unittest.TestCase):
         from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
 
         # _store_delivery creates a session, appends the assistant message, sets its title,
-        # and keeps working even when a second delivery reuses the same title (TitleConflict).
+        # and a repeat delivery under a title another session holds takes the lineage's next "#N".
         first = self.adapter._store_delivery("First report body", {"job_id": "j1", "job_name": "Daily brief"})
         second = self.adapter._store_delivery("Second report body", {"job_id": "j1", "job_name": "Daily brief"})
+        third = self.adapter._store_delivery("Third report body", {"job_id": "j1", "job_name": "Daily brief"})
         self.assertEqual((first["source"], second["source"]), ("cron", "cron"))
         self.assertNotEqual(first["session_id"], second["session_id"])
+        pushes = [self.adapter._store_delivery(f"Gateway notice {i}", {}) for i in range(2)]
 
         with open_persistence_reader(profile_scope().profile_dir) as reader:
             rec1 = reader.sessions.get(first["session_id"])
@@ -312,6 +314,10 @@ class HermesTurnHookTests(unittest.TestCase):
             self.assertEqual((rec1.source, rec1.title), ("cron", "Daily brief"))
             rows1 = reader.messages.read_transcript(first["session_id"])
             self.assertEqual([(r.role, r.content) for r in rows1], [("assistant", "First report body")])
+            self.assertEqual([reader.sessions.get(d["session_id"]).title for d in (second, third)],
+                             ["Daily brief #2", "Daily brief #3"])
+            self.assertEqual([reader.sessions.get(d["session_id"]).title for d in pushes],
+                             ["Push delivery", "Push delivery #2"])
 
         # _origin_metadata reads a session's stored source read-only when the hook omits one.
         with open_persistence(profile_scope()) as store:

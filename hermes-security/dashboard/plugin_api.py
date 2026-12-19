@@ -324,6 +324,25 @@ def delete_scan(scan_id: str, body: dict = Body(...)):
     return result
 
 
+@router.post('/scans/bulk-delete')
+def bulk_delete_scans(body: dict = Body(...)):
+    """Delete several scans, each through the single-delete path.
+
+    ``confirm`` must be the number of ids sent: the caller states how many scans it is
+    deleting, the same way a single delete states the id it deletes. A scan that is
+    running, or whose lease is held, is reported back instead of stopping the batch.
+    """
+    if set(body) - {'scanIds', 'confirm'} or not isinstance(body.get('scanIds'), list):
+        raise ValidationError('invalid bulk delete body')
+    scan_ids = body['scanIds']
+    if not scan_ids or body.get('confirm') != len(scan_ids):
+        return JSONResponse({'error': {'code': 'invalid_input', 'message': 'Confirm how many scans this deletes.'}}, status_code=400)
+    result = get_service().delete_scans(scan_ids)
+    for row in result['deleted']:
+        _broadcast('scan.updated', {'scanId': row['scanId']})
+    return result
+
+
 @router.post('/clone')
 def clone(body: dict = Body(...)):
     """Clone a repository URL into the profile (or update an earlier clone) for scanning."""
@@ -412,6 +431,21 @@ def findings(q: str | None = None, status: str | None = None, severity: str | No
     return get_service().workbench_findings(q=q, triage=status, severity=severity,
         evidence_state=evidenceState, validation_level=validationLevel, repo_key=repo, folder=folder,
         owasp=owasp, chained=chained, limit=limit, offset=offset)
+
+
+@router.post('/findings/bulk-triage')
+def bulk_triage(body: dict = Body(...)):
+    """One triage state and note for several findings, applied as separate writes.
+
+    Declared before ``/findings/{finding_id}`` so the literal path always wins. Every
+    changed finding is broadcast individually, exactly like a single triage.
+    """
+    if set(body) - {'findingIds', 'state', 'note'} or 'state' not in body:
+        raise ValidationError('invalid bulk triage body')
+    result = get_service().triage_many(body.get('findingIds'), body['state'], body.get('note'))
+    for finding_id in result['updated']:
+        _broadcast('finding.updated', {'findingId': finding_id})
+    return result
 
 
 @router.get('/finding-folders')

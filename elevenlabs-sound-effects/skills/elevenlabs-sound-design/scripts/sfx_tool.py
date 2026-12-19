@@ -101,6 +101,8 @@ def probe(path: Path, ffprobe: str) -> dict:
         data = json.loads(proc.stdout or b"{}")
     except ValueError:
         raise Failure("bad_input", f"ffprobe returned unreadable output for {path.name}") from None
+    if not isinstance(data, dict):
+        raise Failure("bad_input", f"ffprobe returned unexpected output for {path.name}")
     audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     if not audio:
         raise Failure("bad_input", f"{path.name} has no audio stream")

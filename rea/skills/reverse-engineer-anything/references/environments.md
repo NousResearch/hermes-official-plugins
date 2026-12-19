@@ -275,6 +275,9 @@ the coverage again, `tool_count`, the written files and warnings; `dry_run:
 true` reports without writing. The bundle installs `rea-agents` of this REA's
 version from the registry; when the user runs an unreleased REA build, pass the
 `package_tarball` they give you (a packed `rea-agents` tarball) instead.
+Hermes: the bundle carries the recorded bodies and local paths described
+below, so ask the user before an export that writes (name the destination),
+and skip it in an unattended run; a `dry_run: true` call needs no approval.
 
 Tell the user how many tools answer from the state, which writes are served and
 which are withheld and why, and the run command (`agent-env run <folder>`). Say

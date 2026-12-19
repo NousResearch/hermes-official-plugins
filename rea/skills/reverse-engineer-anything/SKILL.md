@@ -5,7 +5,7 @@ metadata:
   version: "63"
 ---
 
-<!-- Adapted for Hermes Agent from REA's bundled skill (rea-agents 7.1.0, https://github.com/morluto/rea, MIT, Copyright (c) 2026 morluto). Changes: Hermes connection section, confirm-before-execute list, Hermes recovery guide. -->
+<!-- Adapted for Hermes Agent from REA's bundled skill (rea-agents 7.1.0, https://github.com/morluto/rea, MIT, Copyright (c) 2026 morluto). Changes: Hermes connection section, confirm-before-execute list, Hermes recovery guide, and inline notes marked "Hermes:". -->
 
 # REA
 
@@ -125,14 +125,16 @@ explicit path or endpoint and do not need it.
   origin and those API origins in `allowed_origins` — the list replaces the
   default scope — and read `completeness.excluded` before reporting that an
   API is absent. For long captures with body shapes, use
-  `export_evidence_bundle` instead of expecting an inline result.
+  `export_evidence_bundle` instead of expecting an inline result (Hermes: ask
+  first; see the confirm list below).
 - Browser action the agent must perform (click, type, navigate):
   `capture_browser_scenario` with declared actions. See
   [runtime observation](references/runtime-observation.md) for connect/launch
   and the focused follow-up browser tools.
 - Agent environment (AgentEnv bundle) of a web application: read
   [environments](references/environments.md) before recording; it records with
-  `capture_browser_scenario` and writes the bundle with `export_environment_bundle`.
+  `capture_browser_scenario` and writes the bundle with `export_environment_bundle`
+  (Hermes: ask first; see the confirm list below).
 - Task for a desktop application's exported environment, from a
   `capture-desktop-application` folder: read
   [desktop application tasks](references/environments.md#tasks-for-a-desktop-application-environment).
@@ -385,8 +387,8 @@ that it cannot be analyzed. Keep working and keep the facts attributable:
 Before the first Ghidra-backed query, explain that importing and analyzing a
 large executable can take several minutes. `open_binary` validates the target;
 it does not mean native analysis has completed. This plugin allows 900 seconds
-for Ghidra startup; each Hermes MCP call uses Hermes' normal tool deadline (300
-seconds by default). The user can still cancel. Do not invent progress percentages or promise a fixed completion time.
+for Ghidra startup and declares a 1000-second Hermes call deadline for REA
+(Hermes' normal MCP tool deadline is 300 seconds). The user can still cancel. Do not invent progress percentages or promise a fixed completion time.
 
 Keep the target open for related queries: the first native query does the
 expensive import, and later queries reuse that analysis. Do not reopen the
@@ -433,7 +435,7 @@ If MCP reports `resource_constraint` with `details.resource: "transport"`, call
 `inspect_analysis_view` with its reported same-session Evidence reference for a
 summary, one section/module, or a stable page. Use `trace_application_feature`
 once a seed is known, or call `export_evidence_bundle` to write the complete
-session to a selected path. The analysis remains complete in the ledger; avoid
+session to a selected path (Hermes: ask first; see the confirm list below). The analysis remains complete in the ledger; avoid
 repeating it merely to request the same oversized response. Complete CLI JSON
 output also streams without a single MCP frame.
 
@@ -491,11 +493,25 @@ executes or changes something outside REA's own session:
   computers that download and install packages, launch, drive or close an app,
   send screenshots to a model endpoint, spend model budget on solver runs,
   discard a computer's state, or copy a bundle onto the host, with sign-in
-  state when `seed_sign_in` is set). `mark_build_checkpoint` only records the
+  state when `seed_sign_in` is set). REA finds `agent-env`, `docker` and its
+  cached runtime archive by itself, so these can work without any override:
+  being available is not approval. `mark_build_checkpoint` only records the
   capture; `record_build_consent` records only words the user actually gave
   you after you asked;
-- `export_evidence_bundle`, `close_binary` or `reset_investigation` with an
-  output path that already exists (overwrites a file).
+- `export_environment_bundle` (copies the complete capture Evidence, including
+  recorded request and response bodies and the capture's local paths, such as
+  the browser executable's path, into a new directory); a call with
+  `dry_run: true` writes nothing and needs no approval;
+- `export_evidence_bundle` on every export, a fresh path included (writes the
+  whole session's Evidence to a file the user may share);
+- `close_binary` or `reset_investigation` with an output path that already
+  exists (overwrites a file);
+- analysis-app control, once per document: `goto_address` (moves Hopper's GUI
+  cursor), `set_address_name`, `set_addresses_names`, `set_comment`,
+  `set_inline_comment`, `set_bookmark`, `unset_bookmark` and
+  `annotate_native_function` (edit names, comments, prototypes and bookmarks in
+  the open Hopper document or Ghidra program the user may have open), and
+  `open_jeb_project` (opens or creates a project in the user's JEB).
 
 Ask once per target and action; the read-only status tools
 (`frida_session_status`, `gdb_session_status`, `rizin_debug_session_status`)

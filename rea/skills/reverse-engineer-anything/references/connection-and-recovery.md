@@ -39,10 +39,18 @@ is left out. After the user adds one, a new session restarts the server. Tools
 REA finds on `PATH` (`yara`/`yr`, objdump, gdb, rizin) need no variable. Do not
 weaken Hermes' environment filter.
 
-The plugin does not forward `REA_AGENT_ENV_COMMAND`, Docker settings or model
-endpoint keys, so the desktop build-computer tools (`start_build_computer` and
-the other `*_build_*` tools) report themselves unavailable by default. A user
-who wants that workflow configures it deliberately through the override below.
+The desktop build-computer tools (`start_build_computer` and the other
+`*_build_*` tools) need no override either. The plugin forwards none of
+`REA_AGENT_ENV_COMMAND`, `REA_DOCKER_COMMAND` or
+`REA_BUILD_COMPUTER_REA_ARCHIVE`, but REA fills each unset one itself:
+`agent-env` and `docker` from the `PATH` Hermes passes, and the archive
+`rea setup --desktop-build` packed into REA's cache for this version. On a host
+with those, build computers start with no change to Hermes, so they stay on the
+skill's ask-first list. The override below only pins other locations. The
+plugin does not forward `LITELLM_BASE_URL`/`LITELLM_API_KEY`; agentenv can
+still read a model endpoint from its own `.agentenv/config.toml`. That endpoint
+is used only by `check_build_task` screen judges and `measure_build_task`
+solver runs, not to start a computer.
 
 To pin values per machine instead, set a complete native `mcp_servers.rea`
 entry with the normal Hermes configuration interface. This is an intentional

@@ -24,7 +24,7 @@ for path in (str(HERMES_AGENT_REPO), str(REPO_ROOT)):
         sys.path.insert(0, path)
 
 collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py",
-                  "inert_mcp.py", "process_tree.py", "concurrency.py", "login_pool.py", "evals"]
+                  "process_tree.py", "concurrency.py", "login_pool.py", "evals"]
 
 
 def _folder(path):
@@ -50,8 +50,13 @@ def _run_as_on_a_machine_without_claude_code():
     fixture runs."""
     # The plugin's pin, Claude Code's login folder and token, Anthropic keys and endpoints, and what Claude Code sets
     # for a pytest run from inside it. A test that needs one sets it.
+    # One name stays: the Claude Code a run names on purpose for the real-CLI session tests (evals/ci.sh's pin). The
+    # plugin never reads it, and a Claude Code found on the machine is still hidden below.
+    named = os.environ.get("CLAUDE_CODE_BIN")
     for name in [name for name in os.environ if name.startswith(("CLAUDE", "ANTHROPIC_"))]:
         del os.environ[name]
+    if named:
+        os.environ["CLAUDE_CODE_BIN"] = named
     homes = {name: os.environ.get(name, "") for name in ("HOME", "USERPROFILE")}
     scratch = tempfile.mkdtemp(prefix="directsdk-tests-")
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)  # before core is imported, so after its exit handlers
@@ -108,13 +113,14 @@ def profile(tmp_path, monkeypatch):
 def popen_from_run(run, turns=None):
     """A ``subprocess.Popen`` stand-in that answers through a ``subprocess.run``-style fake, for tests that stub
     the CLI's probes (the plugin spawns its zero-inference probes with Popen so it can own the child). A turn
-    spawn (``--max-turns`` in argv) goes to ``turns``, the real Popen, when given."""
+    spawn (it alone carries ``--system-prompt-file``) goes to ``turns``, the real Popen, when given, and so does the
+    ``taskkill`` that ends a kept turn process on Windows (``subprocess.run`` spawns it through this patched name)."""
     class FakePopen:
         # Not our child, so kill_process_tree sees an already-reaped process and signals nothing.
         pid, returncode = os.getpid(), 0
 
         def __new__(cls, argv, **kwargs):
-            if turns is not None and "--max-turns" in argv:
+            if turns is not None and ("--system-prompt-file" in argv or argv[:1] == ["taskkill"]):
                 return turns(argv, **kwargs)
             return super().__new__(cls)
 

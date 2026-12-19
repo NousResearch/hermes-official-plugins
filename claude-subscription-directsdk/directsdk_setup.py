@@ -367,6 +367,99 @@ def telemetry_enabled():
     return isinstance(value, (bool, int)) and bool(value)
 
 
+def session_settings():
+    """``(session_mode, max_sessions)`` from the active profile: one kept Claude Code per Hermes agent, default on,
+    at most this many per Hermes process (default 4)."""
+    mode, cap = _setting("session_mode", True), _setting("max_sessions", 4)
+    if isinstance(mode, str):
+        mode = mode.strip().lower() not in _OFF
+    cap = cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 0 else 4
+    return mode is not False and mode != 0, cap
+
+
+def session_idle_seconds(default):
+    """The active profile's ``session_idle_seconds``: how long a kept process may idle (positive seconds, else
+    ``default``, the prompt cache's lifetime)."""
+    value = _setting("session_idle_seconds", default)
+    # Above TIMEOUT_MAX (or infinite) the idle timer's thread dies at start, and the process would never idle out.
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= threading.TIMEOUT_MAX
+    return value if ok else default
+
+
+def session_min_rounds():
+    """The active profile's ``session_min_rounds``: tool rounds a conversation has had before it is kept (default 8)."""
+    value = _setting("session_min_rounds", 8)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 8
+
+
+_SESSION_VERSIONS = re.compile(r"^\s*session_versions:\s*\[([^\]]*)\]", re.M)
+_versions, _untested, _versions_lock = {}, set(), threading.Lock()
+
+
+def _read_session_versions():
+    try:
+        match = _SESSION_VERSIONS.search(Path(__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))
+    except OSError:
+        return frozenset()
+    return frozenset(v.strip().strip("'\"") for v in match.group(1).split(",") if v.strip()) if match else frozenset()
+
+
+# Read once, at import: a temp cleaner can delete core's frozen copy of the plugin while Hermes runs (#406), and a
+# read after that would find no list and quietly send every kept conversation per-call.
+_TESTED = _read_session_versions()
+
+
+def session_versions():
+    """The Claude Code versions the session tests passed on (plugin.yaml ``session_versions``); none if unreadable."""
+    return _TESTED
+
+
+def _file_key(arg):
+    """An argument that names a file, as that file is now (an update in place or a replaced file changes it)."""
+    try:
+        status = os.stat(arg)
+    except (OSError, TypeError, ValueError):
+        return arg
+    return os.path.realpath(arg), status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def version_key(command):
+    """``command`` as the files it names are now; a version recorded under this key belongs to exactly those files."""
+    return tuple(_file_key(arg) for arg in command)
+
+
+def note_version(command, reported, key=None):
+    """Record the version a Claude Code process of ``command`` reported in its init event (``claude_code_version``),
+    under ``key``: the files as they were when that process started (an update meanwhile is another binary). Only a
+    release's own number counts ("2.1.323-beta.1" is not 2.1.323)."""
+    version = reported if isinstance(reported, str) and re.fullmatch(r"\d+\.\d+\.\d+", reported) else None
+    key = key if key is not None else version_key(command)
+    with _versions_lock:
+        _versions[key] = version
+
+
+def claude_version(command):
+    """``(seen, version)``: whether a process of ``command`` (as the files it names are now) has reported its version
+    yet, and the release it reported (None: none it could read)."""
+    key = version_key(command)
+    with _versions_lock:
+        return key in _versions, _versions.get(key)
+
+
+def session_tested(version):
+    """Whether session mode may run on this Claude Code version; one log line per other version saying why not."""
+    tested = session_versions()
+    if version in tested:
+        return True
+    with _versions_lock:
+        first, _ = version not in _untested, _untested.add(version)
+    if first:
+        _logger.info("claude-subscription-directsdk: session mode runs only on Claude Code %s; this is %s, so every "
+                     "call runs per-call (a new process each)", ", ".join(sorted(tested)) or "(none listed)",
+                     version or "a version it could not read")
+    return False
+
+
 MAX_CONCURRENT_SETTING = "max_concurrent"
 MAX_CONCURRENT_DEFAULT = 4
 _bad_limits = set()

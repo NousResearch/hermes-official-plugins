@@ -1056,7 +1056,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.info("[%s] After processing: images=%d, voice=%d", self._log_tag, len(image_urls), len(voice_transcripts))
 
         quoted = await self._process_quoted_context(d)
-        text = self._merge_quote_into(text, quoted["quote_block"])
+        # Quoted/context block rides in channel_context, NOT text: core prepends it
+        # only after slash-command dispatch, so a `/status` with attached recent
+        # messages still parses as a command instead of plain agent text.
+        channel_context = quoted["quote_block"] or None
         if quoted["image_urls"]:
             image_urls = image_urls + quoted["image_urls"]
             image_media_types = image_media_types + quoted["image_media_types"]
@@ -1069,6 +1072,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._save_chat_type_map()  # only write when it changed
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
+            channel_context=channel_context,
             message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
             message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
             timestamp=self._parse_qq_timestamp(timestamp),
@@ -1110,13 +1114,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             "quote_block": "[Quoted message]:\n" + "\n".join(lines) if lines else "[Quoted message]: (image)",
             "image_urls": quoted_images,
             "image_media_types": att_result.get("image_media_types") or []}
-
-    @staticmethod
-    def _merge_quote_into(text: str, quote_block: str) -> str:
-        """Prepend ``quote_block`` to *text*, separated by a blank line."""
-        if not quote_block:
-            return text
-        return f"{quote_block}\n\n{text}".strip() if text.strip() else quote_block
 
     # ── Attachment processing ──
 

@@ -66,6 +66,7 @@ from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
     parse_update_prompt_button_data)
+from .streaming import BLOCKED, CLOSED, C2CStream
 from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret
 
 logger = logging.getLogger(__name__)
@@ -171,8 +172,10 @@ _AUDIO_URL_EXTENSIONS = {".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac"
 class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     """QQ Bot adapter backed by the official QQ Bot WebSocket Gateway + REST API."""
 
-    # QQ Bot API does not support editing sent messages.
+    # QQ can replace an in-flight C2C stream bubble. It cannot edit an arbitrary
+    # message id, so generic editing stays off and tool-progress uses a fresh send.
     SUPPORTS_MESSAGE_EDITING = False
+    SUPPORTS_NATIVE_STREAMING = True
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     splits_long_messages = True  # send() splits the full payload into QQ-sized messages.
     ALLOW_ALL_ENV_PREFIX = "QQ"
@@ -251,6 +254,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
         self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
+        self._c2c_streams: dict[str, C2CStream] = {}  # "{chat}\n{turn}" → this turn's bubble
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
@@ -2066,6 +2070,85 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return await uploader.upload(
             chat_type=chat_type, target_id=chat_id, file_path=str(local_path), file_type=file_type,
             file_name=file_name or local_path.name)
+
+    # ── C2C native streaming ──
+
+    def supports_native_streaming(self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> bool:
+        """C2C only. Gateway labels that chat ``dm``; group and guild stay on ``send()``."""
+        del metadata
+        return (chat_type or "dm").strip().lower() in {"dm", "c2c"}
+
+    @staticmethod
+    def _c2c_stream_key(chat_id: str, turn_id: Optional[str]) -> str:
+        return f"{chat_id}\n{turn_id or ''}"
+
+    def _sweep_c2c_streams(self) -> None:
+        now = time.monotonic()
+        for key, stream in list(self._c2c_streams.items()):
+            if stream.expired(now):
+                del self._c2c_streams[key]
+
+    async def _post_c2c_stream(self, openid: str, body: dict[str, Any], timeout: float) -> Any:
+        return await self._api_request("POST", f"/v2/users/{openid}/stream_messages", body, timeout=timeout)
+
+    def _open_c2c_stream(self, chat_id: str, reply_to: Optional[str], key: str) -> Optional[C2CStream]:
+        passive = reply_to or self._last_msg_id.get(chat_id)
+        if not passive:
+            logger.warning("[%s] C2C stream skipped for %s: no passive msg_id", self._log_tag, chat_id)
+            return None
+        self._sweep_c2c_streams()
+
+        stream = C2CStream(
+            chat_id, passive, self._next_msg_seq(passive), post=self._post_c2c_stream,
+            frame_interval=self._C2C_FRAME_INTERVAL_SECONDS, frame_timeout=self._C2C_FRAME_TIMEOUT_SECONDS,
+            close_attempts=self._C2C_FINALIZE_ATTEMPTS, retry_delay=self._C2C_FINALIZE_RETRY_BASE_DELAY,
+            log_tag=self._log_tag)
+        self._c2c_streams[key] = stream
+        return stream
+
+    _C2C_FRAME_INTERVAL_SECONDS = 0.5  # QQ's recommended minimum between stream frames
+    # A stream frame is small and a non-final one blocks core's reply loop while it
+    # is on the wire, so it must not sit on the 30s default API timeout.
+    _C2C_FRAME_TIMEOUT_SECONDS = 3.0
+    _C2C_FINALIZE_ATTEMPTS = 3
+    # Doubled after each failed close: 0.5s, 1s. QQ's own errors come back fast, so
+    # all three attempts fit in the close budget; a hanging request uses it up instead.
+    _C2C_FINALIZE_RETRY_BASE_DELAY = 0.5
+    # Core gives the stream task 5s to finish, then cancels it before its fallback send()
+    # can run. The close gets less than that so a slow close still leaves room for the fallback.
+    _C2C_CLOSE_BUDGET_SECONDS = 4.0
+
+    async def send_stream_frame(
+        self, text: str, *, finalize: bool = False, chat_id: Optional[str] = None,
+        reply_to: Optional[str] = None, **kwargs,
+    ) -> bool:
+        """Push one cumulative C2C frame. False lets the consumer fall back to ``send()``.
+
+        An empty seed does not call QQ; it also reopens a turn core has closed
+        (clarify prompt), so the next frame starts a second bubble. A frame that
+        fails before QQ has shown anything returns False. After the bubble
+        exists, a later failure stays on this stream so the consumer does not
+        send the whole answer again. ``finalize`` returns True only when QQ was
+        shown the whole text.
+        """
+        chat = str(chat_id or "").strip()
+        if not chat or self._guess_chat_type(chat) != "c2c":
+            return False
+        key = self._c2c_stream_key(chat, kwargs.get("turn_id"))
+        stream = self._c2c_streams.get(key)
+        if not text and not finalize:
+            if stream is None:
+                return True
+            if stream.status == CLOSED:
+                del self._c2c_streams[key]  # core reopens this turn
+            return stream.status != BLOCKED
+        if stream is None:
+            if not text:
+                return False
+            stream = self._open_c2c_stream(chat, reply_to, key)
+            if stream is None:
+                return False
+        return await stream.send(text, finalize=finalize, close_budget=self._C2C_CLOSE_BUDGET_SECONDS)
 
     # ── Typing indicator ──
 

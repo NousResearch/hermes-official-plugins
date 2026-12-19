@@ -102,6 +102,9 @@ gateway refuse to start. With an allowlist set, strangers get no pairing codes.
 hermes gateway
 ```
 
+With `streaming.enabled` on, replies in private (C2C) chats stream into one message that grows as the
+answer is written. Group and guild chats receive the finished reply as a single message.
+
 ## Inline approvals and update prompts
 
 QQ Bot supports inline keyboards in private (C2C) chats and group chats. Command approval prompts show only the

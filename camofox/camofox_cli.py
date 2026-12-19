@@ -96,6 +96,8 @@ def cmd_signed_in(origin: str, user_id: str | None, open_session: bool) -> int:
         data = json.loads(result)
     except ValueError:
         data = {"error": result}
+    if not isinstance(data, dict):
+        data = {"error": result}
     if data.get("error"):
         print(f"Signed-in check failed: {data['error']}")
         return 1

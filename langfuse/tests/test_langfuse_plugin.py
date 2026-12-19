@@ -1678,6 +1678,113 @@ class TestSessionFinalizeHook:
         assert r2.ended is False
         assert not flushes  # session rotation must not wait for network export
 
+    @pytest.mark.parametrize(("ending_id", "live_id"), [
+        ("user-1", "user-10"),
+        ("team", "team:alice"),
+        ("team", "team:turn:2"),
+    ])
+    def test_finalize_does_not_close_prefix_colliding_sessions(self, monkeypatch, ending_id, live_id):
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        roots = []
+        client = MagicMock()
+        client.create_trace_id.side_effect = lambda seed="": f"trace-{seed}"
+        client.start_observation.side_effect = lambda **kw: (roots.append(MagicMock()), roots[-1])[1]
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        mod._TRACE_STATE.clear()
+
+        def request(sid: str, call_n: int):
+            mod.on_pre_llm_request(
+                task_id=sid, session_id=sid, turn_id=f"{sid}:t1", api_call_count=call_n,
+                messages=[{"role": "user", "content": "hi"}], model="m",
+            )
+
+        request(ending_id, 1)
+        request(live_id, 1)
+        live_root = roots[1]
+        live_gen = live_root.start_observation.return_value
+
+        mod.on_session_finalize(session_id=ending_id, task_id=ending_id, turn_id=f"{ending_id}:t1")
+
+        assert roots[0].end.called is True
+        assert live_root.end.called is False
+        gen_errors = [c.kwargs for c in live_gen.update.call_args_list if c.kwargs.get("level") == "ERROR"]
+        assert gen_errors == []
+
+        # Subsequent LLM request in the still-live turn must reuse the existing root.
+        request(live_id, 2)
+        assert len(roots) == 2
+
+    def test_finalize_does_not_close_fork_sharing_session_with_different_task_id(self, monkeypatch):
+        """Background forks (e.g. /btw, background review) share the parent's session_id under
+        their own task_id; finalizing the parent session must leave the fork's trace open."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        roots = []
+        client = MagicMock()
+        client.create_trace_id.side_effect = lambda seed="": f"trace-{seed}"
+        client.start_observation.side_effect = lambda **kw: (roots.append(MagicMock()), roots[-1])[1]
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        mod._TRACE_STATE.clear()
+
+        mod.on_pre_llm_request(
+            task_id="sess-parent", session_id="sess-parent", turn_id="sess-parent:t1", api_call_count=1,
+            messages=[{"role": "user", "content": "hi"}], model="m",
+        )
+        mod.on_pre_llm_request(
+            task_id="fork-uuid-1", session_id="sess-parent", turn_id="fork-uuid-1:t1", api_call_count=1,
+            messages=[{"role": "user", "content": "btw"}], model="m",
+        )
+        fg_root, fork_root = roots[0], roots[1]
+        fork_gen = fork_root.start_observation.return_value
+
+        mod.on_session_finalize(session_id="sess-parent", task_id="sess-parent", turn_id="sess-parent:t1")
+
+        assert fg_root.end.called is True
+        assert fork_root.end.called is False
+        gen_errors = [c.kwargs for c in fork_gen.update.call_args_list if c.kwargs.get("level") == "ERROR"]
+        assert gen_errors == []
+
+        # Subsequent LLM request in the fork must reuse its existing root, not open a duplicate.
+        mod.on_pre_llm_request(
+            task_id="fork-uuid-1", session_id="sess-parent", turn_id="fork-uuid-1:t1", api_call_count=2,
+            messages=[{"role": "user", "content": "btw"}], model="m",
+        )
+        assert len(roots) == 2
+
+    def test_finalize_legacy_key_fallback_matches_exact_session_only(self, monkeypatch):
+        mod = self._fresh_plugin()
+        flushes = []
+        client = self._client(flushes)
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        mod._TRACE_STATE.clear()
+
+        cases = {
+            "session:user-1:turn:1": True,
+            "task:user-1:api:req1": True,
+            "user-1": True,
+            "session:user-10:turn:1": False,
+            "task:user-10:turn:1": False,
+            "user-10": False,
+            "session:user-1:alice:turn:1": False,
+        }
+        roots = {}
+        for key in cases:
+            state, root = self._state(mod)
+            mod._TRACE_STATE[key] = state
+            roots[key] = root
+
+        mod.on_session_finalize(session_id="user-1")
+
+        for key, should_close in cases.items():
+            assert (key not in mod._TRACE_STATE) is should_close, key
+            assert roots[key].ended is should_close, key
+
     def test_finalize_without_session_closes_all(self, monkeypatch):
         mod = self._fresh_plugin()
         flushes = []

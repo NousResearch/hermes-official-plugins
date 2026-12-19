@@ -85,6 +85,7 @@ Every relay request (`/notify`, `/activity`, device wakes) carries the install k
 | `HERMES_MOBILE_PUSH_INSTALL_KEY` | Install key pairing this Hermes install with your devices; overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_HOME_CHANNEL` | Optional label so `deliver: push` resolves (default `device`) |
 | `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Optional comma-separated gateway platforms whose finished turns notify; unset notifies every gateway platform except natively notifying messaging apps |
+| `HERMES_MOBILE_PUSH_MUTE_PLATFORMS` | Optional comma-separated gateway platforms whose finished turns send no reply push and show no Live Activity, for a client that already notifies (`acp`, say). Wins over `HERMES_MOBILE_PUSH_HOOK_PLATFORMS`; unset mutes nothing. It does not apply to the app's, Desktop's or the CLI's own sessions (Hermes runs phone and Desktop sessions under one platform, so use each device's Desktop Messages switch for those), to cron, Kanban or oneshot runs, or to `deliver: push`. Approvals and questions on a muted platform still notify. Subagent turns are muted only when `subagent` is listed. A muted platform's turn is muted whoever sent it |
 
 ### While you are at the computer
 

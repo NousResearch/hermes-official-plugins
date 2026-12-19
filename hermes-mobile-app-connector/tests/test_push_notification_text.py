@@ -21,6 +21,61 @@ class NotificationTextTests(unittest.TestCase):
         self.assertEqual(text, "The Fox Who Learned to Sail\n\nThe estuary knew Fenris before anyone else.\n"
                                "• one\n• two\nquoted\necho hi\nSee the docs and ls -la.")
 
+    def test_gfm_table_becomes_readable_rows(self):
+        text = self.adapter._plain_notification_text(
+            "| Giorno | Sonno | Passi |\n|:---|---:|:---:|\n"
+            "| 12/12 | **assente** | [1.746](https://example.com/steps) |\n| 13/12 | 7 ore | 2.100 |")
+        self.assertEqual(text, "Giorno: 12/12, Sonno: assente, Passi: 1.746\n"
+                               "Giorno: 13/12, Sonno: 7 ore, Passi: 2.100")
+
+    def test_gfm_table_without_data_rows_is_readable(self):
+        for suffix, expected in (("", "Giorno, Sonno"), ("\n| 12/12 |", "Giorno: 12/12"),
+                                 ("\n| 12/12 | 7 ore | extra |", "Giorno: 12/12, Sonno: 7 ore")):
+            with self.subTest(suffix=suffix):
+                text = self.adapter._plain_notification_text("| **Giorno** | Sonno |\n|---|---|" + suffix)
+                self.assertEqual(text, expected)
+
+    def test_gfm_table_blank_headers_keep_their_cells(self):
+        for text, expected in (
+            ("| | Free | Pro |\n|---|---|---|\n| Storage | 5 GB | 1 TB |", "Storage, Free: 5 GB, Pro: 1 TB"),
+            ("| | |\n|---|---|\n| Status | OK |", "Status, OK"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.adapter._plain_notification_text(text), expected)
+
+    def test_gfm_table_empty_cells_and_rows_stay_readable(self):
+        cases = (
+            ("| | Sonno |\n|---|---|", "Sonno"),
+            ("| Giorno | |\n|---|---|", "Giorno"),
+            ("| | |\n|---|---|", ""),
+            ("| Giorno | Sonno |\n|---|---|\n| | 7 ore |\n| 12/12 | |", "Sonno: 7 ore\nGiorno: 12/12"),
+            ("| Giorno | Sonno |\n|---|---|\n| 12/12 | 7 ore |\n| | |\n| 13/12 | 8 ore |",
+             "Giorno: 12/12, Sonno: 7 ore\nGiorno: 13/12, Sonno: 8 ore"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.adapter._plain_notification_text(text), expected)
+
+    def test_gfm_single_column_tables_keep_escaped_pipes(self):
+        text = self.adapter._plain_notification_text(
+            "| f\\|oo |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |")
+        self.assertEqual(text, "f|oo: b | az\nf|oo: b | im")
+        self.assertEqual(self.adapter._plain_notification_text("| Giorno |\n|---|\n| 12/12 |"), "Giorno: 12/12")
+        self.assertEqual(
+            self.adapter._plain_notification_text("Giorno | Sonno\n--- | ---\n12/12 | 7 \\|"),
+            "Giorno: 12/12, Sonno: 7 |")
+        self.assertEqual(
+            self.adapter._plain_notification_text("| Nome | Sonno |\n|---|---|\n| A\\\\| 7 ore |"),
+            "Nome: A\\\\, Sonno: 7 ore")
+
+    def test_gfm_table_separator_accepts_short_dashes(self):
+        self.assertEqual(
+            self.adapter._plain_notification_text("| Giorno | Sonno |\n|-|-|\n| 12/12 | 7 ore |"),
+            "Giorno: 12/12, Sonno: 7 ore")
+
+    def test_a_lone_pipe_is_not_a_table(self):
+        self.assertEqual(self.adapter._plain_notification_text("|\n|---|"), "|\n|---|")
+
     def test_symbols_that_are_not_markup_stay(self):
         self.assertEqual(self.adapter._plain_notification_text("snake_case_name and 2*3*4 stay"),
                          "snake_case_name and 2*3*4 stay")

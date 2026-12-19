@@ -399,9 +399,9 @@ class TestWeixinOutboundMedia:
              patch("weixin_plugin.adapter._api_post", new_callable=AsyncMock) as api_post_mock, \
              patch("weixin_plugin.adapter.secrets.token_hex", return_value="filekey-123"), \
              patch("weixin_plugin.adapter.secrets.token_bytes", return_value=aes_key):
-            message_id = asyncio.run(adapter._send_file("wxid_test123", str(image_path), ""))
+            result = asyncio.run(adapter._send_file("wxid_test123", str(image_path), ""))
 
-        assert message_id.startswith("hermes-weixin-")
+        assert result.message_id is None
         assert len(session.post_calls) == 1
         upload_url, upload_kwargs = session.post_calls[0]
         assert upload_url == "https://upload.example.com/media"

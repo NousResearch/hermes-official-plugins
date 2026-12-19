@@ -892,14 +892,15 @@ def _start_child_observation(state: TraceState, *, name: str, as_type: str, inpu
 def _end_observation(observation: Any, *, output: Any = None, metadata: Optional[dict] = None,
                      usage_details: Optional[dict] = None, cost_details: Optional[dict] = None,
                      level: Optional[str] = None, status_message: Optional[str] = None,
-                     model: Optional[str] = None) -> None:
+                     model: Optional[str] = None, completion_start_time: Any = None) -> None:
     if observation is None:
         return
     with _failsafe("end observation"):
         update_kwargs = {**({} if output is None else {"output": output}),
                          **{k: v for k, v in (("metadata", metadata), ("usage_details", usage_details),
                                               ("cost_details", cost_details), ("level", level),
-                                              ("status_message", status_message), ("model", model)) if v}}
+                                              ("status_message", status_message), ("model", model),
+                                              ("completion_start_time", completion_start_time)) if v}}
         if update_kwargs:
             observation.update(**update_kwargs)
         observation.end()
@@ -1140,7 +1141,8 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      response: Any = None, api_duration: float = 0.0, finish_reason: str = "", usage: Any = None,
                      assistant_content_chars: int = 0, assistant_tool_call_count: int = 0,
                      assistant_response: Any = None, turn_id: str = "", api_request_id: str = "",
-                     response_model: Any = None, moa_references: Any = None, **_: Any) -> None:
+                     response_model: Any = None, moa_references: Any = None,
+                     first_chunk_at: Any = None, **_: Any) -> None:
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
         return
@@ -1189,8 +1191,15 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     # when the two differ (routers, aliases, fallbacks).
     if served_model and requested_model and served_model != requested_model:
         gen_metadata["requested_model"] = requested_model
+    completion_start_time = None
+    if isinstance(first_chunk_at, (int, float)) and not isinstance(first_chunk_at, bool):
+        import math
+        from datetime import datetime, timezone
+        if math.isfinite(first_chunk_at) and first_chunk_at > 0:
+            completion_start_time = datetime.fromtimestamp(float(first_chunk_at), tz=timezone.utc)
     _end_observation(generation, output=output, usage_details=usage_details, cost_details=cost_details,
-                     metadata=gen_metadata, model=served_model)
+                     metadata=gen_metadata, model=served_model,
+                     completion_start_time=completion_start_time)
 
     has_tools = bool(getattr(assistant_message, "tool_calls", None)) if assistant_message else assistant_tool_call_count > 0
     if not has_tools and output.get("content"):

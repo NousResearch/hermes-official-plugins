@@ -190,6 +190,30 @@ def test_zero_limit_rpm_and_400_403_branches():
     d_client = ep.classify_google_error(403, {"error": {"message": "OAuth client is not authorized."}})
     assert d_client.kind == "client_or_api_disabled"
 
+    # Account verification (Google "unusual activity" device check): plan is fine, never send to upgrade.
+    verify_body = {"error": {
+        "code": "permission_denied",
+        "message": (
+            "Your account must be verified before it can continue using the Gemini API. "
+            "Verify your account at https://aistudio.google.com/verify-account. "
+            "Learn more at https://aistudio.google.com/docs/verification#verify-account."
+        ),
+    }}
+    d_verify = ep.classify_google_error(403, verify_body, model="gemini-helium")
+    assert d_verify.kind == "account_verification_required"
+    assert d_verify.code == "google_account_verification_required"
+    assert d_verify.upgrade_url is None
+    assert "https://aistudio.google.com/verify-account" in d_verify.user_message
+    assert "doesn't have an active Google AI Ultra plan" not in d_verify.user_message
+    assert d_verify.retryable is False and d_verify.failover_reason == "auth_permanent"
+
+    # Unrecognized 403 keeps the plan guidance but surfaces Google's own text.
+    d_other = ep.classify_google_error(403, {"error": {"code": "permission_denied", "message": "Something new"}})
+    assert d_other.kind == "not_entitled"
+    assert d_other.user_message.endswith("Google said: Something new")
+    d_empty = ep.classify_google_error(403, {"error": {"code": "permission_denied"}})
+    assert "Google said" not in d_empty.user_message
+
 
 def test_account_level_monthly_cooldown_pauses_all_models_for_account():
     ep = load_plugin_module("error_policy")

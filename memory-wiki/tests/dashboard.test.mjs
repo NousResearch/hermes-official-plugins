@@ -186,3 +186,13 @@ test('separate profile mounts fetch their own data and never persist records', a
     assert.deepEqual(p.calls, ['/api/plugins/memory-wiki/overview']);
   });
 });
+
+test('partial daily detail is labeled instead of shown as missing', () => {
+  const data = fixture();
+  Object.assign(data.daily_logs[0], { truncated: true, session_count: 0, message_count: 0,
+    subjects: [], sessions: [], work_items: [], last_active_max: null });
+  return withPage({ lang: 'en', hash: '#/days/2026-10-01', data }, async p => {
+    assert.match(p.query('[role="status"]').textContent, /Partial results/);
+    assert.ok(p.text().includes('0 sessions'));
+  });
+});

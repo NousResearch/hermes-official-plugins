@@ -102,10 +102,10 @@ class _StoreReader:
         window = SessionWindow(limit=None if limit is not None and limit < 0 else limit, offset=max(offset, 0))
         return [entry.as_list_row() for entry in self._store.sessions.list_sessions(query, window)]
 
-    def get_messages(self, session_id):
+    def get_messages(self, session_id, *, limit=None):
         from persistence.conversation.messages import TranscriptRead, TranscriptView
 
-        request = TranscriptRead(view=TranscriptView.ACTIVE)
+        request = TranscriptRead(view=TranscriptView.ACTIVE, limit=limit)
         return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, request)]
 
     def close(self):

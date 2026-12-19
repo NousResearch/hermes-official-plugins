@@ -182,18 +182,25 @@ def can_update_reminders():
 def can_defer_in_current_run(ctx=None):
     """Whether this tool call may schedule a follow-up reply. Outside a cron run it may. Inside one
     (a follow-up carries the device tools, so it could chain the next) only when the profile lets
-    cron runs schedule jobs (``cron.allow_agent_scheduling``). Fails closed inside a cron run, and
-    when Hermes cannot say whether one is running: a Hermes without the seam, or one that raises."""
+    cron runs schedule jobs (``cron.allow_agent_scheduling``). A subagent (``delegate_task``) never
+    may: core gives a cron job's subagent no cron identity, and keeps ``cronjob_manage`` from every
+    subagent so none schedules more work in its parent's name. Fails closed inside a cron run, and
+    when Hermes cannot say whether this is a subagent or a cron run: a Hermes without the seam, or
+    one that raises."""
     try:
+        delegated = getattr(ctx, "in_delegated_child", None)
+        if not callable(delegated):
+            from hermes_cli.plugin_session import in_delegated_child as delegated
+        if delegated():
+            return False
         current = getattr(ctx, "current_cron_execution", None)
         if not callable(current):
             from cron.execution_identity import current_cron_execution as current
         if current() is None:
             return True
-    except ImportError:
-        return True  # no Hermes cron here, so no cron run either
     except Exception:
-        logging.getLogger(__name__).debug("Could not tell whether a cron run is executing", exc_info=True)
+        logging.getLogger(__name__).debug("Could not tell whether a subagent or a cron run is executing",
+                                          exc_info=True)
         return False
     try:
         allowed = getattr(ctx, "cron_agent_scheduling_allowed", None)

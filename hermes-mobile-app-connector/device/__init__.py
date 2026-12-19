@@ -166,17 +166,27 @@ def has_paired_device():
         return False
 
 
+def _supports(feature, grant):
+    try:
+        return any(feature in device.get("features", []) and grant in device["grants"]
+                   for device in _paired_devices_readonly())
+    except Exception:
+        logging.getLogger(__name__).exception("Device feature check failed")
+        return False
+
+
 def can_update_reminders():
     """Whether a phone whose app can edit reminders shares them with this profile.
 
     Hermes asks before advertising mobile_reminder_update and caches the answer briefly;
     the bridge still refuses the request when no such phone is there."""
-    try:
-        return any("reminders.update" in device.get("features", []) and "reminders.write" in device["grants"]
-                   for device in _paired_devices_readonly())
-    except Exception:
-        logging.getLogger(__name__).exception("Device feature check failed")
-        return False
+    return _supports("reminders.update", "reminders.write")
+
+
+def can_update_calendar():
+    """Whether a phone whose app can edit calendar events shares a calendar for writing with this
+    profile. Gates mobile_calendar_update the way can_update_reminders gates mobile_reminder_update."""
+    return _supports("calendar.update", "calendar.write")
 
 
 def can_defer_in_current_run(ctx=None):
@@ -332,9 +342,18 @@ def register(ctx):
         "list_id": reminder_list_id, "list": reminder_list, "priority": priority,
         "completed": {"type": "boolean", "description": "false reopens a completed reminder."},
     }
+    calendar_update = {
+        "id": {"type": "string", "description": "The event's id from mobile_calendar_events or mobile_calendar_create."},
+        "title": text, "start": date, "end": date,
+        "notes": {"type": "string", "description": "New notes, replacing the old ones; an empty string clears them."},
+        "calendar_id": {"type": "string", "description": "Move the event to this shared writable calendar (an id from mobile_devices)."},
+    }
     definitions = [
         ("mobile_calendar_events", "calendar.events", "Read events only from calendars shared with this agent, in a range of at most 31 days.", {"start": date, "end": date, "calendar_ids": calendar_ids}, ["start", "end"]),
         ("mobile_calendar_create", "calendar.create", "Create one event in a shared writable calendar. Pass calendar_id from mobile_devices, or use the shared default/only writable calendar.", {"title": text, "start": date, "end": date, "notes": text, "calendar_id": text}, ["title", "start", "end"]),
+        ("mobile_calendar_update", "calendar.update", ("Change one event in a shared calendar, identified by a previous events or create result; only the fields given change; nothing is deleted. "
+         "Rename it, move it in time with start and/or end, replace its notes (for example to record how it went), or move it to another shared writable calendar with calendar_id."),
+         calendar_update, ["id"]),
         ("mobile_reminders_list", "reminders.list", ("Read reminders, newest page first: incomplete ones by default (soonest due first, undated last), or completed ones (most recently completed first, from the last year unless completed_start says otherwise). "
          "Filter by due date range, completion date range, lists and text. Each reminder has id, title, list and list_id, notes (shortened), priority, and due (a date and time) or due_date with all_day. "
          "The result also lists the user's Reminders lists (id, title, writable, default), total matches and next_offset; page with offset = next_offset rather than widening the range."),
@@ -397,5 +416,6 @@ def register(ctx):
                 except (BridgeError, ValueError, KeyError) as error:
                     return dumps(with_current_access(value, {"status": "failed", "error": str(error)}))
             return handle
+        checks = {"reminders.update": can_update_reminders, "calendar.update": can_update_calendar}
         add(name, description, fields, required, make_handler(operation),
-            check_fn=can_update_reminders if operation == "reminders.update" else has_paired_device)
+            check_fn=checks.get(operation, has_paired_device))

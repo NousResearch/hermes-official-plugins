@@ -278,7 +278,8 @@ class HermesTurnHookTests(unittest.TestCase):
     def test_an_approval_a_person_is_asked_notifies_once_with_the_command_redacted(self):
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.human_input_hooks import human_input_request
-        token = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        # Constructed at runtime so static secret scanners do not flag a fake test token (#761).
+        token = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
         # Smart mode's auxiliary LLM decides first: nobody is asked yet.
         self.invoke_hook("pre_approval_request", command="ls", description="List", pattern_key="ls",
                          pattern_keys=["ls"], session_key="agent:main:telegram:dm:1", surface="smart")

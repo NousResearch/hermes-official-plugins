@@ -126,6 +126,14 @@ export async function change(path, body, expected, options = {}) {
   await queryClient.invalidateQueries({ queryKey: [ID] })
   return saved
 }
+// One request, one state, one note: the backend writes the same triage record per finding that
+// a single dismiss writes, and reports any id it could not find instead of failing the batch.
+export async function bulkTriage(ids, state, note) {
+  const result = await request('/findings/bulk-triage', { method: 'POST', body: { findingIds: ids, state, note }, timeoutMs: 30000 })
+  if (!Array.isArray(result?.updated)) throw new Error('The backend did not confirm the change. Refresh before trying again.')
+  await queryClient.invalidateQueries({ queryKey: [ID] })
+  return result
+}
 function useData(path, filters = {}, enabled = true) {
   const profile = useValue(host.state.profile)
   const connectionId = useValue(host.state.connectionId)
@@ -359,6 +367,35 @@ details.hs-fold[open]>summary>.hs-fold-chevron{transform:rotate(0)}
 .hs-split[data-kind=findings] .hs-tools>.hs-select:nth-child(6){grid-column:1/-1}
 .hs-result-count{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--ui-stroke-secondary);font-size:11px;color:var(--ui-text-secondary)}
 .hs-result-count>.hs-muted{margin-left:auto;font-size:10px}.hs-result-count>.hs-link{font-size:11px;margin-left:auto}
+/* The pick bar is layout only: the checkbox, the field and the buttons are the host's
+   primitives, so their radius, type, sizes and hover/disabled/focus states stay theirs.
+   Spacing here is the 4px scale (8 / 12 / 16). */
+.hs-pickbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--ui-stroke-secondary);font-size:12px;color:var(--ui-text-secondary)}
+.hs-pickbar[data-active=true]{background:color-mix(in srgb,var(--ui-accent) 8%,transparent)}
+.hs-pick-all{display:inline-flex;align-items:center;gap:8px;cursor:pointer;white-space:nowrap}
+.hs-bulk{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+.hs-bulk-count{font-weight:600;color:var(--foreground);white-space:nowrap}
+.hs-bulk-field{flex:1 1 160px;min-width:0}
+.hs-list .hs-bulk-field{flex:1 1 100%}
+.hs-bulk-scope{color:var(--ui-text-tertiary);white-space:nowrap}
+/* Fallbacks only: older Desktop builds without Button/Input keep the plugin's own chrome. */
+.hs-bulk-apply{margin-left:0;padding:4px 12px;font-size:12px;border-radius:4px}
+.hs-bulk-apply.hs-danger{background:var(--hs-critical);color:var(--background)}
+.hs-bulk-field.hs-mini{padding:4px 8px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;background:transparent;color:var(--foreground);font:inherit}
+.hs-pick-box{accent-color:var(--ui-accent);margin:0;cursor:pointer}
+.hs-bulk-error,.hs-bulk-result{flex:1 0 100%;margin:0;font-size:12px;line-height:1.5}
+.hs-bulk-error{color:var(--hs-critical)}.hs-bulk-result{color:var(--ui-text-tertiary)}
+.hs-pick-cell{width:32px!important;padding-left:12px!important;padding-right:0!important}
+.hs-pick-row{display:flex;align-items:flex-start;gap:8px;padding-left:12px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.hs-pick-row[data-picked=true]{background:color-mix(in srgb,var(--ui-accent) 7%,transparent)}
+.hs-pick-row>.hs-item{flex:1;min-width:0;border-bottom:0;padding-left:2px}
+.hs-pick-row>.hs-pick-box{flex:none;margin-top:12px}
+.hs-confirm{border:0;border-radius:4px;padding:0;background:var(--background);color:var(--foreground);max-width:min(420px,90vw)}
+.hs-confirm::backdrop{background:color-mix(in srgb,var(--background) 65%,transparent)}
+.hs-confirm-body{display:flex;flex-direction:column;gap:8px;padding:16px}
+.hs-confirm-body h2{margin:0;font-size:14px;font-weight:600}
+.hs-confirm-body p{margin:0;font-size:12px;line-height:1.5}
+.hs-confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
 .hs-finding-row{display:flex;flex-direction:column;gap:6px;padding:12px 16px;border-color:var(--ui-stroke-secondary)}
 .hs-finding-row::before{background:transparent}.hs-finding-row[aria-current=true]::before{background:var(--ui-accent)}
 .hs-row-meta{display:flex;align-items:center;gap:8px;min-width:0;color:var(--ui-text-tertiary);font-size:11px}
@@ -402,6 +439,7 @@ details.hs-fold[open]>summary>.hs-fold-chevron{transform:rotate(0)}
 .hs-table-scroll{flex:1;min-height:0;overflow:auto;padding:0 20px}.hs-findings-table{border-collapse:separate;border-spacing:0;width:100%;table-layout:fixed;text-align:left}
 .hs-findings-table caption{caption-side:top}.hs-findings-table th{position:sticky;top:0;z-index:1;background:var(--hs-raised);padding:11px 12px;border-bottom:1px solid var(--ui-stroke-secondary);font-weight:500;font-size:11px;color:var(--ui-text-tertiary)}
 .hs-findings-table th:first-child{width:105px}.hs-findings-table th:nth-child(3){width:140px}.hs-findings-table th:nth-child(4){width:175px}.hs-findings-table th:nth-child(5){width:110px}
+.hs-findings-table[data-pickable=true] th:nth-child(2){width:105px}.hs-findings-table[data-pickable=true] th:nth-child(4){width:140px}.hs-findings-table[data-pickable=true] th:nth-child(5){width:175px}.hs-findings-table[data-pickable=true] th:nth-child(6){width:110px}
 .hs-findings-table td{padding:14px 12px;border-bottom:1px solid var(--ui-stroke-secondary);font-size:12px;color:var(--ui-text-secondary);vertical-align:middle}
 .hs-findings-table tbody tr:hover{background:var(--chrome-action-hover)}.hs-findings-table tr[data-selected=true]{background:color-mix(in srgb,var(--ui-accent) 10%,transparent)}
 .hs-table-finding{display:block;border:0;background:transparent;color:var(--foreground);font:inherit;text-align:left;padding:0;margin:0 0 7px;font-size:13px;line-height:1.5;font-weight:500;cursor:pointer;overflow-wrap:anywhere}
@@ -413,6 +451,8 @@ details.hs-fold[open]>summary>.hs-fold-chevron{transform:rotate(0)}
 .hs-drawer-bar h2{margin:0;font-size:12px;font-weight:500;color:var(--ui-text-secondary)}.hs-drawer-bar .hs-btn{padding:5px;min-width:28px;min-height:28px}
 .hs-drawer .hs-back{display:none}.hs-drawer .hs-finding-head{padding-top:18px}
 @container (max-width:1050px){.hs-split[data-kind=findings]>.hs-list{width:340px}.hs-findings-table th:nth-child(3),.hs-findings-table td:nth-child(3){display:none}.hs-findings-table th:nth-child(4){width:160px}.hs-finding-head h2{font-size:21px}}
+@container (max-width:1050px){.hs-findings-table[data-pickable=true] th:nth-child(4),.hs-findings-table[data-pickable=true] td:nth-child(4){display:none}.hs-findings-table[data-pickable=true] th:nth-child(5){width:160px}}
+.hs-table-view>.hs-pickbar{margin:0 20px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:4px}
 @container (max-width:760px){.hs-list{width:100%;border:0}.hs-detail{display:none;padding:16px}.hs-split[data-selected=true]>.hs-list{display:none}.hs-split[data-selected=true]>.hs-detail{display:block}.hs-back{display:inline-flex}
 .hs-split[data-kind=findings]>.hs-list{width:100%;min-width:0}.hs-split[data-kind=findings]>.hs-detail{display:none;padding:0}.hs-split[data-kind=findings][data-selected=true]>.hs-detail{display:flex}
 .hs-top{padding:16px 16px 0;gap:12px}.hs-tally{order:3;width:100%}.hs-viewbar{padding:0 16px}.hs-nav{gap:16px}.hs-view-switch button{padding:4px 7px;font-size:11px}
@@ -465,6 +505,25 @@ const sevOf = (f) => {
 const sevName = (level) => (level === 'informational' ? 'info' : label(level))
 function Btn({ children, ...props }) {
   return jsx('button', { type: 'button', className: 'hs-btn', ...props, children })
+}
+// The host's primitives when this Desktop exports them: the design system's radius, type,
+// sizes and states live inside them, so this page never re-specifies any of that. Older
+// Desktop builds keep the plugin's own markup (the same fallback SelectField already uses).
+function PickBox({ checked, label, disabled, onChange }) {
+  if (sdk.Checkbox) return jsx(sdk.Checkbox, { checked: !!checked, disabled: !!disabled, 'aria-label': label,
+    onCheckedChange: (value) => onChange(!!value) })
+  return jsx('input', { type: 'checkbox', className: 'hs-pick-box', 'aria-label': label, checked: !!checked,
+    disabled: !!disabled, onChange: () => onChange(!checked) })
+}
+function BulkField({ value, label, placeholder, onChange }) {
+  const shared = { 'aria-label': label, placeholder, value, onChange: (e) => onChange(e.target.value) }
+  if (sdk.Input) return jsx(sdk.Input, { className: 'hs-bulk-field', ...shared })
+  return jsx('input', { type: 'text', className: 'hs-bulk-field hs-mini', ...shared })
+}
+function BulkAction({ variant = 'default', busy, onClick, children }) {
+  if (sdk.Button) return jsx(sdk.Button, { variant, size: 'sm', disabled: !!busy, onClick: () => onClick(), children })
+  const className = variant === 'text' ? 'hs-link' : variant === 'destructive' ? 'hs-cta hs-bulk-apply hs-danger' : 'hs-cta hs-bulk-apply'
+  return jsx('button', { type: 'button', className, disabled: !!busy, onClick: () => onClick(), children })
 }
 function Block({ title, children, show = true }) {
   return show ? jsxs('section', { className: 'hs-block', children: [title ? jsx('h3', { children: title }) : null, children] }) : null
@@ -611,10 +670,10 @@ function Chip({ icon, children }) {
 const locationText = (loc) =>
   loc ? `${loc.path}:${loc.startLine ?? ''}${loc.endLine && loc.endLine !== loc.startLine ? '–' + loc.endLine : ''}` : ''
 const findingLocation = (f) => locationText(list(f.locations)[0]) || f.path || 'Location not recorded'
-export function FindingRow({ row, selected, onSelect }) {
+export function FindingRow({ row, selected, onSelect, picked, onPick }) {
   const f = findingData(row)
   const level = sevOf(f)
-  return jsxs('button', {
+  const body = jsxs('button', {
     type: 'button', className: 'hs-item hs-finding-row', 'data-sev': level, 'aria-current': selected, onClick: () => onSelect(findingId(f)),
     children: [
       jsxs('span', { className: 'hs-row-meta', children: [
@@ -629,15 +688,29 @@ export function FindingRow({ row, selected, onSelect }) {
       ] })
     ]
   })
+  // A checkbox cannot sit inside the row button, so picking wraps the row instead.
+  if (typeof onPick !== 'function') return body
+  return jsxs('div', { className: 'hs-pick-row', 'data-picked': !!picked, children: [
+    jsx(PickBox, { label: `Select ${f.title || 'this finding'}`, checked: picked, onChange: () => onPick(findingId(f)) }),
+    body
+  ] })
 }
-export function FindingsTable({ rows, selected, onSelect }) {
-  return jsx('div', { className: 'hs-table-scroll', children: jsxs('table', { className: 'hs-findings-table', children: [
+export function FindingsTable({ rows, selected, onSelect, picked, onPick, onToggleAll, allPicked }) {
+  const pickable = typeof onPick === 'function'
+  return jsx('div', { className: 'hs-table-scroll', children: jsxs('table', { className: 'hs-findings-table', 'data-pickable': pickable, children: [
     jsx('caption', { className: 'hs-sr-only', children: 'Findings sorted by severity' }),
-    jsx('thead', { children: jsx('tr', { children: ['Severity', 'Finding / location', 'Repository', 'Evidence', 'Status'].map((title) =>
-      jsx('th', { scope: 'col', children: title }, title)) }) }),
+    jsx('thead', { children: jsx('tr', { children: [
+      pickable ? jsx('th', { scope: 'col', className: 'hs-pick-cell', children: jsx(PickBox, {
+        label: `Select all ${rows.length} shown findings`, checked: allPicked, onChange: () => onToggleAll?.() }) }, 'pick') : null,
+      ...['Severity', 'Finding / location', 'Repository', 'Evidence', 'Status'].map((title) =>
+        jsx('th', { scope: 'col', children: title }, title))
+    ] }) }),
     jsx('tbody', { children: rows.map((row) => {
       const f = findingData(row)
       return jsxs('tr', { 'data-selected': selected === findingId(f), children: [
+        pickable ? jsx('td', { className: 'hs-pick-cell', children: jsx(PickBox, {
+          label: `Select ${f.title || 'this finding'}`, checked: !!picked?.has?.(findingId(f)),
+          onChange: () => onPick(findingId(f)) }) }, 'pick') : null,
         jsx('td', { children: jsx(SevBadge, { level: sevOf(f) }) }),
         jsxs('td', { children: [
           jsx('button', { type: 'button', className: 'hs-table-finding', onClick: () => onSelect(findingId(f)), children: f.title || 'Untitled finding' }),
@@ -685,9 +758,17 @@ function FindingDrawer({ id, onClose }) {
 }
 // Right-click menu for a scan row. Older Desktop builds without the shared
 // ContextMenu keep the plain row; Delete stays available in the scan's detail.
-export function ScanRow({ row, onDeleted, ...props }) {
+export function ScanRow({ row, onDeleted, picked, onPick, ...props }) {
   const button = jsx(ScanRowButton, { row, ...props })
-  if (![sdk.ContextMenu, sdk.ContextMenuTrigger, sdk.ContextMenuContent, sdk.ContextMenuItem].every(Boolean)) return button
+  // A checkbox cannot sit inside the row button, so picking wraps the row instead.
+  const wrapped = typeof onPick === 'function'
+    ? jsxs('div', { className: 'hs-pick-row', 'data-picked': !!picked, children: [
+        jsx(PickBox, { label: `Select ${MODE_TITLES[row.mode] || 'scan'} of ${repoName(pathOf(row))}`, checked: picked,
+          onChange: () => onPick(scanId(row)) }),
+        button
+      ] })
+    : button
+  if (![sdk.ContextMenu, sdk.ContextMenuTrigger, sdk.ContextMenuContent, sdk.ContextMenuItem].every(Boolean)) return wrapped
   const id = scanId(row)
   // A running scan must be stopped first, so its agent is not left writing to a deleted scan.
   const running = RUNNING.includes(row.status)
@@ -699,7 +780,7 @@ export function ScanRow({ row, onDeleted, ...props }) {
     }
   }
   return jsxs(sdk.ContextMenu, { children: [
-    jsx(sdk.ContextMenuTrigger, { asChild: true, children: button }),
+    jsx(sdk.ContextMenuTrigger, { asChild: true, children: wrapped }),
     jsxs(sdk.ContextMenuContent, { className: 'hs-context-menu', children: [
       jsx(sdk.ContextMenuItem, { onSelect: () => props.onSelect(id), children: 'Open' }),
       sdk.ContextMenuSeparator ? jsx(sdk.ContextMenuSeparator, {}) : null,
@@ -1376,6 +1457,67 @@ export async function deleteScan(id, name) {
   await queryClient.invalidateQueries({ queryKey: [ID] })
   return saved
 }
+// Delete several scans in one request. The confirmation states the count, and the backend
+// requires that same count as its consent token; each scan keeps the single-delete rules.
+// The request only: asking first is the page's job, through the host's ConfirmDialog.
+export async function deleteScans(ids) {
+  const result = await request('/scans/bulk-delete', { method: 'POST', body: { scanIds: ids, confirm: ids.length }, timeoutMs: 60000 })
+  if (!Array.isArray(result?.deleted)) throw new Error('The backend did not confirm the deletion. Refresh before trying again.')
+  await queryClient.invalidateQueries({ queryKey: [ID] })
+  return result
+}
+export function deleteScansCopy(count, running = 0) {
+  const label = `${count} ${count === 1 ? 'scan' : 'scans'}`
+  // A running scan cannot be deleted until it stops, so the dialog says it will stop first.
+  const stop = running > 0
+    ? ` ${running === 1 ? 'One of them is' : `${running} of them are`} still running and will be stopped first.`
+    : ''
+  return { title: `Delete ${label}?`, confirmLabel: `Delete ${label}`,
+    description: `${stop.trim()}${stop ? ' ' : ''}Their findings, notes and downloads are removed. This cannot be undone.` }
+}
+// Older Desktop builds have no ConfirmDialog; the plugin's own dialog carries the same words.
+function ConfirmFallback({ title, description, confirmLabel, onConfirm, onCancel }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const dialogRef = useRef(null)
+  const opener = useRef(typeof document === 'undefined' ? null : document.activeElement)
+  useEffect(() => {
+    const dialog = dialogRef.current
+    dialog?.showModal()
+    return () => {
+      dialog?.close()
+      if (opener.current?.isConnected) opener.current.focus()
+    }
+  }, [])
+  const run = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await onConfirm()
+    } catch (e) {
+      setError(errorText(e))
+      setBusy(false)
+    }
+  }
+  return jsx('dialog', { ref: dialogRef, className: 'hs-confirm', 'aria-label': title,
+    onCancel: (event) => { event.preventDefault(); if (!busy) onCancel() }, children:
+    jsxs('div', { className: 'hs-confirm-body', children: [
+      jsx('h2', { children: title }),
+      jsx('p', { className: 'hs-muted', children: description }),
+      error ? jsx('p', { className: 'hs-bulk-error', role: 'alert', children: error }) : null,
+      jsxs('div', { className: 'hs-confirm-actions', children: [
+        jsx(BulkAction, { variant: 'text', busy, onClick: onCancel, children: 'Cancel' }),
+        jsx(BulkAction, { variant: 'destructive', busy, onClick: run, children: busy ? 'Deleting…' : confirmLabel })
+      ] })
+    ] })
+  })
+}
+export function DeleteScansConfirm({ ids, running = 0, onCancel, onDone }) {
+  const copy = deleteScansCopy(ids.length, running)
+  const confirm = async () => { onDone(await deleteScans(ids)) }
+  if (sdk.ConfirmDialog) return jsx(sdk.ConfirmDialog, { open: true, destructive: true, onClose: onCancel, onConfirm: confirm, ...copy })
+  return jsx(ConfirmFallback, { ...copy, onCancel, onConfirm: confirm })
+}
 export function ScanDetail({ id, onBack, onFinding, onDeleted }) {
   const q = useData(`/scans/${id}`)
   const coverage = useData(`/scans/${id}/coverage`)
@@ -1792,14 +1934,127 @@ export function FindingDetail({ id, onBack, nativeSelect = false }) {
     ] }) : null
   ] })
 }
+export function BulkTriageBar({ count, shown, scope, state, note, busy, error, result, onState, onNote, onApply, onClear, onToggleAll, allPicked }) {
+  return jsxs('div', { className: 'hs-pickbar', 'data-active': count > 0, children: [
+    jsxs('label', { className: 'hs-pick-all', children: [
+      jsx(PickBox, { label: `Select all ${shown} shown findings`, checked: allPicked, onChange: () => onToggleAll() }),
+      jsx('span', { children: `Select all ${shown} shown` })
+    ] }),
+    // A filtered list picks only that class: say so, so "select all" cannot mean the rest.
+    scope ? jsx('span', { className: 'hs-bulk-scope', children: scope }) : null,
+    count ? jsxs('div', { className: 'hs-bulk', role: 'group', 'aria-label': 'Bulk triage', children: [
+      jsx('span', { className: 'hs-bulk-count', role: 'status', 'aria-live': 'polite', children: `${count} of ${shown} selected` }),
+      jsx(SelectField, { className: 'hs-mini', 'aria-label': 'Status for the selected findings', value: state, disabled: busy,
+        onChange: (e) => onState(e.target.value),
+        children: Object.entries(TRIAGE).map(([value, title]) => jsx('option', { value, children: title }, value)) }, 'bulk-state'),
+      jsx(BulkField, { label: 'Reason for the selected findings', placeholder: 'Reason for all of them (optional)', value: note, onChange: onNote }),
+      jsx(BulkAction, { busy, onClick: onApply, children: busy ? 'Saving…' : `Apply to ${count}` }),
+      jsx(BulkAction, { variant: 'text', busy, onClick: onClear, children: 'Clear' })
+    ] }) : null,
+    // The outcome outlives the selection: after a batch the rows are no longer picked.
+    error ? jsx('p', { className: 'hs-bulk-error', role: 'alert', children: error }) : null,
+    error ? null : result ? jsx('p', { className: 'hs-bulk-result', role: 'status', children: result }) : null
+  ] })
+}
+export function BulkDeleteBar({ count, shown, scope, busy, error, result, onDelete, onClear, onToggleAll, allPicked }) {
+  return jsxs('div', { className: 'hs-pickbar', 'data-active': count > 0, children: [
+    jsxs('label', { className: 'hs-pick-all', children: [
+      jsx(PickBox, { label: `Select all ${shown} shown scans`, checked: allPicked, onChange: () => onToggleAll() }),
+      jsx('span', { children: `Select all ${shown} shown` })
+    ] }),
+    scope ? jsx('span', { className: 'hs-bulk-scope', children: scope }) : null,
+    count ? jsxs('div', { className: 'hs-bulk', role: 'group', 'aria-label': 'Bulk delete', children: [
+      jsx('span', { className: 'hs-bulk-count', role: 'status', 'aria-live': 'polite', children: `${count} of ${shown} selected` }),
+      jsx(BulkAction, { variant: 'destructive', busy, onClick: onDelete, children: `Delete ${count}` }),
+      jsx(BulkAction, { variant: 'text', busy, onClick: onClear, children: 'Clear' })
+    ] }) : null,
+    error ? jsx('p', { className: 'hs-bulk-error', role: 'alert', children: error }) : null,
+    error ? null : result ? jsx('p', { className: 'hs-bulk-result', role: 'status', children: result }) : null
+  ] })
+}
 export function BrowserView({ kind, selected, setSelected, onFinding, newScan, setNewScan, preset = {}, view = 'review' }) {
   const [filters, setFilters] = useState(kind === 'Findings' ? { q: '', status: 'open', severity: '', ...preset } : { q: '' })
   const [offset, setOffset] = useState(0)
+  // Selection and the one reason it applies to. Both live beside the list, not in it, so the
+  // table view and the review view share exactly one selection.
+  const [picked, setPicked] = useState(() => new Set())
+  const [bulk, setBulk] = useState({ state: 'closed', note: '', busy: false, error: null, result: null })
+  const [removal, setRemoval] = useState({ busy: false, error: null, result: null })
+  const [confirming, setConfirming] = useState(null)
   const containerRef = useRef(null)
   const table = kind === 'Findings' && view === 'table'
   const path = kind === 'Scans' ? '/scans' : '/findings'
   const q = useData(path, { ...filters, limit: PAGE_SIZE, offset })
   const rows = items(q.data)
+  // Only rows on screen can be picked: "select all" never reaches a row this page is not showing.
+  const shownIds = kind === 'Findings' ? rows.map(findingId).filter(Boolean) : rows.map(scanId).filter(Boolean)
+  const pickedIds = shownIds.filter((id) => picked.has(id))
+  const allPicked = shownIds.length > 0 && pickedIds.length === shownIds.length
+  const togglePick = (id) => setPicked((old) => {
+    const next = new Set(old)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
+  const toggleAllPicked = () => setPicked((old) => {
+    const next = new Set(old)
+    if (shownIds.every((id) => next.has(id))) shownIds.forEach((id) => next.delete(id))
+    else shownIds.forEach((id) => next.add(id))
+    return next
+  })
+  const applyBulk = async () => {
+    const ids = pickedIds
+    if (!ids.length || bulk.busy) return
+    setBulk({ ...bulk, busy: true, error: null, result: null })
+    try {
+      const result = await bulkTriage(ids, bulk.state, bulk.note)
+      const failed = list(result.failed)
+      const changed = list(result.updated).length
+      const wanted = label(bulk.state).toLowerCase()
+      setBulk({ state: bulk.state, note: bulk.note, busy: false,
+        error: failed.length ? `${failed.length} could not be changed: ${failed[0].error}` : null,
+        result: `${changed} of ${ids.length} set to ${wanted}` })
+      setPicked(new Set())
+      host.notify?.({ kind: failed.length ? 'error' : 'success', message: failed.length
+        ? `${changed} of ${ids.length} findings changed; ${failed.length} could not be changed.`
+        : `${changed} ${changed === 1 ? 'finding' : 'findings'} set to ${wanted}.` })
+    } catch (e) {
+      setBulk({ ...bulk, busy: false, error: errorText(e), result: null })
+      host.notify?.({ kind: 'error', message: `Could not change the selected findings: ${errorText(e)}` })
+    }
+  }
+  // Ask first, in the host's ConfirmDialog; open scans are stopped by the backend, and the
+  // dialog says how many of the picked ones that touches.
+  const askRemove = () => {
+    const ids = pickedIds
+    if (!ids.length || removal.busy) return
+    const running = rows.filter((row) => ids.includes(scanId(row)) && RUNNING.includes(row.status)).length
+    setConfirming({ ids, running })
+  }
+  const finishRemove = (ids, result) => {
+    const failed = list(result.failed)
+    const gone = list(result.deleted).map((row) => row.scanId)
+    const stopped = list(result.deleted).filter((row) => row.stopped).length
+    setRemoval({ busy: false, error: failed.length ? `${failed.length} could not be deleted: ${failed[0].error}` : null,
+      result: `${gone.length} of ${ids.length} deleted${stopped ? ` (${stopped} stopped first)` : ''}` })
+    setPicked(new Set())
+    if (gone.includes(selected)) setSelected(null)
+    host.notify?.({ kind: failed.length ? 'error' : 'success', message: failed.length
+      ? `${gone.length} of ${ids.length} scans deleted; ${failed.length} could not be deleted.`
+      : `${gone.length} ${gone.length === 1 ? 'scan' : 'scans'} deleted.` })
+  }
+  const bulkBar = kind === 'Scans' && rows.length
+    ? jsx(BulkDeleteBar, { count: pickedIds.length, shown: shownIds.length,
+        scope: filters.q ? `matching “${filters.q}”` : null, busy: removal.busy, error: removal.error, result: removal.result,
+        onDelete: askRemove, onClear: () => setPicked(new Set()), onToggleAll: toggleAllPicked, allPicked })
+    : kind === 'Findings' && rows.length
+    ? jsx(BulkTriageBar, { count: pickedIds.length, shown: shownIds.length,
+        scope: filters.severity ? `filtered to ${filters.severity}` : null, state: bulk.state, note: bulk.note,
+        busy: bulk.busy, error: bulk.error, result: bulk.result, allPicked,
+        onState: (value) => setBulk({ ...bulk, state: value, error: null, result: null }),
+        onNote: (value) => setBulk({ ...bulk, note: value }),
+        onApply: applyBulk, onClear: () => setPicked(new Set()), onToggleAll: toggleAllPicked })
+    : null
   const set = (key) => (value) => {
     setFilters((old) => ({ ...old, [key]: value }))
     setOffset(0)
@@ -1862,8 +2117,8 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
     filtered ? jsx('button', { type: 'button', className: 'hs-link', onClick: clearFilters, children: 'Clear filters' }) : null
   ] })
   if (table) return jsxs('div', { className: 'hs-table-view', ref: containerRef, children: [
-    tools, count, jsx(Fault, { error: q.error }),
-    jsx(FindingsTable, { rows, selected, onSelect: setSelected }),
+    tools, count, bulkBar, jsx(Fault, { error: q.error }),
+    jsx(FindingsTable, { rows, selected, onSelect: setSelected, picked, onPick: togglePick, onToggleAll: toggleAllPicked, allPicked }),
     empty ? jsx('p', { className: 'hs-table-empty hs-muted', children: filtered ? 'No findings match. Clear filters to see all open findings.' : 'No findings yet.' }) : null,
     jsx(Pager, { offset, setOffset, data: q.data }),
     selected ? jsx(FindingDrawer, { id: selected, onClose: () => setSelected(null) }, selected) : null
@@ -1878,14 +2133,16 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
           jsx('p', { children: 'Findings from your scans show up here, worst first.' }),
           jsx('button', { type: 'button', className: 'hs-cta', onClick: () => onFinding?.newScan?.(), children: 'New scan' })
         ] })
-  return jsxs('div', { className: 'hs-split', ref: containerRef, 'data-kind': kind.toLowerCase(), 'data-selected': !!(selected || newScan), children: [
+  const split = jsxs('div', { className: 'hs-split', ref: containerRef, 'data-kind': kind.toLowerCase(), 'data-selected': !!(selected || newScan), children: [
     jsxs('aside', { className: 'hs-list', 'aria-label': `${kind} list`, children: [
-      tools, count, jsx(Fault, { error: q.error }),
+      tools, count, bulkBar, jsx(Fault, { error: q.error }),
       jsxs('div', { className: 'hs-list-body', children: [
         ...rows.map((row) => kind === 'Scans'
           ? jsx(ScanRow, { row, selected: scanId(row) === selected && !newScan, onSelect: (id) => { setNewScan(false); setSelected(id) },
-              onDeleted: (id) => { if (id === selected) setSelected(null) } }, scanId(row))
-          : jsx(FindingRow, { row, selected: findingId(row) === selected, onSelect: setSelected }, findingId(row))),
+              onDeleted: (id) => { if (id === selected) setSelected(null) },
+              picked: picked.has(scanId(row)), onPick: togglePick }, scanId(row))
+          : jsx(FindingRow, { row, selected: findingId(row) === selected, onSelect: setSelected,
+              picked: picked.has(findingId(row)), onPick: togglePick }, findingId(row))),
         empty ? jsx('p', { className: 'hs-muted', style: { padding: '12px 16px' }, children: noScansYet ? 'No scans yet.' : 'No findings match.' }) : null
       ] }),
       jsx(Pager, { offset, setOffset, data: q.data })
@@ -1900,6 +2157,11 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
           : emptyDetail
     })
   ] })
+  // The confirmation floats above the page, like every other dialog in the app.
+  if (!confirming) return split
+  return [split, jsx(DeleteScansConfirm, { ids: confirming.ids, running: confirming.running,
+    onCancel: () => setConfirming(null),
+    onDone: (result) => { setConfirming(null); finishRemove(confirming.ids, result) } }, 'delete-scans')]
 }
 export function SecurityPage() {
   const profile = useValue(host.state.profile)

@@ -686,6 +686,9 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             except json.JSONDecodeError:
                 logger.debug("Invalid JSON from HA WS: %s", ws_msg.data[:200])
                 continue
+            if not isinstance(data, dict):
+                logger.debug("Non-dict JSON from HA WS: %s", ws_msg.data[:200])
+                continue
             if data.get("type") == "event":
                 await self._handle_ha_event(data.get("event", {}))
 

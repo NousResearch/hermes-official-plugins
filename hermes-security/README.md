@@ -157,6 +157,17 @@ and waits for **Continue scan** or a message from you. A turn that fails with a
 model provider error doesn't trigger an automatic continue; send any message to
 resume.
 
+### Removing scans
+
+Right-click a scan for **Delete**, or tick several scans in the list, use
+**Select all N shown** (only the rows this page has loaded, and it says so) and
+then **Delete N**. The confirmation states how many scans it removes, and that
+any of them still running will be stopped first. Deleting one scan on its own
+still refuses a scan that is running; deleting a batch stops it first and then
+removes it. A scan that cannot be stopped is reported while the rest are
+deleted. Deleting a scan removes its findings, its saved files, and the notes
+that belong only to it — a note another scan still reports stays.
+
 ### Testing a running app (optional)
 
 On an open scan, enter the app's address under **Confirming findings** and
@@ -194,6 +205,13 @@ evidence. Findings are sorted by severity. Each finding has **Overview**,
 **Evidence**, and **Remediation** tabs. Gaps in the proof and counter-evidence
 are shown separately from the severity. Suggested patches are shown for reading
 only; the plugin never applies them.
+
+To triage a whole class at once, tick the checkbox on the findings you want to
+dismiss, or **Select all N shown**, which only ever covers the rows this page
+has loaded and says so next to the count. Pick the status, type one reason that
+applies to all of them, then **Apply**. Every finding in the batch gets exactly
+the record a single dismissal stores, and the list reloads from the backend
+afterwards.
 
 Reports export as Markdown, JSON, CSV, and SARIF.
 

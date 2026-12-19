@@ -6,15 +6,22 @@ poster's headline and saves it". You are the building agent: you drive the
 app on a build computer through REA's MCP tools, write the task, export the
 bundle and witness it in a fresh computer. REA runs no model. The tools are
 MCP-only and need a Linux host with Docker, agentenv and REA's packed
-runtime. In Hermes the `rea` plugin does not pass `REA_AGENT_ENV_COMMAND`,
-Docker settings or model-endpoint keys to REA, so these tools stay
-unavailable until the person configures them deliberately in a native
-`mcp_servers.rea` entry (see the
+runtime. Hermes: no override is needed for that. REA finds `agent-env` and
+`docker` on the `PATH` Hermes passes it, and the runtime archive
+`rea setup --desktop-build` packed into REA's cache for this version (a
+bundle-folder start does not need the archive), so on a host that has them
+the build computers start without any setting from the person. A native
+`mcp_servers.rea` entry only pins other locations (see the
 [recovery guide](connection-and-recovery.md#supply-native-engine-locations-explicitly)).
-When a start reports one missing, tell the person what is missing and stop;
-never run `rea setup`. Every build-computer tool that starts, drives, closes,
-checks or exports is on the skill's ask-first list; `mark_build_checkpoint`
-and `record_build_consent` only record.
+The model endpoint (`LITELLM_BASE_URL` and `LITELLM_API_KEY`, which the plugin
+does not forward, or `[model]` in agentenv's `.agentenv/config.toml`) is used
+only by `check_build_task` screen judges and `measure_build_task` solver runs,
+not to start or drive a computer. A start can build a container image and
+download app packages. Availability is not approval: every build-computer tool that
+starts, drives, closes, checks or exports is on the skill's ask-first list;
+`mark_build_checkpoint` and `record_build_consent` only record. When a start
+reports something missing, tell the person what is missing and stop; never
+run `rea setup`.
 
 For the whole build:
 

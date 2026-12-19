@@ -163,19 +163,34 @@ change things, and Hermes does not prompt before them:
   `close_build_computer` and `export_build_environment` (new in REA 6.8 to
   7.1) start Docker build computers that download and install packages, drive
   or close an app, send screenshots to a model endpoint, spend model budget or
-  copy a bundle (with sign-in state if asked) onto the host. They need
-  `REA_AGENT_ENV_COMMAND`, Docker and model-endpoint settings that this plugin
-  does not forward, so they stay unavailable unless you configure a native
-  `mcp_servers.rea` entry for them.
-- `export_evidence_bundle`, `close_binary` and `reset_investigation` can
-  overwrite a file at a path you give them.
+  copy a bundle (with sign-in state if asked) onto the host. No override is
+  needed: REA finds `agent-env` and `docker` on the `PATH` Hermes passes it,
+  and the runtime archive `rea setup --desktop-build` packed into REA's cache,
+  so on a machine that has them they start as installed. A model endpoint
+  (`LITELLM_*` variables, which this plugin does not forward, or agentenv's own
+  `.agentenv/config.toml`) is used only by `check_build_task` screen judges and
+  `measure_build_task` solver runs.
+- `export_environment_bundle` copies a capture's complete Evidence, including
+  recorded request and response bodies and local paths such as the browser's,
+  into a new folder; `export_evidence_bundle` writes the whole session's
+  Evidence to a file. `export_evidence_bundle`, `close_binary` and
+  `reset_investigation` can also overwrite a file at a path you give them.
+- `goto_address` moves Hopper's cursor; `set_address_name`,
+  `set_addresses_names`, `set_comment`, `set_inline_comment`, `set_bookmark`,
+  `unset_bookmark` and `annotate_native_function` edit names, comments,
+  prototypes and bookmarks in the open Hopper document or Ghidra program; and
+  `open_jeb_project` opens or creates a project in your JEB.
 
-The bundled skill tells the agent to name the exact command, app or device and
-ask you before any of these, and to skip them in unattended runs. Analyse
-untrusted programs in an environment you chose for it. REA sends no
-telemetry. Its tools reach the network only for the target you point them at:
-a debugging endpoint, a device, or a web page whose source maps a browser
-capture fetches.
+The bundled skill tells the agent to name the exact command, app, device or
+destination and ask you before any of these (for the analysis-app edits, once
+per document; `export_environment_bundle` with `dry_run: true` writes nothing
+and is exempt), and to skip them in unattended runs. Analyse untrusted
+programs in an environment you chose for it. REA sends no telemetry. Network
+use: the first start downloads the pinned package from npm; REA's tools reach
+the target you point them at (a debugging endpoint, a device, a remote Frida
+server, or a web page whose source maps a browser capture fetches); build
+computers build container images and download app packages; and screen judges and
+solver runs send screenshots and prompts to your model endpoint.
 
 ## Version pinning
 

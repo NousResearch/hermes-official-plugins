@@ -1,7 +1,7 @@
 name: hermes-mobile-app-connector
 label: Hermes Mobile
 kind: platform
-version: "2.0.3"
+version: "2.1.0"
 manifest_version: 2
 requires_hermes: ">=0.23.6"
 provides_tools:
@@ -21,6 +21,9 @@ provides_tools:
   - mobile_alarm_create
   - mobile_timer_start
   - mobile_alarm_cancel
+  - mobile_call_start
+  - mobile_message_draft
+  - mobile_screen_read
 provides_hooks:
   - pre_approval_request
   - pre_api_request
@@ -37,7 +40,7 @@ provides_hooks:
   - on_session_prompt_settled
 python_dependencies:
   - "cryptography>=50,<51"
-description: "Push notifications (APNs and FCM through a push relay, with encrypted previews and Live Activity snapshots) and paired mobile device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers) for the Hermes Agent mobile apps."
+description: "Push notifications (APNs and FCM through a push relay, with encrypted previews and Live Activity snapshots) and paired mobile device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers, calls and message drafts the user confirms, and text from a shared screen) for the Hermes Agent mobile apps."
 author: Hermes Agent
 optional_env:
   - name: HERMES_MOBILE_PUSH_RELAY_URL

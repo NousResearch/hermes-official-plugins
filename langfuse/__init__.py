@@ -277,6 +277,8 @@ def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_resul
     if tool_result_of is not None:
         tool_name, args = tool_result_of
         value = _maybe_parse_json_string(value) if isinstance(value, str) else value
+        if _capture_mode() == "sanitized" and _may_have_private_key_block(value):
+            value = _scrub_split_private_keys(value, parse_json_strings=True)
         value, parse_json_strings = _normalize_payload(value, tool_name=tool_name, args=args), True
     return _safe_value(value, parse_json_strings=parse_json_strings)
 
@@ -545,6 +547,8 @@ def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> 
         normalized.update({key: args[key] for key in ("offset", "limit") if isinstance(args.get(key), int)})
 
     content = value.get("content", "")
+    if _capture_mode() == "sanitized" and isinstance(content, str) and content:
+        content = _redact_secrets(content)
     matches = [_READ_FILE_LINE_RE.match(raw) for raw in content.splitlines()] if isinstance(content, str) and content else []
     lines = [{"line": int(m.group(1)), "text": m.group(2)} for m in matches] if matches and all(matches) else []
     if lines:
@@ -553,8 +557,8 @@ def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> 
         normalized["content_preview"] = {"lines": lines} if len(lines) <= head + tail else {
             "head": lines[:head], "tail": lines[-tail:], "omitted_line_count": len(lines) - head - tail,
         }
-    elif value.get("content"):
-        normalized["content_preview"] = {"text": value.get("content", "")}
+    elif content:
+        normalized["content_preview"] = {"text": content}
 
     normalized.update({key: value[key] for key in _READ_FILE_META_KEYS if key in value})
 
@@ -593,6 +597,444 @@ def _resolve_max_chars(configured_chars: str) -> int:
         return 12000
 
 
+_REDACT_PROBE = "opaque7Qm2Xv9LkP4zR8wN"
+# Short non-opaque probe for CLI --flag=value checks: triggers core's CLI secret-flag
+# rules without tripping value-shape-gated ENV_ASSIGN rules on benign underscore/uppercase
+# flags like --cache_key=users or --MAX_TOKENS=4096.
+_ARGV_EQ_PROBE = "val123"
+
+
+@functools.lru_cache(maxsize=512)
+def _is_secret_dict_key(key: str) -> bool:
+    """True when core's structured field policy or JSON-field text redactor treats
+    ``key`` as a secret-bearing field (preserving header keys like ``X-Api-Key``
+    and ``Cookie`` after JSON strings are parsed into dicts)."""
+    from agent.redact import is_secret_field_name
+    if is_secret_field_name(key):
+        return True
+    if len(key) > 128:
+        return False
+    return not _redact_secrets(json.dumps({key: _REDACT_PROBE})).endswith(f'"{_REDACT_PROBE}"}}')
+
+
+@functools.lru_cache(maxsize=256)
+def _is_secret_argv_flag(flag: str) -> bool:
+    """True when core's text redactor masks an argv value following ``flag``."""
+    if not flag.startswith("-") or len(flag) > 64:
+        return False
+    return _REDACT_PROBE not in _redact_secrets(json.dumps([flag, _REDACT_PROBE]))
+
+
+@functools.lru_cache(maxsize=256)
+def _is_secret_argv_eq_flag(flag: str) -> bool:
+    """True when core's text redactor masks an inline ``--flag=value`` argument."""
+    if not flag.startswith("-") or len(flag) > 64:
+        return False
+    # Prepend a non-flag command token and use a short non-opaque probe so neither
+    # line-anchored config-file rules (--max-tokens=) nor value-shape-gated ENV rules
+    # (--cache_key=users, --MAX_TOKENS=4096) misfire on benign flags.
+    return _ARGV_EQ_PROBE not in _redact_secrets(f"cmd {flag}={_ARGV_EQ_PROBE}")
+
+
+def _is_secret_argv_value(items: list[Any], idx: int) -> bool:
+    """True when ``items[idx]`` is a secret argument following a CLI flag in an argv-style list."""
+    if idx <= 0:
+        return False
+    prev, cur = items[idx - 1], items[idx]
+    if not isinstance(prev, str) or not prev.startswith("-"):
+        return False
+    if cur is None or isinstance(cur, bool) or cur == "":
+        return False
+    if isinstance(cur, str) and cur.startswith("-"):
+        return False
+    if _is_secret_argv_flag(prev):
+        return True
+    if prev.lower() == "-p":
+        prefix = [x if isinstance(x, str) else "" for x in items[:idx]]
+        return _REDACT_PROBE not in _redact_secrets(json.dumps([*prefix, _REDACT_PROBE]))
+    return False
+
+
+def _redact_secret_argv_item(items: list[Any], idx: int, *, max_chars: Optional[int] = None) -> Optional[str]:
+    """Redacted replacement for ``items[idx]`` when it carries a CLI ``--flag=value`` or a
+    secret value following a CLI flag (``--flag value`` / ``docker login -p <pw>``), else ``None``."""
+    cur = items[idx]
+    if isinstance(cur, str) and cur.startswith("-") and "=" in cur:
+        flag, _, val = cur.partition("=")
+        if val:
+            if _is_secret_argv_flag(flag) or _is_secret_argv_eq_flag(flag):
+                return f"{flag}=[REDACTED]"
+            if flag.lower() == "-p":
+                prefix = [x if isinstance(x, str) else "" for x in items[:idx]]
+                if _REDACT_PROBE not in _redact_secrets(json.dumps([*prefix, "-p", _REDACT_PROBE])):
+                    return f"{flag}=[REDACTED]"
+            # Benign --flag=value: redact in non-line-start CLI context so line-anchored
+            # config-file rules do not over-redact flags like --password-policy=strict,
+            # while still masking real tokens or URL credentials inside the value.
+            redacted = _redact_secrets(f"cmd {cur}")
+            if redacted.startswith("cmd "):
+                redacted = redacted[4:]
+            if max_chars is not None and len(redacted) > max_chars:
+                return redacted[:max_chars] + f"... [truncated {len(redacted) - max_chars} chars]"
+            return redacted
+    if _is_secret_argv_value(items, idx):
+        return "[REDACTED]"
+    return None
+
+
+_PRIVATE_KEY_MARKER_RE = re.compile(
+    r"-----(?P<edge>BEGIN|END)(?P<kind>(?:[A-Z ]{0,64}PRIVATE KEY| PGP PRIVATE KEY BLOCK))-----"
+)
+# High fail-closed safety ceiling against pathological exponential DAGs in already-parsed
+# Python containers; finite JSON trees and realistic containers never hit it, and hitting it
+# fails closed to a redaction placeholder rather than leaking raw key material.
+_PRIVATE_KEY_SCAN_MAX_NODES = 1_000_000
+
+
+def _private_key_marker_kind(match: re.Match[str]) -> str:
+    return "pgp" if match.group("kind").endswith(" BLOCK") else "pem"
+
+
+def _may_have_private_key_block(value: Any) -> bool:
+    """Cheap iterative pre-gate: True only when ``value`` contains ``-----BEGIN``,
+    ``-----END``, and ``PRIVATE KEY`` across its reachable strings. Cycle- and
+    DAG-safe (each unique container is visited at most once) with no artificial
+    node, item, or depth cap."""
+    saw_begin = saw_end = False
+
+    def note(text: str) -> bool:
+        nonlocal saw_begin, saw_end
+        if "-----BEGIN" in text:
+            saw_begin = True
+        if "-----END" in text:
+            saw_end = True
+        return saw_begin and saw_end
+
+    if isinstance(value, str):
+        return "PRIVATE KEY" in value and note(value)
+
+    visited: set[int] = set()
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if "PRIVATE KEY" in node and note(node):
+                return True
+            continue
+        if node is None or isinstance(node, (int, float, bool, bytes)):
+            continue
+        nid = id(node)
+        if nid in visited:
+            continue
+        if isinstance(node, dict):
+            visited.add(nid)
+            for k, v in node.items():
+                if isinstance(k, str) and "PRIVATE KEY" in k and note(k):
+                    return True
+                if isinstance(v, str):
+                    if "PRIVATE KEY" in v and note(v):
+                        return True
+                elif v is not None and not isinstance(v, (int, float, bool, bytes)):
+                    stack.append(v)
+        elif isinstance(node, (list, tuple, set)):
+            visited.add(nid)
+            for item in node:
+                if isinstance(item, str):
+                    if "PRIVATE KEY" in item and note(item):
+                        return True
+                elif item is not None and not isinstance(item, (int, float, bool, bytes)):
+                    stack.append(item)
+        elif hasattr(node, "__dict__"):
+            visited.add(nid)
+            stack.append(vars(node))
+    return False
+
+
+def _scrub_private_key_slot(text: str, slot_idx: int, active: Optional[str],
+                            last_end: dict[str, int]) -> tuple[str, Optional[str]]:
+    """Redact private-key block text in one string slot, carrying open block state across slots."""
+    markers = list(_PRIVATE_KEY_MARKER_RE.finditer(text))
+    if not markers:
+        if active is not None:
+            return ("[REDACTED PRIVATE KEY]" if text else ""), active
+        return text, None
+
+    parts: list[str] = []
+    cursor = 0
+    idx = 0
+    while idx < len(markers):
+        m = markers[idx]
+        edge = m.group("edge")
+        kind = _private_key_marker_kind(m)
+        if active is not None:
+            if edge == "END" and kind == active:
+                parts.append("[REDACTED PRIVATE KEY]")
+                cursor = m.end()
+                active = None
+            idx += 1
+            continue
+        if edge != "BEGIN":
+            idx += 1
+            continue
+        close_idx = next(
+            (j for j in range(idx + 1, len(markers))
+             if markers[j].group("edge") == "END" and _private_key_marker_kind(markers[j]) == kind),
+            None,
+        )
+        if close_idx is not None:
+            parts.append(text[cursor:m.start()])
+            parts.append("[REDACTED PRIVATE KEY]")
+            cursor = markers[close_idx].end()
+            idx = close_idx + 1
+        elif last_end.get(kind, -1) > slot_idx:
+            parts.append(text[cursor:m.start()])
+            parts.append("[REDACTED PRIVATE KEY]")
+            cursor = len(text)
+            active = kind
+            break
+        else:
+            idx += 1
+
+    if cursor < len(text):
+        parts.append("[REDACTED PRIVATE KEY]" if active is not None else text[cursor:])
+    return "".join(parts), active
+
+
+def _scrub_split_private_keys(value: Any, *, parse_json_strings: bool,
+                              parse_json_indices: Optional[set[int]] = None) -> Any:
+    """Preserve BEGIN...END private-key block redaction (PEM and PGP) when a key spans
+    parsed JSON list items, sibling objects, or container entries in ``sanitized`` mode.
+
+    Uses iterative traversal with cycle protection and no artificial per-container item or
+    nesting depth limits; if the extreme safety ceiling is ever reached (e.g. an exponential
+    DAG), fails closed to ``[REDACTED PRIVATE KEY]`` instead of exporting raw key material.
+    When ``parse_json_indices`` is given for a top-level list, JSON strings are expanded
+    only inside those indexed elements (keeping non-tool text blocks unparsed)."""
+    budget = _PRIVATE_KEY_SCAN_MAX_NODES
+    active_ids: set[int] = set()
+    # Expand frames: [kind, nid, target, pending_key, iterator, parse_json]
+    frames: list[list[Any]] = []
+    current: Any = value
+    current_parse = parse_json_strings
+    has_current = True
+
+    while True:
+        if has_current:
+            has_current = False
+            node = current
+            node_parse = current_parse
+            if budget <= 0:
+                return "[REDACTED PRIVATE KEY]"
+            budget -= 1
+
+            if isinstance(node, str) and node_parse:
+                parsed = _maybe_parse_json_string(node)
+                if parsed is not node:
+                    node = parsed
+
+            if node is None or isinstance(node, (str, int, float, bool, bytes)):
+                leaf: Any = node
+            else:
+                nid = id(node)
+                if nid in active_ids:
+                    leaf = "<cycle>"
+                elif isinstance(node, dict):
+                    active_ids.add(nid)
+                    frames.append(["dict", nid, {}, None, iter(node.items()), node_parse])
+                    continue
+                elif isinstance(node, (list, tuple, set)):
+                    kind = "tuple" if isinstance(node, tuple) else "set" if isinstance(node, set) else "list"
+                    active_ids.add(nid)
+                    if not frames and parse_json_indices is not None and isinstance(node, list):
+                        frames.append(["indexed_list", nid, [], None, enumerate(node), node_parse])
+                    else:
+                        frames.append([kind, nid, [], None, iter(node), node_parse])
+                    continue
+                elif hasattr(node, "__dict__"):
+                    active_ids.add(nid)
+                    frames.append(["obj", nid, None, None, iter((vars(node),)), node_parse])
+                    continue
+                else:
+                    leaf = node
+
+            if not frames:
+                expanded = leaf
+                break
+            parent = frames[-1]
+            if parent[0] == "dict":
+                parent[2][parent[3]] = leaf
+            elif parent[0] == "obj":
+                parent[2] = leaf
+            else:
+                parent[2].append(leaf)
+            continue
+
+        frame = frames[-1]
+        fkind, nid, target, _, it, frame_parse = frame
+        try:
+            nxt = next(it)
+        except StopIteration:
+            frames.pop()
+            active_ids.discard(nid)
+            if fkind == "tuple":
+                finished: Any = tuple(target)
+            elif fkind == "set":
+                try:
+                    finished = set(target)
+                except TypeError:
+                    finished = target
+            else:
+                finished = target
+            if not frames:
+                expanded = finished
+                break
+            parent = frames[-1]
+            if parent[0] == "dict":
+                parent[2][parent[3]] = finished
+            elif parent[0] == "obj":
+                parent[2] = finished
+            else:
+                parent[2].append(finished)
+            continue
+
+        if fkind == "dict":
+            k, v = nxt
+            frame[3] = k
+            current = v
+            current_parse = frame_parse
+            has_current = True
+        elif fkind == "indexed_list":
+            idx, item = nxt
+            current = item
+            current_parse = (idx in parse_json_indices) if parse_json_indices is not None else frame_parse
+            has_current = True
+        else:
+            current = nxt
+            current_parse = frame_parse
+            has_current = True
+
+    last_end: dict[str, int] = {}
+    slot_idx = 0
+    budget = _PRIVATE_KEY_SCAN_MAX_NODES
+    stack: list[Any] = [expanded]
+    while stack:
+        if budget <= 0:
+            return "[REDACTED PRIVATE KEY]"
+        budget -= 1
+        node = stack.pop()
+        if isinstance(node, str):
+            if "-----END" in node and "PRIVATE KEY" in node:
+                for m in _PRIVATE_KEY_MARKER_RE.finditer(node):
+                    if m.group("edge") == "END":
+                        last_end[_private_key_marker_kind(m)] = slot_idx
+            slot_idx += 1
+        elif isinstance(node, dict):
+            for k, v in reversed(list(node.items())):
+                stack.append(v)
+                if isinstance(k, str):
+                    stack.append(k)
+        elif isinstance(node, (list, tuple, set)):
+            for item in reversed(list(node)):
+                stack.append(item)
+
+    if not last_end:
+        return expanded
+
+    active: Optional[str] = None
+    slot_idx = 0
+    budget = _PRIVATE_KEY_SCAN_MAX_NODES
+    # Scrub frames: [kind, target, pending_key, iterator, mask_val]
+    scrub_frames: list[list[Any]] = []
+    current = expanded
+    has_current = True
+
+    while True:
+        if has_current:
+            has_current = False
+            node = current
+            if budget <= 0:
+                return "[REDACTED PRIVATE KEY]"
+            budget -= 1
+
+            if isinstance(node, str):
+                out_val: Any
+                out_val, active = _scrub_private_key_slot(node, slot_idx, active, last_end)
+                slot_idx += 1
+            elif isinstance(node, dict):
+                scrub_frames.append(["dict", {}, None, iter(node.items()), False])
+                continue
+            elif isinstance(node, (list, tuple, set)):
+                kind = "tuple" if isinstance(node, tuple) else "set" if isinstance(node, set) else "list"
+                scrub_frames.append([kind, [], None, iter(node), False])
+                continue
+            else:
+                out_val = node
+
+            if not scrub_frames:
+                return out_val
+            parent = scrub_frames[-1]
+            if parent[0] == "dict":
+                parent[1][parent[2]] = (
+                    "[REDACTED]" if parent[4] and out_val is not None
+                    and not isinstance(out_val, bool) and out_val != "" else out_val
+                )
+            else:
+                parent[1].append(out_val)
+            continue
+
+        frame = scrub_frames[-1]
+        fkind, target, _, it, _ = frame
+        try:
+            nxt = next(it)
+        except StopIteration:
+            scrub_frames.pop()
+            if fkind == "tuple":
+                finished = tuple(target)
+            elif fkind == "set":
+                try:
+                    finished = set(target)
+                except TypeError:
+                    finished = target
+            else:
+                finished = target
+            if not scrub_frames:
+                return finished
+            parent = scrub_frames[-1]
+            if parent[0] == "dict":
+                parent[1][parent[2]] = "[REDACTED]" if parent[4] else finished
+            else:
+                parent[1].append(finished)
+            continue
+
+        if fkind == "dict":
+            k, v = nxt
+            mask_val = False
+            if isinstance(k, str):
+                if budget <= 0:
+                    return "[REDACTED PRIVATE KEY]"
+                budget -= 1
+                safe_k, active = _scrub_private_key_slot(k, slot_idx, active, last_end)
+                slot_idx += 1
+                if safe_k in target:
+                    suffix = 2
+                    while f"{safe_k} #{suffix}" in target:
+                        suffix += 1
+                    safe_k = f"{safe_k} #{suffix}"
+                # Preserve secret-value masking if key renaming inside a BEGIN..END span
+                # replaced a secret field name with a redacted placeholder.
+                if safe_k != k and _is_secret_dict_key(k):
+                    mask_val = True
+            else:
+                safe_k = k
+            frame[2] = safe_k
+            frame[4] = mask_val
+            current = v
+            has_current = True
+        else:
+            current = nxt
+            has_current = True
+
+
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
     if max_chars is None:
@@ -605,6 +1047,10 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         return value
     if isinstance(value, bytes):
         return {"type": "bytes", "len": len(value)}
+    if (depth == 0 and _capture_mode() == "sanitized"
+            and not (isinstance(value, str) and not parse_json_strings)
+            and _may_have_private_key_block(value)):
+        value = _scrub_split_private_keys(value, parse_json_strings=parse_json_strings)
     recurse = lambda v, d: _safe_value(v, max_chars=max_chars, depth=d, parse_json_strings=parse_json_strings, max_depth=max_depth)
     if isinstance(value, str):
         parsed = _maybe_parse_json_string(value) if parse_json_strings else value
@@ -614,17 +1060,36 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         if normalized is not value:
             return recurse(normalized, depth)
         # Parsed JSON loses the key context the text redactor keys on: as text,
-        # '"access_token": "<opaque>"' is masked, the bare value is not.
-        from agent.redact import is_secret_field_name
+        # '"access_token": "<opaque>"' and '"X-Api-Key": "<opaque>"' are masked, the bare value is not.
         mask = _capture_mode() == "sanitized"
         # Mask the whole value under a secret field name, not just scalars: {"password": 123456}
         # parses to an int, and a list/dict under "credentials" or "token" has no secret-named
         # keys inside it for the recursive pass to catch. Only None/bool/"" carry no secret.
-        return {str(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
-                and v != "" and is_secret_field_name(k) else recurse(v, depth + 1)
-                for k, v in list(value.items())[:50]}
+        # Also scrub string dict keys so secrets embedded in keys (e.g. "API_KEY=..." or "sk-...")
+        # are not exposed once the surrounding JSON string is parsed, disambiguating collisions so
+        # distinct entries are never silently dropped.
+        out: dict[str, Any] = {}
+        for k, v in list(value.items())[:50]:
+            safe_k = _redact_secrets(k) if mask and isinstance(k, str) else str(k)
+            if safe_k in out:
+                suffix = 2
+                while f"{safe_k} #{suffix}" in out:
+                    suffix += 1
+                safe_k = f"{safe_k} #{suffix}"
+            out[safe_k] = (
+                "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
+                and v != "" and isinstance(k, str) and _is_secret_dict_key(k) else recurse(v, depth + 1)
+            )
+        return out
     if isinstance(value, (list, tuple, set)):
-        return [recurse(v, depth + 1) for v in list(value)[:50]]
+        items = list(value)[:50]
+        mask_argv = (_capture_mode() == "sanitized" and isinstance(value, (list, tuple))
+                     and any(isinstance(x, str) and x.startswith("-") for x in items))
+        return [
+            replacement if mask_argv and (replacement := _redact_secret_argv_item(items, i, max_chars=max_chars)) is not None
+            else recurse(v, depth + 1)
+            for i, v in enumerate(items)
+        ]
     if hasattr(value, "__dict__"):
         return recurse(vars(value), depth + 1)
     return _truncate_text(repr(value), max_chars)
@@ -663,6 +1128,37 @@ def _messages_for_langfuse_input(*, request_messages: Any = None, messages: Any 
     return serialized if system_msg is None else [system_msg, *serialized]
 
 
+def _is_tool_content_block(block: Any) -> bool:
+    return isinstance(block, dict) and (
+        block.get("type") in ("tool_use", "tool_result")
+        or "toolUse" in block
+        or "toolResult" in block
+    )
+
+
+def _capture_message_content(content: Any, *, is_tool: bool = False) -> Any:
+    """Capture message ``content``, parsing JSON strings for tool messages and for
+    Anthropic/Bedrock ``tool_use``/``tool_result`` content blocks in ``sanitized`` mode."""
+    if is_tool:
+        return _capture_content(content, parse_json_strings=True)
+    if _capture_mode() != "sanitized" or not isinstance(content, list):
+        return _capture_content(content, parse_json_strings=False)
+    tool_flags = [_is_tool_content_block(b) for b in content]
+    if not any(tool_flags):
+        return _capture_content(content, parse_json_strings=False)
+    if _may_have_private_key_block(content):
+        tool_indices = {i for i, is_tb in enumerate(tool_flags) if is_tb}
+        content = _scrub_split_private_keys(
+            content, parse_json_strings=False, parse_json_indices=tool_indices,
+        )
+        if not isinstance(content, list):
+            return content
+    return [
+        _capture_content(b, parse_json_strings=is_tb)
+        for b, is_tb in zip(content[:50], tool_flags[:50])
+    ]
+
+
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     # Responses API input items carry type/call_id/name/arguments/output (reasoning: summary), no
     # role/content: the chat shape below would export them as {"role": null, "content": null}.
@@ -672,7 +1168,7 @@ def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
                 for k, v in message.items() if k in ("type", "call_id", "name", "arguments", "output", "summary")}
     role, is_tool = message.get("role"), message.get("role") == "tool"
     return {
-        "role": role, "content": _capture_content(message.get("content"), parse_json_strings=is_tool),
+        "role": role, "content": _capture_message_content(message.get("content"), is_tool=is_tool),
         **({"tool_call_id": message["tool_call_id"]} if is_tool and message.get("tool_call_id") else {}),
         **({"name": _safe_value(message["name"])} if is_tool and message.get("name") else {}),
         **({"tool_calls": _capture_content(message["tool_calls"], parse_json_strings=True)} if message.get("tool_calls") else {}),
@@ -685,7 +1181,8 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
 
 def _serialize_tool_call(tool_call: Any) -> dict[str, Any]:
     fn = getattr(tool_call, "function", None)
-    name, safe_arguments = getattr(fn, "name", None), _capture_content(getattr(fn, "arguments", None))
+    name = getattr(fn, "name", None)
+    safe_arguments = _capture_content(getattr(fn, "arguments", None), parse_json_strings=_capture_mode() == "sanitized")
     return {"id": getattr(tool_call, "id", None), "type": getattr(tool_call, "type", None) or "function",
             "name": name, "arguments": safe_arguments, "function": {"name": name, "arguments": safe_arguments}}
 
@@ -696,7 +1193,7 @@ def _serialize_assistant_message(message: Any) -> dict[str, Any]:
     return {
         # Normalized provider responses may omit role; this hook always represents the assistant.
         "role": "assistant",
-        "content": _capture_content(getattr(message, "content", None)),
+        "content": _capture_message_content(getattr(message, "content", None)),
         "reasoning": None if reasoning is None else _capture_content(reasoning),
         "tool_calls": [_serialize_tool_call(tc) for tc in getattr(message, "tool_calls", None) or ()],
     }
@@ -823,7 +1320,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{trace_scope}")
     last_user = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), None) \
         if isinstance(messages, list) else None
-    trace_input = None if last_user is None else {"role": "user", "content": _capture_content(last_user.get("content"))}
+    trace_input = None if last_user is None else {"role": "user", "content": _capture_message_content(last_user.get("content"))}
     # The profile the turn runs FOR (ctx.profile_name follows the routed home under multiplexing,
     # not the launch profile), so traces from several profiles in one project can be told apart.
     profile = _PLUGIN_CTX.profile_name if _PLUGIN_CTX is not None else ""
@@ -1207,8 +1704,11 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
         state = _TRACE_STATE.get(task_key)
         if state is None:
             return
-        observation = _start_child_observation(state, name=f"Tool: {tool_name}", as_type="tool", input_value=_capture_content(args),
-                                               metadata={"tool_name": tool_name, "tool_call_id": tool_call_id})
+        observation = _start_child_observation(
+            state, name=f"Tool: {tool_name}", as_type="tool",
+            input_value=_capture_content(args, parse_json_strings=_capture_mode() == "sanitized"),
+            metadata={"tool_name": tool_name, "tool_call_id": tool_call_id},
+        )
         if tool_call_id:
             state.tools[tool_call_id] = observation
         else:
@@ -1380,7 +1880,8 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
         return
 
     metadata = {"child_role": child_role, **{k: v for k, v in (("status", child_status), ("duration_ms", duration_ms)) if v},
-                **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_content(tool_call_history)}
+                **({"tool_call_count": len(tool_call_history),
+                    "tool_calls": _capture_content(tool_call_history, parse_json_strings=_capture_mode() == "sanitized")}
                    if isinstance(tool_call_history, list) else {})}
     _end_observation(observation, output=_capture_content(child_summary), metadata=metadata)
 

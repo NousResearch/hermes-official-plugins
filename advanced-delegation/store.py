@@ -11,9 +11,10 @@ The active profile is bound by the caller/host, never by rewriting the environme
 
 from __future__ import annotations
 
-from copy import deepcopy
+import math
 import re
-from typing import Any, Callable, Mapping, Sequence
+from copy import deepcopy
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 #: ``delegation.backend`` value -> the name users see.
 MODES: dict[str, str] = {"default": "Default", "model_map": "Model routes", "profile_routes": "Profile routes"}
@@ -189,12 +190,25 @@ def _daybreak_shape_problem(route: Mapping[str, Any]) -> str:
     return ""
 
 
+def _normalize_provider(provider: str) -> str:
+    if not provider:
+        return ""
+    from hermes_cli.models import normalize_provider
+    return normalize_provider(provider)
+
+
+def cost_cap(section: Mapping[str, Any]) -> Optional[float]:
+    """Configured OpenRouter input cost cap (USD per million input tokens), or ``None`` when unset/invalid."""
+    raw = _block(section, "model_map").get("max_input_usd_per_m")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+        return None
+    return float(raw)
+
+
 def _daybreak_problem(route: Mapping[str, Any]) -> str:
     if route.get("daybreak") is not True:
         return _daybreak_shape_problem(route)
-    provider = _text(route.get("provider"))
-    from hermes_cli.models import normalize_provider
-    if not provider or normalize_provider(provider) != "openai-codex":
+    if _normalize_provider(_text(route.get("provider"))) != "openai-codex":
         return "Daybreak needs provider openai-codex (the ChatGPT/Codex subscription)."
     if not offered_daybreak(route):
         return (f"Daybreak is not listed for {route.get('model')} in this account's Codex catalog (or it could not "
@@ -248,6 +262,9 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
     daybreak = "" if problems else _daybreak_problem(route) if runtime else _daybreak_shape_problem(route)
     if daybreak:
         problems.append(daybreak)
+    exempt = route.get("cost_cap_exempt")
+    if exempt is not None and not isinstance(exempt, bool):
+        problems.append(f"cost_cap_exempt must be true or false, not {exempt!r}.")
     return problems
 
 
@@ -435,7 +452,11 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route."""
+    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route.
+
+    Cost-cap exemption is omitted. ``route_ledger.parse_show`` splits this string into reasoning
+    effort and tier, and ``--show`` prints ``[exempt]`` on its own line when a cap is configured.
+    """
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):
@@ -455,6 +476,23 @@ def mode_label(mode: str) -> str:
     return MODES.get(mode, mode)
 
 
+def _route_cost_verdict(route: Mapping[str, Any], cap: float) -> str:
+    """Short cost-cap verdict for ``--show`` when ``max_input_usd_per_m`` is configured."""
+    if _text(route.get("base_url")):
+        return ""
+    provider, model = _text(route.get("provider")), _text(route.get("model"))
+    if not provider or not model or _normalize_provider(provider) != "openrouter":
+        return ""
+    if route.get("cost_cap_exempt") is True:
+        return "exempt"
+    from . import pricing
+    price = pricing.input_price_per_m(model)
+    if price is None:
+        return "cost unknown"
+    status = "OVER cap" if price > cap else "OK"
+    return f"{pricing.format_usd_per_m(price)}/M in · {status}"
+
+
 def describe(section: Mapping[str, Any]) -> str:
     """The ``--show`` text: the mode and what it routes."""
     mode = current_mode(section)
@@ -463,6 +501,10 @@ def describe(section: Mapping[str, Any]) -> str:
         active = active_preset(section)
         if active:
             lines.append(f"  Active preset: {active}")
+        cap = cost_cap(section)
+        if cap is not None:
+            from . import pricing
+            lines.append(f"  Input cost cap: {pricing.format_usd_per_m(cap)}/M (OpenRouter)")
         options, default = routes(section), route_default(section)
         lines.append(f"  Model routes ({len(options)}){f', default: {default}' if default else ''}:")
         width = max((len(_text(o.get('name'))) for o in options), default=0)
@@ -470,7 +512,13 @@ def describe(section: Mapping[str, Any]) -> str:
             name = _text(option.get("name"))
             mark = "  (default)" if name == default else ""
             lines.append(f"    {name.ljust(width)}  {_text(option.get('description'))}")
+            # The verdict is its own indented line. ``route_ledger.parse_show`` splits the summary
+            # above; a ``[$2.00/M in · OVER cap]`` suffix on that line is read as reasoning/tier.
             lines.append(f"    {''.ljust(width)}  {route_summary(option)}{mark}")
+            if cap is not None:
+                verdict = _route_cost_verdict(option, cap)
+                if verdict:
+                    lines.append(f"    {''.ljust(width)}  [{verdict}]")
         if not options:
             lines.append("    (none yet: run `hermes delegation config`)")
     elif mode == "profile_routes":

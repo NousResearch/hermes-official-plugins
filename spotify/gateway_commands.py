@@ -22,9 +22,13 @@ NOT_PLAYING = "Nothing is playing"
 
 def _call(handler, **args) -> dict:
     try:
-        return json.loads(handler({k: v for k, v in args.items() if v is not None}))
+        raw = handler({k: v for k, v in args.items() if v is not None})
+        data = json.loads(raw)
     except SpotifyAuthRequiredError:  # raised by the client constructor, outside the tool's error boundary
         return {"error": "Spotify not configured"}
+    except (TypeError, ValueError):
+        return {"error": "Invalid response from Spotify tool"}
+    return data if isinstance(data, dict) else {"error": "Invalid response from Spotify tool"}
 
 
 def _failure(out: dict) -> str | None:

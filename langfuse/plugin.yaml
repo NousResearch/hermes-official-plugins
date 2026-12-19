@@ -1,7 +1,7 @@
 name: langfuse
 label: Langfuse
 kind: standalone
-version: 2.1.1
+version: 2.2.0
 manifest_version: 2
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/langfuse
@@ -54,3 +54,11 @@ config_schema:
     description: >-
       Add this machine's hostname to every trace's metadata as `host`, so several machines sharing
       one Langfuse project can be filtered apart. The hostname is exported to your Langfuse project.
+  slack_channel_id:
+    type: string
+    default: ""
+    label: Slack channel ID
+    description: >-
+      Add this ID to the metadata of Slack turns and the subagents they spawn in the same
+      profile. Use a C-prefixed ID on a profile dedicated to one Slack channel. Leave blank
+      on shared profiles.

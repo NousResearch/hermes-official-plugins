@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.2.0] - 2026-12-15
+
+### Added
+
+- Report time to first token for streamed generations when Hermes provides the timestamp of the
+  first provider chunk. That chunk can arrive before the first visible text.
+- Set `slack_channel_id` on a profile dedicated to one Slack channel to filter Langfuse
+  observations by channel. Subagents inherit the channel when delegations stay within the same
+  profile, including nested delegations.
+
 ## [2.1.1] - 2026-12-13
 
 ### Fixed

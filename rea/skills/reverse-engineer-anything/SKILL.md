@@ -488,8 +488,8 @@ target and lifecycle; do not broaden the target or action beyond those fields.
 
 Within the user's requested investigation, call static analysis tools
 directly. Hermes does not prompt before REA tools run, so ask the user first,
-naming the exact command, process, app or device, before any call that
-executes or changes something outside REA's own session:
+naming the exact command, process, app, device or destination, before any
+call that executes or changes something outside REA's own session:
 
 - `capture_process_scenario` (runs a command under a PTY) and
   `observe_native_calls` (launches the active Mach-O under LLDB);

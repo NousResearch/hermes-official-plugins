@@ -274,6 +274,35 @@ class SecurityService:
             return scan
         return {**scan, 'options': {**options, 'excluded': cls._excluded_summary(excluded, limit=excluded_limit)}}
 
+    @staticmethod
+    def _workbench_scan_row(scan):
+        """Return only the fields needed to render a Workbench scan row."""
+        row = {
+            key: scan[key]
+            for key in (
+                'scan_id',
+                'repo_key',
+                'root',
+                'mode',
+                'safety_level',
+                'status',
+                'created_at',
+                'sealed_at',
+                'counts',
+                'stall',
+                'timing',
+            )
+            if key in scan
+        }
+
+        # The UI uses reason to explain paused scans. Bound it so this
+        # convenience field cannot make a list row unexpectedly large.
+        reason = scan.get('reason')
+        if isinstance(reason, str):
+            row['reason'] = reason[:200]
+
+        return row
+
     def start_scan(self, *, user_authorized=False, authorization_source=None, background_dependencies=False,
                    background=False, **opts):
         self._safe(opts)
@@ -1113,7 +1142,7 @@ class SecurityService:
         for item in items:
             item['stall'] = self.stall(item)
             item['timing'] = timing.scan_timing(item, now)
-        return {'items': [self._summarized(item, excluded_limit=0) for item in items], 'total': total}
+        return {'items': [self._workbench_scan_row(item) for item in items], 'total': total}
 
     def workbench_findings(self, *, q=None, triage=None, severity=None, evidence_state=None,
                            validation_level=None, repo_key=None, folder=None, owasp=None,

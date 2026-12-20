@@ -161,7 +161,9 @@ platforms:
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |
 | `ws_heartbeat_seconds` | `30` | WebSocket ping interval. Raise it if your instance does not answer a ping in time (the adapter then reconnects in a loop); `0` turns the ping off |
 | `notification_id` | `hermes_agent` | Persistent-notification ID for agent replies; set to an empty string to create a new notification per reply |
-| `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); the destination is that platform's home channel |
+| `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); defaults to that platform's home channel unless `deliver_chat_id` is set |
+| `deliver_chat_id` | *(unset)* | Optional explicit chat ID on the `deliver` platform (replaces the home channel when set; also accepted per `watch_entities` / `watch_domains` entry) |
+| `deliver_thread_id` | *(unset)* | Optional forum topic / thread ID on the `deliver` platform (also accepted per `watch_entities` / `watch_domains` entry) |
 | `deliver_mode` | `broadcast` | `broadcast` = send the alert to the target chat; `session` = inject the event into that chat's session, so the agent reasons inside its own history (one turn per event) |
 
 #### Cross-platform delivery (`deliver`)
@@ -177,11 +179,16 @@ platforms:
     extra:
       deliver: whatsapp            # default target for all watched events
       deliver_mode: broadcast      # 'broadcast' (default) or 'session'
+      # Optional: target a specific chat/topic instead of the platform's home channel
+      # deliver_chat_id: "-1001234567890"
+      # deliver_thread_id: "35"
       watch_entities:
         - sensor.front_door_battery
         - binary_sensor.motion_drive:
-            deliver: telegram       # route this entity to Telegram instead
-            deliver_mode: session   # optional per-entry delivery mode
+            deliver: telegram           # route this entity to Telegram instead
+            deliver_chat_id: "-1001234567890"  # optional explicit chat
+            deliver_thread_id: "35"            # optional forum topic
+            deliver_mode: session       # optional per-entry delivery mode
 ```
 
 `deliver_mode: session` integrates with the target chat's agent session: the event is

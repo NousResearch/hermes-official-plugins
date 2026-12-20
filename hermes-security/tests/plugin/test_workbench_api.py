@@ -192,16 +192,33 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in listed
     cap = 50000
     assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
-    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
-    # List rows carry counts only; a single scan or finding also lists the non-out-of-scope paths.
-    reads = {'/scans': (lambda body: {r['scan_id']: r for r in body['items']}[sid], []),
-             '/scans/' + sid: (lambda body: body, listed), '/findings/' + fid: (lambda body: body['scan'], listed)}
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)    
+    # The Workbench list is a compact row; detail and finding reads retain
+    # their summarized exclusion information.
+    list_response = client.get(PREFIX + '/scans')
+    assert list_response.status_code == 200, list_response.text[:200]
+    list_row = next(
+        row for row in list_response.json()['items']
+        if row['scan_id'] == sid
+    )
+    assert 'options' not in list_row
+    assert 'target' not in list_row
+
+    reads = {
+        '/scans/' + sid: (lambda body: body, listed),
+        '/findings/' + fid: (lambda body: body['scan'], listed),
+    }
     for path, (scan_of, items) in reads.items():
         response = client.get(PREFIX + path)
         assert response.status_code == 200, (path, response.text[:200])
         assert scan_of(response.json())['options']['excluded'] == {
-            'total': len(stored), 'byReason': reasons, 'items': items, 'itemsTruncated': path == '/scans'}
+            'total': len(stored),
+            'byReason': reasons,
+            'items': items,
+            'itemsTruncated': False,
+        }
         assert not any(p in response.text for p in outside)
+
     full = service.coverage(sid)['files']['excluded']
     by_reason = {}
     for item in full:
@@ -218,6 +235,52 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     for result in [service.list_scans(limit=10, offset=0), service.coverage_view(sid)]:
         assert 'result_omitted' not in json.loads(encode_result(result))
     assert service.store.get_scan(sid)['options']['excluded'] == stored
+
+
+def test_workbench_scan_list_omits_large_scan_options(api, tmp_path, monkeypatch):
+    module, client = api
+    service = module.get_service()
+
+    root = tmp_path / 'repo'
+    root.mkdir()
+    (root / 'app.py').write_text('x = 1\n')
+
+    scan_ids = []
+    for _ in range(8):
+        scan_id = service.start_scan(path=str(root))['scanId']
+        settled(module, scan_id)
+        service.store.update_scan_options(
+            scan_id,
+            {
+                'standardAreas': ['A' * 10_000],
+                'flowMap': {'large': 'B' * 10_000},
+            },
+        )
+        scan_ids.append(scan_id)
+
+    # A small cap makes the regression quick to exercise in the test.
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', 50_000)
+
+    response = client.get(PREFIX + '/scans')
+    assert response.status_code == 200, response.text[:200]
+    assert len(response.content) < module.MAX_JSON_BYTES
+
+    body = response.json()
+    assert body['total'] == 8
+    assert len(body['items']) == 8
+
+    row = next(item for item in body['items'] if item['scan_id'] == scan_ids[0])
+    assert row['root'] == str(root)
+    assert row['mode']
+    assert row['status']
+    assert 'options' not in row
+    assert 'target' not in row
+
+    # The detail endpoint must still retain the scan's full options.
+    detail = client.get(PREFIX + '/scans/' + scan_ids[0])
+    assert detail.status_code == 200
+    assert detail.json()['options']['standardAreas'] == ['A' * 10_000]
+    assert detail.json()['options']['flowMap'] == {'large': 'B' * 10_000}
 
 
 def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):

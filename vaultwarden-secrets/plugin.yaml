@@ -1,0 +1,49 @@
+name: vaultwarden-secrets
+description: Secret source + browser_vault login backend for self-hosted Vaultwarden — decrypts a seat's personal and organization-collection items client-side (VW_<SEAT>_USER_KEY) and fails loudly on anything that does not decrypt.
+version: 0.2.0
+author: HNIC estate
+license: MIT
+hooks:
+  - register_secret_source
+  - register_login_backend
+config_schema:
+  seat:
+    type: str
+    default: ""
+    description: Seat name resolved via the seat map (seat | url | account rows).
+  seat_map:
+    type: str
+    default: "~/.hermes/vaultwarden-agents.map"
+    description: Seat map file path.
+  server:
+    type: str
+    default: ""
+    description: Vaultwarden base url; overrides the seat map row when set.
+  client_id:
+    type: str
+    default: ""
+    description: Direct client id; when empty, VW_<SEAT>_CLIENT_ID from .env is used.
+  client_secret:
+    type: str
+    default: ""
+    description: Direct client secret; when empty, VW_<SEAT>_CLIENT_SECRET from .env is used.
+  cache_ttl_seconds:
+    type: int
+    default: 300
+    description: Fresh token/secret cache TTL in seconds; 0 disables caching.
+  cache_max_stale_seconds:
+    type: int
+    default: 86400
+    description: Stale last-good cache window served on transport failure.
+  override_existing:
+    type: bool
+    default: true
+    description: Vault values overwrite .env/shell values of the same name.
+  env:
+    type: dict
+    default: {}
+    description: Mapped refs, VAR -> 'cipher' or 'cipher/field', for selective injection.
+  timeout_seconds:
+    type: int
+    default: 30
+    description: Per-call HTTP timeout.

@@ -836,6 +836,44 @@ def gemini_http_error(
     )
 
 
+class _LiveResponse:
+    """Stable ``stream.response`` for a lazy Gemini stream: ``_chat_stream_created`` reads it once, before
+    the first ``next()`` sends the request, and the stale/interrupt monitor matches it by identity. It exposes
+    only the socket path (``extensions`` / ``stream``) of the hop whose ``httpx.Response`` is live, so
+    ``_shutdown_stale_attempt_socket`` can ``shutdown()`` it; with no ``headers`` / ``status_code`` the
+    header captures treat it like the ``None`` they saw before."""
+
+    __slots__ = ("current",)
+
+    def __init__(self) -> None:
+        self.current: Optional[httpx.Response] = None
+
+    @property
+    def extensions(self) -> dict[str, Any]:
+        return getattr(self.current, "extensions", None) or {}
+
+    @property
+    def stream(self) -> Any:
+        return getattr(self.current, "stream", None)
+
+
+class _GeminiStream:
+    """``chat.completions.create(stream=True)`` result: the chunk generator plus a ``response`` handle."""
+
+    def __init__(self, open_stream: Callable[[_LiveResponse], Iterator[Any]]) -> None:
+        self.response = _LiveResponse()
+        self._iterator = open_stream(self.response)
+
+    def __iter__(self) -> _GeminiStream:
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._iterator)
+
+    def close(self) -> None:
+        self._iterator.close()
+
+
 class GeminiNativeClient:
     """Minimal OpenAI-SDK-compatible facade (``client.chat.completions.create(**kwargs)``) over Gemini's native REST API."""
 
@@ -920,7 +958,8 @@ class GeminiNativeClient:
         model = bare_gemini_model_id(model)
         url = f"{self.base_url}/models/{model}:"
         if stream:
-            return self._stream_completion(model, f"{url}{self.STREAM_METHOD}?alt=sse", request, timeout)
+            url = f"{url}{self.STREAM_METHOD}?alt=sse"
+            return _GeminiStream(lambda live: self._stream_completion(model, url, request, timeout, live))
         hops = [self._generate(url + self.GENERATE_METHOD, request, timeout)]
         max_hops = long_decode_hops(request["generationConfig"].get("maxOutputTokens")) + 1
         # Long decode: same request + token, never the partial output. Past the ceiling the last hop's
@@ -941,22 +980,34 @@ class GeminiNativeClient:
                 f"Invalid JSON from Gemini native API: {exc}", code="gemini_invalid_json", status_code=response.status_code, response=response,
             ) from exc
 
-    def _stream_completion(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[_GeminiStreamChunk]:
+    @contextlib.contextmanager
+    def _sse_response(self, url: str, body: dict[str, Any], timeout: Any, live: _LiveResponse) -> Iterator[httpx.Response]:
+        """One streaming POST: a non-200 raises ``_http_error``; ``live`` points at the response only while it
+        is open (cleared before the connection goes back to a possibly shared pool)."""
+        headers = {**self._headers(), "Accept": "text/event-stream"}
+        with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
+            live.current = response
+            try:
+                if response.status_code != 200:
+                    raise self._http_error(response, read_streaming_error_body(response))
+                yield response
+            finally:
+                live.current = None
+
+    def _stream_completion(self, model: str, url: str, request: dict[str, Any], timeout: Any,
+                           live: Optional[_LiveResponse] = None) -> Iterator[_GeminiStreamChunk]:
         tool_call_indices: dict[str, dict[str, Any]] = {}  # shared across hops: they form one model turn
         hop_usage: list[dict[str, Any]] = []
         max_hops = long_decode_hops(request["generationConfig"].get("maxOutputTokens")) + 1
         body: dict[str, Any] = request
         # ``resume``: the latest token (hop end or mid-stream checkpoint) with nothing yielded after it.
         # The next hop, or a dropped stream, resends the request with it; ``sends`` bounds a stuck token.
-        resume, sends = None, 0
+        resume, sends, live = None, 0, live or _LiveResponse()
         while True:
             finished = False
             try:
-                headers = {**self._headers(), "Accept": "text/event-stream"}
                 req_timeout = self._request_timeout if timeout is None else timeout
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
-                    if response.status_code != 200:
-                        raise self._http_error(response, read_streaming_error_body(response))
+                with self._sse_response(url, body, req_timeout, live) as response:
                     for event in _iter_sse_events(response):
                         hops_done = len(hop_usage)
                         event, token = split_stream_continuation(event, hop_usage)

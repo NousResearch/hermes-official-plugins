@@ -34,7 +34,7 @@ from .error_policy import (
     classify_google_error,
     error_from_decision,
 )
-from .native_adapter import GeminiAPIError, GeminiNativeClient, _iter_sse_events
+from .native_adapter import GeminiAPIError, GeminiNativeClient, _GeminiStream, _iter_sse_events, _LiveResponse
 
 INTERACTIONS_METHOD = "interactions:createPerUserQuota"
 # The method exists only on v1beta. Credential rows minted before the move store the old
@@ -174,7 +174,7 @@ class GoogleAccountClient(GeminiNativeClient):
         timeout = self._request_timeout if timeout is None else timeout
         url = interactions_url(self.base_url)
         if stream:
-            return self._stream(model, url, request, timeout)
+            return _GeminiStream(lambda live: self._stream(model, url, request, timeout, live))
         # The unary call: the method takes both modes, so the flag is always named.
         result = wire.translate_interaction([self._generate_for_model(model, url, {**request, "stream": False}, timeout)], model)
         self._cooldowns.clear(model, account_scope=self._account_scope())
@@ -211,7 +211,9 @@ class GoogleAccountClient(GeminiNativeClient):
             )
             self._sleep(delay)
 
-    def _stream(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[Any]:
+    def _stream(self, model: str, url: str, request: dict[str, Any], timeout: Any,
+                live: Optional[_LiveResponse] = None) -> Iterator[Any]:
+        live = live or _LiveResponse()
         rpm_attempts = 0
         transient_attempts = 0
         auth_retried = False
@@ -223,26 +225,30 @@ class GoogleAccountClient(GeminiNativeClient):
             retry_auth = False
             try:
                 with self._http.stream("POST", url, json={**request, "stream": True}, headers=headers, timeout=timeout) as response:
-                    if response.status_code == 401 and not auth_retried:
-                        auth_retried = True
-                        if self._refresh_bearer(used_token=used_token) != used_token:
-                            retry_auth = True
-                    if not retry_auth:
-                        if response.status_code != 200:
-                            body_text = read_streaming_error_body(response)
-                            retry_delay, rpm_attempts, transient_attempts = self._retry_delay_or_raise(
-                                response,
-                                body_text=body_text,
-                                model=model,
-                                rpm_attempts=rpm_attempts,
-                                transient_attempts=transient_attempts,
-                            )
-                        else:
-                            for event in wire.iter_events(_iter_sse_events(response)):
-                                chunks = wire.translate_stream_event(event, model, state)
-                                if state.hop_done:
-                                    self._cooldowns.clear(model, account_scope=self._account_scope())
-                                yield from chunks
+                    live.current = response  # the stale-stream monitor shuts this socket down
+                    try:
+                        if response.status_code == 401 and not auth_retried:
+                            auth_retried = True
+                            if self._refresh_bearer(used_token=used_token) != used_token:
+                                retry_auth = True
+                        if not retry_auth:
+                            if response.status_code != 200:
+                                body_text = read_streaming_error_body(response)
+                                retry_delay, rpm_attempts, transient_attempts = self._retry_delay_or_raise(
+                                    response,
+                                    body_text=body_text,
+                                    model=model,
+                                    rpm_attempts=rpm_attempts,
+                                    transient_attempts=transient_attempts,
+                                )
+                            else:
+                                for event in wire.iter_events(_iter_sse_events(response)):
+                                    chunks = wire.translate_stream_event(event, model, state)
+                                    if state.hop_done:
+                                        self._cooldowns.clear(model, account_scope=self._account_scope())
+                                    yield from chunks
+                    finally:
+                        live.current = None
             except GeminiAPIError as exc:
                 if exc.details and exc.details.get("kind"):
                     raise

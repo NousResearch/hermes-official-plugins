@@ -15,7 +15,6 @@ from typing import Any, Iterator, Optional
 
 import httpx
 
-from agent.bounded_response import read_streaming_error_body
 from agent.gemini_model_family import gemini_uses_thinking_level
 from agent.reasoning_effort import bare_gemini_model_id
 
@@ -25,7 +24,9 @@ from .native_adapter import (
     _MAX_TOKEN_SENDS,
     GeminiAPIError,
     GeminiNativeClient,
+    _GeminiStream,
     _iter_sse_events,
+    _LiveResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,7 @@ class GeminiClient(GeminiNativeClient):
         url = f"{self.base_url}/interactions"
         max_hops = long_decode_hops(request["generation_config"]["max_output_tokens"]) + 1
         if stream:
-            return self._interactions_stream(model, url, request, timeout, max_hops)
+            return _GeminiStream(lambda live: self._interactions_stream(model, url, request, timeout, max_hops, live))
         hops = [self._generate(url, request, timeout)]
         while self._continues(hops[-1]) and len(hops) < max_hops:
             hops.append(self._generate(url, wire.continuation_request(request, hops[-1]["id"], hops[-1]["continuation_token"]), timeout))
@@ -112,8 +113,9 @@ class GeminiClient(GeminiNativeClient):
         return (interaction.get("status") == "requires_continuation" and bool(interaction.get("id"))
                 and isinstance(interaction.get("continuation_token"), str) and bool(interaction["continuation_token"]))
 
-    def _interactions_stream(self, model: str, url: str, request: dict[str, Any], timeout: Any, max_hops: int) -> Iterator[Any]:
-        state = wire.StreamState()
+    def _interactions_stream(self, model: str, url: str, request: dict[str, Any], timeout: Any, max_hops: int,
+                             live: Optional[_LiveResponse] = None) -> Iterator[Any]:
+        state, live = wire.StreamState(), live or _LiveResponse()
         body = {**request, "stream": True}
         # ``resume``: ``(interaction id, token)`` of the latest token (a hop's end or a mid-stream checkpoint)
         # with nothing yielded after it. The next hop, or a dropped stream, continues the request from it;
@@ -123,11 +125,8 @@ class GeminiClient(GeminiNativeClient):
         while True:
             dropped: Optional[httpx.HTTPError] = None
             try:
-                headers = {**self._headers(), "Accept": "text/event-stream"}
                 req_timeout = self._request_timeout if timeout is None else timeout
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
-                    if response.status_code != 200:
-                        raise self._http_error(response, read_streaming_error_body(response))
+                with self._sse_response(url, body, req_timeout, live) as response:
                     for event in wire.iter_events(_iter_sse_events(response)):
                         chunks = wire.translate_stream_event(event, model, state)
                         if chunks:

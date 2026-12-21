@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-21
+
+### Added
+
+- Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them as Claude Code 2.1.354 did. Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting (`disabled` or `between_tools`), so a reasoning-off request (title generation, `/reasoning none`) omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned for anyone who keeps them.
+
 ## [0.5.6] - 2026-12-18
 
 ### Fixed

@@ -1,9 +1,11 @@
 """Pinned native routes; a loopback gateway needs explicit long-context selection."""
 CONTEXT_WINDOWS = {
+    'claude-sonnet-5-6': 1_000_000,
     'claude-sonnet-5-5': 1_000_000,
     'claude-sonnet-5': 1_000_000,
     'claude-haiku-5-5': 1_000_000,
     'claude-haiku-4-5-20251001': 200_000,
+    'claude-opus-5-6': 1_000_000,
     'claude-opus-5-5': 1_000_000,
     'claude-opus-5': 1_000_000,
     'claude-opus-4-8': 1_000_000,
@@ -28,13 +30,14 @@ ACCESS_GATED = frozenset({'claude-mythos-5-1', 'claude-mythos-5-2'})
 # say thinking cannot be turned off on Haiku 5.5 either; Haiku 4.5 still accepts the disable.
 # Mythos 5.1 documents thinking as "Adaptive (always on)", its picker row says supportsThinkingOff:
 # false, and the disable 400s live. Mythos 5 keeps Fable 5's always-on thinking (the 5.1 migration
-# guide), so the entry is the family, as in core.
-MANDATORY_THINKING = ('claude-fable', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-mythos')
+# guide), so the entry is the family, as in core. Opus 5.6 and Sonnet 5.6 reject both `disabled` and
+# `between_tools` (their migration guides: thinking can't be turned off), so each takes its full id.
+MANDATORY_THINKING = ('claude-fable', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-mythos')
 ALIASES = {
-    'sonnet': 'claude-sonnet-5-5',
+    'sonnet': 'claude-sonnet-5-6',
     'haiku': 'claude-haiku-5-5',
     'claude-haiku-4-5': 'claude-haiku-4-5-20251001',
-    'opus': 'claude-opus-5-5',
+    'opus': 'claude-opus-5-6',
     'fable': 'claude-fable-5-2',
 }
 # Haiku 4.5 rejects `thinking: {'type': 'adaptive'}` with a 400 upstream; its effort signal

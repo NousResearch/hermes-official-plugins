@@ -7,6 +7,7 @@ import types
 
 import pytest
 
+CHAT_TOOLS = {"feishu_chat"}
 DOC_TOOLS = {"feishu_doc_read"}
 DRIVE_TOOLS = {"feishu_drive_list_comments", "feishu_drive_list_comment_replies",
                "feishu_drive_reply_comment", "feishu_drive_add_comment"}
@@ -50,7 +51,7 @@ def test_registers_both_toolsets_through_the_plugin_api(monkeypatch):
     by_toolset = {}
     for tool in ctx.tools:
         by_toolset.setdefault(tool["toolset"], set()).add(tool["name"])
-    assert by_toolset == {"feishu_doc": DOC_TOOLS, "feishu_drive": DRIVE_TOOLS}
+    assert by_toolset == {"feishu_chat": CHAT_TOOLS, "feishu_doc": DOC_TOOLS, "feishu_drive": DRIVE_TOOLS}
     assert all(not t["is_async"] and callable(t["check_fn"]) and t["schema"]["name"] == t["name"] for t in ctx.tools)
 
 

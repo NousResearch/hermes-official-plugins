@@ -12,8 +12,9 @@ Official [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin for
    The agent's replies show up as Home Assistant persistent notifications titled "Hermes Agent".
    Cron jobs can deliver to `deliver=homeassistant[:target]` through the target's own notify service
    (`notify.mobile_app_my_phone` for `target=mobile_app_my_phone`), without a running gateway.
-2. **Toolset `homeassistant`**: four tools the model can call to query and control devices over the
-   REST API: `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service`.
+2. **Toolset `homeassistant`**: five tools the model can call to query, control and diagnose devices
+   over the REST API: `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service`,
+   `ha_get_errors`.
 
 This used to be built into Hermes core. It now ships as a standalone plugin with the same platform
 name, toolset, tool names and schemas, env vars and config keys. **If you already used Home
@@ -67,7 +68,7 @@ HASS_HOME_CHANNEL=mobile_app_my_phone
 
 ### 3. Tools
 
-The four tools only appear when `HASS_TOKEN` is set. Turn the `homeassistant` toolset on or off per
+The five tools only appear when `HASS_TOKEN` is set. Turn the `homeassistant` toolset on or off per
 platform with `hermes tools`.
 
 `ha_list_entities` keeps responses small on large installs. Besides `domain`, it takes `area`
@@ -76,6 +77,17 @@ mention the room; falls back to friendly-name matching if the registry is unreac
 substring of friendly names and entity IDs), `entity_ids` (an exact list that supersedes the other
 filters) and `max` (a per-call cap). Each entity includes its area and device when known. A result
 cut by a cap is marked `truncated` with a note on how to narrow the query or get the rest.
+
+`ha_get_errors` reads the instance's own error log (`/api/error_log`, plain text) so the model can
+answer "why is this entity unavailable" without shell access to the host. Entries come back newest
+first, each with its `timestamp`, `level`, `source` (the integration that logged it) and `message`,
+plus a `traceback` when the entry raised. `level` is a severity floor and defaults to `error`, which
+returns ERROR and CRITICAL only; `warning` adds WARNING, and `info`/`debug` are accepted for a close
+look at one integration. `limit` (default 20, between 1 and 100) caps the number of entries and the
+result is marked `truncated` when the cap is reached. `contains` is a case-insensitive substring
+matched against both the message and the source, e.g. `xiaomi_home` or `hash check`. The endpoint
+takes no query parameters and returns the whole log, so the filtering and the limit happen in the
+plugin; it also needs an admin token, which `HASS_TOKEN` provides.
 
 #### Operator entity filters (optional)
 

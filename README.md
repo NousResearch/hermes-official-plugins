@@ -65,8 +65,8 @@ Catalog entries come in two tiers:
 <a href="homeassistant/"><img src="assets/homeassistant.jpg" alt="Home Assistant plugin"></a>
 <h3><a href="homeassistant/">Home Assistant</a></h3>
 <code>hermes plugins install homeassistant</code>
-<p>A gateway platform plus four tools. Hermes watches your Home Assistant event bus, reacts to the state changes you care about, controls devices over the REST API, and replies as Home Assistant notifications. Cron jobs can deliver straight to your phone with <code>deliver=homeassistant</code>.</p>
-<p><code>ha_list_entities</code> · <code>ha_get_state</code> · <code>ha_list_services</code> · <code>ha_call_service</code></p>
+<p>A gateway platform plus five tools. Hermes watches your Home Assistant event bus, reacts to the state changes you care about, controls devices over the REST API, reads the instance's error log, and replies as Home Assistant notifications. Cron jobs can deliver straight to your phone with <code>deliver=homeassistant</code>.</p>
+<p><code>ha_list_entities</code> · <code>ha_get_state</code> · <code>ha_list_services</code> · <code>ha_call_service</code> · <code>ha_get_errors</code></p>
 </td>
 <td width="50%" valign="top">
 <a href="spotify/"><img src="assets/spotify.jpg" alt="Spotify plugin"></a>

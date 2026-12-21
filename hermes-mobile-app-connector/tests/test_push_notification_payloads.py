@@ -658,6 +658,16 @@ class UnifiedRuntimeTests(AdapterTestCase):
         self.end("local-kanban-3", "local")
         self.assertEqual(self.sent, [])
 
+    def test_acp_client_sessions_get_no_reply_push(self):
+        # The ACP client already shows the reply; by platform label or session_source() == "acp".
+        self.end("local-acp-1", "acp")
+        self.launch("acp", "local")
+        self.end("local-acp-2", "local")
+        self.assertEqual(self.sent, [])
+        self.launch("gui", "desktop")
+        self.end("local-gui", "desktop")
+        self.assertEqual(len(self.sent), 1)
+
     def test_oneshot_runs_are_unattended_while_normal_surfaces_still_notify(self):
         # Direct platform label or unified-gateway session_source() == "oneshot".
         self.end("local-oneshot-1", "oneshot")

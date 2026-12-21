@@ -73,7 +73,7 @@ class GeminiClient(GeminiNativeClient):
     def _http_error(self, response: httpx.Response, body_text: Optional[str] = None) -> GeminiAPIError:
         request = getattr(response, "_request", None)  # set for every real response; absent on bare test doubles
         if request is not None and request.url.path.endswith("/interactions"):
-            return wire.http_error(response, body_text=body_text, api_key=self.api_key, base_url=self.base_url)
+            return wire.http_error(response, body_text=body_text, api_key=self._signed_api_key(), base_url=self.base_url)
         return super()._http_error(response, body_text)
 
     def _create_chat_completion(self, *, model: str = "gemini-3.8-flash", **kwargs: Any) -> Any:

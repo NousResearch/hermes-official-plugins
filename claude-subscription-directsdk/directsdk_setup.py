@@ -187,6 +187,15 @@ _MIN_CLAUDE_VERSION = (2, 1, 280)
 _cli_versions = {}  # (path, mtime_ns, size) -> version tuple or None: `--version` runs once per installed binary
 
 
+def _version_env(env):
+    """The env for the ``--version`` probe: PATH/HOME, proxies and the CA settings, none of Hermes' credentials.
+
+    The probe only needs to start the binary, not a login or a backend override, so it gets a scrubbed copy of
+    ``env``; the caller's mapping is left as it was (#1046).
+    """
+    return scrub_hermes_internal_env(drop_api_credentials(dict(env)))
+
+
 def _cli_version(exe, env):
     """``(major, minor, patch)`` from ``<exe> --version``, or None when it cannot be read. Cached per binary
     (path, mtime, size), since every turn resolves the CLI and `claude update` replaces the file."""
@@ -198,7 +207,7 @@ def _cli_version(exe, env):
     if key not in _cli_versions:
         try:
             out = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=5, env=env, **no_window_kwargs()).stdout
+                                 errors="replace", timeout=5, env=_version_env(env), **no_window_kwargs()).stdout
         except (OSError, subprocess.SubprocessError):
             return None  # not cached: a transient failure is asked again next time
         match = re.search(r"(\d+)\.(\d+)\.(\d+)", out or "")

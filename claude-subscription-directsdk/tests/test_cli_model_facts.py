@@ -8,6 +8,7 @@ background (cli_update). Every test drives the plugin as Hermes loads it, throug
 """
 import json
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -287,14 +288,19 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
     broken = tmp_path / "broken-prefix"
     stamp, installs = update("home-b", broken)
     assert (stamp["outcome"], stamp["plugin_version"], stamp["failures"]) == ("failed", None, 1) and len(installs) == 1
-    assert stamp["repair"] == f"node {broken / 'lib' / 'node_modules' / '@anthropic-ai' / 'claude-code' / 'install.cjs'}"
+    assert shlex.split(stamp["repair"]) == ["node", str(broken / "lib" / "node_modules" / "@anthropic-ai" / "claude-code"
+                                                         / "install.cjs")]
     assert start(tmp_path / "home-b")["failures"] == 1  # within 6 h: no attempt
     assert start(tmp_path / "home-b", hours_later=7)["failures"] == 2  # past 6 h: tried, failed again
     assert start(tmp_path / "home-b", hours_later=7)["failures"] == 2  # the backoff doubled to 12 h
+    # A last attempt in the future (clock skew) is no prior attempt: tried now, counted afresh.
+    assert start(tmp_path / "home-b", hours_later=-48)["failures"] == 1
     monkeypatch.delenv("FAKE_DOWNLOAD_FAILS")
-    stamp = start(tmp_path / "home-b", hours_later=13)  # healthy again, past 12 h: repaired
+    path = tmp_path / "home-b" / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "failures": "many"}))  # corrupt: no prior attempt
+    stamp = start(tmp_path / "home-b")  # healthy again: repaired at once
     assert (stamp["before"], stamp["after"], stamp["outcome"], stamp["failures"]) == (None, "2.1.355", "updated", 0)
-    assert stamp["plugin_version"] and len([line for line in _calls(npm_log, "install") if f" {broken} " in line]) == 3
+    assert stamp["plugin_version"] and len([line for line in _calls(npm_log, "install") if f" {broken} " in line]) == 4
     # Offline at the first start (npm names no newest version): no install, not stamped; a healthy later start updates.
     monkeypatch.setenv("FAKE_OFFLINE", "1")
     offline = tmp_path / "offline-prefix"
@@ -315,5 +321,5 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
     monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(local / "node_modules" / ".bin" / "claude"))
     _load_plugin(tmp_path / "home-d", monkeypatch).create_client()
     _settle()
-    assert len(_calls(npm_log, "install")) == 5  # the updates above (three for the broken copy), none for this one
+    assert len(_calls(npm_log, "install")) == 6  # the updates above (four for the broken copy), none for this one
     assert _calls(claude_log, "update") == []

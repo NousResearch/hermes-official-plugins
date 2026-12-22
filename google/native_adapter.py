@@ -509,7 +509,7 @@ def build_gemini_request(
     request: dict[str, Any] = {"contents": contents, **{k: v for k, v in optional if v}}
     # Key order is part of the wire format (prompt-cache parity): temperature, maxOutputTokens, topP, stop, thinking.
     generation = (
-        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config)),
+        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config, model)),
         ("topP", top_p), ("stopSequences", (stop if isinstance(stop, list) else [str(stop)]) if stop else None),
         ("thinkingConfig", _normalize_thinking_config(thinking_config)),
     )
@@ -895,13 +895,13 @@ class GeminiNativeClient:
 
     @staticmethod
     def effective_output_cap(*, max_tokens: Optional[int] = None, extra_body: Optional[dict[str, Any]] = None,
-                             **_: Any) -> int:
+                             model: str = "", **_: Any) -> int:
         """The ``maxOutputTokens`` a ``chat.completions.create(**kwargs)`` call would really send: the
         long-decode budget and thinking headroom can raise ``max_tokens`` (the prompt-cache warmer sends
         a keep-alive only when the cap it asked for stands)."""
         extra = extra_body if isinstance(extra_body, dict) else {}
         return _effective_gemini_max_output_tokens(
-            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"))
+            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"), model)
 
     def _create_chat_completion(
         self, *, model: str = "gemini-3.7-flash", messages: Optional[list[dict[str, Any]]] = None, stream: bool = False,

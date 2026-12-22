@@ -1215,6 +1215,34 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
             state.pending_tools_by_name.setdefault(tool_name, []).append(observation)
 
 
+_NOTION_ERROR_CODES = {
+    "invalid_json", "invalid_request_url", "invalid_request", "invalid_grant",
+    "validation_error", "missing_version", "unauthorized", "restricted_resource",
+    "object_not_found", "conflict_error", "rate_limited", "internal_server_error",
+    "bad_gateway", "service_unavailable", "database_connection_unavailable",
+    "gateway_timeout",
+}
+
+
+def _notion_error_details(result: Any) -> dict[str, Any]:
+    try:
+        envelope = json.loads(result) if isinstance(result, str) else result
+        body = envelope.get("result") if isinstance(envelope, dict) else None
+        error = json.loads(body) if isinstance(body, str) else None
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(error, dict) or error.get("object") != "error":
+        return {}
+    status_code = error.get("status")
+    if type(status_code) is not int or not 400 <= status_code <= 599:
+        return {}
+    code = error.get("code")
+    details = {"status_code": status_code}
+    if isinstance(code, str) and code in _NOTION_ERROR_CODES:
+        details["error_code"] = code
+    return details
+
+
 def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = None,
                       task_id: str = "", session_id: str = "", tool_call_id: str = "",
                       turn_id: str = "", api_request_id: str = "", status: str = "",
@@ -1245,14 +1273,17 @@ def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = No
                 if isinstance(target, dict):
                     target["output"] = safe_result_value
 
-    # Hermes derives status ok/error (explicit blocked/cancelled) for observers; without a
-    # level a failed tool call lands at DEFAULT, indistinguishable from a successful one.
-    # status_message stays the error type: the message can echo result content, which the
-    # capture mode already governs via output.
+    # Hermes error messages can echo tool content; report only the error type.
     level = {"error": "ERROR", "blocked": "WARNING", "cancelled": "WARNING"}.get(status)
-    _end_observation(observation, output=safe_result_value,
-                     metadata={"tool_name": tool_name, "args": _capture_content(args, parse_json_strings=True)},
-                     level=level, status_message=str(error_type or status)[:200] if level else None)
+    status_message = str(error_type or status)[:200] if level else None
+    metadata = {"tool_name": tool_name, "args": _capture_content(args, parse_json_strings=True)}
+    if status in ("", "ok") and tool_name.startswith("mcp__notion__API_"):
+        details = _notion_error_details(result)
+        if details:
+            level, status_message = "ERROR", "Notion API error"
+            metadata.update(details)
+    _end_observation(observation, output=safe_result_value, metadata=metadata,
+                     level=level, status_message=status_message)
 
 
 def on_api_request_error(*, task_id: str = "", session_id: str = "", api_call_count: int = 0,

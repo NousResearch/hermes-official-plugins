@@ -18,7 +18,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -457,15 +457,88 @@ def _daily_logs_from_units(units: list[dict]) -> list[dict]:
     return logs
 
 
-def get_daily_log(db, date: str, *, cache=None) -> dict | None:
-    """Return one daily memory log by ``YYYY-MM-DD`` date, or ``None``."""
+# Budgets for a single-day detail request so a cold cache never scans 1,000 days of transcripts (#734).
+_SINGLE_DAY_SESSION_BUDGET = 500
+_SINGLE_DAY_MESSAGE_BUDGET = 20_000
+
+
+def _day_epoch_bounds(date: str) -> tuple[float, float] | None:
+    """Return [start, end) in the same local calendar as ``_date_key``."""
+    try:
+        start = datetime.strptime(date, "%Y-%m-%d")
+        # Convert the two civil midnights separately: a DST day is not 86,400 seconds.
+        return start.timestamp(), (start + timedelta(days=1)).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def get_daily_log(
+    db,
+    date: str,
+    *,
+    cache=None,
+    max_sessions: int = _SINGLE_DAY_SESSION_BUDGET,
+    max_messages: int = _SINGLE_DAY_MESSAGE_BUDGET,
+) -> dict | None:
+    """Return one daily memory log, marking a budget-limited result as partial."""
 
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date or ""):
         return None
-    for day in build_daily_logs(db, limit_days=1000, cache=cache):
-        if day["date"] == date:
-            return day
-    return None
+    bounds = _day_epoch_bounds(date)
+    if bounds is None:
+        return None
+    day_start, day_end = bounds
+    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
+    units: list[dict] = []
+    remaining = max(0, max_messages)
+    # Beyond a full window, there may be older matching sessions unless even
+    # the last visible activity predates the requested day.
+    truncated = len(sessions) >= _DAILY_SESSION_CAP and min(
+        _session_info(session)["last_active"] for session in sessions
+    ) >= day_start
+    for session in sessions:
+        info = _session_info(session)
+        if info["last_active"] < day_start or info["started_at"] >= day_end:
+            continue
+        unit = cache.lookup(session) if cache is not None else None
+        if unit is None:
+            if remaining <= 0 or int(session.get("message_count") or 0) > remaining:
+                truncated = True
+                continue
+            messages = db.get_messages(session["id"], limit=remaining + 1)
+            if len(messages) > remaining:
+                # One lookahead row detects stale metadata; never cache a partial unit.
+                remaining = 0
+                truncated = True
+                continue
+            remaining -= len(messages)
+            unit = _build_session_unit(session, messages)
+            if cache is not None:
+                unit["fingerprint"] = _cache_module().session_fingerprint(session)
+                cache.store(unit)
+        if not any(bucket["day_key"] == date for bucket in unit["days"]):
+            continue
+        if len(units) >= max_sessions:
+            truncated = True
+            break
+        units.append(unit)
+
+    day = next((day for day in _daily_logs_from_units(units) if day["date"] == date), None)
+    if not truncated:
+        return day
+    if day is None:
+        day = {
+            "date": date,
+            "started_at_min": None,
+            "last_active_max": None,
+            "session_count": 0,
+            "message_count": 0,
+            "subjects": [],
+            "sessions": [],
+            "work_items": [],
+        }
+    day["truncated"] = True
+    return day
 
 
 def build_memory_notes(memory_dir: Path | None = None) -> dict:

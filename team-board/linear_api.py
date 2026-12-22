@@ -1,0 +1,98 @@
+"""The smallest Linear GraphQL client the board needs: standard library only, one request at a time."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+
+ENDPOINT = "https://api.linear.app/graphql"
+TIMEOUT_SECONDS = 20
+
+
+class LinearError(RuntimeError):
+    """Linear refused or could not be reached; the message is shown to the user as is."""
+
+    def __init__(self, message: str, *, refused: bool = False, retry_after: float | None = None):
+        super().__init__(message)
+        #: Linear understood the request and said no, so sending the same thing again cannot work.
+        self.refused = refused
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    """One mutation: ``field(input: value)``, plus ``id`` when it updates something that exists."""
+
+    field: str
+    input_type: str
+    value: dict
+    id: str | None = None
+
+
+class Linear:
+    def __init__(self, credential: Callable[[], str]):
+        #: Read on every request, so a renewed sign-in applies without a restart.
+        self._credential = credential
+
+    def query(self, text: str, **variables) -> dict:
+        return self._post(text, variables)
+
+    def change(self, changes: list[Change]) -> None:
+        """Send every change in one request. Linear runs them in order and stops at the first failure."""
+        if not changes:
+            return
+        params, calls, variables = [], [], {}
+        for n, c in enumerate(changes):
+            params.append(f"$v{n}: {c.input_type}!")
+            variables[f"v{n}"] = c.value
+            target = ""
+            if c.id is not None:
+                params.append(f"$id{n}: String!")
+                variables[f"id{n}"] = c.id
+                target = f"id: $id{n}, "
+            calls.append(f"c{n}: {c.field}({target}input: $v{n}) {{ success }}")
+        self._post(f"mutation({', '.join(params)}) {{ {' '.join(calls)} }}", variables)
+
+    def _post(self, text: str, variables: dict) -> dict:
+        key = self._credential()
+        if not key:
+            raise LinearError("Connect Linear to use the team board.")
+        # Personal keys are sent bare; sign-in tokens are bearer tokens.
+        header = key if key.startswith("lin_api_") else f"Bearer {key}"
+        request = urllib.request.Request(
+            ENDPOINT, json.dumps({"query": text, "variables": variables}).encode(),
+            {"Authorization": header, "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                answer = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise _refusal(exc) from exc
+        except (OSError, ValueError) as exc:
+            raise LinearError("Linear could not be reached. The board will retry.") from exc
+        if errors := answer.get("errors"):
+            raise LinearError(_message(errors), refused=True)
+        return answer["data"]
+
+
+def _refusal(exc: urllib.error.HTTPError) -> LinearError:
+    if exc.code == 429:
+        try:
+            wait = float(exc.headers.get("Retry-After") or 60)
+        except ValueError:
+            wait = 60.0
+        return LinearError("Linear asked us to slow down. The board will catch up shortly.", retry_after=wait)
+    if exc.code == 401:
+        return LinearError("Linear no longer accepts this sign-in. Connect it again.")
+    try:
+        return LinearError(_message(json.load(exc)["errors"]), refused=exc.code < 500)
+    except (OSError, ValueError, KeyError, TypeError):
+        return LinearError(f"Linear answered with an error ({exc.code}).")
+
+
+def _message(errors: list[dict]) -> str:
+    first = errors[0]
+    return first.get("extensions", {}).get("userPresentableMessage") or f"Linear refused: {first.get('message')}"

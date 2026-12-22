@@ -1,0 +1,328 @@
+# Cut down from Linear's published schema: https://github.com/linear/linear/blob/master/packages/sdk/src/schema.graphql
+
+type Query {
+  viewer: User!
+  team(id: String!): Team!
+  issues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int): IssueConnection!
+  attachmentsForURL(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, url: String!): AttachmentConnection!
+}
+
+type Mutation {
+  issueCreate(input: IssueCreateInput!): IssuePayload!
+  issueUpdate(id: String!, input: IssueUpdateInput!): IssuePayload!
+  attachmentCreate(input: AttachmentCreateInput!): AttachmentPayload!
+  issueRelationCreate(input: IssueRelationCreateInput!, overrideCreatedAt: DateTime): IssueRelationPayload!
+  commentCreate(input: CommentCreateInput!): CommentPayload!
+  workflowStateCreate(input: WorkflowStateCreateInput!): WorkflowStatePayload!
+}
+
+type User {
+  id: ID!
+  name: String!
+  title: String
+  app: Boolean!
+  active: Boolean!
+}
+
+type Team {
+  id: ID!
+  name: String!
+  states(after: String, before: String, filter: WorkflowStateFilter, first: Int, includeArchived: Boolean, last: Int): WorkflowStateConnection!
+  members(after: String, before: String, filter: UserFilter, first: Int, includeArchived: Boolean, includeDisabled: Boolean, last: Int): UserConnection!
+}
+
+input IssueFilter {
+  id: IssueIDComparator
+  team: TeamFilter
+  canceledAt: NullableDateComparator
+}
+
+type IssueConnection {
+  nodes: [Issue!]!
+  pageInfo: PageInfo!
+}
+
+type AttachmentConnection {
+  nodes: [Attachment!]!
+  pageInfo: PageInfo!
+}
+
+input IssueCreateInput {
+  assigneeId: String
+  completedAt: DateTime
+  createAsUser: String
+  createdAt: DateTime
+  cycleId: String
+  delegateId: String
+  description: String
+  displayIconUrl: String
+  dueDate: TimelessDate
+  estimate: Int
+  id: String
+  labelIds: [String!]
+  lastAppliedTemplateId: String
+  parentId: String
+  preserveSortOrderOnCreate: Boolean
+  priority: Int
+  prioritySortOrder: Float
+  projectId: String
+  projectMilestoneId: String
+  referenceCommentId: String
+  releaseIds: [String!]
+  slaBreachesAt: DateTime
+  slaStartedAt: DateTime
+  slaType: SLADayCountType
+  sortOrder: Float
+  sourceCommentId: String
+  stateId: String
+  subIssueSortOrder: Float
+  subscriberIds: [String!]
+  teamId: String!
+  templateId: String
+  title: String
+  useDefaultTemplate: Boolean
+}
+
+type IssuePayload {
+  success: Boolean!
+}
+
+input IssueUpdateInput {
+  addedLabelIds: [String!]
+  addedReleaseIds: [String!]
+  assigneeId: String
+  autoClosedByParentClosing: Boolean
+  cycleId: String
+  delegateId: String
+  description: String
+  dueDate: TimelessDate
+  estimate: Int
+  inheritsSharedAccess: Boolean
+  labelIds: [String!]
+  lastAppliedTemplateId: String
+  parentId: String
+  priority: Int
+  prioritySortOrder: Float
+  projectId: String
+  projectMilestoneId: String
+  releaseIds: [String!]
+  removedLabelIds: [String!]
+  removedReleaseIds: [String!]
+  slaBreachesAt: DateTime
+  slaStartedAt: DateTime
+  slaType: SLADayCountType
+  snoozedById: String
+  snoozedUntilAt: DateTime
+  sortOrder: Float
+  stateId: String
+  subIssueSortOrder: Float
+  subscriberIds: [String!]
+  teamId: String
+  title: String
+  trashed: Boolean
+}
+
+input AttachmentCreateInput {
+  commentBody: String
+  createAsUser: String
+  displayIconUrl: String
+  groupBySource: Boolean
+  iconUrl: String
+  id: String
+  issueId: String!
+  metadata: JSONObject
+  subtitle: String
+  title: String!
+  url: String!
+}
+
+type AttachmentPayload {
+  success: Boolean!
+}
+
+input IssueRelationCreateInput {
+  id: String
+  issueId: String!
+  relatedIssueId: String!
+  type: IssueRelationType!
+}
+
+scalar DateTime
+
+type IssueRelationPayload {
+  success: Boolean!
+}
+
+input CommentCreateInput {
+  body: String
+  createAsUser: String
+  createOnSyncedSlackThread: Boolean
+  createdAt: DateTime
+  displayIconUrl: String
+  doNotSubscribeToIssue: Boolean
+  documentContentId: String
+  id: String
+  initiativeId: String
+  initiativeUpdateId: String
+  issueId: String
+  parentId: String
+  postId: String
+  projectId: String
+  projectUpdateId: String
+  quotedText: String
+}
+
+type CommentPayload {
+  success: Boolean!
+}
+
+input WorkflowStateCreateInput {
+  color: String!
+  description: String
+  id: String
+  name: String!
+  position: Float
+  teamId: String!
+  type: String!
+}
+
+type WorkflowStatePayload {
+  success: Boolean!
+}
+
+input WorkflowStateFilter {
+  id: IDComparator
+  name: StringComparator
+}
+
+type WorkflowStateConnection {
+  nodes: [WorkflowState!]!
+  pageInfo: PageInfo!
+}
+
+input UserFilter {
+  id: IDComparator
+  name: StringComparator
+}
+
+type UserConnection {
+  nodes: [User!]!
+  pageInfo: PageInfo!
+}
+
+input IssueIDComparator {
+  eq: ID
+  in: [ID!]
+  neq: ID
+  nin: [ID!]
+}
+
+input TeamFilter {
+  id: IDComparator
+}
+
+input NullableDateComparator {
+  eq: DateTimeOrDuration
+  gt: DateTimeOrDuration
+  gte: DateTimeOrDuration
+  in: [DateTimeOrDuration!]
+  lt: DateTimeOrDuration
+  lte: DateTimeOrDuration
+  neq: DateTimeOrDuration
+  nin: [DateTimeOrDuration!]
+  null: Boolean
+  timezone: String
+  today: Boolean
+}
+
+type Issue {
+  id: ID!
+  title: String!
+  description: String
+  state: WorkflowState!
+  parent: Issue
+  assignee: User
+  creator: User
+  inverseRelations(after: String, before: String, first: Int, includeArchived: Boolean, last: Int): IssueRelationConnection!
+  attachments(after: String, before: String, filter: AttachmentFilter, first: Int, includeArchived: Boolean, last: Int): AttachmentConnection!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}
+
+type Attachment {
+  id: ID!
+  url: String!
+  title: String!
+  metadata: JSONObject!
+  issue: Issue!
+}
+
+scalar TimelessDate
+
+enum SLADayCountType {
+  all
+  onlyBusinessDays
+}
+
+scalar JSONObject
+
+enum IssueRelationType {
+  blocks
+  duplicate
+  related
+  similar
+}
+
+input IDComparator {
+  eq: ID
+  in: [ID!]
+  neq: ID
+  nin: [ID!]
+}
+
+input StringComparator {
+  contains: String
+  containsIgnoreCase: String
+  containsIgnoreCaseAndAccent: String
+  endsWith: String
+  eq: String
+  eqIgnoreCase: String
+  in: [String!]
+  neq: String
+  neqIgnoreCase: String
+  nin: [String!]
+  notContains: String
+  notContainsIgnoreCase: String
+  notEndsWith: String
+  notStartsWith: String
+  startsWith: String
+  startsWithIgnoreCase: String
+}
+
+type WorkflowState {
+  id: ID!
+  name: String!
+  type: String!
+}
+
+scalar DateTimeOrDuration
+
+type IssueRelationConnection {
+  nodes: [IssueRelation!]!
+  pageInfo: PageInfo!
+}
+
+input AttachmentFilter {
+  id: IDComparator
+  url: StringComparator
+}
+
+type IssueRelation {
+  id: ID!
+  type: String!
+  issue: Issue!
+  relatedIssue: Issue!
+}

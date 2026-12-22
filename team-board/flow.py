@@ -260,7 +260,9 @@ class Board:
         if missing:
             raise FlowError(f"Choose who gets “{missing[0]}” first.")
         for draft in drafts:
-            self._put(replace(draft, status=Status.INBOX))
+            # A piece dropped from the plan was never handed out, so nothing can wait on it.
+            waits = tuple(b for b in draft.blocked_by if self[b].status is not Status.CANCELED)
+            self._put(replace(draft, status=Status.INBOX, blocked_by=waits))
         self._put(replace(task, status=Status.DELEGATED, note=""))
 
     @_action
@@ -338,6 +340,12 @@ class Board:
                 self._put(replace(current, status=Status.CANCELED))
             stack.extend(self.pieces(current.id))
         self._roll_up(task.parent)
+
+    @_action
+    def settle(self) -> None:
+        """Catch up with pieces that were closed outside the board, straight in Linear."""
+        for task in list(self.tasks.values()):
+            self._roll_up(task.id)
 
     # -- internals -------------------------------------------------------------------------------
 

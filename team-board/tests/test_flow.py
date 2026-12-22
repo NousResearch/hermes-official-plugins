@@ -110,6 +110,15 @@ def test_dependencies_hold_a_piece_until_the_other_is_approved():
         b.plan("jordan", find(b, "Release").id, [Draft("A", after=(1,)), Draft("B", after=(0,))])
 
 
+def test_dropping_a_draft_frees_the_pieces_that_waited_on_it():
+    b = board()
+    b.launch("jordan", "Release")
+    b.plan("jordan", find(b, "Release").id, [Draft("Build", assignee="casey"), Draft("Test", assignee="taylor", after=(0,))])
+    b.cancel("jordan", find(b, "Build").id)
+    b.send("jordan", find(b, "Release").id)
+    assert find(b, "Test").blocked_by == ()
+
+
 def test_agents_never_act_alone_where_a_human_is_required():
     auto = [Person(p.id, p.name, p.title, manager=p.manager, auto_start=True, auto_follow_up=True) for p in TEAM]
     b = board(auto)

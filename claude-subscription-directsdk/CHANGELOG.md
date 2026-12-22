@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-22
+
+### Added
+
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, gets the `[1m]` route, a 1M window, its `[1m]` row in the model list and 1M capabilities, from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. A 1M window the API refuses for such a model is named in the error (restart Hermes) and recorded, so the next process runs that model at 200K.
+
 ## [0.5.9] - 2026-12-22
 
 ### Fixed

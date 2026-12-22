@@ -19,9 +19,16 @@ as too large, but this conversation is only 128K" error that blames the server.
   `200_000`. Returning `None` for a plain id is a regression, whatever the reason.
   `tests/test_directsdk_models.py::test_catalog_windows_match_explicit_native_routes` guards it;
   do not weaken the unpinned assertions.
-- `native_model()` appends `[1m]` only for ids pinned at 1M. An unpinned id is sent bare and
-  reported as 200K. A user typing a brand-new id gets a working 200K session, never a broken
-  1M one.
+- `native_model()` appends `[1m]` for ids pinned at 1M and, by ONE family rule
+  (`model_catalog.context_window`), for an unpinned id of a family whose newest pinned model is 1M and that is at least
+  that new (read from `CONTEXT_WINDOWS`, never a second table): a new Opus/Sonnet/Fable/Mythos/Haiku gets 1M with no pin.
+  Every other unpinned id (older than its family's newest pin, or of a family whose newest pin is 200K) is sent bare
+  and reported as 200K: a brand-new id outside the rule gets a working 200K session, never a broken 1M one. A 1M
+  window the API refused is recorded (`claude-code-no-1m.json`) and that model runs bare at 200K from the next
+  process. Route, window, discovery rows and `model_capabilities` all read the frozen snapshot.
+- The table is now needed only for exceptions: a model whose window differs from its family's rule (a 200K model in
+  a 1M family, or the first 1M model of a new family), and the thinking policy of pinned models.
+
 - Discovery lists every model the CLI advertises; the pinned table adds metadata only. Never
   filter the picker down to the table.
 - The installed Claude Code's own `initialize` answer (recorded per binary by `cli_facts`; version facts, not

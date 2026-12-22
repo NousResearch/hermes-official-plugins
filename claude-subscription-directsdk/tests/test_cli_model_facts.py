@@ -139,7 +139,7 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
     facts = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-models.json"
     recorded = json.loads(facts.read_text())
     for entry in recorded["binaries"].values():
-        entry["aliases"] = {"opus": "claude-mythos-5-2", "sonnet": ["claude-sonnet-9"], "haiku": "../../etc/x"}
+        entry["aliases"] = {"opus": "claude-mythos-5-2", "sonnet": ["claude-sonnet-9"], "haiku": "not a model id"}
     facts.write_text(json.dumps(recorded))
     profile = _load_plugin(home, monkeypatch)
     assert route(profile.create_client(), "opus")[0] == "claude-opus-5-6[1m]"

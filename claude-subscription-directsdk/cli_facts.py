@@ -10,9 +10,11 @@ The request path only reads this file; the pinned table in ``model_catalog`` sta
 supplies the 1M windows.
 """
 import json
+import re
 import os
 import tempfile
 import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -86,7 +88,7 @@ def from_picker(rows, version=None):
     (granted per organization, so the answer would be one account's). ``models`` holds each model's
     thinking facts. A row without ``supportsThinkingOff`` says nothing about thinking, so its model keeps the pinned
     policy; on a row that has it, an absent ``supportsAdaptiveThinking`` means no adaptive thinking (Haiku 4.5)."""
-    aliases, models = {}, {}
+    aliases, models, listed = {}, {}, []
     rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     # A model's own row (`opus`, `claude-opus-4-6`) before a picker-only row naming it (`default`).
     rows.sort(key=lambda row: str(row.get('value') or '').removesuffix('[1m]') in _PICKER_ONLY)
@@ -95,6 +97,8 @@ def from_picker(rows, version=None):
         value = str(row.get('value') or '').removesuffix('[1m]')
         if not resolved:
             continue
+        if CLAUDE_MODEL_ID.fullmatch(resolved) and resolved not in listed:
+            listed.append(resolved)  # every model the CLI announces, thinking flags or not
         if value in FAMILY_ALIASES and family_target(value, {'aliases': {value: resolved}}) is not None:
             aliases.setdefault(value, resolved)
         levels = row.get('supportedEffortLevels')
@@ -106,7 +110,7 @@ def from_picker(rows, version=None):
                 'adaptive': row.get('supportsAdaptiveThinking') is True,
                 'efforts': [str(level) for level in levels] if isinstance(levels, list) and levels else None,
             }
-    return {'claude_code_version': version, 'aliases': aliases, 'models': models}
+    return {'claude_code_version': version, 'aliases': aliases, 'models': models, 'listed': listed}
 
 
 def _read(path):
@@ -139,8 +143,10 @@ def load(resolved):
     # Only the four family aliases, each onto a Claude model id that is not access-gated; any other alias (a hand
     # edit, another version's shape) is dropped and that alias keeps its pinned target.
     aliases = facts.get('aliases') if isinstance(facts.get('aliases'), dict) else {}
+    listed = facts.get('listed') if isinstance(facts.get('listed'), list) else []
     return {**facts, 'aliases': {alias: aliases[alias] for alias in FAMILY_ALIASES
-                                 if family_target(alias, {'aliases': aliases}) is not None}}
+                                 if family_target(alias, {'aliases': aliases}) is not None},
+            'listed': [model for model in listed if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)]}
 
 
 def _well_formed(facts):
@@ -188,34 +194,55 @@ def save(resolved, facts, asked=None):
 
 
 NO_LONG_CONTEXT_FILE = 'claude-code-no-1m.json'
+NO_LONG_CONTEXT_TTL_S = 7 * 24 * 3600  # a refusal is retried after a week, or by the next plugin version
 
 
-def no_long_context():
-    """Model ids the API refused a 1M window for in this Hermes home (any binary: it is the model's answer)."""
+def plugin_version():
+    """``version`` from the plugin.yaml next to this file, or None."""
+    try:
+        text = Path(__file__).with_name('plugin.yaml').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    match = re.search(r'^version:\s*["\']?([^\s"\']+)', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _refusals():
     folder = state_dir()
     try:
-        value = json.loads((folder / NO_LONG_CONTEXT_FILE).read_text(encoding='utf-8')) if folder else []
+        value = json.loads((folder / NO_LONG_CONTEXT_FILE).read_text(encoding='utf-8')) if folder else {}
     except (OSError, ValueError):
-        return []
-    return [model for model in value if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)] \
-        if isinstance(value, list) else []
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def no_long_context(now=None):
+    """Model ids the API refused a 1M window for in this Hermes home (any binary: it is the model's answer), each
+    for a week and only under the plugin version that recorded it."""
+    now, version = time.time() if now is None else now, plugin_version()
+    return sorted(model for model, entry in _refusals().items()
+                  if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model) and isinstance(entry, dict)
+                  and entry.get('plugin_version') == version and now - float(entry.get('at') or 0) < NO_LONG_CONTEXT_TTL_S)
 
 
 def record_no_long_context(model):
-    """Remember that the API refused ``model``'s 1M window, so the next process runs it at 200K (atomic write)."""
+    """Remember that the API refused ``model``'s 1M window, so the next process runs it at 200K (atomic write).
+    True only when it is on disk."""
     folder = state_dir(create=True)
     if folder is None or not CLAUDE_MODEL_ID.fullmatch(model or ''):
         return False
-    refused = no_long_context()
-    if model in refused:
-        return True
+    live = set(no_long_context())
+    entries = {key: value for key, value in _refusals().items() if key in live}  # expired / old-version ones drop
+    entries[model] = {'at': time.time(), 'plugin_version': plugin_version()}
+    tmp = None
     try:
         handle, tmp = tempfile.mkstemp(prefix='.claude-code-no-1m-', dir=folder)
         with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            json.dump(sorted({*refused, model}), out, indent=1)
+            json.dump(entries, out, indent=1, sort_keys=True)
         os.replace(tmp, folder / NO_LONG_CONTEXT_FILE)
     except OSError:
-        with suppress(OSError, UnboundLocalError):
-            os.unlink(tmp)
+        if tmp:
+            with suppress(OSError):
+                os.unlink(tmp)
         return False
     return True

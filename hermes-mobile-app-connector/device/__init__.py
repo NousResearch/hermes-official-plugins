@@ -14,6 +14,7 @@ from urllib.parse import quote
 from .bridge import (
     CONTACT_FIELDS,
     HEALTH_INTERVALS,
+    HEALTH_MEAL_TYPES,
     HEALTH_METRICS,
     HEALTH_WRITE_METRICS,
     REMINDER_PRIORITIES,
@@ -309,6 +310,7 @@ def register(ctx):
     log_entries = {"type": "array", "minItems": 1, "maxItems": 20, "description": "Entries saved at the same time. Units are fixed: water mL, caffeine mg, sodium mg, dietary_energy kcal, protein/carbohydrates/fat/sugar/fiber g, weight kg, body_fat percent (e.g. 21.5), mindful_minutes minutes (the session ends at date).",
                    "items": {"type": "object", "additionalProperties": False, "required": ["metric", "value"],
                              "properties": {"metric": {"type": "string", "enum": sorted(HEALTH_WRITE_METRICS)}, "value": {"type": "number", "exclusiveMinimum": 0}}}}
+    meal_type = {"type": "string", "enum": sorted(HEALTH_MEAL_TYPES), "description": "Optional meal category for nutrition entries (breakfast, lunch, dinner, snack). A hint only: Apple Health has no meal category, and Android saves it to Health Connect only if the app version supports it. Do not claim the category was saved."}
     day = {"type": "string", "description": "A date as YYYY-MM-DD: an all-day reminder, with no time and no alert"}
     reminder_list = {"type": "string", "description": "The title of a Reminders list, matched case-insensitively. Use list_id when a list result named it."}
     reminder_list_id = {"type": "string", "description": "The id of a Reminders list from lists in a mobile_reminders_list result"}
@@ -350,7 +352,7 @@ def register(ctx):
          "sleep gives asleep, in-bed, awake and stage hours (core, deep, REM) plus nights (each with its stages); mindfulness gives sessions, total minutes and series; workouts lists up to 60 newest workouts with activity_type, duration, source, statistics (energy, distance, heart rate, power, cadence, ...), elevation, weather, laps, pauses, effort scores and multisport activities. "
          "Unshared categories are omitted; null means no readable data, never zero."), {"start": date, "end": date, "metrics": metrics, "interval": interval}, ["start", "end"]),
         ("mobile_health_log", "health.log", "Log entries to Apple Health, only in categories this agent may log (health_write_metrics in mobile_devices), such as a glass of water, a coffee, a meal's nutrients, a weight reading or a meditation. Confirm amounts the user did not state before logging. Each entry becomes its own Health sample; nothing existing is changed or deleted.",
-         {"entries": log_entries, "date": {"type": "string", "description": "ISO 8601 date and time with timezone when it happened. Defaults to now; at most a year ago."}, "food": {"type": "string", "description": "Optional food or drink name, saved with nutrition entries."}}, ["entries"]),
+         {"entries": log_entries, "date": {"type": "string", "description": "ISO 8601 date and time with timezone when it happened. Defaults to now; at most a year ago."}, "food": {"type": "string", "description": "Optional food or drink name, saved with nutrition entries."}, "meal_type": meal_type}, ["entries"]),
         ("mobile_location", "location.current", "Request current location. Background requests may be unavailable; inspect timestamp and accuracy.", {}, []),
         ("mobile_alarms_list", "alarms.list", "List the alarms and timers Hermes Agent set on the device for this agent, with their id, label, kind, state, and schedule or fire time. Alarms in Apple's Clock app are not visible.", {}, []),
         ("mobile_alarm_create", "alarms.create", "Set one alarm on the device that rings through Silent mode and Focus. Pass either at (one alarm at a date and time) or time (HH:MM on the device's clock, the next occurrence), optionally with weekdays to repeat weekly. The user can snooze it.", {"at": date, "time": {"type": "string", "description": "24-hour HH:MM in the device's local time"}, "weekdays": {"type": "array", "items": {"type": "string", "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]}, "description": "Repeat on these days. Only with time."}, "label": {"type": "string", "description": "Short title shown when it rings, at most 100 characters"}}, []),

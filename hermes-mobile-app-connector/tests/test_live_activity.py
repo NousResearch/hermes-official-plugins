@@ -535,6 +535,87 @@ class HookTests(unittest.TestCase):
             release.set()
 
 
+class WorkerLifecycleTests(unittest.TestCase):
+    """``unload()`` ends the worker so gateway plugin reloads do not leak a
+    ``hermes-push-activity`` thread per reload (issue #1073: 170 threads observed
+    in one gateway process; hermes-agent#170974 triggers the reloads)."""
+
+    POLL_DEADLINE_SECONDS = 2.0
+    JOIN_TIMEOUT_SECONDS = 2.0
+
+    @staticmethod
+    def _live_workers():
+        return [t for t in threading.enumerate()
+                if t.name == "hermes-push-activity" and t.is_alive()]
+
+    def _wait_for_worker(self, tracker):
+        deadline = time.monotonic() + self.POLL_DEADLINE_SECONDS
+        while tracker._worker is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(tracker._worker, "worker thread never spawned")
+        return tracker._worker
+
+    def test_unload_stops_the_worker_thread(self):
+        baseline = len(self._live_workers())
+        t = activity.Tracker(post=lambda relay, snapshot: None)
+        t.begin("s1", profile="default", relay=RELAY)
+        worker = self._wait_for_worker(t)
+        self.assertTrue(worker.is_alive(), "worker exited before unload could stop it")
+        t.unload()
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "unload left the hermes-push-activity worker alive")
+        self.assertEqual(len(self._live_workers()), baseline,
+                         "unload leaked a hermes-push-activity thread")
+
+    def test_repeated_reload_cycles_do_not_leak_threads(self):
+        # Simulates the gateway plugin-reload loop (one fresh Tracker per cycle,
+        # as adapter.py's _activity() mints on the new module copy).
+        baseline = len(self._live_workers())
+        for cycle in range(10):
+            t = activity.Tracker(post=lambda relay, snapshot: None)
+            t.begin(f"s{cycle}", profile="default", relay=RELAY)
+            worker = self._wait_for_worker(t)
+            t.unload()
+            worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+            self.assertFalse(worker.is_alive(),
+                             f"cycle {cycle}: unload left the worker alive")
+        self.assertEqual(len(self._live_workers()), baseline,
+                         "plugin reload cycles leaked hermes-push-activity threads")
+
+    def test_a_late_hook_after_unload_does_not_spawn_a_zombie_worker(self):
+        baseline = len(self._live_workers())
+        t = activity.Tracker(post=lambda relay, snapshot: None)
+        t.begin("s1", profile="default", relay=RELAY)
+        worker = self._wait_for_worker(t)
+        t.unload()
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "unload failed to stop the worker")
+        # A hook of a late turn (a session on another thread) arrives after unload.
+        t.begin("s2", profile="default", relay=RELAY)
+        t.tool_started("s2")
+        time.sleep(0.1)  # Give any zombie worker a moment to spawn and post.
+        self.assertEqual(len(self._live_workers()), baseline,
+                         "a late hook after unload spawned a zombie worker")
+
+    def test_unload_from_inside_the_worker_does_not_deadlock(self):
+        # A posted snapshot that itself triggers unload (e.g. logging into a
+        # handler that tears the plugin down) must not deadlock on self-join.
+        from_worker = threading.Event()
+
+        def post(relay, snapshot):
+            if not from_worker.is_set():
+                from_worker.set()
+                tracker.unload()
+
+        tracker = activity.Tracker(post=post)
+        tracker.begin("s1", profile="default", relay=RELAY)
+        self.assertTrue(from_worker.wait(timeout=2.0), "worker never posted")
+        if tracker._worker is not None:
+            tracker._worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+            self.assertFalse(tracker._worker.is_alive(),
+                             "worker survived its own unload")
+
+
 class ManifestTests(unittest.TestCase):
     def registered_hooks(self):
         with tempfile.TemporaryDirectory() as home:

@@ -32,6 +32,26 @@ USER_GUIDE_URL = "https://ai.dev/connect"
 UNPAID_SERVICES_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
 GOOGLE_ACCOUNT_CONNECTIONS_URL = "https://myaccount.google.com/connections"
 AVAILABLE_REGIONS_URL = "https://ai.google.dev/gemini-api/docs/available-regions"
+
+
+# Opt-in for users who already route a spent Ultra allowance themselves: with
+# ``providers.google-ai-ultra.fallback_on_allowance_limit: true`` the allowance 429 lets core walk the
+# configured ``fallback_providers`` chain (core still posts its fallback notice). Unset, ``false`` or any
+# non-boolean value keeps the default: the turn pauses on the allowance notice.
+ALLOWANCE_FALLBACK_SETTING = "fallback_on_allowance_limit"
+ULTRA_PROVIDER_ID = "google-ai-ultra"
+
+
+def allowance_fallback_enabled() -> bool:
+    """True only when the user set ``providers.google-ai-ultra.fallback_on_allowance_limit: true``."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    except Exception:  # an unreadable config keeps the default pause; never fail the request over it
+        return False
+    providers = config.get("providers") if isinstance(config, dict) else None
+    entry = providers.get(ULTRA_PROVIDER_ID) if isinstance(providers, dict) else None
+    return isinstance(entry, dict) and entry.get(ALLOWANCE_FALLBACK_SETTING) is True
 API_KEY_URL = "https://aistudio.google.com/apikey"
 ANTIGRAVITY_URL = "https://antigravity.google/"
 
@@ -443,7 +463,7 @@ def _classify_429(
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=allowance_fallback_enabled(),
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -851,7 +871,7 @@ class QuotaCooldownTracker:
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=allowance_fallback_enabled(),
             raw_code="too_many_requests",
         )
 
@@ -1008,7 +1028,9 @@ def classify_profile_api_error(
     """``ProviderProfile.classify_api_error`` hook for Google AI Ultra plan failures.
 
     Ensures monthly allowance limits, plan eligibility rejections, region blocks, and unsupported
-    models pause cleanly without blind retries or silent provider failover.
+    models pause cleanly without blind retries or silent provider failover. The one exception is a
+    spent monthly allowance when the user opted in with ``fallback_on_allowance_limit`` (see
+    :func:`allowance_fallback_enabled`).
     """
     details = getattr(error, "details", None)
     if isinstance(details, dict) and details.get("kind") and details.get("failover_reason"):

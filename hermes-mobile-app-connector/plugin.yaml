@@ -9,6 +9,7 @@ provides_tools:
   - mobile_request_result
   - mobile_calendar_events
   - mobile_calendar_create
+  - mobile_calendar_update
   - mobile_reminders_list
   - mobile_reminder_create
   - mobile_reminder_complete

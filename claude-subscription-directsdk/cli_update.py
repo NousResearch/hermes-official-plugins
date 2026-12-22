@@ -18,6 +18,7 @@ exact version the registry names as newest; any other such copy is skipped and l
 """
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -93,14 +94,29 @@ def maybe_update(command=None, env=None):
         _logger.debug('claude-subscription-directsdk: Claude Code update check failed', exc_info=True)
 
 
+MAX_FAILURES = 64  # far past the cap: a larger count is a corrupt record
+
+
+def _last_attempt(record, now):
+    """The recorded attempt time, or None when it is not a finite number at or before ``now`` (corrupt, or a clock
+    that moved back): no prior attempt, so a retry is never held off past the cap by a bad timestamp."""
+    value = record.get('last_attempt')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value > now:
+        return None
+    return float(value)
+
+
 def _failures(record, version, now):
     """Consecutive failed attempts for ``version``; an attempt that never recorded an outcome and is older than the
-    stale-lock deadline died mid-update and counts as one. None while an attempt may still be running."""
+    stale-lock deadline died mid-update and counts as one. None while an attempt may still be running. A record that
+    does not validate (bad time, failures not a small non-negative int) counts as no prior attempt: 0."""
     if record.get('attempted_plugin_version') != version:
         return 0
-    failures = int(record.get('failures') or 0)
+    last, failures = _last_attempt(record, now), record.get('failures', 0)
+    if last is None or isinstance(failures, bool) or not isinstance(failures, int) or not 0 <= failures <= MAX_FAILURES:
+        return 0
     if record.get('outcome') is None:
-        if now - float(record.get('last_attempt') or 0) < STALE_LOCK_S:
+        if now - last < STALE_LOCK_S:
             return None
         failures += 1
     return failures
@@ -117,8 +133,8 @@ def _due(record, version, now=None):
         return False
     if failures == 0:
         return True
-    backoff = min(BACKOFF_S * 2 ** (failures - 1), BACKOFF_CAP_S)
-    return now - float(record.get('last_attempt') or 0) >= backoff
+    backoff = min(BACKOFF_S * 2 ** (min(failures, 8) - 1), BACKOFF_CAP_S)
+    return now - _last_attempt(record, now) >= backoff  # validated by _failures (a failure count implies a time)
 
 
 def _read(path):
@@ -269,9 +285,15 @@ def _postinstall(resolved, command, env, output):
         return {'postinstall': f'could not run: {error}'}
 
 
+_CMD_SPECIAL = set(' \t&|^<>()%!"')
+
+
 def _shell(argv):
-    """``argv`` as a command line the user can paste on this platform."""
-    return subprocess.list2cmdline(argv) if os.name == 'nt' else ' '.join(shlex.quote(str(part)) for part in argv)
+    """``argv`` as a command line the user can paste on this platform: shlex.quote on POSIX; on Windows each part with
+    a space or a cmd metacharacter is wrapped in double quotes (inside them cmd takes & | ^ < > ( ) literally)."""
+    if os.name != 'nt':
+        return ' '.join(shlex.quote(str(part)) for part in argv)
+    return ' '.join(f'"{part}"' if _CMD_SPECIAL & set(str(part)) else str(part) for part in argv)
 
 
 def _repair_hint(resolved, command):

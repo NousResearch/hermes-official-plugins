@@ -172,8 +172,15 @@ def npm_global_prefix(exe):
     return prefix
 
 
-def update_command(resolved, env):
-    """The command that updates the Claude Code ``resolved`` runs, or None to leave it alone.
+UP_TO_DATE = ('up to date',)  # update_command's answer when the npm copy already is the newest version
+# npm 12 blocks dependencies' install scripts by default, and Claude Code's postinstall is what downloads the native
+# binary: without it the package's bin/claude.exe stays a ~1 KB stub that answers every call with "claude native
+# binary not installed". Older npm (10.9) accepts the flag and installs as before.
+ALLOW_SCRIPTS = '--allow-scripts=' + PACKAGE
+
+
+def update_command(resolved, env, before=None):
+    """The command that updates the Claude Code ``resolved`` runs, UP_TO_DATE, or None to leave it alone.
 
     Claude Code's own ``claude update``, except for npm copies outside npm's global folder, which it misses (it
     updates npm's global folder instead; measured on 2.1.346). Of those, only npm's link to a user-owned
@@ -196,7 +203,38 @@ def update_command(resolved, env):
     latest = _npm_answer([npm, 'view', PACKAGE, 'version'], env)
     if not re.fullmatch(r'\d+\.\d+\.\d+', latest):
         return None
-    return [npm, 'install', '--global', '--prefix', str(prefix), f'{PACKAGE}@{latest}']
+    if latest == before:
+        return UP_TO_DATE  # npm is never run for the version already installed
+    return [npm, 'install', '--global', ALLOW_SCRIPTS, '--prefix', str(prefix), f'{PACKAGE}@{latest}']
+
+
+def _postinstall(resolved, command, env, output):
+    """Run the npm package's own postinstall (``node -e "require('./install.cjs')"`` in the package, as npm does)
+    for a copy whose binary does not answer; the node next to the npm that installed it, else PATH's. Returns the
+    record fields, or {} when the copy is not an npm package with install.cjs."""
+    modules = cli_facts.npm_modules(resolved[0])
+    package = modules.joinpath(*cli_facts.PACKAGE_PARTS) if modules else None
+    if package is None or not (package / 'install.cjs').is_file():
+        return {}
+    npm = Path(command[0]) if command and Path(command[0]).name.startswith('npm') else None
+    sibling = npm.parent / ('node.exe' if os.name == 'nt' else 'node') if npm else None
+    node = str(sibling) if sibling and sibling.is_file() else shutil.which('node', path=env.get('PATH') or os.defpath)
+    if node is None:
+        return {'postinstall': 'no node to run install.cjs'}
+    try:
+        with open(output, 'a', encoding='utf-8', errors='replace') as log:
+            run = subprocess.run([node, '-e', "require('./install.cjs')"], cwd=str(package), stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=subprocess.STDOUT, env=env, timeout=TIMEOUT_S, **no_window_kwargs())
+        return {'postinstall': f'exit {run.returncode}'}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {'postinstall': f'could not run: {error}'}
+
+
+def _repair_hint(resolved):
+    modules = cli_facts.npm_modules(resolved[0])
+    if modules is not None:
+        return f"node {modules.joinpath(*cli_facts.PACKAGE_PARTS, 'install.cjs')}"
+    return f'{resolved[0]} update (or reinstall Claude Code)'
 
 
 def _npm_answer(argv, env):
@@ -236,28 +274,41 @@ def _update_locked(folder, command, env, version):
         resolved = _resolve(command or ([pinned] if pinned else None), child)
         if resolved is None:
             return  # nothing installed to update; checked again next time
-        command = update_command(resolved, child)
-        record = {'plugin_version': version, 'claude_code': resolved[0], 'command': command,
+        before = _version(resolved, child)
+        command = update_command(resolved, child, before)
+        record = {'plugin_version': version, 'claude_code': resolved[0],
+                  'command': None if command is UP_TO_DATE else command,
                   'pinned_by': OVERRIDE_ENV if child.get(OVERRIDE_ENV) else None,
-                  'before': _version(resolved, child), 'started_at': time.time()}
+                  'before': before, 'started_at': time.time()}
         # Stamped before it runs: an update that dies with this process is not retried by every later one.
         _write(folder / STAMP, record)
-        if command is None:
+        if command is UP_TO_DATE:
+            record.update(outcome='current', after=before, last_line='already the newest version; npm not run')
+        elif command is None:
             record['outcome'] = ('skipped: an npm copy that `claude update` would miss and that is not npm\'s link '
                                  'to a global prefix you own; update it yourself')
         else:
             record.update(_run(command, child, folder / OUTPUT))
             record['after'] = _version(resolved, child)
-            if record.get('outcome') is None:
-                # `claude update` can print an error and still exit 0 (2.1.346 on an unwritable npm folder).
+            if record['after'] is None:
+                # The update left a binary that does not answer (npm skipped the postinstall that downloads it):
+                # run the package's own postinstall once, then look again.
+                record.update(_postinstall(resolved, command, child, folder / OUTPUT))
+                record['after'] = _version(resolved, child)
+            if record['after'] is None:
+                # Still broken: failed, and not stamped as done for this version, so the next start tries again.
+                record.pop('error_seen', None)
+                record.update(outcome='failed', plugin_version=None, attempted_plugin_version=version,
+                              repair=_repair_hint(resolved))
+            elif record.get('outcome') is None:
+                # `claude update` can print an error and still exit 0 (2.1.346 on an unwritable npm folder). The binary
+                # answers here, so a version it did not have before (none, when it was broken) is an update.
                 failed = record.pop('error_seen') or record.get('returncode') != 0
-                known = None not in (record['before'], record['after'])
-                if known and record['after'] != record['before']:
+                if record['after'] != record['before']:
                     record['outcome'] = 'updated'
-                elif failed:
-                    record['outcome'] = 'failed'
-                else:  # unverified: Claude Code's version could not be read before or after
-                    record['outcome'] = 'current' if known else 'unverified'
+                else:
+                    record['outcome'] = 'failed' if failed else 'current'
+
         record['finished_at'] = time.time()
         _write(folder / STAMP, record)
         before, after = record.get('before'), record.get('after')
@@ -267,6 +318,10 @@ def _update_locked(folder, command, env, version):
         elif record['outcome'] == 'current':
             _logger.info('claude-subscription-directsdk: Claude Code %s is current for plugin %s (%s)', before, version,
                          record.get('last_line') or 'no output')
+        elif record.get('repair'):
+            _logger.warning('claude-subscription-directsdk: Claude Code at %s does not start after its update for plugin '
+                            '%s (%s); repair it with: %s', resolved[0], version, record.get('postinstall') or
+                            record.get('last_line') or 'no output', record['repair'])
         else:
             _logger.warning('claude-subscription-directsdk: Claude Code update for plugin %s did not complete (%s%s)',
                             version, record['outcome'], '; ' + record['last_line'] if record.get('last_line') else '')

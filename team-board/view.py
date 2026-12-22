@@ -22,7 +22,7 @@ def actions(board: Board, me: str, task: Task) -> list[str]:
             out += ["self"] if task.human_only else ["agent", "swarm", "self"]
         if not handed:
             out.append("decline")
-    if mine and not drafts and task.status in (Status.WORKING, Status.WRAP_UP):
+    if mine and task.status in (Status.WORKING, Status.WRAP_UP):
         out.append("finish")
     if mine and task.status is Status.WORKING:
         out.append("stop")

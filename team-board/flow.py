@@ -296,10 +296,14 @@ class Board:
 
     @_action
     def finish(self, by: str, task_id: str, result: str) -> None:
-        """Hand finished work back. Work you gave yourself needs nobody's approval."""
+        """Hand finished work back. Work you gave yourself needs nobody's approval.
+
+        The person has the last word: follow-ups their agent proposed and they never sent are dropped.
+        """
         task = self.mine(by, task_id, Status.WORKING, Status.WRAP_UP)
-        if any(p.status is Status.DRAFT for p in self.pieces(task_id)):
-            raise FlowError("There are follow-ups you have not sent. Send or clear them first.")
+        for piece in self.pieces(task_id):
+            if piece.status is Status.DRAFT:
+                self._put(replace(piece, status=Status.CANCELED))
         alone = task.handed_by == by
         self._put(replace(task, status=Status.DONE if alone else Status.REVIEW, result=result.strip(), note=""))
         if alone:

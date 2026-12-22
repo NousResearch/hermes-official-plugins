@@ -228,7 +228,7 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
             </Button>
           )}
           {can('finish') && !run && (
-            <Button onClick={() => setAsking('finish')} size="sm">
+            <Button onClick={() => setAsking('finish')} size="sm" variant={can('send') ? 'secondary' : 'default'}>
               {task.status === 'wrap_up' ? "It's complete" : 'Mark finished'}
             </Button>
           )}

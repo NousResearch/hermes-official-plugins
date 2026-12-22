@@ -129,6 +129,21 @@ def test_each_returned_piece_is_checked_once(office):
     assert alex.mind.calls == [("piece", "Budget")] * 2
 
 
+def test_the_person_can_overrule_an_agent_that_keeps_finding_gaps(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    root = alex.act("launch", title="Budget", plan=True)["tasks"][0]["id"]
+    [*_, piece] = [t for t in alex.view()["tasks"] if t["assignee"] == "sam"]
+    alex.act("plan", root, drafts=[{"title": piece["title"], "assignee": "sam"}])
+    alex.act("send", root)
+    task = sam.task(piece["title"])
+    sam.act("self", task["id"])
+    sam.act("finish", task["id"], text="v1")
+    alex.act("approve", task["id"])
+    assert [t["title"] for t in alex.view()["tasks"] if t["status"] == "draft"] == ["Offline mode"]
+    alex.act("finish", root, text="Good enough")
+    assert {t["title"]: t["status"] for t in alex.view()["tasks"]} == {"Budget": "done", piece["title"]: "done"}
+
+
 def test_an_agent_that_stops_to_ask_puts_the_task_in_front_of_its_person(office):
     sam = Desk(office, "sam")
     task = sam.act("launch", title="Pick a bank")["tasks"][0]["id"]

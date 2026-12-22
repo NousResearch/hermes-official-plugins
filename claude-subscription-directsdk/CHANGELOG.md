@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-22
+
+### Added
+
+- The installed Claude Code now decides which models exist. The plugin records what Claude Code itself says about its models (its zero-inference `initialize` answer, per installed binary), and the `opus`, `sonnet`, `haiku` and `fable` aliases, thinking-off support, adaptive-thinking support and effort levels follow it, so a new model works after `claude update` alone and an older Claude Code never receives a model it predates (on Claude Code 2.1.346 `opus` is Opus 5.5 again, not 5.6). The pinned table is the fallback until Claude Code has answered once, and still supplies each pinned model's 1M window; a model only Claude Code knows runs at its 200K default until it is pinned.
+- Updating the plugin updates Claude Code: the first time a process uses the provider under a new plugin version, Claude Code's own `claude update` runs once in the background (an npm copy outside npm's global folder is updated in its own folder instead). An exported `DISABLE_AUTOUPDATER` skips it. A model refused because Claude Code is too old now says to run `claude update`.
+
 ## [0.5.7] - 2026-12-21
 
 ### Added

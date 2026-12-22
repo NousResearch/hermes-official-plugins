@@ -11,6 +11,7 @@ pinned catalog rather than failing setup.
 """
 import atexit
 import base64
+import contextvars
 import ipaddress
 import json
 import logging
@@ -34,11 +35,12 @@ except ImportError:
     from process_tree import no_window_kwargs
 
 try:
-    from . import extra_usage
+    from . import cli_facts, extra_usage
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
     from .process_tree import kill_process_tree, own_process_group
 except ImportError:
+    import cli_facts
     import extra_usage
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
@@ -1078,6 +1080,8 @@ def discover_models(command=None, env=None, timeout=40):
             gate.close()
     if upstream or not native:
         return None
+    # The installed CLI's own answer for its aliases and thinking policy, read by every later request (cli_facts).
+    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")))
     # Fable 5, 5.1 and 5.2 are a standard part of Max and Ultra and of premium Team/Enterprise seats; Pro and
     # standard seats bill them to usage credits from the first request, and under -p Claude Code bills
     # without asking. The CLI says so only at request time, so apply the documented rule here
@@ -1139,6 +1143,42 @@ def discover_models(command=None, env=None, timeout=40):
                          "note": credit_note if canonical in credit_billed_on_plan else "",
                          "upstream_requests": upstream}
     return list(routes.values())
+
+
+# Set by the plugin's own test suite: no background facts refresh or Claude Code update from its fake CLIs.
+BACKGROUND_OFF_ENV = "_CLAUDE_DIRECTSDK_NO_BACKGROUND"
+_refreshing = set()
+_refreshing_lock = threading.Lock()
+
+
+def installed_facts(command=None, env=None, refresh=True):
+    """The installed Claude Code's model facts (cli_facts), or None until it has answered the handshake once.
+
+    A file read on the request path. With ``refresh``, the first miss for a binary in this process asks it in the
+    background (``discover_models``: zero inference, signed-in only), so a later request has them; nothing blocks."""
+    source = dict(os.environ if env is None else env)
+    resolved = _resolve(command, source)
+    if resolved is None:
+        return None
+    facts = cli_facts.load(resolved)
+    if facts is None and refresh and not os.environ.get(BACKGROUND_OFF_ENV):
+        key = cli_facts.identity(resolved)
+        with _refreshing_lock:
+            fresh = key is not None and key not in _refreshing
+            _refreshing.add(key)
+        if fresh:
+            # The caller's profile (Hermes home override) carries into the thread, so the facts land in its home.
+            context = contextvars.copy_context()
+            threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
+                             name="claude-directsdk-facts").start()
+    return facts
+
+
+def _refresh_facts(command, env):
+    try:
+        discover_models(command=command, env=env)
+    except Exception:  # a background probe never surfaces; the pinned table keeps serving
+        _logger.debug("claude-subscription-directsdk: background model-facts refresh failed", exc_info=True)
 
 
 def fetch_usage(command=None, env=None, timeout=8, login=None):

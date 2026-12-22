@@ -24,6 +24,11 @@ as too large, but this conversation is only 128K" error that blames the server.
   1M one.
 - Discovery lists every model the CLI advertises; the pinned table adds metadata only. Never
   filter the picker down to the table.
+- The installed Claude Code's own `initialize` answer (recorded per binary by `cli_facts`) decides where a
+  family alias goes and the thinking policy of every model it answered for; the pinned tables below are the
+  fallback until it has answered, and the only source of `[1m]` windows. The request path only reads that
+  file (`installed_facts`); discovery and one background refresh per binary write it. Never send a model the
+  installed CLI's alias table predates when it has answered.
 - Discovery reads the account's own picker, which Claude Code serves only first-party (behind any
   `ANTHROPIC_BASE_URL` it logs `[servedCatalog] off (not_first_party)`). The `initialize`
   handshake therefore runs without the relay unless the environment carries an auth/backend
@@ -42,7 +47,8 @@ window and which plans include it; the model table for the minimum CLI version).
    `ACCESS_GATED`: it keeps its window, thinking policy and capabilities, but it is never
    appended to the picker or listed in `fallback_models`, so only an account whose own picker
    offers it sees it. Pinning must never reveal a gated model to everyone.
-2. `ALIASES` — move the family alias (`opus`, `sonnet`, `fable`, `haiku`) when the docs move it.
+2. `ALIASES` — move the family alias (`opus`, `sonnet`, `fable`, `haiku`) when the docs move it. This is
+   the fallback for a CLI that has not answered yet; a CLI that has answered decides the alias itself.
 3. `MANDATORY_THINKING` / `NO_ADAPTIVE_THINKING` if the docs say thinking cannot be turned off
    or adaptive thinking 400s (mandatory: Fable, Opus 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5,
    Haiku 5.5 and Mythos — unlike Sonnet 5.5, Sonnet 5.6 rejects both `disabled` and

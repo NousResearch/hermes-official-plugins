@@ -1278,6 +1278,8 @@ def _on_session_end(*args, **kwargs):
                 return  # The addressed delivery emits this job's notification.
             if "bot-chat" in lowered:
                 return  # The Bot Chat turn emits this job's notification.
+            if lowered == {"inbox"}:
+                return  # The Inbox item is the delivery: it does not also buzz the phone.
         if _autonomous_silence(body):
             return
         subtitle = job_name or "Scheduled task"

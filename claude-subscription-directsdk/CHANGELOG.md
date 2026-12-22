@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/usage` shows a `claude setup-token` login's 5-hour and weekly limits. Claude Code reports none for a token when asked, so they come from that login's last reply in this process, with their time; a window is hidden once its reset has passed (#1096).
+
 ## [0.5.10] - 2026-12-22
 
 ### Added

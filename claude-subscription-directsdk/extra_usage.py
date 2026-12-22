@@ -36,6 +36,7 @@ _TIMED_OUT = "did not answer in time"  # directsdk_setup._ask_usage's reason for
 _lock = threading.Lock()
 _state = {}  # account key -> {"using_overage": bool, "resets_at": float | None, "until": float, "window": str | None}
 _notified = set()  # (account key, resets_at) already warned about
+_windows = {}  # account key -> (epoch seen, the last event's plan windows); shown by /usage only, never a policy input
 # Account-wide plan windows, by the name core's credential pool reads (``anthropic-ratelimit-unified-
 # representative-claim``); get_usage names them by kind.
 _ACCOUNT_WINDOWS = {"five_hour": "five_hour", "seven_day": "seven_day", "session": "five_hour", "weekly_all": "seven_day"}
@@ -98,6 +99,9 @@ def _record(key, using, resets_at, now=None, window=None):
 
 def observe(key, summary, setting=None):
     """Feed one native ``rate_limit_event`` summary; warns once per window under ``notify``."""
+    if summary.get("windows"):
+        with _lock:
+            _windows[key] = (time.time(), summary["windows"])
     using, resets_at = bool(summary.get("using_overage")), _epoch(summary.get("resets_at"))
     # A reserve below 100 counts a nearly full window as spilling under ask/stop, from the same event, so a
     # running process does not wait for its next probe while turns keep going (#398). Only where extra usage
@@ -117,6 +121,20 @@ def observe(key, summary, setting=None):
         until = f" until the plan limit resets at {_iso(resets_at)}" if resets_at else ""
         logger.warning("Claude subscription is drawing paid extra usage%s. Set the plugin's extra_usage setting "
                        "to 'ask' or 'stop' to refuse it.", until)
+
+
+def last_windows(key):
+    """``(epoch seen, {name: (percent used, reset epoch)})`` from the account's last ``rate_limit_event``, else None.
+
+    A window whose reset has passed, or that names none, is left out: its percent describes a window that may be over."""
+    with _lock:
+        seen, windows = _windows.get(key, (None, {}))
+    now, current = time.time(), {}
+    for name, window in windows.items():
+        used, resets_at = usage_percent(window.get("utilization")), _epoch(window.get("resets_at"))
+        if used is not None and resets_at and now < resets_at < now + 366 * 86400:
+            current[name] = (used * 100, resets_at)  # unifiedWindows are always fractions, past 1 too
+    return (seen, current) if current else None
 
 
 def usage_percent(value, fraction=False):
@@ -245,3 +263,4 @@ def reset():
     with _lock:
         _state.clear()
         _notified.clear()
+        _windows.clear()

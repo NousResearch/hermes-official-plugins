@@ -769,6 +769,11 @@ def _rate_limit_summary(event) -> "dict | None":
     used = [u for u in used if isinstance(u, (int, float)) and not isinstance(u, bool)]
     if used:
         summary['utilization'] = max(used)
+    # Each window on its own, for a /usage that get_usage cannot answer (a token login, #1096).
+    kept = {name: {'utilization': w.get('utilization'), 'resets_at': w.get('resetsAt')}
+            for name, w in windows.items() if isinstance(w, dict)}
+    if kept:
+        summary['windows'] = kept
     return summary
 
 

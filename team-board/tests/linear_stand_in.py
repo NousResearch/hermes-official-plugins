@@ -20,7 +20,7 @@ class StandIn:
         self.states = {n: {"id": f"state-{n}", "name": n, "type": t}
                        for n, t in (("Todo", "unstarted"), ("Done", "completed"), ("Canceled", "canceled"))}
         self.issues, self.attachments, self.relations, self.comments = {}, {}, [], []
-        self.requests = 0
+        self.requests, self.made = 0, []
         #: Stop after this many more mutations, like a connection lost halfway through a save.
         self.fail_after = None
 
@@ -41,7 +41,7 @@ class StandIn:
                 "members": lambda info, **_: {"nodes": list(self.people.values())}}
 
     def teams(self, info, **_):
-        return {"nodes": []}
+        return {"nodes": self.made}
 
     def attachmentsForURL(self, info, url, **_):
         return {"nodes": [{"issue": self._issue(i)} for i, u in self.attachments if u == url]}
@@ -108,8 +108,9 @@ class StandIn:
         return ok
 
     def teamCreate(self, info, input):
-        assert input["name"]
-        return self._step()
+        ok = self._step()
+        self.made.append({"id": input["id"], "name": input["name"], "key": "NEW"})
+        return ok
 
     def workflowStateCreate(self, info, input):
         ok = self._step()

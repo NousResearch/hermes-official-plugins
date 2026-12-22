@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef } from 'react'
 
-import { AGENT_RADIUS, placeSwarm, swarmHeight } from './layout'
+import { agentRadius, placeSwarm, swarmHeight } from './layout'
 import type { Run } from './types'
 
 const stillMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -89,6 +89,7 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
         const at = spots.get(agent.id)!
         const running = agent.state === 'running'
         const main = agent.parent === null
+        const radius = agentRadius(run.agents, agent, width)
 
         return (
           <g key={agent.id} transform={`translate(${at.x} ${at.y})`}>
@@ -101,21 +102,23 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
                   ? 'color-mix(in srgb, var(--ui-green) 28%, var(--ui-bg-editor, var(--ui-surface-background)))'
                   : 'var(--ui-bg-editor, var(--ui-surface-background))'
               }
-              r={main ? AGENT_RADIUS.main : AGENT_RADIUS.sub}
+              r={radius}
               stroke="var(--ui-green)"
               strokeOpacity={running ? 1 : 0.4}
               strokeWidth={1.75}
             />
-            <text
-              dominantBaseline="central"
-              fill="var(--ui-text-primary)"
-              fillOpacity={running ? 1 : 0.55}
-              fontSize={main ? 11 : 9.5}
-              fontWeight={600}
-              textAnchor="middle"
-            >
-              {agent.tools}
-            </text>
+            {radius >= 7 && (
+              <text
+                dominantBaseline="central"
+                fill="var(--ui-text-primary)"
+                fillOpacity={running ? 1 : 0.55}
+                fontSize={Math.min(radius, main ? 11 : 9.5)}
+                fontWeight={600}
+                textAnchor="middle"
+              >
+                {agent.tools}
+              </text>
+            )}
           </g>
         )
       })}

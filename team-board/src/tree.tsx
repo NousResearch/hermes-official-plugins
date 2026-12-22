@@ -1,7 +1,7 @@
 /** The org tree: people as circles, their open tasks under them, their live agents under those. */
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import { CARD, CIRCLE, COLUMN, layout, type Placed } from './layout'
+import { CARD, CIRCLE, COLUMN, layout, MORE_HEIGHT, type Placed } from './layout'
 import { describe, solid, text, tint } from './look'
 import { Swarm } from './swarm'
 import type { BoardView, Task } from './types'
@@ -91,7 +91,7 @@ function Lines({ placed, view }: { placed: Map<string, Placed>; view: BoardView 
 }
 
 function PersonBlock({ onPerson, onSelect, placed, selected, view }: Omit<Props, 'view'> & { placed: Placed; view: BoardView }) {
-  const { cards, hidden, person, run, x, y } = placed
+  const { cards, hidden, person, x, y } = placed
   const me = person.id === view.me
 
   return (
@@ -151,13 +151,23 @@ function PersonBlock({ onPerson, onSelect, placed, selected, view }: Omit<Props,
       </button>
       {cards.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: CARD.gap, marginTop: 12 }}>
-          {cards.map(task => (
-            <Card key={task.id} onSelect={onSelect} selected={selected === task.id} task={task} view={view} />
+          {cards.map(({ run, task }) => (
+            <div key={task.id}>
+              <Card onSelect={onSelect} selected={selected === task.id} task={task} view={view} />
+              {run && <Swarm run={run} width={CARD.width} />}
+            </div>
           ))}
         </div>
       )}
-      {hidden > 0 && <span style={{ color: text.quiet, fontSize: 11, height: 18 }}>{hidden} more</span>}
-      {run && <Swarm run={run} width={CARD.width} />}
+      {hidden > 0 && (
+        <button
+          onClick={() => onPerson(person.id)}
+          style={{ background: 'none', border: 0, color: text.quiet, cursor: 'pointer', fontSize: 11, height: MORE_HEIGHT }}
+          type="button"
+        >
+          {hidden} more
+        </button>
+      )}
     </div>
   )
 }

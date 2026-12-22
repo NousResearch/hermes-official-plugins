@@ -10,12 +10,13 @@ export const SWARM_ROW = 40
 export const SWARM_TOP = 24
 export const AGENT_RADIUS = { main: 13, sub: 10 }
 export const MAX_CARDS = 3
+export const MORE_HEIGHT = 22
 
 export interface Placed {
   person: Person
-  cards: Task[]
+  /** Open tasks, those with agents on them last. */
+  cards: Array<{ run: null | Run; task: Task }>
   hidden: number
-  run: null | Run
   /** Centre of the column. */
   x: number
   y: number
@@ -64,6 +65,14 @@ export function swarmHeight(run: null | Run): number {
   }
 
   return SWARM_TOP + (Math.max(0, ...run.agents.map(a => depthOf(run.agents, a))) + 1) * SWARM_ROW
+}
+
+/** Dots shrink before they would touch, so a wide swarm still shows every agent. */
+export function agentRadius(agents: Agent[], agent: Agent, width: number): number {
+  const parents = new Set(agents.map(a => a.parent))
+  const ends = agents.filter(a => !parents.has(a.id)).length
+
+  return Math.max(2, Math.min(agent.parent === null ? AGENT_RADIUS.main : AGENT_RADIUS.sub, width / ends / 2 - 1))
 }
 
 /** Each agent sits centred over its own children, so a nested swarm reads as a tree. */
@@ -116,22 +125,19 @@ export function layout(view: BoardView): Scene {
 
     for (const person of level) {
       const all = cardsFor(view, person.id)
-      const run = view.runs.find(r => r.person === person.id) ?? null
-      const worked = all.find(t => t.id === run?.task)
-      // The card being worked on goes last, so its agents hang from it and not from a neighbour.
-      const cards = worked
-        ? [...all.filter(t => t !== worked).slice(0, MAX_CARDS - 1), worked]
-        : all.slice(0, MAX_CARDS)
+      const rows = all.map(task => ({ run: view.runs.find(r => r.task === task.id) ?? null, task }))
+      // Every task with agents on it is shown, however many there are. The rest share what room is left.
+      const worked = rows.filter(r => r.run)
+      const cards = [...rows.filter(r => !r.run).slice(0, Math.max(0, MAX_CARDS - worked.length)), ...worked]
       const stack = cards.length > 0 ? GAP_ABOVE_CARDS + cards.length * (CARD.height + CARD.gap) - CARD.gap : 0
-      const more = all.length > cards.length ? 18 : 0
-      const height = CIRCLE + stack + more + swarmHeight(run)
+      const more = all.length > cards.length ? MORE_HEIGHT : 0
+      const height = CIRCLE + stack + more + cards.reduce((sum, c) => sum + swarmHeight(c.run), 0)
       const start = left.get(person.id) ?? 0
       placed.set(person.id, {
         cards,
         height,
         hidden: all.length - cards.length,
         person,
-        run,
         x: (start + span(person.id) / 2) * COLUMN,
         y
       })

@@ -49,7 +49,7 @@ def identity(resolved):
         stat = os.stat(exe)
     except (OSError, IndexError, TypeError):
         return None
-    return '|'.join([os.path.normcase(exe), str(stat.st_mtime_ns), str(stat.st_size), *map(str, resolved[1:])])
+    return json.dumps([os.path.normcase(exe), stat.st_mtime_ns, stat.st_size, *map(str, resolved[1:])])
 
 
 def from_picker(rows, version=None):
@@ -59,9 +59,10 @@ def from_picker(rows, version=None):
     thinking facts. A row without ``supportsThinkingOff`` says nothing about thinking, so its model keeps the pinned
     policy; on a row that has it, an absent ``supportsAdaptiveThinking`` means no adaptive thinking (Haiku 4.5)."""
     aliases, models = {}, {}
-    for row in rows if isinstance(rows, list) else ():
-        if not isinstance(row, dict):
-            continue
+    rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    # A model's own row (`opus`, `claude-opus-4-6`) before a picker-only row naming it (`default`).
+    rows.sort(key=lambda row: str(row.get('value') or '').removesuffix('[1m]') in _PICKER_ONLY)
+    for row in rows:
         resolved = str(row.get('resolvedModel') or '').removesuffix('[1m]')
         value = str(row.get('value') or '').removesuffix('[1m]')
         if not resolved:
@@ -103,15 +104,31 @@ def load(resolved):
     key = identity(resolved) if resolved else None
     folder = state_dir() if key else None
     facts = _read(folder / FILE_NAME).get(key) if folder else None
-    return facts if isinstance(facts, dict) else None
+    return facts if _well_formed(facts) else None
+
+
+def _well_formed(facts):
+    """A recorded entry this code can read; anything else (a hand edit, another version's shape) is a miss."""
+    if not isinstance(facts, dict):
+        return False
+    aliases, models = facts.get('aliases'), facts.get('models')
+    return (isinstance(aliases, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items())
+            and isinstance(models, dict) and all(
+                isinstance(row, dict) and isinstance(row.get('thinking_off'), bool) and isinstance(row.get('adaptive'), bool)
+                and (row.get('efforts') is None or (isinstance(row['efforts'], list)
+                                                    and all(isinstance(level, str) for level in row['efforts'])))
+                for row in models.values()))
 
 
 _write_lock = threading.Lock()
 
 
-def save(resolved, facts):
-    """Record ``facts`` for the binary ``resolved`` runs (atomic replace; the newest few binaries are kept)."""
+def save(resolved, facts, asked=None):
+    """Record ``facts`` for the binary ``resolved`` runs (atomic replace; the newest few binaries are kept).
+    ``asked``: the binary's identity when it was asked; an answer from a binary replaced meanwhile is dropped."""
     key = identity(resolved)
+    if asked is not None and key != asked:
+        return False
     folder = state_dir(create=True) if key else None
     if folder is None:
         return False
@@ -124,7 +141,7 @@ def save(resolved, facts):
         try:
             handle, tmp = tempfile.mkstemp(prefix='.claude-code-models-', dir=folder)
             with os.fdopen(handle, 'w', encoding='utf-8') as out:
-                json.dump({'binaries': entries}, out, indent=1, sort_keys=True)
+                json.dump({'binaries': entries}, out, indent=1)  # insertion order: the newest binary last
             os.replace(tmp, path)
         except OSError:
             with suppress(OSError, UnboundLocalError):

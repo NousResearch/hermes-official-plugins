@@ -38,6 +38,8 @@ LOCK = 'claude-code-update.lock'
 OUTPUT = 'claude-code-update.log'
 PACKAGE = '@anthropic-ai/claude-code'
 TIMEOUT_S = 300
+STALE_LOCK_S = TIMEOUT_S + 600  # past every deadline one update can spend (install, npm queries, versions)
+_in_process = threading.Lock()  # one update at a time in a process serving several profiles
 _started = set()  # Hermes homes this process already checked
 _started_lock = threading.Lock()
 
@@ -57,11 +59,14 @@ def opted_out(env):
     return str(env.get('DISABLE_AUTOUPDATER', '')).strip().lower() not in (*_OFF, '')
 
 
-def maybe_update(env=None):
-    """Start the once-per-plugin-version Claude Code update in the background, if it is due. Never raises."""
+def maybe_update(command=None, env=None):
+    """Start the once-per-plugin-version Claude Code update in the background, if it is due. Never raises.
+
+    ``command``/``env`` are the ones the caller's client or discovery runs Claude Code with, so the update reaches
+    that same binary. The opt-out is read from Hermes' own environment too: a caller's env cannot lift it."""
     try:
         env = dict(os.environ if env is None else env)
-        if env.get(BACKGROUND_OFF_ENV) or opted_out(env):
+        if any(source.get(BACKGROUND_OFF_ENV) or opted_out(source) for source in (os.environ, env)):
             return
         folder = cli_facts.state_dir()
         version = plugin_version()
@@ -73,7 +78,7 @@ def maybe_update(env=None):
             _started.add(str(folder))
         import contextvars
         context = contextvars.copy_context()  # the caller's profile home, for the stamp
-        threading.Thread(target=context.run, args=(_update, env, version), daemon=True,
+        threading.Thread(target=context.run, args=(_update, command, env, version), daemon=True,
                          name='claude-directsdk-update').start()
     except Exception:
         _logger.debug('claude-subscription-directsdk: Claude Code update check failed', exc_info=True)
@@ -93,16 +98,31 @@ def _write(path, value):
     os.replace(tmp, path)
 
 
+def _lock_path(folder):
+    """One lock per OS user (the install's default Hermes root), not per profile: profiles share the installed
+    Claude Code, so two profiles' first uses must not run two installs into it at once."""
+    try:
+        from hermes_constants import get_default_hermes_root
+        root = get_default_hermes_root()
+        if root.is_dir():  # never create a Hermes root that is not there
+            shared = root / 'plugin-data' / 'claude-subscription-directsdk'
+            os.makedirs(shared, exist_ok=True)
+            return shared / LOCK
+    except (ImportError, OSError):
+        pass
+    return folder / LOCK
+
+
 def _take_lock(path):
-    """An O_EXCL lock file, so concurrent Hermes processes run one update; a lock older than the update's own
-    deadline was left by a process that died and is taken over."""
+    """An O_EXCL lock file, so concurrent Hermes processes run one update; a lock far older than the update's own
+    deadlines was left by a process that died and is taken over."""
     for _ in range(2):
         try:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             return True
         except FileExistsError:
             try:
-                if time.time() - path.stat().st_mtime < TIMEOUT_S + 60:
+                if time.time() - path.stat().st_mtime < STALE_LOCK_S:
                     return False
                 path.unlink()
             except OSError:
@@ -121,12 +141,33 @@ def _version(argv, env):
 
 
 def _npm_modules(exe):
-    """The ``node_modules`` folder holding the npm copy of Claude Code that ``exe`` runs, or None."""
+    """The ``node_modules`` folder holding the npm copy of Claude Code that ``exe`` runs, or None.
+
+    A symlink into the package (npm on POSIX), or npm's shim files next to it: Windows npm writes ``claude.cmd``
+    into ``node_modules/.bin`` (a ``--prefix`` copy) or next to ``node_modules`` (a global copy)."""
     real = Path(os.path.realpath(exe))
     for package in real.parents:
         if package.name == 'claude-code' and package.parent.name == '@anthropic-ai' and package.parent.parent.name == 'node_modules':
             return package.parent.parent
+    folder = real.parent
+    for modules in ((folder.parent,) if folder.name == '.bin' else ()) + (folder / 'node_modules',):
+        if modules.name == 'node_modules' and (modules / '@anthropic-ai' / 'claude-code').is_dir():
+            return modules
     return None
+
+
+def _dedicated_prefix(prefix):
+    """Whether ``prefix`` is a folder that holds only Claude Code (``npm install --prefix <dir>`` writes a
+    package.json naming just it), not a project whose package.json and lockfile an install would rewrite."""
+    manifest = prefix / 'package.json'
+    if not manifest.exists():
+        return True
+    try:
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(data, dict) and set(data) <= {'dependencies'}
+            and set(data.get('dependencies') or {}) <= {PACKAGE})
 
 
 def _same(a, b):
@@ -152,6 +193,8 @@ def update_command(resolved, env):
     if not re.fullmatch(r'\d+\.\d+\.\d+', latest):
         return None
     prefix = modules.parent
+    if not (os.name != 'nt' and prefix.name == 'lib') and not _dedicated_prefix(prefix):
+        return None  # a project's own dependency: its package.json pins it, not the plugin
     if os.name != 'nt' and prefix.name == 'lib':
         # A global-layout tree (<prefix>/lib/node_modules) under a prefix npm's config does not name.
         return [npm, 'install', '--global', '--prefix', str(prefix.parent), f'{PACKAGE}@{latest}']
@@ -166,15 +209,30 @@ def _npm_answer(argv, env):
         return ''
 
 
-def _update(env, version):
+def _update(command, env, version):
     folder = cli_facts.state_dir(create=True)
-    if folder is None or not _take_lock(folder / LOCK):
+    if folder is None:
         return
+    lock = _lock_path(folder)
+    with _in_process:
+        if not _take_lock(lock):
+            return
+        try:
+            _update_locked(folder, command, env, version)
+        finally:
+            with suppress(OSError):
+                lock.unlink()
+
+
+def _update_locked(folder, command, env, version):
     try:
         if _read(folder / STAMP).get('plugin_version') == version:
             return  # another process finished it while this one waited
         child = scrub_hermes_internal_env(drop_api_credentials(dict(env)))
-        resolved = _resolve(None, child)  # follows CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND like every request
+        # The binary the caller runs: its own command, else CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND, else `claude`.
+        # A pin that points nowhere is not followed to another install (requests refuse it too).
+        pinned = (child.get(OVERRIDE_ENV) or '').strip()
+        resolved = _resolve(command or ([pinned] if pinned else None), child)
         if resolved is None:
             return  # nothing installed to update; checked again next time
         command = update_command(resolved, child)
@@ -191,8 +249,13 @@ def _update(env, version):
             if record.get('outcome') is None:
                 # `claude update` can print an error and still exit 0 (2.1.346 on an unwritable npm folder).
                 failed = record.pop('error_seen') or record.get('returncode') != 0
-                record['outcome'] = ('updated' if record['after'] != record['before']
-                                     else 'failed' if failed else 'current')
+                known = None not in (record['before'], record['after'])
+                if known and record['after'] != record['before']:
+                    record['outcome'] = 'updated'
+                elif failed:
+                    record['outcome'] = 'failed'
+                else:  # unverified: Claude Code's version could not be read before or after
+                    record['outcome'] = 'current' if known else 'unverified'
         record['finished_at'] = time.time()
         _write(folder / STAMP, record)
         before, after = record.get('before'), record.get('after')
@@ -207,9 +270,6 @@ def _update(env, version):
                             'run `claude update` yourself', version, record['outcome'], record.get('last_line') or '')
     except Exception:
         _logger.debug('claude-subscription-directsdk: Claude Code update failed', exc_info=True)
-    finally:
-        with suppress(OSError):
-            (folder / LOCK).unlink()
 
 
 def _run(command, env, output):

@@ -165,8 +165,16 @@ def test_an_npm_copy_outside_the_global_folder_is_updated_in_its_own_folder(tmp_
     env = {"PATH": str(npm_bin), "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
     package = tmp_path / "scratch-cli" / "node_modules" / "@anthropic-ai" / "claude-code"
     claude = _executable(package / "bin", "claude", "print('2.1.346 (Claude Code)')\n")
-    command = cli_update.update_command([str(claude)], env)
-    assert command[1:] == ["install", "--prefix", str(tmp_path / "scratch-cli"), "@anthropic-ai/claude-code@2.1.355"]
+    expected = ["install", "--prefix", str(tmp_path / "scratch-cli"), "@anthropic-ai/claude-code@2.1.355"]
+    assert cli_update.update_command([str(claude)], env)[1:] == expected
+    # npm's own shim (a plain file in node_modules/.bin on Windows) names the same copy.
+    shim = _executable(package.parent.parent / ".bin", "claude", "")
+    assert cli_update.update_command([str(shim)], env)[1:] == expected
+    # A project's own dependency is the project's to update: its package.json and lockfile stay untouched.
+    (tmp_path / "scratch-cli" / "package.json").write_text(json.dumps(
+        {"name": "app", "dependencies": {"@anthropic-ai/claude-code": "2.1.300", "left-pad": "1.3.0"}}))
+    assert cli_update.update_command([str(claude)], env) is None
+    (tmp_path / "scratch-cli" / "package.json").unlink()
     # The copy npm's global folder holds, and any non-npm install, is Claude Code's own `claude update`.
     env["PATH"] = str(_executable(tmp_path / "npm-global-bin", "npm", f"print({str(package.parent.parent)!r})\n").parent)
     assert cli_update.update_command([str(claude)], env) == [str(claude), "update"]

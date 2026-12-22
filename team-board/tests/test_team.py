@@ -729,7 +729,8 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     j = next(t["id"] for t in seen["tasks"] if t["title"] == "J")
     [jr] = rpcs["act"]({"action": "agent", "task": j})["launch"]
     assert rpcs["attach"]({"run": jr["run"], "session": "jordans-chat"})["yours"]
-    assert rpcs["release"]({"owner": "sam"}) == {"interrupt": [], "launch": []}
+    assert rpcs["release"]({"owner": "sam"}) == {"interrupt": [], "launch": []}  # a late second click
+    assert rpcs["release"]({"owner": "jordan"}) == {"interrupt": [], "launch": []}  # never your own agents
     assert next(t for t in rpcs["board"]({})["tasks"] if t["id"] == j)["session"] == "jordans-chat"
 
 def test_a_click_on_an_older_picture_of_a_task_is_not_acted_on(office):

@@ -318,11 +318,10 @@ class LinearTeam:
             self._here()
 
     def release(self, owner: str) -> dict:
-        """Stop the agents this Hermes still runs for `owner`, so whoever is signed in now can use the board here.
-        Only while it is still that person's: a late second click never stops the next person's work."""
+        """Stop the agents this Hermes still runs for `owner` (the person the refusal named), so whoever is signed in
+        now can use the board here. Only that person's, and never your own: a late second click finds none left."""
         with self._lock:
-            bound = self._owner.get("owner")
-            if self._elsewhere is None or not bound or bound["viewer"] != owner:
+            if owner == self._store.me:
                 return {"interrupt": [], "launch": []}
             self._runs.end(self._runs.claims(owner))
             self._next_read = 0.0  # the next read hands the board to whoever is signed in now

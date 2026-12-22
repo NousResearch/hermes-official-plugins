@@ -36,7 +36,7 @@ class Change:
 
 class Linear:
     def __init__(self, credential: Callable[[], str], clock: Callable[[], float] = time.time):
-        #: Read on every request, so a renewed sign-in applies without a restart.
+        #: Asked for on each request. The board gives each connection a fixed key: a new key is a new connection.
         self._credential = credential
         self._clock, self._closed_until = clock, 0.0
 

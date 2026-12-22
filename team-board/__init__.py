@@ -52,7 +52,7 @@ def register(ctx) -> None:
     from .mind import Mind
     from .sample import SampleTeam
     from .store import LinearStore, create_team
-    from .team import LinearTeam, Switches
+    from .team import LinearTeam, Switches, busy_elsewhere
 
     lock = threading.Lock()
     runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
@@ -79,8 +79,9 @@ def register(ctx) -> None:
         for name in ("auto_start", "auto_follow_up"):
             ctx.set_config(name, False)
 
-    def store(team_id: str) -> LinearStore:
-        return LinearStore(Linear(key), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
+    def store(team_id: str, secret: str) -> LinearStore:
+        # The key is fixed for this connection's whole life: a new key is a new connection, never a mid-call switch.
+        return LinearStore(Linear(lambda: secret), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
 
     def team():
         """The connected Linear team, or the sample one until there is a connection.
@@ -96,7 +97,7 @@ def register(ctx) -> None:
             if account not in live:
                 live.clear()
                 # What it keeps is filed under the team and the person Linear says the key belongs to.
-                live[account] = LinearTeam(store(chosen), Mind(ask), runs, memory=Scoped(ctx.state, chosen),
+                live[account] = LinearTeam(store(chosen, secret), Mind(ask), runs, memory=Scoped(ctx.state, chosen),
                                            switches=switches, spawn=spawn, owner=ctx.state, on_new_person=switches_off)
             return live[account]
 
@@ -110,6 +111,7 @@ def register(ctx) -> None:
         return {"yours": team().attach(str(p["run"]), str(p["session"]))}
 
     def switch(p):
+        team().ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
         for name in ("auto_start", "auto_follow_up"):
             if isinstance(p.get(name), bool):
                 ctx.set_config(name, p[name])
@@ -126,6 +128,8 @@ def register(ctx) -> None:
         return {"connected": True, "teams": rows}
 
     def connect(p):
+        if busy := busy_elsewhere(ctx.state, runs, str(p.get("team") or "")):
+            raise busy
         chosen = str(p.get("team") or "") or create_team(Linear(key), str(p.get("name", "")))
         store(chosen).setup()
         ctx.set_config("team", chosen)
@@ -141,12 +145,13 @@ def register(ctx) -> None:
             try:
                 return handler(params or {})
             except (FlowError, LinearError) as exc:
-                return {"refused": str(exc), "elsewhere": getattr(exc, "name", None)}
+                return {"refused": str(exc), "elsewhere": getattr(exc, "name", None),
+                        "owner": getattr(exc, "viewer", None)}
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
                           "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset,
-                          "release": lambda _: getattr(team(), "release", dict)()}.items():
+                          "release": lambda p: getattr(team(), "release", lambda _: {})(str(p.get("owner", "")))}.items():
         ctx.register_rpc(name, method(handler))
 
     def finish(args, *, session_id=None, **_):

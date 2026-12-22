@@ -156,6 +156,12 @@ class Runs:
             if gone or starts:
                 self._keep()
 
+    def start_task(self, claim: str) -> str | None:
+        """The task a start not yet taken by a chat is for."""
+        with self._lock:
+            start = self._starts.get(claim)
+            return start.task if start else None
+
     def stops(self, person: str) -> list[str]:
         """Chats of this person's to stop now; each is handed out once."""
         with self._lock:

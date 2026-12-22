@@ -83,6 +83,8 @@ class LinearTeam:
         self._store, self._mind, self._runs, self._switches = store, mind, runs, switches
         #: Which person and team this Hermes works for: kept for the whole computer, not per team.
         self._owner, self._on_new_person = owner if owner is not None else memory, on_new_person
+        self._elsewhere: Elsewhere | None = None
+        store.gate = self._belongs_here
         self._memory, self._spawn, self._clock = memory, spawn, clock
         self._lock = threading.RLock()
         self._board: Board | None = None
@@ -104,12 +106,14 @@ class LinearTeam:
     # -- what the page calls ---------------------------------------------------------------------
 
     def view(self, _person: str = "") -> dict:
+        self._here()
         with self._lock:
             self._refresh()
             self._think()
             return self._render()
 
     def act(self, _person: str, action: str, task: str | None, args: dict) -> dict:
+        self._here()
         with self._lock:
             try:
                 self._refresh(now=True)
@@ -150,6 +154,7 @@ class LinearTeam:
 
     def tick(self) -> dict:
         """Called every few seconds while Desktop is open: say hello, and start what may start by itself."""
+        self._here()
         with self._lock:
             try:
                 self._refresh()
@@ -168,6 +173,8 @@ class LinearTeam:
                     self._read_soon()
                 if not self._problem:
                     self._report()
+            except Elsewhere:
+                raise
             except LinearError as exc:
                 self._problem = str(exc)
             if self._board is not None:
@@ -176,16 +183,25 @@ class LinearTeam:
 
     def attach(self, run: str, session: str) -> bool:
         """Whether this chat may start on it. Only once Linear has just confirmed the task is still this start's."""
+        self._here()
         with self._lock:
             try:
                 self._refresh(now=True)
             except LinearError:
                 return False  # the start is kept and offered again later
-            # Reading Linear just now already ended every start whose task is no longer this start's.
+            # Reading Linear just now already ended every start whose task is no longer this start's. One whose task
+            # now waits on something is kept, and offered again once it is free.
+            task = self._runs.start_task(run)
+            if task in self._board.tasks and self._board.open_blockers(self._board[task]):
+                return False
             return self._runs.attach(run, session)
 
     def finish_from(self, session: str, result: str) -> str:
         """The agent hands its own task back. Nothing is written until Linear confirms it is still this agent's."""
+        self._here()
+        if not self._store.me:  # just restarted: learn who is signed in first
+            with self._lock:
+                self._refresh(now=True)
         run = self._runs.claim_of(session, self._store.me)
         if run is None:
             raise FlowError("This chat has no team board task: it was not started from the board, or its task was "
@@ -213,7 +229,9 @@ class LinearTeam:
         return f"Handed back to {self._board.org[done.handed_by].name} for review."
 
     def set_role(self, person: str, manager: str | None, title: str, focus: list[str]) -> None:
+        self._here()
         with self._lock:
+            self._refresh(now=True)  # learns who is signed in, and refuses if this Hermes is someone else's
             self._store.set_role(person, manager, title, focus)
             self._refresh(now=True)
 
@@ -269,34 +287,46 @@ class LinearTeam:
             {"run": run, "task": task, "title": self._board[task].title,
              "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
 
-    def _belongs_here(self) -> None:
+    def _belongs_here(self, me: str, name: str = "") -> None:
         """One Hermes works for one person on one team at a time.
 
-        While its agents are still on one person's tasks, signing in as someone else or opening another team is
-        refused, so nothing of theirs can be handed in, stopped or started under another name. Switching to a
+        Asked by the store as soon as Linear says who the key belongs to, before anything is read further, replayed
+        or written. While this Hermes's agents are still on another person's (or another team's) tasks, this
+        connection refuses everything, every time, until those agents finish or are stopped here. Switching to a
         different person also turns the automatic switches off: they were the last person's choice.
         """
-        me = self._store.me
-        here = {"team": self._store.team, "viewer": me, "name": self._board.org[me].name if me in self._board.org.people else me}
+        if busy := busy_elsewhere(self._owner, self._runs, self._store.team, me):
+            self._elsewhere = busy
+            raise busy
+        self._elsewhere = None
         owner = self._owner.get("owner")
-        if owner and (owner["team"], owner["viewer"]) != (here["team"], here["viewer"]):
-            if self._runs.claims(owner["viewer"]):
-                self._board = None
-                raise Elsewhere(owner["name"])
-            if owner["viewer"] != here["viewer"]:
-                self._on_new_person()
-        if owner != here:
-            self._owner.set("owner", here)
+        if owner and owner["viewer"] != me:
+            self._on_new_person()
+        if not owner or (owner["team"], owner["viewer"]) != (self._store.team, me) or (name and owner["name"] != name):
+            self._owner.set("owner", {"team": self._store.team, "viewer": me, "name": name or me})
 
-    def release(self) -> dict:
-        """Stop the agents this Hermes still runs for its last person, so someone else can use the board here."""
+    def _here(self) -> None:
+        """Refuse at once while this Hermes is someone else's (no Linear call needed to say so again)."""
+        if self._elsewhere is not None:
+            self._belongs_here(self._store.me)
+
+    def ensure_here(self) -> None:
+        """For changes made outside the board (the switches): refuse unless this Hermes is this person's."""
         with self._lock:
-            owner = self._owner.get("owner")
-            if not owner:
+            if not self._store.me:
+                self._refresh(now=True)
+            self._here()
+
+    def release(self, owner: str) -> dict:
+        """Stop the agents this Hermes still runs for `owner`, so whoever is signed in now can use the board here.
+        Only while it is still that person's: a late second click never stops the next person's work."""
+        with self._lock:
+            bound = self._owner.get("owner")
+            if self._elsewhere is None or not bound or bound["viewer"] != owner:
                 return {"interrupt": [], "launch": []}
-            self._runs.end(self._runs.claims(owner["viewer"]))
+            self._runs.end(self._runs.claims(owner))
             self._next_read = 0.0  # the next read hands the board to whoever is signed in now
-            return {"interrupt": self._runs.stops(owner["viewer"]), "launch": []}
+            return {"interrupt": self._runs.stops(owner), "launch": []}
 
     def _keep(self, name: str, value: object) -> None:
         self._memory.set(f"{self._kept_for}:{name}", value)
@@ -349,13 +379,15 @@ class LinearTeam:
             self._board = self._store.load()
             self._board_of = self._store.me
             self._problem = ""
-            self._belongs_here()
             self._load_kept()
             if rejected := self._store.rejected:
                 self._store.rejected = None
                 self._problem = f"Your earlier change to {rejected[0]} was not saved. {rejected[1]}"
                 for task in rejected[2]:  # never quietly started over: the person looks first
                     self._hold(task)
+        except Elsewhere:
+            self._board = None
+            raise
         except LinearError as exc:
             if self._store.me != self._board_of:
                 self._board = None  # another Linear account: nothing from the last one may show
@@ -395,7 +427,8 @@ class LinearTeam:
         mine, sessions, idle = self._runs.snapshot(me)
         # A teammate's last report can be a moment old: only agents on tasks they are still working on are shown.
         others = [r for r in self._store.runs() if r["person"] != me and r["task"] in self._board.tasks
-                  and self._board[r["task"]].status is Status.WORKING and self._board[r["task"]].assignee == r["person"]]
+                  and self._board[r["task"]].status is Status.WORKING and self._board[r["task"]].assignee == r["person"]
+                  and self._board[r["task"]].run]
         online = {**self._store.online(), me: True}
         switches = self._switches()
         view = render(self._board, me, [*mine, *others], online, {t: a for t in self._board.tasks
@@ -510,10 +543,20 @@ class LinearTeam:
 class Elsewhere(LinearError):
     """This Hermes still has agents working for someone else, or on another team."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, viewer: str):
         super().__init__(f"This Hermes still has agents working on {name}'s team board tasks. Use {name}'s Linear key "
                          f"and team until they finish, or stop them here first.", refused=True)
-        self.name = name
+        self.name, self.viewer = name, viewer
+
+
+def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str | None = None) -> Elsewhere | None:
+    """Refusal for using this Hermes as `me` on `team` while its agents work for someone (or somewhere) else."""
+    bound = owner.get("owner")
+    if not bound or not runs.claims(bound["viewer"]):
+        return None
+    if bound["team"] == team and (me is None or bound["viewer"] == me):
+        return None
+    return Elsewhere(bound["name"], bound["viewer"])
 
 
 def version(board: Board, task: Task) -> str:

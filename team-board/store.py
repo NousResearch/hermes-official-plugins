@@ -119,6 +119,8 @@ class LinearStore:
         self._setup_issue = str(uuid.UUID(bytes=hashlib.sha256(self._setup_url.encode()).digest()[:16], version=4))
         self._is_set_up = False
         self.team = team
+        #: Asked who is signed in before each read goes further; refuses by raising.
+        self.gate: Callable[[str, str], None] = lambda me, name: None
         self.me = ""
         self.presence: dict[str, dict] = {}
         self._managers: dict[str, str] = {}
@@ -141,6 +143,7 @@ class LinearStore:
         org = self._load_team()
         if self.me not in org.people:
             raise LinearError("You are not a member of this Linear team. Join it in Linear, then come back.")
+        self.gate(self.me, org.people[self.me].name)  # before anything of this person's is read, replayed or written
         self._load_tasks(org)
         self._finish_save(org)
         drafts = self._load_drafts()

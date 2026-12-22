@@ -36,6 +36,7 @@ export function useQuery<T>(options: {
   queryFn: () => Promise<T>
   queryKey: unknown[]
   refetchInterval?: number
+  retry?: (failureCount: number, error: unknown) => boolean
 }): { data: T | undefined; error: unknown }
 export function Button(
   props: ComponentProps<'button'> & {

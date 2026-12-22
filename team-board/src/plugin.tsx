@@ -35,11 +35,14 @@ function Page() {
   const { data: last, error } = useQuery<BoardView>({
     queryFn: () => api.board(as),
     queryKey: key,
-    refetchInterval: 2000
+    refetchInterval: 2000,
+    // A refusal is an answer, not a failure: show it at once instead of retrying behind the last picture.
+    retry: (count, err) => !(err instanceof Refused) && count < 3
   })
 
   // This Hermes still works for someone else: nothing of theirs is shown, only the way to free it.
   const elsewhere = error instanceof Refused ? error.elsewhere : null
+  const owner = error instanceof Refused ? error.owner : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
   const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
 
@@ -91,7 +94,7 @@ function Page() {
         <div>
           <Button
             disabled={busy}
-            onClick={() => void update(async () => (follow(await api.release()), await api.board(as)))}
+            onClick={() => void update(async () => (follow(await api.release(owner ?? '')), await api.board(as)))}
             size="sm"
             variant="secondary"
           >

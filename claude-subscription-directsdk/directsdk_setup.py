@@ -1094,8 +1094,8 @@ def discover_models(command=None, env=None, timeout=40):
     if upstream or not native:
         return None
     # The installed CLI's own answer for its aliases and thinking policy, read by every later request (cli_facts).
-    cli_facts.save(resolved, extra_usage.account_key(child),
-                   cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")), asked)
+    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")),
+                   asked)
     # Fable 5, 5.1 and 5.2 are a standard part of Max and Ultra and of premium Team/Enterprise seats; Pro and
     # standard seats bill them to usage credits from the first request, and under -p Claude Code bills
     # without asking. The CLI says so only at request time, so apply the documented rule here
@@ -1165,62 +1165,44 @@ _refreshing = set()
 _refreshing_lock = threading.Lock()
 
 
-_snapshots = {}  # (Hermes home, login, binary path) -> facts or None, frozen for the life of the process
-_snapshots_lock = threading.Lock()
+_UNSET = object()
+_snapshot = _UNSET  # the facts this process runs on: taken once, at the first read, and never changed after
+_snapshot_lock = threading.Lock()
 
 
-def effective_login(env, login=None, profile_login=True):
-    """The login a child built from ``env`` signs in with (``extra_usage.account_key``: its config dir and token
-    digest), after the pooled ``login`` or, with ``profile_login``, the profile's own one is applied exactly as the
-    request path applies it. None when there is no usable login (nothing to key facts by)."""
-    child = drop_api_credentials(dict(env))
-    try:
-        apply_config_dir(child)
-        if login:
-            apply_pool_login(child, login)
-        elif profile_login:
-            apply_login(child)
-    except (ClaudeCodeLoggedOut, UnscopedSecretError):
-        return None
-    return extra_usage.account_key(child)
+def installed_facts(command=None, env=None, refresh=True):
+    """The installed Claude Code's model facts this process runs on (cli_facts), or None for the pinned table.
 
+    ONE snapshot per process, taken at the first read (the plugin's import, the same moment core builds its /model
+    alias map) from the entry recorded for the binary resolved then, and kept for the life of the process: the
+    profile's window, the alias map and every client read the same answer, so a route and its window never split.
+    Nothing that changes at runtime (the binary, a `claude update`, the pool row) re-keys it; those apply after a
+    Hermes restart. Stat-only: no `--version`, no handshake.
 
-def installed_facts(command=None, env=None, refresh=True, login=None, profile_login=True):
-    """The installed Claude Code's model facts for this login (cli_facts), or None for the pinned table.
-
-    A per-process snapshot: the first read for a (profile, login, binary) is kept for the life of the process, so
-    the window Hermes sized the conversation with (``get_model_context_length``) and the route each request sends
-    (``native_model``) always come from the same answer. The read is stat-only (no ``--version``, no handshake).
-    With ``refresh``, a miss asks Claude Code in the background (``discover_models``: zero inference, signed-in
-    only); what it records serves the NEXT process, so `claude update` takes effect after a Hermes restart."""
+    With ``refresh``, a binary that has no recorded entry is asked once in the background (``discover_models``:
+    zero inference, signed-in only), which records it for the NEXT process; the live snapshot never changes."""
+    global _snapshot
     source = dict(os.environ if env is None else env)
-    resolved = _resolve(command, source, probe=False)
-    account = effective_login(source, login, profile_login) if resolved else None
-    if account is None:
-        return None
-    try:
-        from hermes_constants import get_hermes_home
-        home = str(get_hermes_home())
-    except ImportError:
-        home = ""
-    key = (home, account, os.path.normcase(os.path.realpath(resolved[0])), *resolved[1:])
-    with _snapshots_lock:
-        if key not in _snapshots:
-            _snapshots[key] = cli_facts.load(resolved, account)
-        facts = _snapshots[key]
-    if facts is None and refresh and not os.environ.get(BACKGROUND_OFF_ENV):
-        key = cli_facts.identity(resolved)
-        with _refreshing_lock:
-            fresh = key is not None and key not in _refreshing
-            _refreshing.add(key)
-        if fresh:
-            # The caller's profile (Hermes home override) carries into the thread, so the facts land in its home.
-            context = contextvars.copy_context()
-            try:
-                threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
-                                 name="claude-directsdk-facts").start()
-            except RuntimeError:  # no thread to spare: the pinned table keeps serving
-                pass
+    with _snapshot_lock:
+        if _snapshot is _UNSET:
+            first = _resolve(command, source, probe=False)
+            _snapshot = cli_facts.load(first) if first else None
+        facts = _snapshot
+    if refresh and not os.environ.get(BACKGROUND_OFF_ENV):
+        resolved = _resolve(command, source, probe=False)
+        key = cli_facts.identity(resolved) if resolved else None
+        if key is not None and cli_facts.load(resolved) is None:
+            with _refreshing_lock:
+                fresh = key not in _refreshing
+                _refreshing.add(key)
+            if fresh:
+                # The caller's profile (Hermes home override) carries into the thread, so the entry lands in its home.
+                context = contextvars.copy_context()
+                try:
+                    threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
+                                     name="claude-directsdk-facts").start()
+                except RuntimeError:  # no thread to spare: the pinned table keeps serving
+                    pass
     return facts
 
 

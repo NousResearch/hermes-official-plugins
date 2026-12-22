@@ -325,7 +325,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
     fallback_models=PICKER_ROUTES,
     # Core's /model resolves these before the request reaches the plugin, so they follow the installed Claude Code's
-    # own aliases from this process's snapshot (installed_facts), else the pinned table.
+    # own aliases from this process's one snapshot (installed_facts, taken here at import), else the pinned table.
     model_aliases={alias: native_model(alias, _facts_at_start) for alias in
                    {**ALIASES, **((_facts_at_start or {}).get('aliases') or {})}},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.

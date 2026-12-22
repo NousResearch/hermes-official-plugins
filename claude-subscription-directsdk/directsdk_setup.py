@@ -1067,6 +1067,7 @@ def discover_models(command=None, env=None, timeout=40):
                            "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence"]
         handshake = json.dumps({"type": "control_request", "request_id": "hermes-picker",
                                 "request": {"subtype": "initialize"}}) + "\n"
+        asked = cli_facts.identity(resolved)  # the binary that answers; an update meanwhile drops the answer
         stdout = _probe(argv, input=handshake, env=child, timeout=timeout, prefix="claude-directsdk-picker-")
         rows = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
         response = next(r["response"] for r in rows if r.get("type") == "control_response")
@@ -1081,7 +1082,7 @@ def discover_models(command=None, env=None, timeout=40):
     if upstream or not native:
         return None
     # The installed CLI's own answer for its aliases and thinking policy, read by every later request (cli_facts).
-    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")))
+    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")), asked)
     # Fable 5, 5.1 and 5.2 are a standard part of Max and Ultra and of premium Team/Enterprise seats; Pro and
     # standard seats bill them to usage credits from the first request, and under -p Claude Code bills
     # without asking. The CLI says so only at request time, so apply the documented rule here
@@ -1169,8 +1170,11 @@ def installed_facts(command=None, env=None, refresh=True):
         if fresh:
             # The caller's profile (Hermes home override) carries into the thread, so the facts land in its home.
             context = contextvars.copy_context()
-            threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
-                             name="claude-directsdk-facts").start()
+            try:
+                threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
+                                 name="claude-directsdk-facts").start()
+            except RuntimeError:  # no thread to spare: the pinned table keeps serving
+                pass
     return facts
 
 

@@ -136,6 +136,14 @@ def usage_windows(payload):
     return windows, _usage_details(payload, windows)
 
 
+def _client_command(kwargs):
+    """The command a client built from ``kwargs`` runs (``directsdk.Client``: command + args), or None for its default."""
+    command = kwargs.get('command')
+    if not command:
+        return None
+    return ([command] if isinstance(command, str) else list(command)) + list(kwargs.get('args') or [])
+
+
 def _delegated_child(cache_scope_id):
     """Whether core stamped this request's cache scope as one a parent's delegated children share (``sub_<hash>``)."""
     try:
@@ -180,7 +188,7 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     def create_client(self, **client_kwargs):
         # First real use in this process: a plugin version this profile has not seen updates Claude Code once,
         # in the background (cli_update).
-        _cli_update.maybe_update()
+        _cli_update.maybe_update(_client_command(client_kwargs), client_kwargs.get('env'))
         return _directsdk.Client(**client_kwargs)
 
     def fetch_models(self, **kwargs):
@@ -206,7 +214,7 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
 
     def discover_models(self, **kwargs):
         rows = _directsdk_setup.discover_models(**kwargs)
-        _cli_update.maybe_update(kwargs.get('env'))
+        _cli_update.maybe_update(kwargs.get('command'), kwargs.get('env'))
         return rows
 
     def build_api_kwargs_extras(self, *, reasoning_config=None, **context):

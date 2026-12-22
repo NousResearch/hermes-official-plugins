@@ -331,6 +331,53 @@ def test_parse_show_matches_the_plugins_own_formatter(rl):
         rl.parse_show(store.describe({"backend": "default"}))
 
 
+def test_parse_show_round_trips_openrouter_cost_cap_routes(rl, monkeypatch):
+    """Cost-cap text must stay off the summary line ``parse_show`` splits.
+
+    ``sync-routes`` falls back to ``--show`` when ``config get`` fails, and ``--from`` parses saved
+    ``--show`` output. A verdict on that line (or ``· cost-cap exempt`` in the summary) is read as
+    ``reasoning_effort`` or the service tier, so route fingerprints change and old model failures
+    stop matching.
+    """
+    from advanced_delegation_plugin import pricing, store
+
+    monkeypatch.setattr(pricing, "input_price_per_m", {
+        "google/gemini-2.5-flash-lite": 0.10,
+        "anthropic/claude-sonnet-5.5": 2.00,
+    }.get)
+    options = [
+        {"name": "fast", "description": "Cheap.", "provider": "openrouter",
+         "model": "google/gemini-2.5-flash-lite", "reasoning_effort": "low", "service_tier": "fast"},
+        {"name": "deep", "description": "Slow.", "provider": "openrouter",
+         "model": "anthropic/claude-sonnet-5.5", "reasoning_effort": "high"},
+        {"name": "exempt", "description": "Override.", "provider": "openrouter",
+         "model": "anthropic/claude-opus-5", "reasoning_effort": "xhigh", "cost_cap_exempt": True},
+    ]
+    section = {"backend": "model_map", "backends": {"model_map": {
+        "options": options, "default": "deep", "max_input_usd_per_m": 0.75}}}
+    shown = store.describe(section)
+    lines = shown.splitlines()
+    assert next(line for line in lines if "OVER cap" in line).strip() == "[$2.00/M in · OVER cap]"
+    assert next(line for line in lines if line.strip() == "[exempt]")
+    assert "cost-cap exempt" not in shown
+    summary_lines = [line for line in lines if " · " in line and not line.strip().startswith("[")]
+    assert summary_lines and all("[" not in line for line in summary_lines)
+
+    parsed = {r["name"]: r for r in rl.parse_show(shown)}
+    expected = {r["name"]: r for r in rl.parse_options_json(options)}
+    assert parsed["deep"]["reasoning_effort"] == "high"
+    assert parsed["deep"].get("service_tier", "") == ""
+    assert parsed["deep"]["fingerprint"] == "openrouter:anthropic/claude-sonnet-5.5@high"
+    assert parsed["exempt"]["reasoning_effort"] == "xhigh"
+    assert parsed["exempt"].get("service_tier", "") == ""
+    assert parsed["exempt"]["fingerprint"] == "openrouter:anthropic/claude-opus-5@xhigh"
+    assert parsed["fast"]["reasoning_effort"] == "low"
+    assert parsed["fast"]["service_tier"] == "fast"
+    assert parsed["fast"]["fingerprint"] == "openrouter:google/gemini-2.5-flash-lite@low+fast"
+    assert [parsed[name]["fingerprint"] for name in ("fast", "deep", "exempt")] == [
+        expected[name]["fingerprint"] for name in ("fast", "deep", "exempt")]
+
+
 def test_parse_options_json_keeps_config_order_and_drops_secrets(rl):
     warnings = []
     routes = rl.parse_options_json(OPTIONS + [{"name": "bad name", "model": "m", "provider": "p"},

@@ -86,15 +86,18 @@ class LinearTeam:
         self._problem = ""
         self._next_read = self._next_report = 0.0
         self._reported: tuple | None = None
-        self._advice: dict[str, dict] = dict(memory.get("advice", {}))
+        # What this computer keeps for the person signed in, by who Linear says they are: a new key for the same
+        # person finds it again, and another person on this computer never sees it. Loaded at the first read.
+        self._kept_for = ""
+        self._advice: dict[str, dict] = {}
         #: Tasks this person took in hand (planned, or stopped the agent on). Those never start by themselves.
-        self._held: set[str] = set(memory.get("held", []))
+        self._held: set[str] = set()
         #: Task -> what this person's model is doing with it now.
         self._thinking: dict[str, str] = {}
         #: Chats still working on something that is no longer theirs; the page stops them.
         self._interrupt: list[str] = []
         #: Results agents handed in while Linear could not confirm the task was still theirs: claim -> result.
-        self._hand_ins: dict[str, str] = dict(memory.get("hand_ins", {}))
+        self._hand_ins: dict[str, str] = {}
         self._board_of = ""
 
     # -- what the page calls ---------------------------------------------------------------------
@@ -178,7 +181,7 @@ class LinearTeam:
             except LinearError:
                 return False  # the start is kept and offered again later
             # Reading Linear just now already ended every start whose task is no longer this start's.
-            return self._runs.attach(run, session)
+            return self._runs.attach(run, session, self._store.me)
 
     def finish_from(self, session: str, result: str) -> str:
         """The agent hands its own task back. Nothing is written until Linear confirms it is still this agent's."""
@@ -193,7 +196,7 @@ class LinearTeam:
                 if self._board is None:
                     raise
                 self._hand_ins[run] = result
-                self._memory.set("hand_ins", self._hand_ins)
+                self._keep("hand_ins", self._hand_ins)
                 self._runs.end({run})
                 return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
             task = next((t for t in self._mine_working() if t.run == run), None)
@@ -244,27 +247,41 @@ class LinearTeam:
                 elif run not in self._runs.claims(self._store.me):
                     self._save(self._board.stop(self._store.me, task.id))
             except (FlowError, LinearError) as exc:
-                if isinstance(exc, LinearError) and not exc.refused:
-                    return  # Linear is away: kept for the next read
+                if isinstance(exc, LinearError) and (not exc.refused or exc.retry_after is not None):
+                    return  # Linear is away, or asked to wait: everything not yet handed in is kept for later
                 # Never retried: it would fail again on every read and stand in the way of everything else.
                 self._problem = (f"Your agent's result for “{task.title}” could not be handed in. {exc} "
                                  "It is still in the agent's chat.")
             self._hand_ins.pop(run, None)
         # Whatever is left was taken back meanwhile, so there is nothing to hand it in to.
         self._hand_ins = {}
-        self._memory.set("hand_ins", {})
+        self._keep("hand_ins", {})
 
     def _for_the_page(self) -> dict:
         """Chats to open and chats to stop. Nothing is opened before Linear has confirmed whose task it is."""
-        starts = [] if self._problem or self._next_read == 0.0 else self._runs.offer()
+        starts = [] if self._problem or self._next_read == 0.0 else self._runs.offer(self._store.me)
         interrupt, self._interrupt = self._interrupt, []
         return {"interrupt": interrupt, "launch": [
             {"run": run, "task": task, "title": self._board[task].title,
              "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
 
+    def _keep(self, name: str, value: object) -> None:
+        self._memory.set(f"{self._kept_for}:{name}", value)
+
+    def _load_kept(self) -> None:
+        """Open what was kept for the person Linear just said is signed in."""
+        me = self._store.me
+        if me == self._kept_for:
+            return
+        self._kept_for = me
+        self._advice = dict(self._memory.get(f"{me}:advice", {}))
+        self._held = set(self._memory.get(f"{me}:held", []))
+        self._hand_ins = dict(self._memory.get(f"{me}:hand_ins", {}))
+        self._thinking = {}
+
     def _hold(self, task: str) -> None:
         self._held.add(task)
-        self._memory.set("held", sorted(self._held))
+        self._keep("held", sorted(self._held))
 
     # -- keeping up ------------------------------------------------------------------------------
 
@@ -302,6 +319,8 @@ class LinearTeam:
             if rejected := self._store.rejected:
                 self._store.rejected = None
                 self._problem = f"Your earlier change to {rejected[0]} was not saved. {rejected[1]}"
+                for task in rejected[2]:  # never quietly started over: the person looks first
+                    self._held.add(task)
         except LinearError as exc:
             if self._store.me != self._board_of:
                 self._board = None  # another Linear account: nothing from the last one may show
@@ -313,12 +332,13 @@ class LinearTeam:
             self._problem = self._problem or f"{exc} This is the board as last seen. It catches up by itself."
             return
         self._next_read = self._clock() + self._interval()
+        self._load_kept()
         self._drop_lost_runs()
         held = {t for t in self._held if t in self._board.tasks and self._board[t].assignee == self._store.me
                 and self._board[t].status not in CLOSED}
         if held != self._held:
             self._held = held
-            self._memory.set("held", sorted(held))
+            self._keep("held", sorted(held))
 
     def _interval(self) -> float:
         """Every 15 seconds, or less often on a board so large that reading it would use up Linear's hourly limit."""
@@ -332,15 +352,13 @@ class LinearTeam:
                                            + REFRESH_SECONDS)
         if due:
             self._store.report(auto_start=switches.auto_start, auto_follow_up=switches.auto_follow_up,
-                               runs=self._runs.snapshot()[0])
+                               runs=self._runs.snapshot(self._store.me)[0])
             self._reported, self._next_report = state, now + HEARTBEAT_SECONDS
 
     def _render(self) -> dict:
         me = self._store.me
-        mine, sessions, idle = self._runs.snapshot()
-        # Chats are only ever offered to the person whose they are.
-        mine = [r for r in mine if r["person"] == me]
-        sessions = {task: chat for task, chat in sessions.items() if any(r["task"] == task for r in mine)}
+        # Chats are only ever shown to the person whose they are.
+        mine, sessions, idle = self._runs.snapshot(me)
         others = [r for r in self._store.runs() if r["person"] != me]
         online = {**self._store.online(), me: True}
         switches = self._switches()
@@ -420,7 +438,7 @@ class LinearTeam:
     def _remember(self, key: str, advice: dict) -> None:
         live = {self._key(t) for t in self._board.tasks} | {key}
         self._advice = {k: v for k, v in self._advice.items() if k in live} | {key: advice}
-        self._memory.set("advice", self._advice)
+        self._keep("advice", self._advice)
 
     def _in_background(self, task: str, doing: str, work: Callable[[], None]) -> None:
         self._thinking[task] = doing
@@ -455,9 +473,10 @@ class LinearTeam:
 
 def version(board: Board, task: Task) -> str:
     """Names what the person saw of a task, so a click on an older picture of it is not acted on."""
-    return hash_text(json.dumps([task.assignee, task.status.value, task.run, task.result, task.note,
-                                 [(p.id, p.status.value) for p in board.live_pieces(task.id)
-                                  if p.status is not Status.DRAFT]]))
+    return hash_text(json.dumps([task.title, task.brief, task.assignee, task.status.value, task.run, task.result,
+                                 task.note, sorted(task.blocked_by),
+                                 sorted((p.id, p.status.value) for p in board.live_pieces(task.id)
+                                        if p.status is not Status.DRAFT)]))
 
 
 def hash_text(text: str) -> str:

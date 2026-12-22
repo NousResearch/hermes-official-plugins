@@ -43,13 +43,7 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
   try {
     chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
     // Known to the board before it can use its first tool, so the live tree misses nothing.
-    try {
-      ours = (await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })).yours
-    } catch (error) {
-      // The answer was lost, so the board may have given this chat the task. Give back only what this chat holds.
-      await call('act', { action: 'stop', args: { run, session: chat.stored_session_id }, as: '', task }).catch(() => undefined)
-      throw error
-    }
+    ours = await attachOnce(run, task, chat.stored_session_id)
 
     if (!ours) {
       // Stopped in the meantime, another window was first, or Linear could not confirm it yet (asked again later).
@@ -60,16 +54,33 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
   } catch (error) {
     host.notify({ kind: 'error', message: `No agent could start on “${title}”. ${reason(error)}` })
 
-    if (chat && !ours) {
-      return await discard(chat.stored_session_id)
-    }
-
     // Only a chat that holds the task gives it back; one that never got it leaves the winner alone. The brief may
     // have arrived even though the answer did not, so the chat is stopped first.
     if (chat && ours) {
       await stopChat(chat.stored_session_id)
       follow(await call<Orders>('act', { action: 'stop', args: { run }, as: '', task }).catch(() => ({})))
     }
+  }
+}
+
+/**
+ * Whether the board gave this chat the task. When its answer is lost the board may have said yes, so the chat asks
+ * for exactly its own claim back. The chat is deleted only once the board confirms it holds nothing; otherwise it is
+ * kept, and the task shows it, so the person can open or stop it.
+ */
+async function attachOnce(run: string, task: string, session: string): Promise<boolean> {
+  try {
+    return (await call<{ yours: boolean }>('attach', { run, session })).yours
+  } catch (error) {
+    const released = await call<Orders>('act', { action: 'stop', args: { run, session }, as: '', task })
+      .then(orders => (follow(orders), true))
+      .catch(() => false)
+
+    if (!released) {
+      throw new Error(`${reason(error)} Its chat is kept, so you can open or stop it from the task.`)
+    }
+
+    return false
   }
 }
 

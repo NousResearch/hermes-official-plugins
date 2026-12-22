@@ -91,7 +91,8 @@ def register(ctx) -> None:
         with lock:
             if account not in live:
                 live.clear()
-                live[account] = LinearTeam(store(chosen), Mind(ask), runs, memory=Scoped(ctx.state, account),
+                # What it keeps is filed under the team and the person Linear says the key belongs to.
+                live[account] = LinearTeam(store(chosen), Mind(ask), runs, memory=Scoped(ctx.state, chosen),
                                            switches=switches, spawn=spawn)
             return live[account]
 

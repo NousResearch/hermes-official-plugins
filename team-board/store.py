@@ -132,7 +132,7 @@ class LinearStore:
         self._states: dict[str, str] = {}
         self._known: set[str] = set()
         #: (tasks, reason) of an earlier change Linear refused for good, for the page to say once.
-        self.rejected: tuple[str, str] | None = None
+        self.rejected: tuple[str, str, list[str]] | None = None
 
     # -- reading ---------------------------------------------------------------------------------
 
@@ -288,7 +288,9 @@ class LinearStore:
         if not changed:
             return
         if self._outbox.exists():
-            raise LinearError("Your last change is still being sent. Try again in a moment.", refused=True)
+            # Nothing went wrong: it is a moment early. Retried, never dropped.
+            raise LinearError("Your last change is still being sent. Try again in a moment.", refused=True,
+                              retry_after=5.0)
         # A draft that was dropped before it was ever sent simply disappears.
         real = [t for t in changed.values() if t.status is not Status.DRAFT
                 and (t.status is not Status.CANCELED or t.id in self._remote)]
@@ -309,7 +311,14 @@ class LinearStore:
 
     def _finish_save(self, org: Org) -> None:
         """An earlier save was cut off: finish it, or drop it if someone has moved those tasks since."""
-        moves = _read_moves(self._outbox)
+        try:
+            moves = _read_moves(self._outbox)
+        except (KeyError, TypeError, ValueError):
+            # Written by another version of the board. Kept aside for a person to look at, never in the way.
+            self._outbox.replace(self._outbox.with_suffix(".unreadable"))
+            self.rejected = ("a change from an earlier version of the board",
+                             f"It could not be read, so it was set aside in {self._outbox.with_suffix('.unreadable')}.", [])
+            return
         if not moves:
             return
         try:
@@ -321,7 +330,7 @@ class LinearStore:
             # Linear will never take it. Show what Linear does have; retrying would lock this person out for good.
             self._outbox.unlink(missing_ok=True)
             self._load_tasks(org)
-            self.rejected = (", ".join(f"“{m.after.title}”" for m in moves), str(exc))
+            self.rejected = (", ".join(f"“{m.after.title}”" for m in moves), str(exc), [m.after.id for m in moves])
 
     def _current(self, moves: list[Move]) -> dict[str, tuple[Task, tuple]]:
         """These tasks as Linear has them right now, canceled ones included, with what Linear stores for each."""
@@ -349,7 +358,7 @@ class LinearStore:
                 continue
             if seen is None:
                 return self._overtaken(moves, now)  # deleted in Linear meanwhile
-            if seen[1] == _wanted(move.after):
+            if seen[1] == _expected(move):
                 continue  # this part arrived before the connection dropped
             if seen[1] != move.raw and not _partly(seen[1], move):
                 return self._overtaken(moves, now)
@@ -370,7 +379,7 @@ class LinearStore:
     def _settled(self, moves: list[Move]) -> None:
         for move in moves:
             self._remote[move.after.id] = move.after
-            self._raw[move.after.id] = _wanted(move.after)
+            self._raw[move.after.id] = _expected(move)
             self._staged.pop(move.after.id, None)
         self._outbox.unlink(missing_ok=True)
         sent = {m.after.id for m in moves}
@@ -385,7 +394,7 @@ class LinearStore:
                 creates.append(Change("issueCreate", "IssueCreateInput", {
                     "id": after.id, "teamId": self._team, "parentId": after.parent, "title": after.title,
                     "description": after.brief, "stateId": self._state_named(STAGED[1])}))
-            if known is None or _extras(known) != _extras(after):
+            if known is None or (_extras(before or known) != _extras(after) and _extras(known) != _extras(after)):
                 details.append(_attach(after.id, TASK_URL, "Team Board", _extras(after)))
             details += [Change("issueRelationCreate", "IssueRelationCreateInput",
                                {"type": "blocks", "issueId": blocker, "relatedIssueId": after.id})
@@ -511,9 +520,22 @@ def _plain(metadata: dict) -> tuple:
     return tuple(sorted((k, one(v)) for k, v in metadata.items()))
 
 
+def _expected(move: Move) -> tuple:
+    """What Linear stores once this move is written: the fields it sends, over what was stored before.
+
+    A field the action did not change is not sent, so what Linear had there stays, even where this computer reads it
+    differently (an assignee who left the team, an issue made in Linear without the board's details).
+    """
+    if move.before is None or move.raw is None:
+        return _wanted(move.after)
+    assignee = move.after.assignee if move.before.assignee != move.after.assignee else move.raw[0]
+    details = _plain(_extras(move.after)) if _extras(move.before) != _extras(move.after) else move.raw[2]
+    return assignee, STATES[move.after.status][1], details
+
+
 def _partly(seen: tuple, move: Move) -> bool:
     """Our own save, cut off after its details and before its last step."""
-    return move.raw is not None and seen[:2] == move.raw[:2] and seen[2] == _wanted(move.after)[2]
+    return move.raw is not None and seen[:2] == move.raw[:2] and seen[2] == _expected(move)[2]
 
 
 def _blockers_first(moves: list[Move]) -> list[Move]:

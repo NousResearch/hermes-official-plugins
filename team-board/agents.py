@@ -119,24 +119,30 @@ class Runs:
             self._starts[claim] = _Start(task, person, swarm)
             self._keep()
 
-    def offer(self) -> list[tuple[str, str, bool]]:
-        """(claim, task, swarm) for every start that still needs a chat and that no page is busy opening one for."""
+    def offer(self, person: str) -> list[tuple[str, str, bool]]:
+        """(claim, task, swarm) for each of this person's starts that still needs a chat and that no page is busy
+        opening one for. Several Linear accounts may have used this computer; each sees only its own."""
         now = self._clock()
         with self._lock:
-            due = [(claim, s) for claim, s in self._starts.items() if now - s.offered_at >= OFFER_SECONDS]
+            due = [(claim, s) for claim, s in self._starts.items()
+                   if s.person == person and now - s.offered_at >= OFFER_SECONDS]
             for _, start in due:
                 start.offered_at = now
             return [(claim, s.task, s.swarm) for claim, s in due]
 
-    def attach(self, claim: str, session: str) -> bool:
-        """Give a start to a chat. False when it was taken back, or another chat already has it."""
+    def attach(self, claim: str, session: str, person: str) -> bool:
+        """Give one of this person's starts to a chat. False when it was taken back, is someone else's, or another
+        chat already has it."""
         with self._lock:
-            if start := self._starts.pop(claim, None):
+            start = self._starts.get(claim)
+            if start is not None and start.person == person:
+                del self._starts[claim]
                 self._runs[claim] = Run.begin(start.task, start.person, session, self._clock())
                 self._now[session] = session
                 self._keep()
             run = self._runs.get(claim)
-            return run is not None and session in run.agents and run.agents[session].parent is None
+            return (run is not None and run.person == person and session in run.agents
+                    and run.agents[session].parent is None)
 
     def end(self, claims: set[str]) -> list[str]:
         """Forget these starts; returns the chats that were on them."""
@@ -211,9 +217,9 @@ class Runs:
                 if len(self._ended) > 200:  # most belong to chats that have nothing to do with the board
                     del self._ended[next(iter(self._ended))]
 
-    def snapshot(self) -> tuple[list[dict], dict[str, str], set[str]]:
-        """Public runs, the chat behind each task, and the tasks whose agent stopped to wait."""
+    def snapshot(self, person: str) -> tuple[list[dict], dict[str, str], set[str]]:
+        """This person's public runs, the chat behind each of their tasks, and those whose agent stopped to wait."""
         with self._lock:
-            runs = self._runs.values()
+            runs = [r for r in self._runs.values() if r.person == person]
             return ([r.public() for r in runs], {r.task: self._now[r.main] for r in runs},
                     {r.task for r in runs if r.idle})

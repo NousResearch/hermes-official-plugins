@@ -32,11 +32,14 @@ function Page() {
   const [busy, setBusy] = useState(false)
   const key = ['team-board', as]
 
-  const { data: view, error } = useQuery<BoardView>({
+  const { data: last, error } = useQuery<BoardView>({
     queryFn: () => api.board(as),
     queryKey: key,
     refetchInterval: 2000
   })
+
+  // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
+  const view = last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
 
   /** Runs one request, shows its board at once, and explains a refusal. */
   const update = async <T extends BoardView>(request: () => Promise<T>): Promise<null | T> => {

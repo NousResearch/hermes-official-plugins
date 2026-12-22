@@ -667,41 +667,55 @@ def test_a_result_linear_will_never_take_does_not_lock_its_person_out(office):
     assert sam.act("launch", title="Something else")["tasks"]
 
 
-def test_switching_linear_accounts_on_one_computer_keeps_each_persons_things_apart(office, tmp_path, monkeypatch):
+def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key(office, tmp_path, monkeypatch):
     import sys
     import types
 
     from team_board import register
     from team_board.linear_api import Linear
 
-    keys = {"key": "lin_api_sam"}
+    keys, reads_fail = {"key": "lin_api_sam"}, [False]
     fake = types.ModuleType("agent.secret_scope")
     fake.get_secret = lambda name: keys["key"]
     monkeypatch.setitem(sys.modules, "agent.secret_scope", fake)
 
     def post(self, text, variables):
-        office.linear.me = keys["key"].removeprefix("lin_api_")
+        if reads_fail[0] and not text.startswith("mutation"):
+            raise LinearError("Linear could not be reached.")
+        office.linear.me = keys["key"].removeprefix("lin_api_").split("_")[0]  # lin_api_sam_renewed is Sam too
         return office.linear.post(text, variables)
 
     monkeypatch.setattr(Linear, "_post", post)
     state = Memory()
     state.data_dir = str(tmp_path / "plugin")
-    rpcs = {}
+    rpcs, tools = {}, {}
     ctx = types.SimpleNamespace(
         llm=None, state=state, get_config={"team": "team-1"}.get, set_config=lambda *_: None,
-        register_rpc=rpcs.__setitem__, register_tool=lambda *_, **__: None, register_hook=lambda *_, **__: None)
+        register_rpc=rpcs.__setitem__, register_tool=lambda name, _set, _schema, handler, **_: tools.update({name: handler}),
+        register_hook=lambda *_, **__: None)
     register(ctx)
 
     Desk(office, "alex").act("launch", title="X", assignee="sam")
-    task = rpcs["board"]({})["tasks"][0]["id"]
-    [launch] = rpcs["act"]({"action": "agent", "task": task})["launch"]
-    assert rpcs["attach"]({"run": launch["run"], "session": "sams-chat"})["yours"]
+    Desk(office, "alex").act("launch", title="Y", assignee="sam")
+    tasks = {t["title"]: t["id"] for t in rpcs["board"]({})["tasks"]}
+    [x] = rpcs["act"]({"action": "agent", "task": tasks["X"]})["launch"]
+    [y] = rpcs["act"]({"action": "agent", "task": tasks["Y"]})["launch"]
+    assert rpcs["attach"]({"run": x["run"], "session": "sams-chat"})["yours"]
+
+    # Someone else signs in on this computer: none of Sam's starts, chats or links are theirs.
     keys["key"] = "lin_api_jordan"
     seen = rpcs["board"]({})
-    assert seen["me"] == "jordan" and [t["session"] for t in seen["tasks"]] == [None]
-    keys["key"] = "lin_api_sam"
-    assert [t["session"] for t in rpcs["board"]({})["tasks"]] == ["sams-chat"]
+    assert seen["me"] == "jordan" and {t["session"] for t in seen["tasks"]} == {None}
+    assert rpcs["tick"]({})["launch"] == [] and not rpcs["attach"]({"run": y["run"], "session": "jordans-chat"})["yours"]
 
+    # Sam back, then a result handed in while Linear cannot be read, then a new key for Sam.
+    keys["key"] = "lin_api_sam"
+    assert {t["session"] for t in rpcs["board"]({})["tasks"]} == {"sams-chat", None}
+    reads_fail[0] = True
+    assert "Saved" in json.loads(tools["team_board_finish"]({"result": "RESULT"}, session_id="sams-chat"))["message"]
+    keys["key"], reads_fail[0] = "lin_api_sam_renewed", False
+    rpcs["board"]({})
+    assert Desk(office, "alex").task("X")["result"] == "RESULT"
 
 def test_a_click_on_an_older_picture_of_a_task_is_not_acted_on(office):
     alex, sam = Desk(office, "alex"), Desk(office, "sam")
@@ -723,3 +737,56 @@ def test_many_corrections_at_once_never_keep_anyone_off_the_board(office):
     alex = Desk(office, "alex")
     assert {t["status"] for t in alex.view()["tasks"] if t["parent"] is None} == {"wrap_up"}
     assert alex.act("launch", title="Something else")["tasks"]
+
+
+def test_two_results_waiting_for_linear_are_both_handed_in(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam", auto_start=True)
+    for title in ("X", "Y"):
+        alex.act("launch", title=title, assignee="sam")
+    sam.page(sam.do("tick"))
+    post = sam.team._store._linear._post
+    calls = {"n": 0}
+
+    def flaky(text, variables):
+        calls["n"] += 1
+        if phase[0] == "away" and not text.startswith("mutation"):
+            raise LinearError("Linear could not be reached.")
+        if phase[0] == "cut" and text.startswith("mutation"):
+            phase[0] = "back"
+            raise LinearError("Linear could not be reached.")
+        return post(text, variables)
+
+    phase = ["away"]
+    sam.team._store._linear._post = flaky
+    for chat in list(sam.chats):
+        assert "Saved" in sam.do("finish_from", chat, f"RESULT {chat}")
+    phase[0] = "cut"  # reads are back; the first write is cut off
+    sam.view()
+    phase[0] = "back"
+    sam.view()
+    sam.view()
+    assert {t["title"]: t["status"] for t in alex.view()["tasks"]} == {"X": "review", "Y": "review"}
+    assert sam.do("tick")["launch"] == []
+
+
+def test_a_cancel_cut_off_halfway_finishes_even_over_a_piece_made_in_linear(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam", auto_start=True)
+    root = alex.act("launch", title="X", plan=True)["tasks"][0]["id"]
+    alex.act("plan", root, drafts=[{"title": "first", "assignee": "sam"}])
+    alex.act("send", root)
+    manual = str(uuid.uuid4())  # a sub-issue someone added in Linear by hand: no board details on it
+    office.linear.issues[manual] = {"id": manual, "teamId": "team-1", "title": "manual", "stateId": "state-To decide",
+                                    "assigneeId": "sam", "creator": "alex", "parentId": root}
+    office.linear.fail_after = 1
+    alex.act("cancel", root)
+    office.linear.fail_after = None
+    alex.view()
+    assert alex.view()["tasks"] == [] and sam.do("tick")["launch"] == []
+
+
+def test_a_change_saved_by_another_version_of_the_board_never_locks_anyone_out(office):
+    alex = Desk(office, "alex")
+    alex.view()
+    alex.team._store._outbox.write_text(json.dumps([[None, {"id": "x"}]]), encoding="utf-8")
+    seen = alex.view()
+    assert "set aside" in seen["problem"] and alex.act("launch", title="Something")["tasks"]

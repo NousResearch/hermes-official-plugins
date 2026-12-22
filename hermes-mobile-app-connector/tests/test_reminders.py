@@ -89,6 +89,8 @@ def test_reminder_updates_are_checked_writes(tmp_path):
         {"id": "r1", "due": "2026-10-12T09:00:00"},
         {"id": "r1", "due_date": "12.10.2026"},
         {"id": "r1", "completed": "yes"},
+        {"id": "r1", "title": None},
+        {"id": "r1", "title": None, "notes": None, "priority": None},
     ]
     for index, arguments in enumerate(invalid):
         with pytest.raises(bridge.BridgeError):

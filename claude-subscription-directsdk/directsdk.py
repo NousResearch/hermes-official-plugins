@@ -28,7 +28,8 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
+    from . import cli_facts
+    from .model_catalog import accepts_thinking_disable, inferred_long_context, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
@@ -37,7 +38,8 @@ try:
         pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
+    import cli_facts
+    from model_catalog import accepts_thinking_disable, inferred_long_context, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
@@ -82,6 +84,31 @@ def cache_write_tiers(usage):
 CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
                          r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
 CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
+# The API refusing a 1M window for a model (long-context selection on a model without it). Billing for long context
+# ("Extra usage is required for long context") is the account's answer, not the model's, and is not a refusal.
+LONG_CONTEXT_REFUSED = re.compile(r'long[- ]context|\b1m context|context-1m', re.IGNORECASE)
+LONG_CONTEXT_BILLING = re.compile(r'(?:extra usage|usage credits) (?:is|are) required for long context', re.IGNORECASE)
+
+
+def long_context_refusal(model, facts, message, status):
+    """``(message, status)`` for a failed request; a refused 1M window on a model that got [1m] by the family rule
+    (model_catalog.context_window, not a pin) is recorded (the next process runs it at 200K) and named.
+
+    No retry: this process's snapshot keeps the 1M route and window paired, so a bare retry here would split them.
+    The error is a 400 (core does not retry it) telling the user to restart."""
+    try:
+        route = native_model(model, facts) if isinstance(model, str) else ''
+    except ValueError:
+        return message, status
+    base = route.removesuffix('[1m]')
+    if (not route.endswith('[1m]') or not inferred_long_context(base, facts) or not LONG_CONTEXT_REFUSED.search(message)
+            or LONG_CONTEXT_BILLING.search(message)):
+        return message, status
+    cli_facts.record_no_long_context(base)
+    return (f'{base} has no 1M context window: the API refused it ({message}). Hermes runs {base} at 200K from its '
+            'next start; restart Hermes to use it, or pick another model.', 400)
 
 
 class ClaudeAPIError(RuntimeError):
@@ -1426,6 +1453,7 @@ class Client:
                         if phrase and phrase not in message.lower():
                             # Keep the transport class visible to core's message-based classifier.
                             message += f' [{phrase}]'
+                        message, status = long_context_refusal(kwargs.get('model'), facts, message, status)
                         raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
                                              plan_window=admission.plan_window)
                     assistants = [admission.capture.message]
@@ -1451,7 +1479,8 @@ class Client:
                     if native_error_code == 'rate_limit' and rejected_reset is not None:
                         raise ClaudeAPIError('Native API error: ' + native_error, native_status,
                                              resets_at=rejected_reset, plan_window=rejected_window)
-                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
+                    raise ClaudeAPIError(*long_context_refusal(kwargs.get('model'), facts, 'Native API error: ' + native_error,
+                                                               native_status))
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]

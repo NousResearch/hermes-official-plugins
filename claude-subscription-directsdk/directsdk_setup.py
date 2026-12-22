@@ -1115,12 +1115,15 @@ def discover_models(command=None, env=None, timeout=40):
     # An unpinned model gets [1m] only from the CLI itself; offered both ways it collapses onto [1m]
     # like the pinned 1M models (behind the relay the suffix is the client-side window selection, #8).
     long_context = {model.removesuffix("[1m]") for model in announced if model.endswith("[1m]")}
+    # The process's frozen snapshot decides routes here as on every request: a newer model of a long-context family
+    # gets its [1m] row like a pinned one (model_catalog.context_window), unless the API refused its 1M window.
+    snapshot = installed_facts(command, env, refresh=False)
     routes = {}
     for row, model in zip(native, announced):
         base = model.removesuffix("[1m]")
         if not base:
             continue
-        route = native_model(base)
+        route = native_model(base, snapshot)
         pinned = route in MODEL_METADATA
         if not pinned:
             # A `value` the CLI did not resolve (`default`, `best`) is an alias row, not a model.
@@ -1189,6 +1192,9 @@ def installed_facts(command=None, env=None, refresh=True):
             try:
                 first = _resolve(command, source, probe=False)
                 _snapshot = cli_facts.load(first) if first else None
+                refused = cli_facts.no_long_context()
+                if refused:  # the API's 1M refusals apply whatever binary answered (model_catalog.context_window)
+                    _snapshot = {"aliases": {}, "models": {}, **(_snapshot or {}), "no_1m": refused}
             except Exception:
                 _logger.debug("claude-subscription-directsdk: model facts unreadable; pinned table", exc_info=True)
         facts = _snapshot

@@ -89,6 +89,56 @@ def family_target(alias, facts):
     return target
 
 
+# `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`: `claude-opus-5-5`, `claude-opus-5`, `claude-haiku-4-5-20251001`.
+_VERSIONED_ID = re.compile(r'claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?')
+
+
+def _family_version(model):
+    """``(family, (major, minor))`` of a versioned Claude model id, or None."""
+    match = _VERSIONED_ID.fullmatch(model)
+    return (match.group(1), (int(match.group(2)), int(match.group(3) or 0))) if match else None
+
+
+def _newest_pinned():
+    """Each family's newest pinned model: ``{family: ((major, minor), window)}``, read from CONTEXT_WINDOWS."""
+    newest = {}
+    for model, window in CONTEXT_WINDOWS.items():
+        parsed = _family_version(model)
+        if parsed and (parsed[0] not in newest or parsed[1] > newest[parsed[0]][0]):
+            newest[parsed[0]] = (parsed[1], window)
+    return newest
+
+
+NEWEST_PINNED = _newest_pinned()
+
+
+def no_long_context(facts):
+    """Models the API refused a 1M window for (recorded by the request path, cli_facts.record_no_long_context)."""
+    refused = (facts or {}).get('no_1m') or ()
+    return frozenset(model for model in refused if isinstance(model, str))
+
+
+def context_window(canonical, facts=None):
+    """The window a canonical model id runs at, or None for Claude Code's 200K default.
+
+    The pinned window; else, for a model the table does not pin, 1M when its family's newest pinned model is 1M
+    and it is at least as new (a new Opus, Sonnet, Fable or Mythos is long-context like the one before it, so it
+    needs no pin), unless the API refused that model's 1M window before (``facts``' ``no_1m``). Older unpinned
+    models (Opus 4.6 in the picker) and families whose newest pinned model is 200K keep the default."""
+    if canonical in CONTEXT_WINDOWS:
+        return CONTEXT_WINDOWS[canonical]
+    parsed = _family_version(canonical)
+    newest = NEWEST_PINNED.get(parsed[0]) if parsed else None
+    if newest and newest[1] == 1_000_000 and parsed[1] >= newest[0] and canonical not in no_long_context(facts):
+        return 1_000_000
+    return None
+
+
+def inferred_long_context(canonical, facts=None):
+    """Whether ``canonical`` runs at 1M by the family rule rather than a pin."""
+    return canonical not in CONTEXT_WINDOWS and context_window(canonical, facts) == 1_000_000
+
+
 def _canonical(model, facts=None):
     """The model id ``model`` names: a family alias follows the installed Claude Code (``facts``, see cli_facts)
     when it has answered for that alias (never onto an access-gated model), else the pinned ALIASES."""
@@ -103,7 +153,7 @@ def native_model(model, facts=None):
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
     # An alias goes where the installed CLI resolves it (an older CLI never gets a model it predates).
     canonical, from_cli = _canonical(model, facts)
-    window = CONTEXT_WINDOWS.get(canonical)
+    window = context_window(canonical, facts)
     if window == 1_000_000:
         return canonical + '[1m]'
     if window == 200_000:
@@ -225,13 +275,18 @@ def capabilities(facts=None):
     window when the alias lands on a pinned model, 200K for `opus` and nothing for `opus[1m]` when it lands on an
     unpinned one (as for any unpinned id)."""
     caps = dict(MODEL_CAPABILITIES)
+    # A model the CLI lists that runs at 1M by the family rule is declared like a pinned 1M one.
+    for model in ((facts or {}).get('models') or {}):
+        if inferred_long_context(model, facts):
+            for model_id in (model, model + '[1m]'):
+                caps[model_id] = {'supports_vision': True, 'context_window': 1_000_000}
     for alias in FAMILY_ALIASES:
         target = family_target(alias, facts)
         if target is None:
             continue
         caps.pop(alias, None)
         caps.pop(alias + '[1m]', None)
-        window = CONTEXT_WINDOWS.get(target)
+        window = context_window(target, facts)
         caps[alias] = {'supports_vision': True, 'context_window': window or 200_000}
         if window == 1_000_000:
             caps[alias + '[1m]'] = {'supports_vision': True, 'context_window': window}

@@ -9,7 +9,7 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, native_model
+    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
@@ -19,7 +19,7 @@ try:
     from . import login_pool as _login_pool
     from . import cli_update as _cli_update
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, native_model
+    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
@@ -162,8 +162,11 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     def get_model_context_length(self, model):
         # An alias answers for the model the installed Claude Code resolves it to: the process's frozen snapshot, which
         # the requests read too, so the window and the route always agree (a stat-only read, no spawn).
-        route = native_model(model, _directsdk_setup.installed_facts(refresh=False))
-        pinned = self.model_metadata.get(route, {}).get('context_window')
+        facts = _directsdk_setup.installed_facts(refresh=False)
+        route = native_model(model, facts)
+        # Pinned, or a newer model of a long-context family (model_catalog.context_window): the route carries [1m].
+        pinned = self.model_metadata.get(route, {}).get('context_window') or (
+            context_window(route.removesuffix('[1m]'), facts) if route.endswith('[1m]') else None)
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
         # Hermes' own family guess (claude-opus-5-5 -> 1M before it was pinned) would outgrow that.
         # A [1m] id stays unreported: no Hermes guess exceeds the 1M native budget, nor is it promised.

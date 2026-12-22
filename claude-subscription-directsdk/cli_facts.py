@@ -17,9 +17,9 @@ from contextlib import suppress
 from pathlib import Path
 
 try:
-    from .model_catalog import FAMILY_ALIASES, family_target
+    from .model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
 except ImportError:
-    from model_catalog import FAMILY_ALIASES, family_target
+    from model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
 
 FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
@@ -184,4 +184,38 @@ def save(resolved, facts, asked=None):
             with suppress(OSError, UnboundLocalError):
                 os.unlink(tmp)
             return False
+    return True
+
+
+NO_LONG_CONTEXT_FILE = 'claude-code-no-1m.json'
+
+
+def no_long_context():
+    """Model ids the API refused a 1M window for in this Hermes home (any binary: it is the model's answer)."""
+    folder = state_dir()
+    try:
+        value = json.loads((folder / NO_LONG_CONTEXT_FILE).read_text(encoding='utf-8')) if folder else []
+    except (OSError, ValueError):
+        return []
+    return [model for model in value if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)] \
+        if isinstance(value, list) else []
+
+
+def record_no_long_context(model):
+    """Remember that the API refused ``model``'s 1M window, so the next process runs it at 200K (atomic write)."""
+    folder = state_dir(create=True)
+    if folder is None or not CLAUDE_MODEL_ID.fullmatch(model or ''):
+        return False
+    refused = no_long_context()
+    if model in refused:
+        return True
+    try:
+        handle, tmp = tempfile.mkstemp(prefix='.claude-code-no-1m-', dir=folder)
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            json.dump(sorted({*refused, model}), out, indent=1)
+        os.replace(tmp, folder / NO_LONG_CONTEXT_FILE)
+    except OSError:
+        with suppress(OSError, UnboundLocalError):
+            os.unlink(tmp)
+        return False
     return True

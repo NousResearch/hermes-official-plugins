@@ -1,0 +1,12 @@
+name: team-board
+label: Team Board
+kind: standalone
+version: 0.1.0
+author: NousResearch
+homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/team-board
+description: >
+  Your team, its tasks and everyone's agents on one live board. Ask for something, let your agent split it
+  up, and hand the pieces to the people below or beside you. Each person's own Hermes does their part, and
+  finished work comes back up for review until the original request is complete.
+provides_tools: []
+provides_hooks: []

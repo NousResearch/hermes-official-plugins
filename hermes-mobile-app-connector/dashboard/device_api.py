@@ -103,6 +103,8 @@ class Registration(BaseModel):
     scope: dict
     # What the app can do beyond its grants. Older apps send none.
     features: list[str] | None = Field(default=None, max_length=64)
+    # The app's own name and kind of device, for what agents tell the user. Hermes Agent sends none.
+    app: dict | None = None
 
 
 class Completion(BaseModel):
@@ -118,7 +120,7 @@ def setup():
 @router.put("/devices/{device_id}")
 def register(device_id: str, body: Registration, profile: str | None = None):
     with errors():
-        store(profile).register(device_id, body.name, body.grants, body.token, body.scope, body.features)
+        store(profile).register(device_id, body.name, body.grants, body.token, body.scope, body.features, body.app)
     return {"status": "registered"}
 
 

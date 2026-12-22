@@ -43,7 +43,7 @@ def _pending_location(monkeypatch, tmp_path, ctx):
     constants.get_hermes_home = lambda: tmp_path
     monkeypatch.setitem(sys.modules, "hermes_constants", constants)
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.setattr(plugin, "wake", lambda *_: None)
     monkeypatch.setattr(plugin, "follow_up", lambda value=None: True)
     monkeypatch.setattr(plugin, "can_deliver_followup", lambda: True)
     monkeypatch.setattr(plugin, "follow_up_at_expiry", lambda value, request_id, attempt=0: timers.append(request_id))

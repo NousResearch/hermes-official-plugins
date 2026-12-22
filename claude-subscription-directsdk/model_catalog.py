@@ -72,13 +72,20 @@ def _route_base(base):
     return base
 
 
-def native_model(model):
-    base = model.removesuffix('[1m]')
+def _canonical(model, facts=None):
+    """The model id ``model`` names: a family alias follows the installed Claude Code (``facts``, see cli_facts)
+    when it has answered for that alias, else the pinned ALIASES."""
+    base = _route_base(model.removesuffix('[1m]'))
+    installed = (facts or {}).get('aliases') or {}
+    return installed.get(base) or ALIASES.get(base, base), base in installed
+
+
+def native_model(model, facts=None):
     # A short name that names a pinned route must land on it. `sonnet` does, but `sonnet-5-5` and
     # `sonnet-5.5` do not: they miss ALIASES, so the route is sent to the CLI verbatim and the CLI
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
-    base = _route_base(base)
-    canonical = ALIASES.get(base, base)
+    # An alias goes where the installed CLI resolves it (an older CLI never gets a model it predates).
+    canonical, from_cli = _canonical(model, facts)
     window = CONTEXT_WINDOWS.get(canonical)
     if window == 1_000_000:
         return canonical + '[1m]'
@@ -86,6 +93,9 @@ def native_model(model):
         if model.endswith('[1m]'):
             raise ValueError('Haiku 4.5 does not support a 1M context window')
         return canonical
+    if from_cli:
+        # An unpinned model the CLI's alias names: sent bare (200K) unless the caller asked for [1m] itself.
+        return canonical + ('[1m]' if model.endswith('[1m]') else '')
     return model
 
 
@@ -117,17 +127,43 @@ def names_foreign_model(model):
     return word.rstrip('0123456789') in FOREIGN_FAMILIES or (word[:1] == 'o' and word[1:].isdigit())
 
 
-def accepts_thinking_disable(model):
+def _installed_row(canonical, facts):
+    """The installed CLI's thinking facts for one model, or None when it never answered for it."""
+    row = ((facts or {}).get('models') or {}).get(canonical)
+    return row if isinstance(row, dict) else None
+
+
+def accepts_thinking_disable(model, facts=None):
     # Same tolerance as supports_adaptive_thinking: an absent model still reaches `model is required`.
-    base = _route_base(model.removesuffix('[1m]')) if isinstance(model, str) else ''
-    return not ALIASES.get(base, base).startswith(MANDATORY_THINKING)
+    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    row = _installed_row(canonical, facts)
+    if row is not None:
+        return row.get('thinking_off') is True
+    return not canonical.startswith(MANDATORY_THINKING)
 
 
-def supports_adaptive_thinking(model):
+def supports_adaptive_thinking(model, facts=None):
     # Body assembly precedes model validation, so an absent or invalid route answers True
     # and still reaches the existing `model is required` error.
-    base = _route_base(model.removesuffix('[1m]')) if isinstance(model, str) else ''
-    return ALIASES.get(base, base) not in NO_ADAPTIVE_THINKING
+    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    row = _installed_row(canonical, facts)
+    if row is not None:
+        return row.get('adaptive') is True
+    return canonical not in NO_ADAPTIVE_THINKING
+
+
+EFFORT_ORDER = ('low', 'medium', 'high', 'xhigh', 'max')
+
+
+def supported_effort(model, effort, facts=None):
+    """``effort``, or the highest level the installed CLI lists for this model below it (Opus 4.6 has no
+    `xhigh`). Unchanged when the CLI lists no levels for the model or the level is unknown."""
+    canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
+    levels = (_installed_row(canonical, facts) or {}).get('efforts')
+    if not levels or effort in levels or effort not in EFFORT_ORDER:
+        return effort
+    lower = [level for level in EFFORT_ORDER[:EFFORT_ORDER.index(effort)] if level in levels]
+    return lower[-1] if lower else next((level for level in EFFORT_ORDER if level in levels), effort)
 
 
 MODEL_METADATA = {

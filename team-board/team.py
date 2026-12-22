@@ -348,8 +348,6 @@ class LinearTeam:
     # -- keeping up ------------------------------------------------------------------------------
 
     def _save(self, changed: list[Task]) -> None:
-        if self._retired:
-            raise FlowError("The board was connected again meanwhile. Ask again if you still want this.")
         try:
             self._store.save(changed)
         except LinearError as exc:
@@ -366,6 +364,7 @@ class LinearTeam:
             self._refresh()
 
     def _refresh(self, *, now: bool = False) -> None:
+        # Every read and write starts here: a replaced connection does neither, not even tidying what is kept here.
         if self._retired:
             raise FlowError("The board was connected again meanwhile. Ask again if you still want this.")
         if now or self._clock() >= self._next_read:

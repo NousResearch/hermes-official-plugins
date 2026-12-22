@@ -17,14 +17,16 @@ import uuid
 
 try:
     from .directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                  PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
+                                  PLUGIN_ID, TOKEN_KEY_PREFIX, ClaudeUpstreamConfigError, _config_dir, _env_home,
+                                  _resolve, _select_config_dir,
                                   apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                   drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                   powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
     from .extra_usage import usage_percent, window_percent
 except ImportError:
     from directsdk_setup import (CONFIG_DIR_KEY_PREFIX, CONSOLE_API_KEY_PREFIX, CONSOLE_KEY_HINT, METERED_HINT,
-                                 PLUGIN_ID, TOKEN_KEY_PREFIX, _config_dir, _env_home, _resolve, _select_config_dir,
+                                 PLUGIN_ID, TOKEN_KEY_PREFIX, ClaudeUpstreamConfigError, _config_dir, _env_home,
+                                 _resolve, _select_config_dir,
                                  apply_config_dir, apply_pool_login, apply_profile_credential, apply_traffic_policy,
                                  drop_api_credentials, fetch_usage, pool_login, read_auth_status,
                                  powershell_word, scrub_hermes_internal_env, setup_status, sign_in_command, subscription_verdict)
@@ -113,7 +115,11 @@ def login_status(login, command=None, timeout=20):
     resolved = _resolve(command, env)
     if resolved is None:
         return {"known": False, "logged_in": False, "plan": "", "metered": None, "detail": "Claude Code is not installed"}
-    child = apply_traffic_policy(apply_pool_login(scrub_hermes_internal_env(drop_api_credentials(env)), login))
+    try:
+        child = apply_traffic_policy(apply_pool_login(scrub_hermes_internal_env(drop_api_credentials(env)), login))
+    except ClaudeUpstreamConfigError as error:
+        # An unusable profile setting is not a login verdict: report it instead of reading as signed out.
+        return {"known": False, "logged_in": False, "plan": "", "metered": None, "detail": str(error)}
     auth = read_auth_status(resolved, child, timeout)
     if auth is None:
         return {"known": False, "logged_in": False, "plan": "", "metered": None,

@@ -112,25 +112,18 @@ def _newest_pinned():
 NEWEST_PINNED = _newest_pinned()
 
 
-def no_long_context(facts):
-    """Models the API refused a 1M window for (recorded by the request path, cli_facts.record_no_long_context;
-    expired after a week and cleared by a new plugin version when read)."""
-    refused = (facts or {}).get('no_1m') or ()
-    return frozenset(model for model in refused if isinstance(model, str))
-
-
 def context_window(canonical, facts=None):
     """The window a canonical model id runs at, or None for Claude Code's 200K default.
 
     The pinned window; else, for a model the table does not pin, 1M when its family's newest pinned model is 1M
     and it is at least as new (a new Opus, Sonnet, Fable or Mythos is long-context like the one before it, so it
-    needs no pin), unless the API refused that model's 1M window before (``facts``' ``no_1m``). Older unpinned
-    models (Opus 4.6 in the picker) and families whose newest pinned model is 200K keep the default."""
+    needs no pin). Older unpinned models (Opus 4.6 in the picker) and families whose newest pinned model is 200K
+    keep the default. ``facts`` is accepted for symmetry with the other lookups; the rule reads only the table."""
     if canonical in CONTEXT_WINDOWS:
         return CONTEXT_WINDOWS[canonical]
     parsed = _family_version(canonical)
     newest = NEWEST_PINNED.get(parsed[0]) if parsed else None
-    if newest and newest[1] == 1_000_000 and parsed[1] >= newest[0] and canonical not in no_long_context(facts):
+    if newest and newest[1] == 1_000_000 and parsed[1] >= newest[0]:
         return 1_000_000
     return None
 
@@ -154,10 +147,10 @@ def native_model(model, facts=None):
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
     # An alias goes where the installed CLI resolves it (an older CLI never gets a model it predates).
     canonical, from_cli = _canonical(model, facts)
-    if canonical not in CONTEXT_WINDOWS and canonical in no_long_context(facts):
-        # The API refused this model's 1M window: bare at 200K, before any `[1m]` the caller or a saved selection
-        # (`claude-opus-5-7[1m]`, `opus[1m]`) asks for.
-        return canonical
+    if inferred_long_context(canonical, facts):
+        # A newer model of a long-context family (no pin): its [1m] row, `<id>[1m]` and a family alias resolving to it
+        # run at 1M; the plain id is its 200K row, the user's way out if the API refuses the 1M window for it.
+        return canonical + ('[1m]' if model.endswith('[1m]') or from_cli else '')
     window = context_window(canonical, facts)
     if window == 1_000_000:
         return canonical + '[1m]'
@@ -281,11 +274,11 @@ def capabilities(facts=None):
     unpinned one (as for any unpinned id)."""
     caps = dict(MODEL_CAPABILITIES)
     # A model the CLI lists (its ids, whether or not its row carried thinking flags) that runs at 1M by the family
-    # rule is declared like a pinned 1M one.
+    # rule: its [1m] row at 1M, its plain row at 200K, as the routes send them.
     for model in (facts or {}).get('listed') or (facts or {}).get('models') or ():
         if inferred_long_context(model, facts):
-            for model_id in (model, model + '[1m]'):
-                caps[model_id] = {'supports_vision': True, 'context_window': 1_000_000}
+            caps[model] = {'supports_vision': True, 'context_window': 200_000}
+            caps[model + '[1m]'] = {'supports_vision': True, 'context_window': 1_000_000}
     for alias in FAMILY_ALIASES:
         target = family_target(alias, facts)
         if target is None:

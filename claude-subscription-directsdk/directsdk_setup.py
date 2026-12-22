@@ -37,13 +37,13 @@ except ImportError:
 try:
     from . import cli_facts, extra_usage
     from .admission import Admission
-    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model, no_long_context
+    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from .process_tree import kill_process_tree, own_process_group
 except ImportError:
     import cli_facts
     import extra_usage
     from admission import Admission
-    from model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model, no_long_context
+    from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from process_tree import kill_process_tree, own_process_group
 try:
     from agent.secret_scope import UnscopedSecretError
@@ -1115,8 +1115,9 @@ def discover_models(command=None, env=None, timeout=40):
     # An unpinned model gets [1m] only from the CLI itself; offered both ways it collapses onto [1m]
     # like the pinned 1M models (behind the relay the suffix is the client-side window selection, #8).
     long_context = {model.removesuffix("[1m]") for model in announced if model.endswith("[1m]")}
-    # The process's frozen snapshot decides routes here as on every request: a newer model of a long-context family
-    # gets its [1m] row like a pinned one (model_catalog.context_window), unless the API refused its 1M window.
+    # The process's frozen snapshot decides routes here as on every request. A newer model of a long-context family
+    # (model_catalog.inferred_long_context) is offered both ways: its [1m] row and its plain 200K row, so a user whose
+    # account or model refuses the 1M window picks the plain one (a pin fixes such an exception for everyone).
     snapshot = installed_facts(command, env, refresh=False)
     routes = {}
     for row, model in zip(native, announced):
@@ -1125,12 +1126,15 @@ def discover_models(command=None, env=None, timeout=40):
             continue
         route = native_model(base, snapshot)
         pinned = route in MODEL_METADATA
+        offered = [route]
         if not pinned:
             # A `value` the CLI did not resolve (`default`, `best`) is an alias row, not a model.
             if not row.get("resolvedModel"):
                 continue
-            if base in long_context and base not in no_long_context(snapshot):
-                route = base + "[1m]"  # never for a model the API refused a 1M window
+            if inferred_long_context(base, snapshot):
+                offered = [base + "[1m]", base]
+            elif base in long_context:
+                offered = [base + "[1m]"]
         # A model name, never the "Default (recommended)" alias label. The served (first-party) catalog
         # names the model in displayName ("Opus 5.5"); the generic list names only the family there
         # ("Opus") and the model before the "·" in its description ("Opus 5.5 · Best for ...").
@@ -1138,14 +1142,20 @@ def discover_models(command=None, env=None, timeout=40):
         # The version precedes any "(...)": "Opus (1M context)" names only the family.
         named = display if any(c.isdigit() for c in display.split("(")[0]) and not display.lower().startswith("default") else ""
         label = named or str(row.get("description") or "").split("·")[0].strip() or route
-        entry = routes.setdefault(route, {"id": route, "label": label, "note": "" if pinned else "unpinned",
-                                          "upstream_requests": upstream})
-        described = "usage credit" in str(row.get("description") or "").lower()
-        if described or base in credit_billed_on_plan:
-            # The billing warning reads first; an unpinned row keeps its marker after it. The CLI's own
-            # wording is about this account, so it beats the seat-tier caveat.
-            warning = "usage credits" if described else credit_note
-            entry["note"] = warning if pinned else warning + " · unpinned"
+        for route in offered:
+            plain = len(offered) > 1 and not route.endswith("[1m]")
+            marker = "unpinned · 200K" if plain else "unpinned"
+            entry = routes.setdefault(route, {"id": route, "label": label, "note": "" if pinned else marker,
+                                              "upstream_requests": upstream})
+            # The CLI's own billing wording describes the row it came on: a plain row's note never inherits the
+            # [1m] row's "Draws from usage credits" (and the other way round).
+            described = ("usage credit" in str(row.get("description") or "").lower()
+                         and (len(offered) == 1 or route.endswith("[1m]") == model.endswith("[1m]")))
+            if described or base in credit_billed_on_plan:
+                # The billing warning reads first; an unpinned row keeps its marker after it. The CLI's own
+                # wording is about this account, so it beats the seat-tier caveat.
+                warning = "usage credits" if described else credit_note
+                entry["note"] = warning if pinned else warning + " · " + marker
     if not routes:
         return None
     # The live picker names only each family's current model, yet the account still runs the older
@@ -1192,9 +1202,6 @@ def installed_facts(command=None, env=None, refresh=True):
             try:
                 first = _resolve(command, source, probe=False)
                 _snapshot = cli_facts.load(first) if first else None
-                refused = cli_facts.no_long_context()
-                if refused:  # the API's 1M refusals apply whatever binary answered (model_catalog.context_window)
-                    _snapshot = {"aliases": {}, "models": {}, **(_snapshot or {}), "no_1m": refused}
             except Exception:
                 _logger.debug("claude-subscription-directsdk: model facts unreadable; pinned table", exc_info=True)
         facts = _snapshot

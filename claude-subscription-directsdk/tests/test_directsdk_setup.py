@@ -238,21 +238,24 @@ def test_a_generic_1m_row_keeps_its_version_in_the_label(profile, tmp_path):
 
 def test_every_model_the_cli_advertises_is_selectable(profile, tmp_path):
     """The pinned table adds metadata (1M route, window, aliases); it never decides visibility. A model
-    it does not know keeps the CLI's own id and label and is marked unpinned; outside the long-context family rule
-    (Sonnet 5.1 here, older than the newest pinned Sonnet: core guesses 1M for it, the rule keeps 200K; test_cli_model_facts covers newer ones) it gains no [1m]."""
+    it does not know keeps the CLI's own id and label and is marked unpinned. Outside the long-context family rule
+    (Sonnet 5.1 here, older than the newest pinned Sonnet: core guesses 1M for it, the rule keeps 200K) it gains no
+    [1m]; inside it (Opus 9, Fable 9: newer than their families' newest 1M pins) it is offered at 1M and at 200K."""
     pinned = _discover(profile, tmp_path, PINNED_PICKER)
     models = _discover(profile, tmp_path, PINNED_PICKER + UNPINNED_PICKER)
     # Newcomers leave the pinned rows exactly as they were.
     assert [m for m in models if "unpinned" not in m["note"]] == pinned
     fresh = {m["id"]: m for m in models if "unpinned" in m["note"]}
-    # Every advertised model is listed under an id the CLI announced: the plain-only id stays plain,
-    # and a plain + [1m] pair collapses onto its [1m] form, as pinned 1M models do.
-    assert sorted(fresh) == ["claude-fable-9[1m]", "claude-opus-9[1m]", "claude-sonnet-5-1"]
+    # Every advertised model is listed: the plain-only id outside the rule stays plain; a model inside it gets its
+    # [1m] row and its plain 200K row.
+    assert sorted(fresh) == ["claude-fable-9", "claude-fable-9[1m]", "claude-opus-9", "claude-opus-9[1m]", "claude-sonnet-5-1"]
     assert {m["id"]: m["label"] for m in fresh.values()} == {
-        "claude-opus-9[1m]": "Opus 9", "claude-sonnet-5-1": "Sonnet 5.1", "claude-fable-9[1m]": "Fable 9"}
-    # Unpinned is visible, never at the cost of the CLI's own billing warning, which reads first.
+        "claude-opus-9[1m]": "Opus 9", "claude-opus-9": "Opus 9", "claude-sonnet-5-1": "Sonnet 5.1",
+        "claude-fable-9[1m]": "Fable 9", "claude-fable-9": "Fable 9"}
+    # Unpinned is visible, never at the cost of the CLI's own billing warning, which reads first, on its own row.
     assert fresh["claude-opus-9[1m]"]["note"] == "usage credits · unpinned"
     assert fresh["claude-sonnet-5-1"]["note"] == fresh["claude-fable-9[1m]"]["note"] == "unpinned"
+    assert fresh["claude-opus-9"]["note"] == fresh["claude-fable-9"]["note"] == "unpinned · 200K"
     assert all(m["upstream_requests"] is None for m in fresh.values())
 
 

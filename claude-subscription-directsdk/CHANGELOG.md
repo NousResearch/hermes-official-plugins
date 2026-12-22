@@ -6,7 +6,7 @@
 
 ### Added
 
-- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, gets the `[1m]` route, a 1M window, its `[1m]` row in the model list and 1M capabilities, from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. A 1M window the API refuses for such a model (an invalid-request refusal; never a rate limit, overload, 5xx, or billing/entitlement wording) is named in the error and recorded, so the next process runs that model bare at 200K everywhere, a saved `[1m]` selection and its model-list row included; a refusal holds for a week and only under the plugin version that saw it.
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, is offered twice in the model list, its `[1m]` row (1M route, window and capabilities) and its plain 200K row, and a family alias resolving to it runs at 1M; all from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. If the API refuses the 1M window for such a model, the user sees the API's own error and picks the plain row; a plugin pin fixes the exception for everyone.
 
 ## [0.5.9] - 2026-12-22
 

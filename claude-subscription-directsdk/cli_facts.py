@@ -10,11 +10,9 @@ The request path only reads this file; the pinned table in ``model_catalog`` sta
 supplies the 1M windows.
 """
 import json
-import re
 import os
 import tempfile
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -190,59 +188,4 @@ def save(resolved, facts, asked=None):
             with suppress(OSError, UnboundLocalError):
                 os.unlink(tmp)
             return False
-    return True
-
-
-NO_LONG_CONTEXT_FILE = 'claude-code-no-1m.json'
-NO_LONG_CONTEXT_TTL_S = 7 * 24 * 3600  # a refusal is retried after a week, or by the next plugin version
-
-
-def plugin_version():
-    """``version`` from the plugin.yaml next to this file, or None."""
-    try:
-        text = Path(__file__).with_name('plugin.yaml').read_text(encoding='utf-8')
-    except OSError:
-        return None
-    match = re.search(r'^version:\s*["\']?([^\s"\']+)', text, re.MULTILINE)
-    return match.group(1) if match else None
-
-
-def _refusals():
-    folder = state_dir()
-    try:
-        value = json.loads((folder / NO_LONG_CONTEXT_FILE).read_text(encoding='utf-8')) if folder else {}
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def no_long_context(now=None):
-    """Model ids the API refused a 1M window for in this Hermes home (any binary: it is the model's answer), each
-    for a week and only under the plugin version that recorded it."""
-    now, version = time.time() if now is None else now, plugin_version()
-    return sorted(model for model, entry in _refusals().items()
-                  if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model) and isinstance(entry, dict)
-                  and entry.get('plugin_version') == version and now - float(entry.get('at') or 0) < NO_LONG_CONTEXT_TTL_S)
-
-
-def record_no_long_context(model):
-    """Remember that the API refused ``model``'s 1M window, so the next process runs it at 200K (atomic write).
-    True only when it is on disk."""
-    folder = state_dir(create=True)
-    if folder is None or not CLAUDE_MODEL_ID.fullmatch(model or ''):
-        return False
-    live = set(no_long_context())
-    entries = {key: value for key, value in _refusals().items() if key in live}  # expired / old-version ones drop
-    entries[model] = {'at': time.time(), 'plugin_version': plugin_version()}
-    tmp = None
-    try:
-        handle, tmp = tempfile.mkstemp(prefix='.claude-code-no-1m-', dir=folder)
-        with os.fdopen(handle, 'w', encoding='utf-8') as out:
-            json.dump(entries, out, indent=1, sort_keys=True)
-        os.replace(tmp, folder / NO_LONG_CONTEXT_FILE)
-    except OSError:
-        if tmp:
-            with suppress(OSError):
-                os.unlink(tmp)
-        return False
     return True

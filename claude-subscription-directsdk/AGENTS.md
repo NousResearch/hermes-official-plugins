@@ -21,11 +21,13 @@ as too large, but this conversation is only 128K" error that blames the server.
   do not weaken the unpinned assertions.
 - `native_model()` appends `[1m]` for ids pinned at 1M and, by ONE family rule
   (`model_catalog.context_window`), for an unpinned id of a family whose newest pinned model is 1M and that is at least
-  that new (read from `CONTEXT_WINDOWS`, never a second table): a new Opus/Sonnet/Fable/Mythos/Haiku gets 1M with no pin.
+  that new (read from `CONTEXT_WINDOWS`, never a second table) when it is selected as `<id>[1m]` or through its
+  family alias: a new Opus/Sonnet/Fable/Mythos/Haiku gets 1M with no pin.
   Every other unpinned id (older than its family's newest pin, or of a family whose newest pin is 200K) is sent bare
-  and reported as 200K: a brand-new id outside the rule gets a working 200K session, never a broken 1M one. A 1M
-  window the API refused is recorded (`claude-code-no-1m.json`) and that model runs bare at 200K from the next
-  process. Route, window, discovery rows and `model_capabilities` all read the frozen snapshot.
+  and reported as 200K: a brand-new id outside the rule gets a working 200K session, never a broken 1M one. An
+  inferred model is offered at both windows (its `[1m]` row and its plain 200K row; its family alias goes to
+  `[1m]`), so a refused 1M is the API's own error and the plain row is the way out. No negative cache: never parse
+  error text to demote a model. Route, window, discovery rows and `model_capabilities` all read the frozen snapshot.
 - The table is now needed only for exceptions: a model whose window differs from its family's rule (a 200K model in
   a 1M family, or the first 1M model of a new family), and the thinking policy of pinned models.
 

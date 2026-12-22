@@ -4,6 +4,8 @@
 # Pinned so a new Claude Code release can't turn a PR red; bump CLAUDE_CODE_VERSION to qualify a release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The pinned binary is the one under test: no background model-facts refresh or Claude Code update from these runs.
+export _CLAUDE_DIRECTSDK_NO_BACKGROUND=1
 version="${CLAUDE_CODE_VERSION:-2.1.292}"
 prefix="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/claude-code.XXXXXX")"
 npm install --prefix "$prefix" --no-audit --no-fund --loglevel=error "@anthropic-ai/claude-code@$version"

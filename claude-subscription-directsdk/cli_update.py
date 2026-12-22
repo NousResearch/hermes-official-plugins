@@ -101,9 +101,13 @@ def _last_attempt(record, now):
     """The recorded attempt time, or None when it is not a finite number at or before ``now`` (corrupt, or a clock
     that moved back): no prior attempt, so a retry is never held off past the cap by a bad timestamp."""
     value = record.get('last_attempt')
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value > now:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        value = float(value)  # a huge JSON int overflows here
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return value if math.isfinite(value) and value <= now else None
 
 
 def _failures(record, version, now):

@@ -1,6 +1,6 @@
 /** The right-hand side: what needs you, or the one task you picked and everything you can do with it. */
 import { Button, Codicon, host } from '@hermes/plugin-sdk'
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { describe, field, heading, nameOf, solid, surface, text, tint } from './look'
 import { Card } from './tree'
@@ -72,6 +72,14 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
   const pieces = view.tasks.filter(t => t.parent === task.id && t.status !== 'draft')
   const run = view.runs.find(r => r.task === task.id)
   const yours = view.needs.includes(task.id)
+
+  const form = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    form.current?.scrollIntoView({ block: 'nearest' })
+  }, [asking])
+
+  // Nobody above you is waiting for a report on something you started yourself.
+  const optional = asking === 'finish' && task.handed_by === view.me
 
   const say = async () => {
     if (asking && (await act(asking, task.id, { text: note }))) {
@@ -191,18 +199,18 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
       )}
 
       {asking ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div ref={form} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <textarea
             aria-label={PROMPTS[asking].ask}
             autoFocus
             onChange={e => setNote(e.target.value)}
-            placeholder={PROMPTS[asking].ask}
+            placeholder={optional ? 'Add a note (optional)' : PROMPTS[asking].ask}
             rows={3}
             style={{ ...field, resize: 'vertical' }}
             value={note}
           />
           <div style={{ display: 'flex', gap: 6 }}>
-            <Button disabled={busy || !note.trim()} onClick={() => void say()} size="sm">
+            <Button disabled={busy || (!optional && !note.trim())} onClick={() => void say()} size="sm">
               {PROMPTS[asking].button}
             </Button>
             <Button onClick={() => setAsking(null)} size="sm" variant="ghost">

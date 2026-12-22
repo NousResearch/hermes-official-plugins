@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Next-prompt suggestions and plugin side questions are no longer refused on this provider (needs a Hermes with hermes-agent#174640). Hermes refuses them on a provider that may run its own tools; this one now declares that it runs none, since Claude Code always starts with its tools disabled (hermes-agent#174633).
+
 ## [0.5.7] - 2026-12-21
 
 ### Added

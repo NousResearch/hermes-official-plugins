@@ -326,6 +326,10 @@ profile.serves_cli_logins = ("claude_code",)
 # instead of an assumed OpenAI 30-minute renewal on a local host that never ends (hermes-agent#163323). A plain
 # attribute like those above: a core that predates it ignores it.
 profile.prompt_cache_spec = 'anthropic_spec'
+# Claude Code always starts with `--tools ''` and its MCP inventory denies every call, so only Hermes runs tools.
+# Core refuses next-prompt suggestions and side questions on an external process that may run its own
+# (hermes-agent#174633). Remove this line if a launch ever gives Claude Code tools. Older cores ignore it.
+profile.process_runs_own_tools = False
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

@@ -1261,6 +1261,15 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
     return limits, reason
 
 
+def last_reported_windows(login=None):
+    """The plan windows this process last saw on a reply for the login ``/usage`` asks about (``extra_usage.last_windows``)."""
+    try:
+        child = _child_env(dict(os.environ), login=login)
+    except (UnscopedSecretError, ClaudeCodeLoggedOut):
+        return None
+    return extra_usage.last_windows(extra_usage.account_key(child))
+
+
 def _ask_usage(resolved, child, exported, upstream, timeout):
     """Run the zero-inference ``get_usage`` probe on ``child``, an env whose login is already prepared."""
     if "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in exported:

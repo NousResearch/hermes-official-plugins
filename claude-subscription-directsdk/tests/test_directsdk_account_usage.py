@@ -4,12 +4,16 @@ from datetime import datetime, timezone
 import json
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from conftest import popen_from_run
+from test_directsdk import FAKE
+from test_directsdk_extra_usage import REQUEST
 
+REAL_POPEN = subprocess.Popen
 PROVIDER = 'claude-subscription-directsdk-experimental'
 LIMITS = {'limits': [
     {'kind': 'session', 'percent': 45, 'resets_at': '2026-10-01T07:09:00Z'},
@@ -176,6 +180,53 @@ def test_a_token_login_is_not_reported_as_signed_out(cli, monkeypatch):
     assert cli.calls[-1].env['CLAUDE_CODE_OAUTH_TOKEN'] == 'sk-ant-oat01-test'
     assert snapshot.windows == () and 'no plan limits for a `claude setup-token` login' in lines[-1]
     assert 'log in' not in lines[-1]
+
+
+@pytest.fixture
+def token_turn(cli, profile, monkeypatch, tmp_path):
+    """Run one real turn on a token login against a fake native that reports `windows`; get_usage has no limits."""
+    monkeypatch.setattr(subprocess, 'Popen', popen_from_run(subprocess.run, turns=REAL_POPEN))
+    cli.reply = _answer(None, available=False)
+    script = tmp_path / 'native.py'
+    event = ("print(json.dumps({'type':'rate_limit_event','rate_limit_info':json.loads(os.environ['RATE_EVENT'])}),flush=True)\n")
+    script.write_text(FAKE.replace('for b in blocks:', event + 'for b in blocks:', 1), encoding='utf-8')
+
+    def run(token, windows):
+        monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', token)
+        monkeypatch.setenv('RATE_EVENT', json.dumps({'rateLimitType': 'five_hour', 'unifiedWindows': windows}))
+        client = profile.create_client(command=[sys.executable, str(script)])
+        try:
+            client.chat.completions.create(**REQUEST)
+        finally:
+            client.close()
+    return run
+
+
+def test_a_token_login_shows_the_windows_its_last_reply_reported(cli, token_turn, monkeypatch):
+    # #1096: get_usage has nothing for a token, but every reply's rate_limit_event carries the account windows.
+    soon, later = int(time.time()) + 3600, int(time.time()) + 86400
+    before = datetime.now(timezone.utc)
+    token_turn('sk-ant-oat01-one', {'five_hour': {'utilization': 0.02, 'resetsAt': soon},
+                                    'seven_day': {'utilization': 1, 'resetsAt': later}})
+    snapshot, lines = _usage()
+    assert [(w.label, w.used_percent, w.reset_at.timestamp()) for w in snapshot.windows] == [
+        ('Current session', 2.0, soon), ('Current week', 100.0, later)]
+    assert snapshot.unavailable_reason is None and before <= snapshot.fetched_at <= datetime.now(timezone.utc)
+    assert lines[-1].startswith('As of ')
+    # Another account's token never shows them, and Claude Code's own answer always wins.
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat01-two')
+    assert _usage()[0].windows == ()
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat01-one')
+    cli.reply = _answer(LIMITS)
+    assert _usage()[0].windows[0].used_percent == 45.0
+
+
+@pytest.mark.parametrize('window', [{'utilization': 0.5, 'resetsAt': 1}, {'utilization': 0.5}, {'resetsAt': 9e9},
+                                    {'utilization': 'odd', 'resetsAt': 'odd'}, {'utilization': 0.5, 'resetsAt': 1e300}])
+def test_a_window_that_reset_or_cannot_be_dated_is_not_shown(token_turn, window):
+    token_turn('sk-ant-oat01-one', {'five_hour': window, 'seven_day': 'odd'})
+    snapshot, lines = _usage()
+    assert snapshot.windows == () and 'the last reply' in lines[-1]
 
 
 def test_quiet_mode_still_fetches_limits(cli, monkeypatch):

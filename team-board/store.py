@@ -453,8 +453,9 @@ def create_team(linear: Linear, name: str) -> str:
 
 
 def _key(task: Task) -> tuple:
-    """What an action is based on: who has it, where it stands, which agent holds it, and what was handed in."""
-    return task.assignee, task.status, task.run, task.result, task.note
+    """What an action is based on: who has it, where it stands, and everything the board keeps on it (which agent
+    holds it, what was handed in, how many rounds went out)."""
+    return task.assignee, task.status, tuple(sorted(_extras(task).items()))
 
 
 def _same(seen: Task, wanted: Task) -> bool:

@@ -1319,6 +1319,22 @@ def _on_session_end(*args, **kwargs):
         return
 
     surface = _surface_label(platform)
+    if platform in _WEBHOOK_SURFACES:
+        # An incoming webhook started this run, so no person waits on its reply: like a cron
+        # result it is a delivery, filed under each device's Automations & Deliveries switch.
+        _deliver_in_background({
+            "title": "Hermes",
+            **({"subtitle": surface} if surface else {}),
+            "body": body[:MAX_MESSAGE_LENGTH],
+            "kind": "delivery",
+            "thread_id": session_id,
+            "hermes": {
+                **_origin_metadata({**fields, "platform": platform, "source": "webhook"}),
+                "kind": "delivery", "source": "webhook", "session_id": session_id,
+                "platform": platform, "turn_id": str(fields.get("turn_id") or ""),
+            },
+        })
+        return
     # Read here, in the turn's own finalization, where its context still names the turn and its
     # session, and only for a turn that notifies; the stream hooks run off the turn's thread.
     # ``facts``: the turn's client and its presence list, or unknown (``_read_turn_facts``).

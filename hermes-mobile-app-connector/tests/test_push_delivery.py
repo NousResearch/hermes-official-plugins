@@ -168,7 +168,7 @@ class WebhookSilenceTests(unittest.TestCase):
                 self.end(platform, "")
         self.assertEqual(self.sent, [])
         self.end("webhook", "The build failed on main.")
-        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("reply", "The build failed on main.")])
+        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("delivery", "The build failed on main.")])
 
 class EventLoopTests(unittest.TestCase):
     """An addressed message is built (session store reads and writes) off the gateway's event loop."""

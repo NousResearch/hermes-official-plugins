@@ -232,8 +232,8 @@ class HermesTurnHookTests(unittest.TestCase):
             return [p["kind"] for p in self.sent]
 
         for route, deliver, expected in [("builds", "push", []), ("alerts", ["telegram", "Push"], []),
-                                         ("logged", "log", ["reply"]), ("chat", "telegram", ["reply"]),
-                                         ("unknown", _NOT_WEBHOOK, ["reply"])]:
+                                         ("logged", "log", ["delivery"]), ("chat", "telegram", ["delivery"]),
+                                         ("unknown", _NOT_WEBHOOK, ["delivery"])]:
             with self.subTest(route=route):
                 self.assertEqual(notifications(route, deliver), expected)
 

@@ -1019,8 +1019,11 @@ class Client:
         self.base_url = 'process://claude-subscription-directsdk-experimental'
         self.env = dict(env) if env is not None else None
         source_env = self.env if self.env is not None else os.environ
-        command = command or source_env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND') or 'claude'
-        self.command = ([command] if isinstance(command, str) else list(command)) + list(args or [])
+        self._explicit_command = ([command] if isinstance(command, str) else list(command)) if command else None
+        self._args = list(args or [])
+        resolved_cmd = command or (source_env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND') or '').strip() or 'claude'
+        self.command = ([resolved_cmd] if isinstance(resolved_cmd, str) else list(resolved_cmd)) + list(self._args)
+        self._initial_command = list(self.command)
         self.timeout = timeout if isinstance(timeout, (int, float)) else 180
         self._lock, self._requests = threading.Lock(), set()
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -1164,9 +1167,13 @@ class Client:
                     # Tier-1 infrastructure and other-provider credentials.
                     scrub_hermes_internal_env(env)
                 # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
-                resolved = resolve_claude(self.command, env)
+                # Keep inherited CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND on the same stale-pin recovery path as setup_status.
+                explicit_cmd = self.command if (self._explicit_command is not None or self.command != self._initial_command) else None
+                resolved = resolve_claude(explicit_cmd, env)
                 if resolved is None:
-                    raise ClaudeCodeMissing(missing_hint(self.command, env))
+                    raise ClaudeCodeMissing(missing_hint(explicit_cmd, env))
+                if explicit_cmd is None and self._args:
+                    resolved = resolved + self._args
                 if self._rejected_console_key:
                     raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
                 apply_config_dir(env)

@@ -227,6 +227,37 @@ paths:
         "409": {$ref: "#/components/responses/Refused"}
         "422": {$ref: "#/components/responses/InvalidBody"}
         "503": {$ref: "#/components/responses/Busy"}
+  /api/plugins/hermes-mobile-app-connector/devices/{device_id}/events:
+    post:
+      summary: >
+        Reports something the phone noticed on its own. Today that is crossing the edge of a place
+        the agent asked it to watch (`geofences.set`). Only a place this profile's agent set and the
+        phone confirmed counts, only in the direction asked for, and the reply Hermes then starts is
+        worded from what was stored when the place was set: nothing in the report reaches the agent
+        but the time. A retry with the same `event_id` is a no-op. `remove: true` tells the phone to
+        stop watching that place.
+      parameters:
+        - $ref: "#/components/parameters/DeviceID"
+        - $ref: "#/components/parameters/Profile"
+        - $ref: "#/components/parameters/DeviceToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceEvent"}
+      responses:
+        "200":
+          description: Whether the report counted, and whether to stop watching the place.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceEventOutcome"}
+        "400": {$ref: "#/components/responses/InvalidProfile"}
+        "401": {$ref: "#/components/responses/TokenRequired"}
+        "403": {$ref: "#/components/responses/DeviceNotPaired"}
+        "404": {$ref: "#/components/responses/UnknownProfile"}
+        "409": {$ref: "#/components/responses/Refused"}
+        "422": {$ref: "#/components/responses/InvalidBody"}
+        "503": {$ref: "#/components/responses/Busy"}
   /api/plugins/hermes-mobile-app-connector/requests/{request_id}:
     get:
       summary: A request's recorded state and result.
@@ -434,6 +465,25 @@ components:
           type: array
           items: {type: string}
           description: Absent from older plugins.
+        capabilities:
+          type: object
+          additionalProperties: false
+          required: [grants, features, events]
+          description: >
+            What this plugin version understands. Absent from older plugins, which know only the
+            grants up to `alarms.manage`, the `reminders.*` features and no events. An app offers
+            the user no grant that is missing here: registering one answers 409.
+          properties:
+            grants:
+              type: array
+              items: {type: string}
+            features:
+              type: array
+              items: {type: string}
+            events:
+              type: array
+              items: {type: string}
+              description: The `type` values `POST /devices/{device_id}/events` takes.
     DeviceCalendarScope:
       type: object
       additionalProperties: false
@@ -466,6 +516,24 @@ components:
         contact_fields:
           type: array
           items: {type: string}
+        notification_apps:
+          type: array
+          maxItems: 64
+          description: >
+            The apps whose notifications the agent may read (Android). Absent or empty shares none
+            and drops `notifications.read`.
+          items: {$ref: "#/components/schemas/DeviceNotificationApp"}
+    DeviceNotificationApp:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: The app's package name.
+        title: {type: string, description: "The app's name, shown to the agent; shortened to 100 characters."}
     DeviceRegistration:
       type: object
       additionalProperties: false
@@ -486,6 +554,24 @@ components:
           description: >
             What this app version can do beyond its grants, such as `reminders.update` and
             `reminders.query`. Absent from older apps, which have none of them; unknown names are ignored.
+            `device.status`, `notifications.recent` and `geofences` each name operations only an app
+            that registers them is ever sent.
+        platform:
+          type: string
+          maxLength: 64
+          description: "`ios` or `android`; any other value is stored as unknown. Absent from older apps."
+        app_version:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: The app's version and build, such as `1.0.0 (49)`. Absent from older apps.
+        geofence_ids:
+          type: array
+          maxItems: 64
+          items: {type: string, minLength: 1, maxLength: 64}
+          description: >
+            The ids of the places the phone still watches. Sent, any confirmed place missing from it
+            stops counting (the user removed it on the phone); absent, nothing changes.
     DeviceRegistered:
       type: object
       additionalProperties: false
@@ -540,6 +626,9 @@ components:
         arguments:
           type: object
           additionalProperties: true
+          description: >
+            As the agent gave them. A claimed `geofences.set` also carries the values the host
+            filled in or would default: `radius_m`, `on`, `repeat` and `expires_at`.
         status: {type: string}
         created_at: {type: number}
         expires_at: {type: number}
@@ -558,6 +647,13 @@ components:
         requests:
           type: array
           items: {$ref: "#/components/schemas/DeviceClaimedRequest"}
+        geofence_ids:
+          type: array
+          items: {type: string}
+          description: >
+            Only for a device that registered the `geofences` feature: the ids of every place it
+            should be watching, including one in `requests` it has yet to confirm. The phone stops
+            watching any other place it holds for this profile (removed, ended, or withdrawn here).
     DeviceResult:
       type: object
       additionalProperties: false
@@ -568,6 +664,48 @@ components:
           description: The operation's answer.
         error: {type: string}
         observed_at: {type: string, format: date-time}
+    DeviceEvent:
+      type: object
+      additionalProperties: false
+      required: [type, geofence_id, transition, occurred_at, event_id]
+      properties:
+        type: {type: string, enum: [geofence]}
+        geofence_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: The id of the `geofences.set` request that set the place.
+        transition: {type: string, enum: [enter, exit]}
+        occurred_at:
+          type: string
+          format: date-time
+          description: >
+            When the phone crossed, with a timezone. Older than six hours, more than five minutes
+            before the place was set, or more than five minutes ahead of the server's clock is
+            ignored. A malformed value answers 409.
+        event_id:
+          type: string
+          minLength: 8
+          maxLength: 64
+          description: >
+            The phone's own id for this crossing; the same for every retry of it. The host
+            remembers it for 24 hours.
+    DeviceEventOutcome:
+      type: object
+      additionalProperties: false
+      required: [status, remove]
+      properties:
+        status: {type: string, enum: [accepted, ignored]}
+        duplicate:
+          type: boolean
+          description: With `accepted`. True when this crossing was already reported.
+        reason:
+          type: string
+          enum: [not_shared, unknown_geofence, not_confirmed, unavailable, other_transition, clock, stale, cooldown, rate_limited]
+          description: With `ignored`. Why it did not count.
+        remove:
+          type: boolean
+          description: True when the phone should stop watching this place.
     DeviceCompletion:
       type: object
       additionalProperties: false

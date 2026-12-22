@@ -47,6 +47,9 @@ class Store:
     def mark_reply(self, request_id, job):
         self.marked.append((request_id, job))
 
+    def ready_fires(self):
+        return []
+
 
 def test_reconcile_runs_once_at_a_time_without_fcntl(monkeypatch, tmp_path):
     fake = FakeMsvcrt()

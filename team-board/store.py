@@ -141,9 +141,10 @@ class LinearStore:
 
     def load(self) -> Board:
         org = self._load_team()
+        # Before anything is read further, replayed or written, and before even the membership check below.
+        self.gate(self.me, org.people[self.me].name if self.me in org.people else self.me)
         if self.me not in org.people:
             raise LinearError("You are not a member of this Linear team. Join it in Linear, then come back.")
-        self.gate(self.me, org.people[self.me].name)  # before anything of this person's is read, replayed or written
         self._load_tasks(org)
         self._finish_save(org)
         drafts = self._load_drafts()

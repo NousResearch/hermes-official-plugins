@@ -11,7 +11,6 @@ The page calls the ``plugin.team-board.*`` methods registered here, in the same 
 from __future__ import annotations
 
 import contextvars
-import hashlib
 import json
 import threading
 from pathlib import Path
@@ -57,7 +56,7 @@ def register(ctx) -> None:
     lock = threading.Lock()
     runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
     sample = SampleTeam()
-    live: dict[str, LinearTeam] = {}
+    live: list[LinearTeam] = []  # the one connection this Hermes has
 
     def key() -> str:
         from agent.secret_scope import get_secret
@@ -83,23 +82,25 @@ def register(ctx) -> None:
         # The key is fixed for this connection's whole life: a new key is a new connection, never a mid-call switch.
         return LinearStore(Linear(lambda: secret), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
 
+    def connection(team_id: str, secret: str) -> LinearTeam:
+        # What it keeps is filed under the team and the person Linear says the key belongs to.
+        return LinearTeam(store(team_id, secret), Mind(ask), runs, memory=Scoped(ctx.state, team_id),
+                          switches=switches, spawn=spawn, owner=ctx.state, on_new_person=switches_off)
+
     def team():
         """The connected Linear team, or the sample one until there is a connection.
 
-        One per team and Linear key: a different key is a different person, who starts from nothing of the last
-        one's, not even a board read a moment ago.
+        The board keeps the Linear key it was connected with (or found when Hermes started) until the next Connect:
+        a key changed in Settings applies when you connect again, so nothing in flight ever changes hands.
         """
-        chosen, secret = ctx.get_config("team"), key()
-        if not chosen or not secret:
-            return sample
-        account = f"{chosen}:{hashlib.sha256(secret.encode()).hexdigest()[:16]}"
+        chosen = ctx.get_config("team")
         with lock:
-            if account not in live:
-                live.clear()
-                # What it keeps is filed under the team and the person Linear says the key belongs to.
-                live[account] = LinearTeam(store(chosen, secret), Mind(ask), runs, memory=Scoped(ctx.state, chosen),
-                                           switches=switches, spawn=spawn, owner=ctx.state, on_new_person=switches_off)
-            return live[account]
+            if live and live[0].team_id == chosen:
+                return live[0]
+            if not chosen or not (secret := key()):
+                return sample
+            live[:] = [connection(chosen, secret)]
+            return live[0]
 
     def board(p):
         return team().view(p.get("as", ""))
@@ -111,7 +112,8 @@ def register(ctx) -> None:
         return {"yours": team().attach(str(p["run"]), str(p["session"]))}
 
     def switch(p):
-        team().ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
+        if (now := team()) is not sample:
+            now.ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
         for name in ("auto_start", "auto_follow_up"):
             if isinstance(p.get(name), bool):
                 ctx.set_config(name, p[name])
@@ -128,12 +130,27 @@ def register(ctx) -> None:
         return {"connected": True, "teams": rows}
 
     def connect(p):
-        if busy := busy_elsewhere(ctx.state, runs, str(p.get("team") or "")):
-            raise busy
-        chosen = str(p.get("team") or "") or create_team(Linear(key), str(p.get("name", "")))
-        store(chosen).setup()
-        ctx.set_config("team", chosen)
-        return board({})
+        """The only place the board changes who it works for, or with which key. Refused while this Hermes's agents
+        work for someone else (or on another team), unless asked to stop those agents first, in the same step."""
+        secret, wanted = key(), str(p.get("team") or "")
+        if not secret:
+            raise LinearError("Add your Linear key in Settings first.", refused=True)
+        linear = Linear(lambda: secret)
+        me = linear.query("query { viewer { id } }")["viewer"]["id"]
+        with lock:
+            stops: list[str] = []
+            if busy := busy_elsewhere(ctx.state, runs, wanted, me):
+                if not p.get("stop"):
+                    raise busy
+                runs.end(runs.claims(busy.viewer))
+                stops = runs.stops(busy.viewer)
+            chosen = wanted or create_team(linear, str(p.get("name", "")))
+            store(chosen, secret).setup()
+            ctx.set_config("team", chosen)
+            for old in live:
+                old.retire()
+            live[:] = [connection(chosen, secret)]
+        return {**board({}), "interrupt": stops}
 
     def reset(_):
         sample.reset()
@@ -146,12 +163,12 @@ def register(ctx) -> None:
                 return handler(params or {})
             except (FlowError, LinearError) as exc:
                 return {"refused": str(exc), "elsewhere": getattr(exc, "name", None),
-                        "owner": getattr(exc, "viewer", None)}
+                        "team": getattr(exc, "team", None)}
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
                           "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset,
-                          "release": lambda p: getattr(team(), "release", lambda _: {})(str(p.get("owner", "")))}.items():
+                          }.items():
         ctx.register_rpc(name, method(handler))
 
     def finish(args, *, session_id=None, **_):

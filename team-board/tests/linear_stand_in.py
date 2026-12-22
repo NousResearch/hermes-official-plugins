@@ -23,6 +23,8 @@ def _page(rows, first, after):
 class StandIn:
     def __init__(self, people, me):
         self.people = {p: {"id": p, "name": p.title(), "title": None, "app": False, "active": True} for p in people}
+        #: Linear users who are not on this team.
+        self.outsiders: dict[str, dict] = {}
         self.me = me
         self.states = {n: {"id": f"state-{n}", "name": n, "type": t}
                        for n, t in (("Backlog", "backlog"), ("Todo", "unstarted"), ("Done", "completed"),
@@ -42,7 +44,7 @@ class StandIn:
     # -- queries ---------------------------------------------------------------------------------
 
     def viewer(self, info):
-        return self.people[self.me]
+        return self.people.get(self.me) or self.outsiders[self.me]
 
     def team(self, info, id):
         return {"id": id, "name": "Board", "states": lambda info, **_: {"nodes": list(self.states.values())},

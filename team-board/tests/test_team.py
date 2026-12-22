@@ -646,14 +646,14 @@ def test_a_result_linear_will_never_take_does_not_lock_its_person_out(office):
     assert sam.act("launch", title="Something else")["tasks"]
 
 
-def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key(office, tmp_path, monkeypatch):
+def _registered(office, tmp_path, monkeypatch, keys, reads_fail, flip_after_read, settings, state=None, cfg=None):
+    """The plugin as Hermes loads it, on a Linear stand-in where each key belongs to the person it is named after."""
     import sys
     import types
 
     from team_board import register
     from team_board.linear_api import Linear
 
-    keys, reads_fail, settings, flip_after_read = {"key": "lin_api_sam"}, [False], [], [None]
     fake = types.ModuleType("agent.secret_scope")
     fake.get_secret = lambda name: keys["key"]
     monkeypatch.setitem(sys.modules, "agent.secret_scope", fake)
@@ -667,14 +667,30 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
         return office.linear.post(text, variables)
 
     monkeypatch.setattr(Linear, "_post", post)
-    state = Memory()
-    state.data_dir = str(tmp_path / "plugin")
+    if state is None:
+        state = Memory()
+        state.data_dir = str(tmp_path / "plugin")
+    cfg = {"team": "team-1"} if cfg is None else cfg
     rpcs, tools = {}, {}
+
+    def set_config(name, value):
+        settings.append((name, value))
+        cfg[name] = value
+
     ctx = types.SimpleNamespace(
-        llm=None, state=state, get_config={"team": "team-1"}.get, set_config=lambda *kv: settings.append(kv),
+        llm=None, state=state, get_config=cfg.get, set_config=set_config,
         register_rpc=rpcs.__setitem__, register_tool=lambda name, _set, _schema, handler, **_: tools.update({name: handler}),
         register_hook=lambda *_, **__: None)
     register(ctx)
+    return rpcs, tools, state, cfg
+
+
+def test_who_the_board_works_for_changes_only_by_connecting_and_never_under_someones_running_agents(
+        office, tmp_path, monkeypatch):
+    keys, reads_fail, settings, flip = {"key": "lin_api_sam"}, [False], [], [None]
+    rpcs, tools, state, cfg = _registered(office, tmp_path, monkeypatch, keys, reads_fail, flip, settings)
+    finish = lambda chat, result: json.loads(tools["team_board_finish"]({"result": result}, session_id=chat))  # noqa: E731
+    snapshot = lambda: json.dumps(office.linear.issues, sort_keys=True, default=str)  # noqa: E731
 
     Desk(office, "alex").act("launch", title="X", assignee="sam")
     Desk(office, "alex").act("launch", title="Y", assignee="sam")
@@ -683,55 +699,65 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     [y] = rpcs["act"]({"action": "agent", "task": tasks["Y"]})["launch"]
     assert rpcs["attach"]({"run": x["run"], "session": "sams-chat"})["yours"]
 
-    # Someone else signs in while Sam's agents are working here: this Hermes refuses everything they ask, and nothing
-    # they ask changes Linear, the switches or Sam's agents.
+    # Jordan's key goes into Settings: the board keeps working for Sam with Sam's key until someone connects.
     keys["key"] = "lin_api_jordan"
-    linear_before, settings_before = json.dumps(office.linear.issues, sort_keys=True, default=str), list(settings)
-    for name, params in [("board", {}), ("board", {}), ("tick", {}), ("switch", {"auto_start": True}),
-                         ("role", {"person": "sam", "title": "changed", "focus": []}), ("connect", {"team": "team-2"}),
-                         ("act", {"action": "agent", "task": tasks["Y"]})]:
-        assert rpcs[name](params).get("elsewhere") == "Sam", name
-    assert not rpcs["attach"]({"run": y["run"], "session": "jordans-chat"}).get("yours")
-    assert "error" in json.loads(tools["team_board_finish"]({"result": "NOT YOURS"}, session_id="sams-chat"))
-    assert json.dumps(office.linear.issues, sort_keys=True, default=str) == linear_before and settings == settings_before
-
-    # Sam back. A result handed in while Linear cannot be read waits here; a new key for Sam keeps it.
-    keys["key"] = "lin_api_sam"
-    assert {t["session"] for t in rpcs["board"]({})["tasks"]} == {"sams-chat", None}
-    reads_fail[0] = True
-    assert "Saved" in json.loads(tools["team_board_finish"]({"result": "RESULT"}, session_id="sams-chat"))["message"]
-    keys["key"], reads_fail[0] = "lin_api_sam_renewed", False
-    rpcs["board"]({})
-    assert Desk(office, "alex").task("X")["result"] == "RESULT"
+    assert rpcs["board"]({})["me"] == "sam"
+    # Connecting as Jordan is refused while Sam's agents work here; nothing changes anywhere.
+    before, settings_before = snapshot(), list(settings)
+    refused = rpcs["connect"]({"team": "team-1"})
+    assert refused["elsewhere"] == "Sam" and refused["team"] == "team-1"
+    assert "elsewhere" in rpcs["connect"]({"name": "Another"})
+    assert snapshot() == before and settings == settings_before and rpcs["board"]({})["me"] == "sam"
 
     # The key changes in the middle of Sam's own call: that call finishes as Sam, with Sam's key.
     assert rpcs["attach"]({"run": y["run"], "session": "sams-chat-2"})["yours"]
-    flip_after_read[:] = [True, "lin_api_jordan"]
-    assert "Handed back" in json.loads(tools["team_board_finish"]({"result": "MINE"}, session_id="sams-chat-2"))["message"]
-    y_now = Desk(office, "alex").task("Y")
-    assert (y_now["assignee"], y_now["result"]) == ("sam", "MINE")
+    flip[:] = [True, "lin_api_jordan"]
+    assert "Handed back" in finish("sams-chat-2", "MINE")["message"]
+    assert (Desk(office, "alex").task("Y")["assignee"], Desk(office, "alex").task("Y")["result"]) == ("sam", "MINE")
 
-    # Sam's agent on W is still working when Jordan signs in: Jordan can stop it here, and only it, then use the
-    # board. Sam's switches do not carry over, and an old "stop Sam's agents" click arriving late does nothing.
+    # Sam renews his key and connects again: what was waiting here is his, and is kept.
+    reads_fail[0] = True
+    assert "Saved" in finish("sams-chat", "RESULT")["message"]
+    keys["key"], reads_fail[0] = "lin_api_sam_renewed", False
+    assert rpcs["connect"]({"team": "team-1"})["me"] == "sam"
+    assert Desk(office, "alex").task("X")["result"] == "RESULT"
+
+    # Hermes restarts with Jordan's key in Settings while Sam's agent on W works: everything refuses for Jordan,
+    # with the same answer every time, and nothing reaches Linear, the switches or Sam's agents.
     Desk(office, "alex").act("launch", title="W", assignee="sam")
-    keys["key"] = "lin_api_sam_third"  # a new connection, so it reads Linear afresh
+    rpcs, tools, state, cfg = _registered(office, tmp_path, monkeypatch, keys, reads_fail, flip, settings, state, cfg)
     w = next(t["id"] for t in rpcs["board"]({})["tasks"] if t["title"] == "W")
-    answer = rpcs["act"]({"action": "agent", "task": w})
-    assert "launch" in answer, answer
-    [wr] = answer["launch"]
+    [wr] = rpcs["act"]({"action": "agent", "task": w})["launch"]
     assert rpcs["attach"]({"run": wr["run"], "session": "sams-chat-3"})["yours"]
+    office.linear.outsiders["zed"] = {"id": "zed", "name": "Zed", "title": None, "app": False, "active": True}
+    for person in ("jordan", "zed"):  # zed is not even on the team
+        keys["key"] = f"lin_api_{person}"
+        rpcs, tools, state, cfg = _registered(office, tmp_path, monkeypatch, keys, reads_fail, flip, settings, state, cfg)
+        before, settings_before = snapshot(), list(settings)
+        for name, params in [("board", {}), ("board", {}), ("tick", {}), ("switch", {"auto_start": True}),
+                             ("role", {"person": "sam", "title": "changed", "focus": []}),
+                             ("act", {"action": "agent", "task": w})]:
+            assert rpcs[name](params).get("elsewhere") == "Sam", (person, name)
+        assert snapshot() == before and settings == settings_before
+
+    # Jordan stops Sam's agent and connects, in one step: only Sam's chat is stopped, and Sam's switches stay Sam's.
     keys["key"] = "lin_api_jordan"
-    assert rpcs["board"]({})["owner"] == "sam"
-    assert rpcs["release"]({"owner": "sam"})["interrupt"] == ["sams-chat-3"]
     Desk(office, "alex").act("launch", title="J", assignee="jordan")
-    seen = rpcs["board"]({})
-    assert seen["me"] == "jordan" and ("auto_start", False) in settings
+    seen = rpcs["connect"]({"team": "team-1", "stop": True})
+    assert seen["interrupt"] == ["sams-chat-3"] and seen["me"] == "jordan" and ("auto_start", False) in settings
     j = next(t["id"] for t in seen["tasks"] if t["title"] == "J")
     [jr] = rpcs["act"]({"action": "agent", "task": j})["launch"]
     assert rpcs["attach"]({"run": jr["run"], "session": "jordans-chat"})["yours"]
-    assert rpcs["release"]({"owner": "sam"}) == {"interrupt": [], "launch": []}  # a late second click
-    assert rpcs["release"]({"owner": "jordan"}) == {"interrupt": [], "launch": []}  # never your own agents
+    # A second "stop and connect" arriving late, as Jordan, stops nothing of his.
+    assert rpcs["connect"]({"team": "team-1", "stop": True})["interrupt"] == []
     assert next(t for t in rpcs["board"]({})["tasks"] if t["id"] == j)["session"] == "jordans-chat"
+
+
+def test_connecting_a_new_team_sets_it_up_and_opens_it(office, tmp_path, monkeypatch):
+    keys, settings = {"key": "lin_api_sam"}, []
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], settings, cfg={})
+    seen = rpcs["connect"]({"name": "Fresh"})
+    assert seen["me"] == "sam" and seen["interrupt"] == [] and settings[-1][0] == "team" and settings[-1][1]
 
 def test_a_click_on_an_older_picture_of_a_task_is_not_acted_on(office):
     alex, sam = Desk(office, "alex"), Desk(office, "sam")
@@ -867,3 +893,15 @@ def test_the_first_result_after_a_restart_is_handed_in(office):
     sam.restart()  # nothing read from Linear yet in this new run
     assert "Handed back" in sam.do("finish_from", chat, "done")
     assert office.linear._state(task)["name"] == "In review"
+
+
+def test_a_replaced_connection_writes_nothing_more(office):
+    alex, later = Desk(office, "alex"), []
+    alex.team._spawn = later.append
+    app = alex.act("launch", title="App", plan=True)["tasks"][0]["id"]  # the planner is still thinking
+    before = json.dumps(office.linear.issues, sort_keys=True, default=str)
+    alex.team.retire()  # connected again meanwhile
+    later.pop()()
+    alex.restart()  # the new connection
+    assert json.dumps(office.linear.issues, sort_keys=True, default=str) == before
+    assert [t for t in alex.view()["tasks"] if t["parent"] == app] == []

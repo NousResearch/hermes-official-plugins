@@ -84,6 +84,7 @@ class LinearTeam:
         #: Which person and team this Hermes works for: kept for the whole computer, not per team.
         self._owner, self._on_new_person = owner if owner is not None else memory, on_new_person
         self._elsewhere: Elsewhere | None = None
+        self._retired = False
         store.gate = self._belongs_here
         self._memory, self._spawn, self._clock = memory, spawn, clock
         self._lock = threading.RLock()
@@ -311,21 +312,20 @@ class LinearTeam:
             self._belongs_here(self._store.me)
 
     def ensure_here(self) -> None:
-        """For changes made outside the board (the switches): refuse unless this Hermes is this person's."""
+        """For changes made outside the board (the switches): only once Linear has just said who is signed in, they
+        are on the team, and this Hermes is theirs."""
         with self._lock:
-            if not self._store.me:
-                self._refresh(now=True)
+            self._refresh(now=True)
             self._here()
 
-    def release(self, owner: str) -> dict:
-        """Stop the agents this Hermes still runs for `owner` (the person the refusal named), so whoever is signed in
-        now can use the board here. Only that person's, and never your own: a late second click finds none left."""
+    @property
+    def team_id(self) -> str:
+        return self._store.team
+
+    def retire(self) -> None:
+        """A newer connection took over: nothing this one still has going may read or write any more."""
         with self._lock:
-            if owner == self._store.me:
-                return {"interrupt": [], "launch": []}
-            self._runs.end(self._runs.claims(owner))
-            self._next_read = 0.0  # the next read hands the board to whoever is signed in now
-            return {"interrupt": self._runs.stops(owner), "launch": []}
+            self._retired = True
 
     def _keep(self, name: str, value: object) -> None:
         self._memory.set(f"{self._kept_for}:{name}", value)
@@ -348,6 +348,8 @@ class LinearTeam:
     # -- keeping up ------------------------------------------------------------------------------
 
     def _save(self, changed: list[Task]) -> None:
+        if self._retired:
+            raise FlowError("The board was connected again meanwhile. Ask again if you still want this.")
         try:
             self._store.save(changed)
         except LinearError as exc:
@@ -364,6 +366,8 @@ class LinearTeam:
             self._refresh()
 
     def _refresh(self, *, now: bool = False) -> None:
+        if self._retired:
+            raise FlowError("The board was connected again meanwhile. Ask again if you still want this.")
         if now or self._clock() >= self._next_read:
             self._read(now)
         if self._board is None:
@@ -427,7 +431,7 @@ class LinearTeam:
         # A teammate's last report can be a moment old: only agents on tasks they are still working on are shown.
         others = [r for r in self._store.runs() if r["person"] != me and r["task"] in self._board.tasks
                   and self._board[r["task"]].status is Status.WORKING and self._board[r["task"]].assignee == r["person"]
-                  and self._board[r["task"]].run]
+                  and r.get("claim") and self._board[r["task"]].run == r["claim"]]
         online = {**self._store.online(), me: True}
         switches = self._switches()
         view = render(self._board, me, [*mine, *others], online, {t: a for t in self._board.tasks
@@ -542,10 +546,11 @@ class LinearTeam:
 class Elsewhere(LinearError):
     """This Hermes still has agents working for someone else, or on another team."""
 
-    def __init__(self, name: str, viewer: str):
+    def __init__(self, name: str, viewer: str, team: str):
         super().__init__(f"This Hermes still has agents working on {name}'s team board tasks. Use {name}'s Linear key "
                          f"and team until they finish, or stop them here first.", refused=True)
-        self.name, self.viewer = name, viewer
+        #: Who still has agents here, and the team the person signed in now wants to use.
+        self.name, self.viewer, self.team = name, viewer, team
 
 
 def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str | None = None) -> Elsewhere | None:
@@ -555,7 +560,7 @@ def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str | None = None) 
         return None
     if bound["team"] == team and (me is None or bound["viewer"] == me):
         return None
-    return Elsewhere(bound["name"], bound["viewer"])
+    return Elsewhere(bound["name"], bound["viewer"], team)
 
 
 def version(board: Board, task: Task) -> str:

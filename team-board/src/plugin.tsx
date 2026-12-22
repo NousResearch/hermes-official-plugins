@@ -42,7 +42,7 @@ function Page() {
 
   // This Hermes still works for someone else: nothing of theirs is shown, only the way to free it.
   const elsewhere = error instanceof Refused ? error.elsewhere : null
-  const owner = error instanceof Refused ? error.owner : null
+  const elsewhereTeam = error instanceof Refused ? error.team : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
   const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
 
@@ -94,11 +94,18 @@ function Page() {
         <div>
           <Button
             disabled={busy}
-            onClick={() => void update(async () => (follow(await api.release(owner ?? '')), await api.board(as)))}
+            onClick={() =>
+              void update(async () => {
+                const next = await api.connect(elsewhereTeam ?? '', '', true)
+                follow(next)
+
+                return next
+              })
+            }
             size="sm"
             variant="secondary"
           >
-            Stop {elsewhere}'s agents on this computer
+            Stop {elsewhere}'s agents and continue
           </Button>
         </div>
       </div>
@@ -123,6 +130,7 @@ function Page() {
       <Connect
         onBack={() => setSide(null)}
         onDone={next => {
+          follow(next)
           queryClient.setQueryData(key, next)
           setSide({ id: next.me, kind: 'person' })
         }}
@@ -180,6 +188,11 @@ function Page() {
                 Use your team
               </Button>
             </>
+          )}
+          {!view.sample && (
+            <Button onClick={() => setSide({ kind: 'connect' })} size="sm" variant="ghost">
+              Connect again
+            </Button>
           )}
           <SegmentedControl
             onChange={setMode}

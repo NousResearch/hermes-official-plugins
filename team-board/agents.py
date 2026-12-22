@@ -236,5 +236,6 @@ class Runs:
         """This person's public runs, the chat behind each of their tasks, and those whose agent stopped to wait."""
         with self._lock:
             runs = [r for r in self._runs.values() if r.person == person]
-            return ([r.public() for r in runs], {r.task: self._now[r.main] for r in runs},
+            mine = [(claim, r) for claim, r in self._runs.items() if r.person == person]
+            return ([{"claim": claim, **r.public()} for claim, r in mine], {r.task: self._now[r.main] for r in runs},
                     {r.task for r in runs if r.idle})

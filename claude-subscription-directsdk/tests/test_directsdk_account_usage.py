@@ -168,6 +168,16 @@ def test_failures_name_the_reason(cli, reply, reason):
     assert snapshot.windows == () and lines[-1] == f'Unavailable: {reason}'
 
 
+def test_a_token_login_is_not_reported_as_signed_out(cli, monkeypatch):
+    # #1062: get_usage answers rate_limits_available: false for a working setup-token too, so "log in" is wrong advice.
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat01-test')
+    cli.reply = _answer(None, available=False)
+    snapshot, lines = _usage()
+    assert cli.calls[-1].env['CLAUDE_CODE_OAUTH_TOKEN'] == 'sk-ant-oat01-test'
+    assert snapshot.windows == () and 'no plan limits for a `claude setup-token` login' in lines[-1]
+    assert 'log in' not in lines[-1]
+
+
 def test_quiet_mode_still_fetches_limits(cli, monkeypatch):
     # The default (telemetry off) must not blind /usage: the CLI skips get_usage under the
     # nonessential-traffic flag, so the probe drops that one flag and keeps the rest of the quiet set.

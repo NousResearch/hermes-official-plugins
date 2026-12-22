@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A reply names the model that answered. A turn requested as `opus` reported `opus` as its response model, so a trace could not show whether 5.5 or 5.6 ran. The reply and its last stream chunk now carry the model Claude's message names, or the requested one when it names none.
+
 ## [0.5.7] - 2026-12-21
 
 ### Added

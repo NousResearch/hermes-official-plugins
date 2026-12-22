@@ -30,10 +30,10 @@ from types import ModuleType, SimpleNamespace
 try:
     from . import concurrency
     from .admission import steer_tail
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
@@ -42,10 +42,10 @@ try:
 except ImportError:
     import concurrency
     from admission import steer_tail
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
@@ -82,10 +82,18 @@ def cache_write_tiers(usage):
     return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
 
 
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
     def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -404,7 +412,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy for the
+    models it answered for."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -444,7 +454,7 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if accepts_thinking_disable(kwargs.get('model')):
+            if accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -452,16 +462,16 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
@@ -1715,7 +1725,10 @@ class Client:
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about its models: this process's one frozen snapshot (the one the
+            # profile sized the context window from), a stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:
                 raise RequestRejected('model is required')
@@ -1725,7 +1738,7 @@ class Client:
             with self._lock:
                 self._requests.discard(request)
             raise
-        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames), request)
+        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames, facts), request)
         if kwargs.get('stream'):
             return stream
         try:
@@ -1736,7 +1749,7 @@ class Client:
         finally:
             stream.close()
 
-    def _run(self, request, kwargs, body, manifest, names, system, frames):
+    def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
         hermes_names = {native: hermes for hermes, native in names.items()}
         native, state, stepping, slot = None, {}, False, None
         try:
@@ -1811,7 +1824,8 @@ class Client:
             # Native names its cwd in the environment block of every request: the serving profile's own folder (#385),
             # which a multiplexed gateway binds per call, so a kept process launched in another folder cannot serve.
             ident = hashlib.sha256(json.dumps([resolved, sorted(env.items()), upstream and [upstream.url, upstream.proxy],
-                                               kwargs['model'], body, system, session_id, self._workdir()],
+                                               kwargs['model'], native_model(kwargs['model'], facts), body, system, session_id,
+                                               self._workdir()],
                                               default=str).encode()).hexdigest()
             enabled, cap = session_settings()
             # max_sessions 0 keeps no process for this profile, one kept under a higher cap before included. A resume
@@ -1851,7 +1865,7 @@ class Client:
                     session = reservation is not None
                     try:
                         native = self._launch(request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, session, reservation,
-                                              version)
+                                              version, facts=facts)
                     finally:
                         # However the launch ended, the reservation is spent: native holds the place now, or nothing does.
                         with _live_lock:
@@ -1872,7 +1886,7 @@ class Client:
                         # Its first resumed request is the first with rows native built itself past the launch's replay,
                         # so no earlier request proves them: it goes upstream only as per-call's own bytes.
                         expected = self._per_call_request(request, env, resolved, upstream, kwargs, body, manifest, system,
-                                                          frames, timeout, session_id)
+                                                          frames, timeout, session_id, facts)
                         # The probe took a while: drop what native echoed of its last step meanwhile, as _resume did.
                         why = 'unproven' if expected is None else None if native.settled() else 'exited'
                         if why:
@@ -1949,11 +1963,11 @@ class Client:
                     if stepping and outcome != 'kept':
                         self._stepping = False
 
-    def _per_call_request(self, request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id):
+    def _per_call_request(self, request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, facts=None):
         """The request a per-call step sends for ``frames``, from a one-shot whose relay keeps it and sends nothing
         upstream; None when it could not be had."""
         probe = self._launch(request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, False,
-                             probe=True)
+                             probe=True, facts=facts)
         try:
             probe.replay(request, frames, timeout)
             probe.send(request, None, timeout)
@@ -1970,7 +1984,7 @@ class Client:
         return probe.admission.probed
 
     def _launch(self, request, env, resolved, upstream, kwargs, body, tools, system, frames, timeout, session_id, session, reservation=None,
-                version=None, probe=False):
+                version=None, probe=False, facts=None):
         """Start native for one step: a session (kept for the next step, taking the place ``reservation`` holds in
         ``_live``) or a one-shot (ends after this one)."""
         queried = frames[-1]['message']['content']
@@ -2010,7 +2024,7 @@ class Client:
             mcp = {'hermes': {'type': 'sdk', 'name': 'hermes'}} if session else {}
             limit = ['--allowedTools', 'mcp__hermes'] if session else ['--max-turns', '1']
             # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
-            command = resolved + ['-p', '--model', native_model(kwargs['model']), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *limit, '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps({'mcpServers': mcp})]
+            command = resolved + ['-p', '--model', native_model(kwargs['model'], facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *limit, '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps({'mcpServers': mcp})]
             # Native appends a per-turn effort message at its own level (the CLI default unless
             # --effort is given), which overrides the top-level output_config.effort from the extra body.
             effort = parsed.get('output_config', {}).get('effort')

@@ -24,7 +24,7 @@ for path in (str(HERMES_AGENT_REPO), str(REPO_ROOT)):
         sys.path.insert(0, path)
 
 collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py",
-                  "process_tree.py", "concurrency.py", "login_pool.py", "evals"]
+                  "process_tree.py", "concurrency.py", "login_pool.py", "cli_facts.py", "cli_update.py", "evals"]
 
 
 def _folder(path):
@@ -57,6 +57,8 @@ def _run_as_on_a_machine_without_claude_code():
         del os.environ[name]
     if named:
         os.environ["CLAUDE_CODE_BIN"] = named
+    # No background model-facts refresh or Claude Code update from the suite's fake CLIs; a test of either unsets it.
+    os.environ["_CLAUDE_DIRECTSDK_NO_BACKGROUND"] = "1"
     homes = {name: os.environ.get(name, "") for name in ("HOME", "USERPROFILE")}
     scratch = tempfile.mkdtemp(prefix="directsdk-tests-")
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)  # before core is imported, so after its exit handlers

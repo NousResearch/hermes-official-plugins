@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 1Password's Connect login (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and `op signin` sessions (`OP_SESSION`, `OP_SESSION_<account>`) no longer reach Claude Code. Like the service-account token, each opens the vault, and core keeps them out of every child it spawns (Tier 1), but the child-env scrub checks only core's always-strip name list, which does not hold them, so every `claude -p` turn and setup probe inherited them. Both paths now drop them, matched as core matches them (case-folded, `OP_SESSION_` by prefix). An explicit `Client(env=...)` fixture is unchanged.
+
 ## [0.5.7] - 2026-12-21
 
 ### Added

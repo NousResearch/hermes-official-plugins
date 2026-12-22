@@ -278,6 +278,12 @@ API_CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FO
 # itself, so it drops the same names. Claude Code never reads them. The names stay listed for a core
 # without the secret-source registry.
 SECRET_SOURCE_BOOTSTRAP_ENV = ("OP_SERVICE_ACCOUNT_TOKEN", "BWS_ACCESS_TOKEN")
+# 1Password's other ways into the vault: the Connect server login and the session tokens `op signin` exports
+# (`OP_SESSION`, `OP_SESSION_<account>`; the account part is open-ended, so the prefix is matched). Core strips
+# them from every child as Tier 1 (`_is_op_vault_auth` in `local_env_policy.py`), but the scrub below checks only
+# `_ALWAYS_STRIP_FOLDED`, which does not list them. Claude Code never reads them.
+OP_VAULT_AUTH_ENV = ("OP_CONNECT_HOST", "OP_CONNECT_TOKEN", "OP_SESSION")
+OP_VAULT_AUTH_ENV_PREFIX = "OP_SESSION_"
 
 
 def secret_source_bootstrap_env():
@@ -292,9 +298,14 @@ def secret_source_bootstrap_env():
 
 
 def drop_api_credentials(env):
-    """Drop, in place, what Claude Code must not inherit from Hermes: API keys and secret-source bootstrap tokens."""
+    """Drop, in place, what Claude Code must not inherit from Hermes: API keys, secret-source bootstrap tokens
+    and 1Password's Connect and `op signin` logins."""
     for key in (*API_CREDENTIAL_ENV, *secret_source_bootstrap_env()):
         env.pop(key, None)
+    for key in list(env):
+        upper = key.upper()
+        if upper in OP_VAULT_AUTH_ENV or upper.startswith(OP_VAULT_AUTH_ENV_PREFIX):
+            del env[key]
     return env
 
 

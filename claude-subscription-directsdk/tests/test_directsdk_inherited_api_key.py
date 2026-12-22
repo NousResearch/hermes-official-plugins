@@ -65,6 +65,31 @@ def test_a_secret_source_bootstrap_token_never_reaches_the_child(profile, tmp_pa
         assert leaked == [], f"secret-source bootstrap token reached the child: {leaked}"
 
 
+VAULT_AUTH = {"OP_CONNECT_HOST": "http://127.0.0.1:8080", "OP_CONNECT_TOKEN": "connect-test",
+              "OP_SESSION": "session-test", "OP_SESSION_my_team": "account-session-test"}
+
+
+@pytest.mark.parametrize("child", ["discovery", "turn"])
+def test_a_1password_connect_or_signin_login_never_reaches_the_child(profile, tmp_path, monkeypatch, child):
+    """1Password's Connect login and `op signin` sessions open the vault as the service-account token does; core
+    strips them from its own children (Tier 1), and the plugin's child env used to carry them to Claude Code."""
+    for key, value in VAULT_AUTH.items():
+        monkeypatch.setenv(key, value)
+    envs = (_discovery_envs(profile, tmp_path, **VAULT_AUTH) if child == "discovery"
+            else [_inherited_turn_env(profile, tmp_path, monkeypatch)])
+    for env in envs:
+        leaked = sorted(k for k in VAULT_AUTH if k in env)
+        assert leaked == [], f"1Password vault login reached the child: {leaked}"
+
+
+def test_1password_names_match_as_core_matches_them():
+    """Case-folded, the open-ended `OP_SESSION_<account>` by prefix; other `OP_*` settings stay."""
+    import directsdk_setup
+
+    env = {"op_connect_token": "a", "Op_Session_work": "b", "OP_ACCOUNT": "my", "OP_SESSIONX": "c"}
+    assert directsdk_setup.drop_api_credentials(env) == {"OP_ACCOUNT": "my", "OP_SESSIONX": "c"}
+
+
 def test_an_explicit_env_keeps_its_api_credential(profile, tmp_path):
     """`Client(env=...)` is a controlled fixture (the offline evals log native in with a fixture key)."""
     env = _turn_env(profile, tmp_path, **CREDENTIALS)

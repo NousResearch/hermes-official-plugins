@@ -11,6 +11,7 @@ pinned catalog rather than failing setup.
 """
 import atexit
 import base64
+import contextvars
 import ipaddress
 import json
 import logging
@@ -34,14 +35,15 @@ except ImportError:
     from process_tree import no_window_kwargs
 
 try:
-    from . import extra_usage
+    from . import cli_facts, extra_usage
     from .admission import Admission
-    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
+    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from .process_tree import kill_process_tree, own_process_group
 except ImportError:
+    import cli_facts
     import extra_usage
     from admission import Admission
-    from model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
+    from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
     from process_tree import kill_process_tree, own_process_group
 try:
     from agent.secret_scope import UnscopedSecretError
@@ -187,6 +189,15 @@ _MIN_CLAUDE_VERSION = (2, 1, 280)
 _cli_versions = {}  # (path, mtime_ns, size) -> version tuple or None: `--version` runs once per installed binary
 
 
+def _cached_cli_version(exe, env=None):
+    """``_cli_version`` from the cache only (stat-only: nothing is spawned), None when not cached yet."""
+    try:
+        stat = os.stat(exe)
+    except OSError:
+        return None
+    return _cli_versions.get((os.path.realpath(exe), stat.st_mtime_ns, stat.st_size))
+
+
 def _cli_version(exe, env):
     """``(major, minor, patch)`` from ``<exe> --version``, or None when it cannot be read. Cached per binary
     (path, mtime, size), since every turn resolves the CLI and `claude update` replaces the file."""
@@ -206,25 +217,28 @@ def _cli_version(exe, env):
     return _cli_versions[key]
 
 
-def _resolve(command, env):
+def _resolve(command, env, probe=True):
+    """The command that runs Claude Code, or None. Without ``probe`` no ``--version`` is spawned: an outdated PATH
+    hit is passed over only when its version is already cached (the request path resolved it before)."""
     pinned = "" if command else (env.get(OVERRIDE_ENV) or "").strip()
     if pinned:
         # A pin that resolves is the user's choice; one that points nowhere (the CLI moved between installs)
         # falls back to `claude`, as core's launch does (#164760), so setup and the turn agree on the binary.
-        return _resolve([pinned], env) or _resolve(["claude"], env)
+        return _resolve([pinned], env, probe) or _resolve(["claude"], env, probe)
     command = list(command) if command else ["claude"]
     head = command[0]
     exe = head if os.path.isabs(head) and os.access(head, os.X_OK) else shutil.which(head, path=env.get("PATH") or os.defpath)
     # Only the default bare name is second-guessed: an explicit command or override is the user's
     # choice. When PATH finds an outdated CLI, prefer a supported version from the install prefixes.
     if head == "claude" and exe:
-        found = _cli_version(exe, env)
+        version_of = _cli_version if probe else _cached_cli_version
+        found = version_of(exe, env)
         if found is not None and found < _MIN_CLAUDE_VERSION:
             for prefix in _install_prefixes(env):
                 # which() per prefix, so Windows finds claude.exe / claude.cmd through PATHEXT.
                 candidate = shutil.which(head, path=prefix)
                 if candidate and os.path.normcase(candidate) != os.path.normcase(exe):
-                    version = _cli_version(candidate, env)
+                    version = version_of(candidate, env)
                     if version is not None and version >= _MIN_CLAUDE_VERSION:
                         exe = candidate
                         break
@@ -1076,6 +1090,7 @@ def discover_models(command=None, env=None, timeout=40):
                            "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence"]
         handshake = json.dumps({"type": "control_request", "request_id": "hermes-picker",
                                 "request": {"subtype": "initialize"}}) + "\n"
+        asked = cli_facts.identity(resolved)  # the binary that answers; an update meanwhile drops the answer
         stdout = _probe(argv, input=handshake, env=child, timeout=timeout, prefix="claude-directsdk-picker-")
         rows = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
         response = next(r["response"] for r in rows if r.get("type") == "control_response")
@@ -1089,6 +1104,9 @@ def discover_models(command=None, env=None, timeout=40):
             gate.close()
     if upstream or not native:
         return None
+    # The installed CLI's own answer for its aliases and thinking policy, read by every later request (cli_facts).
+    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")),
+                   asked)
     # Fable 5, 5.1 and 5.2 are a standard part of Max and Ultra and of premium Team/Enterprise seats; Pro and
     # standard seats bill them to usage credits from the first request, and under -p Claude Code bills
     # without asking. The CLI says so only at request time, so apply the documented rule here
@@ -1105,22 +1123,30 @@ def discover_models(command=None, env=None, timeout=40):
     # The pinned table adds metadata (1M route, window, aliases) to the models it knows; it never
     # decides visibility, so a model the CLI ships before the table does is listed the same day.
     announced = [str(row.get("resolvedModel") or row.get("value") or "") for row in native]
-    # An unpinned model gets [1m] only from the CLI itself; offered both ways it collapses onto [1m]
-    # like the pinned 1M models (behind the relay the suffix is the client-side window selection, #8).
+    # An unpinned model outside the long-context family rule gets [1m] only from the CLI itself; offered both ways it
+    # collapses onto [1m] like the pinned 1M models (behind the relay the suffix is the client-side window selection,
+    # #8). A model inside the rule is offered both ways instead (below).
     long_context = {model.removesuffix("[1m]") for model in announced if model.endswith("[1m]")}
+    # The process's frozen snapshot decides routes here as on every request. A newer model of a long-context family
+    # (model_catalog.inferred_long_context) is offered both ways: its [1m] row and its plain 200K row, so a user whose
+    # account or model refuses the 1M window picks the plain one (a pin fixes such an exception for everyone).
+    snapshot = installed_facts(command, env, refresh=False)
     routes = {}
     for row, model in zip(native, announced):
         base = model.removesuffix("[1m]")
         if not base:
             continue
-        route = native_model(base)
+        route = native_model(base, snapshot)
         pinned = route in MODEL_METADATA
+        offered = [route]
         if not pinned:
             # A `value` the CLI did not resolve (`default`, `best`) is an alias row, not a model.
             if not row.get("resolvedModel"):
                 continue
-            if base in long_context:
-                route = base + "[1m]"
+            if inferred_long_context(base, snapshot):
+                offered = [base + "[1m]", base]
+            elif base in long_context:
+                offered = [base + "[1m]"]
         # A model name, never the "Default (recommended)" alias label. The served (first-party) catalog
         # names the model in displayName ("Opus 5.5"); the generic list names only the family there
         # ("Opus") and the model before the "·" in its description ("Opus 5.5 · Best for ...").
@@ -1128,14 +1154,22 @@ def discover_models(command=None, env=None, timeout=40):
         # The version precedes any "(...)": "Opus (1M context)" names only the family.
         named = display if any(c.isdigit() for c in display.split("(")[0]) and not display.lower().startswith("default") else ""
         label = named or str(row.get("description") or "").split("·")[0].strip() or route
-        entry = routes.setdefault(route, {"id": route, "label": label, "note": "" if pinned else "unpinned",
-                                          "upstream_requests": upstream})
-        described = "usage credit" in str(row.get("description") or "").lower()
-        if described or base in credit_billed_on_plan:
-            # The billing warning reads first; an unpinned row keeps its marker after it. The CLI's own
-            # wording is about this account, so it beats the seat-tier caveat.
-            warning = "usage credits" if described else credit_note
-            entry["note"] = warning if pinned else warning + " · unpinned"
+        for route in offered:
+            plain = len(offered) > 1 and not route.endswith("[1m]")
+            marker = "unpinned · 200K" if plain else "unpinned"
+            # The synthesized 200K row never carries the 1M row's window qualifier ("Opus 5.7 (1M context)").
+            shown = _ONE_M_QUALIFIER.sub("", label).strip() or route if plain else label
+            entry = routes.setdefault(route, {"id": route, "label": shown, "note": "" if pinned else marker,
+                                              "upstream_requests": upstream})
+            # The CLI's own billing wording describes the row it came on: a plain row's note never inherits the
+            # [1m] row's "Draws from usage credits" (and the other way round).
+            described = ("usage credit" in str(row.get("description") or "").lower()
+                         and (len(offered) == 1 or route.endswith("[1m]") == model.endswith("[1m]")))
+            if described or base in credit_billed_on_plan:
+                # The billing warning reads first; an unpinned row keeps its marker after it. The CLI's own
+                # wording is about this account, so it beats the seat-tier caveat.
+                warning = "usage credits" if described else credit_note
+                entry["note"] = warning if pinned else warning + " · " + marker
     if not routes:
         return None
     # The live picker names only each family's current model, yet the account still runs the older
@@ -1150,6 +1184,68 @@ def discover_models(command=None, env=None, timeout=40):
                          "note": credit_note if canonical in credit_billed_on_plan else "",
                          "upstream_requests": upstream}
     return list(routes.values())
+
+
+# A 1M window qualifier in a picker label: "(1M context)", "[1m]", "with 1M context".
+_ONE_M_QUALIFIER = re.compile(r"\s*(?:\(\s*1m(?:\s+context)?\s*\)|\[1m\]|\bwith\s+1m\s+context\b)", re.IGNORECASE)
+
+
+# Set by the plugin's own test suite: no background facts refresh or Claude Code update from its fake CLIs.
+BACKGROUND_OFF_ENV = "_CLAUDE_DIRECTSDK_NO_BACKGROUND"
+_refreshing = set()
+_refreshing_lock = threading.Lock()
+
+
+_UNSET = object()
+_snapshot = _UNSET  # the facts this process runs on: taken once, at the first read, and never changed after
+_snapshot_lock = threading.Lock()
+
+
+def installed_facts(command=None, env=None, refresh=True):
+    """The installed Claude Code's model facts this process runs on (cli_facts), or None for the pinned table.
+
+    ONE snapshot per process, taken at the first read (the plugin's import, the same moment core builds its /model
+    alias map) from the entry recorded for the binary resolved then, and kept for the life of the process: the
+    profile's window, the alias map and every client read the same answer, so a route and its window never split.
+    Nothing that changes at runtime (the binary, a `claude update`, the pool row) re-keys it; those apply after a
+    Hermes restart. Stat-only: no `--version`, no handshake.
+
+    With ``refresh``, a binary that has no recorded entry is asked once in the background (``discover_models``:
+    zero inference, signed-in only), which records it for the NEXT process; the live snapshot never changes."""
+    global _snapshot
+    source = dict(os.environ if env is None else env)
+    with _snapshot_lock:
+        if _snapshot is _UNSET:
+            _snapshot = None  # frozen even when nothing resolves now, or the file is unreadable: the pinned table
+            try:
+                first = _resolve(command, source, probe=False)
+                _snapshot = cli_facts.load(first) if first else None
+            except Exception:
+                _logger.debug("claude-subscription-directsdk: model facts unreadable; pinned table", exc_info=True)
+        facts = _snapshot
+    if refresh and not os.environ.get(BACKGROUND_OFF_ENV):
+        resolved = _resolve(command, source, probe=False)
+        key = cli_facts.identity(resolved) if resolved else None
+        if key is not None and cli_facts.load(resolved) is None:
+            with _refreshing_lock:
+                fresh = key not in _refreshing
+                _refreshing.add(key)
+            if fresh:
+                # The caller's profile (Hermes home override) carries into the thread, so the entry lands in its home.
+                context = contextvars.copy_context()
+                try:
+                    threading.Thread(target=context.run, args=(_refresh_facts, command, env), daemon=True,
+                                     name="claude-directsdk-facts").start()
+                except RuntimeError:  # no thread to spare: the pinned table keeps serving
+                    pass
+    return facts
+
+
+def _refresh_facts(command, env):
+    try:
+        discover_models(command=command, env=env)
+    except Exception:  # a background probe never surfaces; the pinned table keeps serving
+        _logger.debug("claude-subscription-directsdk: background model-facts refresh failed", exc_info=True)
 
 
 def fetch_usage(command=None, env=None, timeout=8, login=None):

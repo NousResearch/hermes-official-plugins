@@ -19,11 +19,30 @@ as too large, but this conversation is only 128K" error that blames the server.
   `200_000`. Returning `None` for a plain id is a regression, whatever the reason.
   `tests/test_directsdk_models.py::test_catalog_windows_match_explicit_native_routes` guards it;
   do not weaken the unpinned assertions.
-- `native_model()` appends `[1m]` only for ids pinned at 1M. An unpinned id is sent bare and
-  reported as 200K. A user typing a brand-new id gets a working 200K session, never a broken
-  1M one.
+- `native_model()` appends `[1m]` for ids pinned at 1M and, by ONE family rule
+  (`model_catalog.context_window`), for an unpinned id of a family whose newest pinned model is 1M and that is at least
+  that new (read from `CONTEXT_WINDOWS`, never a second table) when it is selected as `<id>[1m]` or through its
+  family alias: a new Opus/Sonnet/Fable/Mythos/Haiku gets 1M with no pin.
+  Every other unpinned id (older than its family's newest pin, or of a family whose newest pin is 200K) is sent bare
+  and reported as 200K: a brand-new id outside the rule gets a working 200K session, never a broken 1M one. An
+  inferred model is offered at both windows (its `[1m]` row and its plain 200K row; its family alias goes to
+  `[1m]`), so a refused 1M is the API's own error and the plain row is the way out. No negative cache: never parse
+  error text to demote a model. Route, window, discovery rows and `model_capabilities` all read the frozen snapshot.
+- The table is now needed only for exceptions: a model whose window differs from its family's rule (a 200K model in
+  a 1M family, or the first 1M model of a new family), and the thinking policy of pinned models.
+
 - Discovery lists every model the CLI advertises; the pinned table adds metadata only. Never
   filter the picker down to the table.
+- The installed Claude Code's own `initialize` answer (recorded per binary by `cli_facts`; version facts, not
+  account facts) decides where the four family aliases go (never onto an `ACCESS_GATED` model; other alias rows are
+  ignored), effort levels, and the thinking policy of models the pinned table does not pin (for pinned models the
+  table wins). The pinned tables below are the fallback, and the only source of `[1m]` windows. ONE snapshot per
+  loaded plugin module (`installed_facts`; core loads one per profile home), taken at the first read (plugin
+  import) for the binary resolved then, frozen even when none resolves (pinned table), and never re-keyed by
+  anything that changes at runtime (realpath, pool row, login): the window, `/model` aliases, `model_capabilities`
+  (`model_catalog.capabilities`) and every Client read it, or route and window split. Cached aliases are only the
+  four family keys onto non-gated Claude model ids; anything else is ignored. The read is stat-only; discovery and the background refresh write the
+  file for the next process.
 - Discovery reads the account's own picker, which Claude Code serves only first-party (behind any
   `ANTHROPIC_BASE_URL` it logs `[servedCatalog] off (not_first_party)`). The `initialize`
   handshake therefore runs without the relay unless the environment carries an auth/backend
@@ -42,7 +61,8 @@ window and which plans include it; the model table for the minimum CLI version).
    `ACCESS_GATED`: it keeps its window, thinking policy and capabilities, but it is never
    appended to the picker or listed in `fallback_models`, so only an account whose own picker
    offers it sees it. Pinning must never reveal a gated model to everyone.
-2. `ALIASES` — move the family alias (`opus`, `sonnet`, `fable`, `haiku`) when the docs move it.
+2. `ALIASES` — move the family alias (`opus`, `sonnet`, `fable`, `haiku`) when the docs move it. This is
+   the fallback for a CLI that has not answered yet; a CLI that has answered decides the alias itself.
 3. `MANDATORY_THINKING` / `NO_ADAPTIVE_THINKING` if the docs say thinking cannot be turned off
    or adaptive thinking 400s (mandatory: Fable, Opus 5.6, Sonnet 5.6, Opus 5.5, Sonnet 5.5,
    Haiku 5.5 and Mythos — unlike Sonnet 5.5, Sonnet 5.6 rejects both `disabled` and

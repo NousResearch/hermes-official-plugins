@@ -1,5 +1,143 @@
-"""Team Board: the page and its backend live in ``desktop/`` and ``dashboard/``."""
+"""Team Board: a team's work on one live board, with Linear underneath and each person's own Hermes doing their part.
+
+    flow.py        the rules (no I/O)            store.py, linear_api.py   the board in Linear
+    mind.py        planning and checking         team.py                   one person's Hermes on the board
+    agents.py      the live agent tree           sample.py                 a pretend team to try it with
+    view.py        what the page is sent         src/, desktop/            the Desktop page
+
+The page calls the ``plugin.team-board.*`` methods registered here, in the same process as the agent hooks.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import json
+import threading
+from pathlib import Path
+
+KEY = "TEAM_BOARD_LINEAR_KEY"
+
+FINISH_TOOL = {
+    "name": "team_board_finish",
+    "description": "Hand back the team board task this chat was started for, once it is done and checked. "
+                   "Only for chats whose first message says they come from the team board.",
+    "parameters": {
+        "type": "object",
+        "properties": {"result": {
+            "type": "string",
+            "description": "What was made, where it is (links, paths), how it was checked, and anything left open"}},
+        "required": ["result"],
+    },
+}
 
 
 def register(ctx) -> None:
-    """Nothing on the agent side yet."""
+    from .agents import Runs
+    from .flow import FlowError
+    from .linear_api import Linear, LinearError
+    from .mind import Mind
+    from .sample import SampleTeam
+    from .store import LinearStore, create_team
+    from .team import LinearTeam, Switches
+
+    lock = threading.Lock()
+    runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
+    sample = SampleTeam()
+    live: dict[str, LinearTeam] = {}
+
+    def key() -> str:
+        from agent.secret_scope import get_secret
+
+        return get_secret(KEY) or ""
+
+    def ask(instructions: str, text: str, schema: dict, purpose: str) -> object:
+        return ctx.llm.complete_structured(instructions=instructions, input=[{"type": "text", "text": text}],
+                                           json_schema=schema, schema_name=purpose, purpose=purpose).parsed
+
+    def spawn(work) -> None:
+        # A copied context keeps this agent's own model, credentials and settings on the new thread.
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True, name="team-board").start()
+
+    def switches() -> Switches:
+        return Switches(ctx.get_config("auto_start") is True, ctx.get_config("auto_follow_up") is True)
+
+    def store(team_id: str) -> LinearStore:
+        return LinearStore(Linear(key), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
+
+    def team():
+        """The connected Linear team, or the sample one until there is a connection."""
+        chosen = ctx.get_config("team")
+        if not chosen or not key():
+            return sample
+        with lock:
+            if chosen not in live:
+                live.clear()
+                live[chosen] = LinearTeam(
+                    store(chosen), Mind(ask), runs, switches=switches, spawn=spawn,
+                    advice=ctx.state.get("advice", {}), keep_advice=lambda kept: ctx.state.set("advice", kept))
+            return live[chosen]
+
+    def board(p):
+        return team().view(p.get("as", ""))
+
+    def act(p):
+        return team().act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
+
+    def attach(p):
+        team().attach(str(p["task"]), str(p["session"]))
+        return {}
+
+    def switch(p):
+        for name in ("auto_start", "auto_follow_up"):
+            if isinstance(p.get(name), bool):
+                ctx.set_config(name, p[name])
+        return board(p)
+
+    def role(p):
+        team().set_role(str(p["person"]), p.get("manager") or None, str(p.get("title", "")), list(p.get("focus", ())))
+        return board(p)
+
+    def teams(_):
+        if not key():
+            return {"connected": False, "teams": []}
+        rows = Linear(key).query("query { teams(first: 250) { nodes { id name key } } }")["teams"]["nodes"]
+        return {"connected": True, "teams": rows}
+
+    def connect(p):
+        chosen = str(p.get("team") or "") or create_team(Linear(key), str(p.get("name", "")))
+        store(chosen).setup()
+        ctx.set_config("team", chosen)
+        return board({})
+
+    def reset(_):
+        sample.reset()
+        return {}
+
+    def method(handler):
+        """Refusals written for people travel as data; anything else is a real error."""
+        def call(params, **_):
+            try:
+                return handler(params or {})
+            except (FlowError, LinearError) as exc:
+                return {"refused": str(exc)}
+        return call
+
+    for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
+                          "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset}.items():
+        ctx.register_rpc(name, method(handler))
+
+    def finish(args, *, session_id=None, **_):
+        try:
+            return json.dumps({"ok": True, "message": team().finish_from(session_id or "", str(args.get("result", "")))})
+        except (FlowError, LinearError) as exc:
+            return json.dumps({"error": str(exc)})
+
+    ctx.register_tool("team_board_finish", "team_board", FINISH_TOOL, finish, emoji="📋")
+    ctx.register_hook("subagent_start", lambda parent_session_id=None, child_session_id=None, **_:
+                      runs.on_spawn(parent_session_id, child_session_id))
+    ctx.register_hook("subagent_stop", lambda child_session_id=None, child_status=None, **_:
+                      runs.on_stop(child_session_id, child_status or "completed"))
+    ctx.register_hook("on_tool_start", lambda session_id=None, conversation_id=None, **_:
+                      runs.on_tool(session_id, conversation_id))
+    ctx.register_hook("on_session_end", lambda session_id=None, completed=True, **_:
+                      runs.on_stop(session_id, "completed" if completed else "interrupted"))

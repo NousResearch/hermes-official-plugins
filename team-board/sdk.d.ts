@@ -2,11 +2,6 @@
 // supplies the real module at runtime). Shapes mirror apps/desktop/src/sdk.
 import type { ComponentProps, ReactNode } from 'react'
 
-export interface PluginRestOptions {
-  body?: unknown
-  method?: string
-  timeoutMs?: number
-}
 export interface PluginContribution {
   area: string
   data?: unknown
@@ -15,8 +10,8 @@ export interface PluginContribution {
   render?: () => ReactNode
 }
 export interface PluginContext {
+  onDispose: (fn: () => void) => void
   registerMany: (contributions: PluginContribution[]) => () => void
-  rest: <T>(path: string, options?: PluginRestOptions) => Promise<T>
 }
 export interface HermesPlugin {
   description?: string
@@ -29,6 +24,8 @@ export const ROUTES_AREA: string
 export const SIDEBAR_NAV_AREA: string
 export const host: {
   navigate: (path: string) => void
+  openSession: (id: string) => Promise<void>
+  request: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
   notify: (input: { kind: 'error' | 'info' | 'success' | 'warning'; message: string }) => string
 }
 export const queryClient: { setQueryData: (key: unknown[], data: unknown) => void }

@@ -1,8 +1,8 @@
 /** The right-hand side: what needs you, or the one task you picked and everything you can do with it. */
-import { Button, Codicon } from '@hermes/plugin-sdk'
-import { type CSSProperties, type ReactNode, useEffect, useState } from 'react'
+import { Button, Codicon, host } from '@hermes/plugin-sdk'
+import { type ReactNode, useEffect, useState } from 'react'
 
-import { describe, nameOf, solid, surface, text, tint } from './look'
+import { describe, field, heading, nameOf, solid, surface, text, tint } from './look'
 import { Card } from './tree'
 import type { ActionName, BoardView, DraftInput, Task } from './types'
 
@@ -16,27 +16,14 @@ interface Props {
   view: BoardView
 }
 
-const heading: CSSProperties = { color: text.quiet, fontSize: 11, fontWeight: 600, margin: '0 0 6px' }
-
-const field: CSSProperties = {
-  background: 'var(--ui-bg-tertiary)',
-  border: '1px solid var(--ui-stroke-secondary)',
-  borderRadius: 6,
-  boxSizing: 'border-box',
-  color: text.main,
-  font: 'inherit',
-  fontSize: 12.5,
-  padding: '5px 8px',
-  width: '100%'
-}
-
-export function Panel(props: Props) {
+/** `instead` takes the panel's place while nothing about a task is showing. */
+export function Panel({ instead, ...props }: Props & { instead?: ReactNode }) {
   const { onSelect, selected, view } = props
   const task = view.tasks.find(t => t.id === selected)
 
   return (
     <aside
-      aria-label={task ? task.title : 'Needs you'}
+      aria-label={task ? task.title : 'Details'}
       style={{
         borderLeft: '1px solid var(--ui-stroke-tertiary)',
         boxSizing: 'border-box',
@@ -49,7 +36,7 @@ export function Panel(props: Props) {
         width: 340
       }}
     >
-      {task ? <Detail key={task.id} {...props} task={task} /> : <Needs onSelect={onSelect} view={view} />}
+      {task ? <Detail key={task.id} {...props} task={task} /> : (instead ?? <Needs onSelect={onSelect} view={view} />)}
     </aside>
   )
 }
@@ -135,7 +122,13 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
       {task.advice && (
         <Block
           hue={task.advice.ok ? 'var(--ui-green)' : 'var(--ui-yellow)'}
-          title={task.advice.ok ? 'Your agent checked it' : 'Your agent found a gap'}
+          title={
+            task.advice.ok === null
+              ? 'Your agent could not do this'
+              : task.advice.ok
+                ? 'Your agent checked it'
+                : 'Your agent found a gap'
+          }
         >
           {task.advice.text}
         </Block>
@@ -219,6 +212,11 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
         </div>
       ) : (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {task.session && (
+            <Button onClick={() => void host.openSession(task.session!)} size="sm">
+              Open its chat
+            </Button>
+          )}
           {can('approve') && (
             <Button disabled={busy} onClick={() => void act('approve', task.id)} size="sm">
               Approve
@@ -242,6 +240,11 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
               value={null}
               view={view}
             />
+          )}
+          {can('stop') && (
+            <Button disabled={busy} onClick={() => void act('stop', task.id)} size="sm" variant="secondary">
+              {run ? 'Stop the agent' : 'Put it back'}
+            </Button>
           )}
           {can('decline') && (
             <Button onClick={() => setAsking('decline')} size="sm" variant="ghost">
@@ -306,6 +309,12 @@ function Pick({
       })}
     </select>
   )
+}
+
+function recipients(drafts: DraftInput[], view: BoardView): string {
+  const people = new Set(drafts.map(d => d.assignee))
+
+  return people.size === 1 ? `Send to ${nameOf(view, [...people][0] ?? null)}` : `Send to ${people.size} people`
 }
 
 const BLANK: DraftInput = { after: [], assignee: null, brief: '', human_only: false, title: '' }
@@ -401,12 +410,12 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
       )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {drafts.length > 0 ? (
-          <Button disabled={busy || !ready} onClick={() => void send()} size="sm">
-            {more ? 'Send follow-ups' : `Send to ${new Set(drafts.map(d => d.assignee)).size} people`}
+          <Button disabled={busy || !ready || Boolean(task.thinking)} onClick={() => void send()} size="sm">
+            {more ? 'Send follow-ups' : recipients(drafts, view)}
           </Button>
         ) : (
           task.status !== 'delegated' && (
-            <Button disabled={busy} onClick={() => void act('divvy', task.id)} size="sm" variant="secondary">
+            <Button disabled={busy || Boolean(task.thinking)} onClick={() => void act('divvy', task.id)} size="sm" variant="secondary">
               {more ? 'Ask agent for follow-ups' : 'Ask agent to divvy it up'}
             </Button>
           )

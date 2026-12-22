@@ -222,7 +222,7 @@ class Board:
     @_action
     def plan(self, by: str, task_id: str, drafts: Iterable[Draft]) -> None:
         """Replace the unsent pieces of a plan. Pieces already sent are never touched."""
-        task = self._mine(by, task_id, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
+        task = self.mine(by, task_id, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
         drafts = list(drafts)
         for old in self.pieces(task_id):
             if old.status is Status.DRAFT:
@@ -252,7 +252,7 @@ class Board:
     @_action
     def send(self, by: str, task_id: str) -> None:
         """Hand out every drafted piece at once."""
-        task = self._mine(by, task_id, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
+        task = self.mine(by, task_id, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
         drafts = [p for p in self.pieces(task_id) if p.status is Status.DRAFT]
         if not drafts:
             raise FlowError("There is nothing to send yet.")
@@ -268,7 +268,7 @@ class Board:
     @_action
     def decline(self, by: str, task_id: str, reason: str) -> None:
         """Give a task back before starting it, so the person who handed it out can choose again."""
-        task = self._mine(by, task_id, Status.INBOX)
+        task = self.mine(by, task_id, Status.INBOX)
         if task.handed_by == by:
             raise FlowError("This one is yours. Cancel it instead.")
         if not reason.strip():
@@ -279,7 +279,7 @@ class Board:
 
     @_action
     def start(self, by: str, task_id: str) -> None:
-        task = self._mine(by, task_id, Status.INBOX)
+        task = self.mine(by, task_id, Status.INBOX)
         blockers = self.open_blockers(task)
         if blockers:
             raise FlowError(f"This waits on “{blockers[0].title}”.")
@@ -287,12 +287,17 @@ class Board:
             raise FlowError("This is being split up. Send the pieces, or clear the plan first.")
         self._put(replace(task, status=Status.WORKING))
 
+    @_action
+    def stop(self, by: str, task_id: str) -> None:
+        """Take a task back from an agent (or yourself) without finishing it."""
+        self._put(replace(self.mine(by, task_id, Status.WORKING), status=Status.INBOX))
+
     # -- coming back up --------------------------------------------------------------------------
 
     @_action
     def finish(self, by: str, task_id: str, result: str) -> None:
         """Hand finished work back. Work you gave yourself needs nobody's approval."""
-        task = self._mine(by, task_id, Status.WORKING, Status.WRAP_UP)
+        task = self.mine(by, task_id, Status.WORKING, Status.WRAP_UP)
         if any(p.status is Status.DRAFT for p in self.pieces(task_id)):
             raise FlowError("There are follow-ups you have not sent. Send or clear them first.")
         alone = task.handed_by == by
@@ -365,7 +370,7 @@ class Board:
         return max((p.round for p in self.pieces(task_id)
                     if p.status not in (Status.DRAFT, Status.CANCELED)), default=0)
 
-    def _mine(self, by: str, task_id: str, *allowed: Status) -> Task:
+    def mine(self, by: str, task_id: str, *allowed: Status) -> Task:
         task = self[task_id]
         if task.assignee != by:
             raise FlowError("This task is not yours.")

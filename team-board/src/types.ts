@@ -14,6 +14,7 @@ export type ActionName =
   | 'self'
   | 'send'
   | 'send_back'
+  | 'stop'
   | 'swarm'
 
 export interface Person {
@@ -44,7 +45,11 @@ export interface Task {
   result: string
   note: string
   can: ActionName[]
-  advice: { ok: boolean; text: string } | null
+  /** `ok: null`: your agent could not say. */
+  advice: { ok: boolean | null; text: string } | null
+  /** The chat working on it, on your own machine only. */
+  session?: null | string
+  thinking?: null | string
 }
 
 export interface Agent {
@@ -69,6 +74,25 @@ export interface BoardView {
   needs: string[]
   runs: Run[]
   sample?: boolean
+  switches?: { auto_follow_up: boolean; auto_start: boolean }
+  /** Linear could not be read just now; this is the last board that could. */
+  problem?: string
+}
+
+export interface Launch {
+  prompt: string
+  task: string
+  title: string
+}
+
+export interface ActResult extends BoardView {
+  interrupt?: string[]
+  launch?: Launch[]
+}
+
+export interface TeamsResult {
+  connected: boolean
+  teams: Array<{ id: string; key: string; name: string }>
 }
 
 export interface DraftInput {

@@ -7,6 +7,7 @@ import { Swarm } from './swarm'
 import type { BoardView, Task } from './types'
 
 interface Props {
+  onPerson: (person: string) => void
   onSelect: (task: string) => void
   selected: null | string
   view: BoardView
@@ -14,7 +15,7 @@ interface Props {
 
 const MIN_SCALE = 0.62
 
-export function OrgTree({ onSelect, selected, view }: Props) {
+export function OrgTree({ onPerson, onSelect, selected, view }: Props) {
   const scene = useMemo(() => layout(view), [view])
   const box = useRef<HTMLDivElement>(null)
   const [room, setRoom] = useState(0)
@@ -49,7 +50,7 @@ export function OrgTree({ onSelect, selected, view }: Props) {
         >
           <Lines placed={scene.placed} view={view} />
           {[...scene.placed.values()].map(p => (
-            <PersonBlock key={p.person.id} onSelect={onSelect} placed={p} selected={selected} view={view} />
+            <PersonBlock key={p.person.id} onPerson={onPerson} onSelect={onSelect} placed={p} selected={selected} view={view} />
           ))}
         </div>
       </div>
@@ -89,7 +90,7 @@ function Lines({ placed, view }: { placed: Map<string, Placed>; view: BoardView 
   )
 }
 
-function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> & { placed: Placed; view: BoardView }) {
+function PersonBlock({ onPerson, onSelect, placed, selected, view }: Omit<Props, 'view'> & { placed: Placed; view: BoardView }) {
   const { cards, hidden, person, run, x, y } = placed
   const me = person.id === view.me
 
@@ -106,13 +107,15 @@ function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> &
         width: COLUMN
       }}
     >
-      <div
+      <button
+        onClick={() => onPerson(person.id)}
         style={{
           alignItems: 'center',
           background: me ? solid('var(--ui-accent)', 16) : solid('var(--ui-text-primary)', 4),
           border: `1.5px solid ${me ? 'var(--ui-accent)' : person.needed ? 'var(--ui-yellow)' : 'var(--ui-stroke-primary)'}`,
           borderRadius: '50%',
           boxSizing: 'border-box',
+          cursor: 'pointer',
           display: 'flex',
           flexDirection: 'column',
           height: CIRCLE,
@@ -123,6 +126,7 @@ function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> &
           width: CIRCLE
         }}
         title={person.focus.length > 0 ? `Focus: ${person.focus.join(', ')}` : undefined}
+        type="button"
       >
         <span
           aria-label={person.online ? 'Hermes online' : 'Hermes offline'}
@@ -144,7 +148,7 @@ function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> &
           {me ? ' (you)' : ''}
         </span>
         <span style={{ color: text.quiet, fontSize: 10, lineHeight: 1.25, marginTop: 2 }}>{person.title}</span>
-      </div>
+      </button>
       {cards.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: CARD.gap, marginTop: 12 }}>
           {cards.map(task => (

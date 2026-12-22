@@ -5,8 +5,29 @@ version: 0.1.0
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/team-board
 description: >
-  Your team, its tasks and everyone's agents on one live board. Ask for something, let your agent split it
-  up, and hand the pieces to the people below or beside you. Each person's own Hermes does their part, and
-  finished work comes back up for review until the original request is complete.
-provides_tools: []
-provides_hooks: []
+  Your team, its tasks and everyone's agents on one live board, kept in Linear. Ask for something, let your
+  agent split it up, and hand the pieces to the people below or beside you. Each person's own Hermes does their
+  part, and finished work comes back up for review until the original request is complete.
+provides_tools:
+  - team_board_finish
+provides_hooks:
+  - subagent_start
+  - subagent_stop
+  - on_tool_start
+  - on_session_end
+config_schema:
+  linear_key:
+    type: secret
+    env: TEAM_BOARD_LINEAR_KEY
+    label: Linear API key
+    description: Your own key, from Linear under Settings, Security & access. What you do on the board is done as you.
+  auto_start:
+    type: bool
+    default: false
+    label: Start my agent automatically
+    description: When a task reaches you, your agent begins without a click. Tasks only a person can do always wait.
+  auto_follow_up:
+    type: bool
+    default: false
+    label: Send follow-ups automatically
+    description: When your agent finds missing work, it hands out the follow-ups itself. After 3 rounds it waits for you.

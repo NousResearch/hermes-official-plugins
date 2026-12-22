@@ -40,6 +40,9 @@ class StandIn:
         return {"id": id, "name": "Board", "states": lambda info, **_: {"nodes": list(self.states.values())},
                 "members": lambda info, **_: {"nodes": list(self.people.values())}}
 
+    def teams(self, info, **_):
+        return {"nodes": []}
+
     def attachmentsForURL(self, info, url, **_):
         return {"nodes": [{"issue": self._issue(i)} for i, u in self.attachments if u == url]}
 
@@ -103,6 +106,10 @@ class StandIn:
         ok = self._step()
         self.comments.append((input["issueId"], input["body"]))
         return ok
+
+    def teamCreate(self, info, input):
+        assert input["name"]
+        return self._step()
 
     def workflowStateCreate(self, info, input):
         ok = self._step()

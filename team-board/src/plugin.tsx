@@ -3,54 +3,47 @@ import {
   type HermesPlugin,
   host,
   PALETTE_AREA,
-  type PluginContext,
   queryClient,
   ROUTES_AREA,
   SegmentedControl,
   SIDEBAR_NAV_AREA,
   useQuery
 } from '@hermes/plugin-sdk'
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, type ReactNode, useState } from 'react'
 
-import { text } from './look'
+import { api, reason, startChats, stopChats } from './api'
+import { Connect } from './connect'
+import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
+import { PersonDetail } from './people'
 import { Card, OrgTree } from './tree'
 import type { BoardView, Task } from './types'
 
 const PATH = '/team-board'
+/** Auto-start and "I'm online" run on this, whether or not the page is open. */
+const TICK_MS = 10_000
 
-/** ctx.rest rejects with "<status>: <body>"; the body is FastAPI's {"detail": "..."}, already written for people. */
-function reason(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error)
+type Side = { kind: 'connect' } | { id: string; kind: 'person' } | { id: string; kind: 'task' } | null
 
-  try {
-    const detail: unknown = JSON.parse(raw.slice(raw.indexOf('{'))).detail
-
-    return typeof detail === 'string' ? detail : raw
-  } catch {
-    return raw
-  }
-}
-
-function Page({ ctx }: { ctx: PluginContext }) {
-  const [me, setMe] = useState('alex')
+function Page() {
+  const [as, setAs] = useState('alex')
   const [mode, setMode] = useState<'board' | 'org'>('org')
-  const [selected, setSelected] = useState<null | string>(null)
-  const [request, setRequest] = useState('')
+  const [side, setSide] = useState<Side>(null)
   const [busy, setBusy] = useState(false)
-  const key = ['team-board', me]
+  const key = ['team-board', as]
 
   const { data: view, error } = useQuery<BoardView>({
-    queryFn: () => ctx.rest<BoardView>(`/board?person=${encodeURIComponent(me)}`),
+    queryFn: () => api.board(as),
     queryKey: key,
     refetchInterval: 2000
   })
 
-  const run = async (action: string, task: null | string, args: Record<string, unknown> = {}) => {
+  /** Runs one request, shows its board at once, and explains a refusal. */
+  const update = async <T extends BoardView>(request: () => Promise<T>): Promise<null | T> => {
     setBusy(true)
 
     try {
-      const next = await ctx.rest<BoardView>('/act', { body: { action, args, as: me, task }, method: 'POST' })
+      const next = await request()
       queryClient.setQueryData(key, next)
 
       return next
@@ -63,17 +56,26 @@ function Page({ ctx }: { ctx: PluginContext }) {
     }
   }
 
+  const run = async (action: string, task: null | string, args: Record<string, unknown> = {}) => {
+    const next = await update(() => api.act(as, action, task, args))
+    void startChats(next?.launch ?? [])
+    void stopChats(next?.interrupt ?? [])
+
+    return next
+  }
+
   const act: Act = async (action, task, args) => (await run(action, task, args)) !== null
 
-  const launch = async (event: FormEvent) => {
-    event.preventDefault()
+  const launch = async (args: Record<string, unknown>) => {
     const known = new Set(view?.tasks.map(t => t.id))
-    const next = await run('launch', null, { title: request })
+    const next = await run('launch', null, args)
+    const task = next?.tasks.find(t => !known.has(t.id) && t.status !== 'draft')
 
-    if (next) {
-      setRequest('')
-      setSelected(next.tasks.find(t => !known.has(t.id) && t.status !== 'draft')?.id ?? null)
+    if (task) {
+      setSide({ id: task.id, kind: 'task' })
     }
+
+    return next !== null
   }
 
   if (!view) {
@@ -84,13 +86,40 @@ function Page({ ctx }: { ctx: PluginContext }) {
     )
   }
 
-  const self = view.people.find(p => p.id === me)
+  const openTask = (id: null | string) => setSide(id === null ? null : { id, kind: 'task' })
+  const selected = side?.kind === 'task' ? side.id : null
+  const person = side?.kind === 'person' ? view.people.find(p => p.id === side.id) : undefined
+  let instead: ReactNode
+
+  if (side?.kind === 'connect') {
+    instead = (
+      <Connect
+        onBack={() => setSide(null)}
+        onDone={next => {
+          queryClient.setQueryData(key, next)
+          setSide({ id: next.me, kind: 'person' })
+        }}
+      />
+    )
+  } else if (person) {
+    instead = (
+      <PersonDetail
+        key={person.id}
+        onBack={() => setSide(null)}
+        onSave={async (...role) => (await update(() => api.role(...role))) !== null}
+        onSelect={openTask}
+        onSwitch={change => void update(() => api.switches(as, change))}
+        person={person}
+        view={view}
+      />
+    )
+  }
 
   return (
     <div data-team-board style={{ color: text.main, display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       <header
         style={{
-          alignItems: 'center',
+          alignItems: 'flex-start',
           borderBottom: '1px solid var(--ui-stroke-tertiary)',
           display: 'flex',
           flexWrap: 'wrap',
@@ -98,55 +127,32 @@ function Page({ ctx }: { ctx: PluginContext }) {
           padding: '12px 16px'
         }}
       >
-        <form onSubmit={e => void launch(e)} style={{ display: 'flex', flex: '1 1 320px', gap: 8, maxWidth: 640 }}>
-          <input
-            aria-label="What do you want done?"
-            onChange={e => setRequest(e.target.value)}
-            placeholder={`What do you want done, ${self?.name}?`}
-            style={{
-              background: 'var(--ui-bg-tertiary)',
-              border: '1px solid var(--ui-stroke-secondary)',
-              borderRadius: 8,
-              color: text.main,
-              flex: 1,
-              font: 'inherit',
-              fontSize: 13.5,
-              minWidth: 0,
-              padding: '7px 12px'
-            }}
-            value={request}
-          />
-          <Button disabled={busy || !request.trim()} type="submit">
-            Create plan
-          </Button>
-        </form>
-        <div style={{ alignItems: 'center', display: 'flex', gap: 12, marginLeft: 'auto' }}>
+        <Request busy={busy} onLaunch={launch} view={view} />
+        <div style={{ alignItems: 'center', display: 'flex', gap: 12, marginLeft: 'auto', minHeight: 34 }}>
           {view.sample && (
-            <label style={{ alignItems: 'center', color: text.quiet, display: 'flex', fontSize: 12, gap: 6 }}>
-              Sample team, viewing as
-              <select
-                aria-label="View as"
-                onChange={e => {
-                  setMe(e.target.value)
-                  setSelected(null)
-                }}
-                style={{
-                  background: 'var(--ui-bg-tertiary)',
-                  border: 0,
-                  borderRadius: 6,
-                  color: text.main,
-                  font: 'inherit',
-                  padding: '3px 6px'
-                }}
-                value={me}
-              >
-                {view.people.map(p => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <>
+              <label style={{ alignItems: 'center', color: text.quiet, display: 'flex', fontSize: 12, gap: 6 }}>
+                Sample team, viewing as
+                <select
+                  aria-label="View as"
+                  onChange={e => {
+                    setAs(e.target.value)
+                    setSide(null)
+                  }}
+                  style={{ ...field, width: 'auto' }}
+                  value={as}
+                >
+                  {view.people.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button onClick={() => setSide({ kind: 'connect' })} size="sm" variant="secondary">
+                Use your team
+              </Button>
+            </>
           )}
           <SegmentedControl
             onChange={setMode}
@@ -158,15 +164,103 @@ function Page({ ctx }: { ctx: PluginContext }) {
           />
         </div>
       </header>
+      {view.problem && (
+        <div
+          role="status"
+          style={{ background: solid('var(--ui-yellow)', 12), color: text.main, fontSize: 12.5, padding: '6px 16px' }}
+        >
+          {view.problem}
+        </div>
+      )}
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         {mode === 'org' ? (
-          <OrgTree onSelect={setSelected} selected={selected} view={view} />
+          <OrgTree onPerson={id => setSide({ id, kind: 'person' })} onSelect={openTask} selected={selected} view={view} />
         ) : (
-          <Columns onSelect={setSelected} selected={selected} view={view} />
+          <Columns onSelect={openTask} selected={selected} view={view} />
         )}
-        <Panel act={act} busy={busy} onSelect={setSelected} selected={selected} view={view} />
+        <Panel act={act} busy={busy} instead={instead} onSelect={openTask} selected={selected} view={view} />
       </div>
     </div>
+  )
+}
+
+/** Ask for something: planned by your agent, handed straight to someone, or kept for a person. */
+function Request({
+  busy,
+  onLaunch,
+  view
+}: {
+  busy: boolean
+  onLaunch: (args: Record<string, unknown>) => Promise<boolean>
+  view: BoardView
+}) {
+  const [title, setTitle] = useState('')
+  const [assignee, setAssignee] = useState('')
+  const [human, setHuman] = useState(false)
+  const self = view.people.find(p => p.id === view.me)
+  const plan = assignee === '' && !human
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+
+    if (await onLaunch({ assignee: assignee || null, human_only: human, plan, title })) {
+      setTitle('')
+      setAssignee('')
+      setHuman(false)
+    }
+  }
+
+  return (
+    <form
+      onSubmit={e => void submit(e)}
+      style={{ display: 'flex', flex: '1 1 320px', flexDirection: 'column', gap: 8, maxWidth: 640 }}
+    >
+      <div style={{ display: 'flex', gap: 8 }}>
+        <input
+          aria-label="What do you want done?"
+          onChange={e => setTitle(e.target.value)}
+          placeholder={`What do you want done, ${self?.name}?`}
+          style={{ ...field, borderRadius: 8, flex: 1, fontSize: 13.5, minWidth: 0, padding: '7px 12px' }}
+          value={title}
+        />
+        <Button disabled={busy || !title.trim()} type="submit">
+          {plan ? 'Create plan' : 'Add task'}
+        </Button>
+      </div>
+      {title.trim() && (
+        <div style={{ alignItems: 'center', color: text.quiet, display: 'flex', flexWrap: 'wrap', fontSize: 12, gap: 14 }}>
+          <label style={{ alignItems: 'center', display: 'flex', gap: 6 }}>
+            For
+            <select
+              aria-label="Who is it for?"
+              onChange={e => setAssignee(e.target.value)}
+              style={{ ...field, width: 'auto' }}
+              value={assignee}
+            >
+              <option value="">{human ? 'me' : 'my agent to plan'}</option>
+              {view.candidates
+                .filter(id => !(human && id === view.me))
+                .map(id => (
+                  <option key={id} value={id}>
+                    {id === view.me ? 'me, as it is' : view.people.find(p => p.id === id)?.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label style={{ alignItems: 'center', display: 'flex', gap: 6 }}>
+            <input
+              checked={human}
+              onChange={e => {
+                setHuman(e.target.checked)
+                setAssignee(a => (a === view.me ? '' : a))
+              }}
+              type="checkbox"
+            />
+            Only a person can do this
+          </label>
+        </div>
+      )}
+    </form>
   )
 }
 
@@ -215,19 +309,31 @@ function Columns({
 }
 
 const plugin: HermesPlugin = {
-  description: 'Your team, its tasks and everyone’s agents on one live board, with Linear underneath.',
+  description: 'Your team, its tasks and everyone’s agents on one live board, kept in Linear.',
   id: 'team-board',
   name: 'Team Board',
   register(ctx) {
     ctx.registerMany([
-      { area: ROUTES_AREA, data: { path: PATH }, id: 'page', render: () => <Page ctx={ctx} /> },
+      { area: ROUTES_AREA, data: { path: PATH }, id: 'page', render: () => <Page /> },
       { area: SIDEBAR_NAV_AREA, data: { codicon: 'organization', label: 'Team', path: PATH }, id: 'nav' },
       {
         area: PALETTE_AREA,
-        data: { id: 'team-board.open', keywords: ['team', 'org', 'tasks', 'linear'], label: 'Open Team Board', run: () => host.navigate(PATH) },
+        data: {
+          id: 'team-board.open',
+          keywords: ['team', 'org', 'tasks', 'linear'],
+          label: 'Open Team Board',
+          run: () => host.navigate(PATH)
+        },
         id: 'open'
       }
     ])
+
+    // Quiet on failure: the page itself says when Linear cannot be reached.
+    const timer = window.setInterval(() => {
+      api.tick().then(({ launch }) => startChats(launch)).catch(() => undefined)
+    }, TICK_MS)
+
+    ctx.onDispose(() => window.clearInterval(timer))
   }
 }
 

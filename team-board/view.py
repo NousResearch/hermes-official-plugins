@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
-from .agents import Run
 from .flow import CLOSED, Board, Status, Task
 
 
@@ -25,6 +24,8 @@ def actions(board: Board, me: str, task: Task) -> list[str]:
             out.append("decline")
     if mine and not drafts and task.status in (Status.WORKING, Status.WRAP_UP):
         out.append("finish")
+    if mine and task.status is Status.WORKING:
+        out.append("stop")
     if handed and task.status is Status.REVIEW:
         out += ["redirect"] if task.note else ["approve", "send_back"]
     above = task.assignee is not None and board.org.is_below(task.assignee, me)
@@ -40,7 +41,7 @@ def _checker(task: Task) -> str | None:
     return task.handed_by if task.status is Status.REVIEW else task.assignee
 
 
-def render(board: Board, me: str, runs: Iterable[Run], online: Mapping[str, bool],
+def render(board: Board, me: str, runs: Iterable[dict], online: Mapping[str, bool],
            advice: Mapping[str, dict]) -> dict:
     org = board.org
     # Someone else's unsent plan is still private to them.
@@ -65,5 +66,5 @@ def render(board: Board, me: str, runs: Iterable[Run], online: Mapping[str, bool
             for t in shown
         ],
         "needs": [t.id for t in board.needs(me)],
-        "runs": [r.public() for r in runs],
+        "runs": list(runs),
     }

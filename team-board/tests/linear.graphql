@@ -3,6 +3,7 @@
 type Query {
   viewer: User!
   team(id: String!): Team!
+  teams(after: String, before: String, filter: TeamFilter, first: Int, includeArchived: Boolean, last: Int): TeamConnection!
   issues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int): IssueConnection!
   attachmentsForURL(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, url: String!): AttachmentConnection!
 }
@@ -14,6 +15,7 @@ type Mutation {
   issueRelationCreate(input: IssueRelationCreateInput!, overrideCreatedAt: DateTime): IssueRelationPayload!
   commentCreate(input: CommentCreateInput!): CommentPayload!
   workflowStateCreate(input: WorkflowStateCreateInput!): WorkflowStatePayload!
+  teamCreate(copySettingsFromTeamId: String, input: TeamCreateInput!): TeamPayload!
 }
 
 type User {
@@ -27,8 +29,18 @@ type User {
 type Team {
   id: ID!
   name: String!
+  key: String!
   states(after: String, before: String, filter: WorkflowStateFilter, first: Int, includeArchived: Boolean, last: Int): WorkflowStateConnection!
   members(after: String, before: String, filter: UserFilter, first: Int, includeArchived: Boolean, includeDisabled: Boolean, last: Int): UserConnection!
+}
+
+input TeamFilter {
+  id: IDComparator
+}
+
+type TeamConnection {
+  nodes: [Team!]!
+  pageInfo: PageInfo!
 }
 
 input IssueFilter {
@@ -190,6 +202,46 @@ type WorkflowStatePayload {
   success: Boolean!
 }
 
+input TeamCreateInput {
+  autoArchivePeriod: Float
+  autoClosePeriod: Float
+  autoCloseStateId: String
+  color: String
+  cycleCooldownTime: Int
+  cycleDuration: Int
+  cycleIssueAutoAssignCompleted: Boolean
+  cycleIssueAutoAssignStarted: Boolean
+  cycleLockToActive: Boolean
+  cycleStartDay: Float
+  cyclesEnabled: Boolean
+  defaultIssueEstimate: Float
+  defaultProjectTemplateId: String
+  defaultTemplateForMembersId: String
+  defaultTemplateForNonMembersId: String
+  description: String
+  groupIssueHistory: Boolean
+  icon: String
+  id: String
+  inheritIssueEstimation: Boolean
+  initiativesEnabled: Boolean
+  issueEstimationAllowZero: Boolean
+  issueEstimationExtended: Boolean
+  issueEstimationType: String
+  issueSharingEnabled: Boolean
+  key: String
+  name: String!
+  parentId: String
+  requirePriorityToLeaveTriage: Boolean
+  setIssueSortOrderOnStateChange: String
+  timezone: String
+  triageEnabled: Boolean
+  upcomingCycleCount: Float
+}
+
+type TeamPayload {
+  success: Boolean!
+}
+
 input WorkflowStateFilter {
   id: IDComparator
   name: StringComparator
@@ -210,15 +262,23 @@ type UserConnection {
   pageInfo: PageInfo!
 }
 
-input IssueIDComparator {
+input IDComparator {
   eq: ID
   in: [ID!]
   neq: ID
   nin: [ID!]
 }
 
-input TeamFilter {
-  id: IDComparator
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}
+
+input IssueIDComparator {
+  eq: ID
+  in: [ID!]
+  neq: ID
+  nin: [ID!]
 }
 
 input NullableDateComparator {
@@ -247,11 +307,6 @@ type Issue {
   attachments(after: String, before: String, filter: AttachmentFilter, first: Int, includeArchived: Boolean, last: Int): AttachmentConnection!
 }
 
-type PageInfo {
-  hasNextPage: Boolean!
-  endCursor: String
-}
-
 type Attachment {
   id: ID!
   url: String!
@@ -274,13 +329,6 @@ enum IssueRelationType {
   duplicate
   related
   similar
-}
-
-input IDComparator {
-  eq: ID
-  in: [ID!]
-  neq: ID
-  nin: [ID!]
 }
 
 input StringComparator {

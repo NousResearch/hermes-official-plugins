@@ -38,6 +38,10 @@ export function describe(view: BoardView, task: Task): { hue: string; label: str
   const running = view.runs.find(r => r.task === task.id)
   const person = view.people.find(p => p.id === task.assignee)
 
+  if (task.thinking) {
+    return { hue: HUES.idle, label: task.thinking === 'splitting' ? 'Your agent is splitting it up' : 'Your agent is checking it' }
+  }
+
   switch (task.status) {
     case 'working': {
       if (!running) {
@@ -45,6 +49,10 @@ export function describe(view: BoardView, task: Task): { hue: string; label: str
       }
 
       const live = running.agents.filter(a => a.state === 'running').length
+
+      if (live === 0) {
+        return { hue: HUES.needs, label: `The agent is waiting for ${nameOf(view, task.assignee)}` }
+      }
 
       return { hue: HUES.live, label: live === 1 ? '1 agent working' : `${live} agents working` }
     }
@@ -86,4 +94,18 @@ export function describe(view: BoardView, task: Task): { hue: string; label: str
 export const surface: CSSProperties = {
   background: 'var(--ui-bg-quinary)',
   borderRadius: 10
+}
+
+export const heading: CSSProperties = { color: text.quiet, fontSize: 11, fontWeight: 600, margin: '0 0 6px' }
+
+export const field: CSSProperties = {
+  background: 'var(--ui-bg-tertiary)',
+  border: '1px solid var(--ui-stroke-secondary)',
+  borderRadius: 6,
+  boxSizing: 'border-box',
+  color: text.main,
+  font: 'inherit',
+  fontSize: 12.5,
+  padding: '5px 8px',
+  width: '100%'
 }

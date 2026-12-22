@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from .agents import RUNNING, Run
 from .flow import Board, Draft, FlowError, Org, Person, Status, Task
+from .team import click
 from .view import render
 
 TEAM = (
@@ -81,7 +82,7 @@ class SampleTeam:
         with self._lock:
             self._advance()
             online = {p.id: p.id not in OFFLINE for p in TEAM}
-            return {**render(self.board, me, [live.run for live in self._live.values()], online, self._advice),
+            return {**render(self.board, me, [live.run.public() for live in self._live.values()], online, self._advice),
                     "sample": True}
 
     def act(self, me: str, action: str, task: str | None, args: dict) -> dict:
@@ -90,57 +91,49 @@ class SampleTeam:
             self._do(me, action, task, args)
         return self.view(me)
 
+    def tick(self) -> dict:
+        return {"launch": []}  # its agents are scripted, so there is never a chat to open
+
+    def attach(self, task: str, session: str) -> None:
+        raise FlowError("The sample team has no real agents.")
+
+    def finish_from(self, session: str, result: str) -> str:
+        raise FlowError("The team board is showing its sample team, so there is nothing to hand back.")
+
+    def set_role(self, person: str, manager: str | None, title: str, focus: list[str]) -> None:
+        raise FlowError("The sample team cannot be edited. Connect Linear to set up your own.")
+
     # -- actions ---------------------------------------------------------------------------------
 
     def _do(self, me: str, action: str, task_id: str | None, args: dict) -> None:
         board = self.board
         if action == "launch":
-            [task] = board.launch(me, str(args.get("title", "")))
-            self._propose(me, task)
+            [task] = board.launch(me, str(args.get("title", "")), "", args.get("assignee") or None,
+                                  args.get("human_only") is True)
+            if args.get("plan") is True:
+                self._propose(me, task)
             return
         if task_id is None:
             raise FlowError("Pick a task first.")
         task = board[task_id]
-        note = str(args.get("text", ""))
-        match action:
-            case "divvy":
-                self._propose(me, task)
-            case "plan":
-                board.plan(me, task_id, [_draft(d) for d in args.get("drafts", [])])
-            case "send":
-                board.send(me, task_id)
-                self._advice.pop(task_id, None)
-            case "agent" | "swarm":
-                self._start(me, task, swarm=action == "swarm")
-            case "self":
-                board.start(me, task_id)
-            case "finish":
-                board.finish(me, task_id, note or "Done.")
-                self._end(task_id)
-            case "approve":
-                board.approve(me, task_id)
-            case "send_back":
-                board.send_back(me, task_id, note)
-            case "decline":
-                board.decline(me, task_id, note)
-            case "assign":
-                board.assign(me, task_id, str(args.get("to", "")))
-            case "redirect":
-                board.redirect(me, task_id, str(args.get("to", "")))
-            case "cancel":
-                board.cancel(me, task_id)
-                for live in [t for t in self._live if board[t].status is Status.CANCELED]:
-                    self._end(live)
-            case _:
-                raise FlowError("That action does not exist.")
+        if action == "divvy":
+            self._propose(me, task)
+            return
+        changed = click(board, me, action, task_id, args)
+        if action in ("agent", "swarm"):
+            self._begin(me, task, swarm=action == "swarm")
+        if action == "send":
+            self._advice.pop(task_id, None)
+        for done in changed:
+            if done.status is not Status.WORKING:
+                self._end(done.id)
 
     def _propose(self, me: str, task: Task) -> None:
         drafts = _PLANS.get(me) or (Draft(f"{task.title}: first half", assignee=me),
                                     Draft(f"{task.title}: second half", assignee=me))
         self.board.plan(me, task.id, drafts)
 
-    def _start(self, who: str, task: Task, *, swarm: bool) -> None:
-        self.board.start(who, task.id)
+    def _begin(self, who: str, task: Task, *, swarm: bool) -> None:
         self._live[task.id] = _Live(Run.begin(task.id, who, "main", self._clock()), swarm)
 
     def _end(self, task_id: str) -> None:
@@ -159,7 +152,8 @@ class SampleTeam:
                 self._end(task_id)
         for task in list(self.board.tasks.values()):
             if self.board.may_start_alone(task):
-                self._start(task.assignee, task, swarm=True)
+                self.board.start(task.assignee, task.id)
+                self._begin(task.assignee, task, swarm=True)
             elif task.status is Status.REVIEW and not task.note and task.id not in self._checked:
                 self._checked.add(task.id)
                 self._advice[task.id] = {"ok": True, "text": "Covers everything in the brief. Nothing missing."}
@@ -193,8 +187,3 @@ class SampleTeam:
                 if agent.state == RUNNING and rng.random() < 0.4:
                     run.used_tool(agent.id)
             live.ticks += 1
-
-
-def _draft(raw: dict) -> Draft:
-    return Draft(str(raw.get("title", "")), str(raw.get("brief", "")), raw.get("assignee") or None,
-                 raw.get("human_only") is True, tuple(int(n) for n in raw.get("after", ())))

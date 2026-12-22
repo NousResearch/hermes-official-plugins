@@ -260,6 +260,12 @@ class LinearStore:
         return f"{self._setup_url}/{kind}/{person}"
 
 
+def create_team(linear: Linear, name: str) -> str:
+    team = str(uuid.uuid4())
+    linear.change([Change("teamCreate", "TeamCreateInput", {"id": team, "name": name.strip() or "Team Board"})])
+    return team
+
+
 def _task(issue: dict) -> Task:
     found = issue["attachments"]["nodes"]
     extra = found[0]["metadata"] if found else {}

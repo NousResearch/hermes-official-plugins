@@ -113,7 +113,8 @@ NEWEST_PINNED = _newest_pinned()
 
 
 def no_long_context(facts):
-    """Models the API refused a 1M window for (recorded by the request path, cli_facts.record_no_long_context)."""
+    """Models the API refused a 1M window for (recorded by the request path, cli_facts.record_no_long_context;
+    expired after a week and cleared by a new plugin version when read)."""
     refused = (facts or {}).get('no_1m') or ()
     return frozenset(model for model in refused if isinstance(model, str))
 
@@ -153,6 +154,10 @@ def native_model(model, facts=None):
     # answers 404. A 404 is a hard failure, so Hermes abandons the provider and falls back.
     # An alias goes where the installed CLI resolves it (an older CLI never gets a model it predates).
     canonical, from_cli = _canonical(model, facts)
+    if canonical not in CONTEXT_WINDOWS and canonical in no_long_context(facts):
+        # The API refused this model's 1M window: bare at 200K, before any `[1m]` the caller or a saved selection
+        # (`claude-opus-5-7[1m]`, `opus[1m]`) asks for.
+        return canonical
     window = context_window(canonical, facts)
     if window == 1_000_000:
         return canonical + '[1m]'
@@ -275,8 +280,9 @@ def capabilities(facts=None):
     window when the alias lands on a pinned model, 200K for `opus` and nothing for `opus[1m]` when it lands on an
     unpinned one (as for any unpinned id)."""
     caps = dict(MODEL_CAPABILITIES)
-    # A model the CLI lists that runs at 1M by the family rule is declared like a pinned 1M one.
-    for model in ((facts or {}).get('models') or {}):
+    # A model the CLI lists (its ids, whether or not its row carried thinking flags) that runs at 1M by the family
+    # rule is declared like a pinned 1M one.
+    for model in (facts or {}).get('listed') or (facts or {}).get('models') or ():
         if inferred_long_context(model, facts):
             for model_id in (model, model + '[1m]'):
                 caps[model_id] = {'supports_vision': True, 'context_window': 1_000_000}

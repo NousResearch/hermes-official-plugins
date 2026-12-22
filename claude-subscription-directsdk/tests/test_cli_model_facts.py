@@ -332,9 +332,10 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
 
 
 NEW_MODELS = [
-    # A newer Opus than the table's newest (5.6, a 1M pin): long-context by the family rule, no pin needed.
-    {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7", "supportsThinkingOff": False,
-     "supportsAdaptiveThinking": True},
+    # A newer Opus than the table's newest (5.6, a 1M pin): long-context by the family rule, no pin needed. Its rows
+    # carry no thinking flags: the model is still listed, and still declared 1M.
+    {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
+    {"value": "claude-opus-5-7[1m]", "resolvedModel": "claude-opus-5-7[1m]", "displayName": "Opus 5.7 (1M context)"},
     # Older unpinned models keep Claude Code's 200K default.
     {"value": "claude-opus-4-7", "resolvedModel": "claude-opus-4-7", "displayName": "Opus 4.7", "supportsThinkingOff": True,
      "supportsAdaptiveThinking": True},
@@ -389,15 +390,35 @@ def test_a_newer_model_of_a_long_context_family_gets_1m_without_a_pin(tmp_path, 
 
 def test_a_refused_1m_window_is_named_and_the_next_process_runs_the_model_at_200k(tmp_path, monkeypatch):
     home, command, sent = _family_rule_setup(tmp_path, monkeypatch)
-    monkeypatch.setenv("NATIVE_ERROR", REFUSAL)
+    refusals = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-no-1m.json"
     profile = _load_plugin(home, monkeypatch)
     client = profile.create_client(command=command)
+    # A rate limit, or the account's billing / entitlement answer about long context, is not the model's refusal.
+    for answer in ("rate_limit:Long context requests are rate limited right now.",
+                   "invalid_request:Extra usage is required for long context requests.",
+                   "invalid_request:Usage credits are required for long context."):
+        monkeypatch.setenv("NATIVE_ERROR", answer)
+        with pytest.raises(Exception):
+            sent(client, "claude-opus-5-7")
+    assert not refusals.exists()
+    monkeypatch.setenv("NATIVE_ERROR", REFUSAL)
     with pytest.raises(Exception) as refused:
         sent(client, "claude-opus-5-7")
     assert "claude-opus-5-7 has no 1M context window" in str(refused.value) and "restart Hermes" in str(refused.value)
     assert getattr(refused.value, "status_code", None) == 400  # not retried: this process keeps its route and window
-    # The next process runs it bare at 200K, everywhere: route, window, picker row.
+    # The next process runs it bare at 200K, everywhere: route, window, picker row (even though the CLI announces a
+    # `[1m]` row), and a saved `[1m]` selection or `opus[1m]`-style suffix too.
     profile = _load_plugin(home, monkeypatch)
-    assert sent(profile.create_client(command=command), "claude-opus-5-7") == "claude-opus-5-7"
-    assert profile.get_model_context_length("claude-opus-5-7") == 200_000
-    assert "claude-opus-5-7" in {row["id"] for row in profile.discover_models(command=command)}
+    client = profile.create_client(command=command)
+    for selection in ("claude-opus-5-7", "claude-opus-5-7[1m]"):
+        assert sent(client, selection) == "claude-opus-5-7"
+        assert profile.get_model_context_length(selection) == 200_000
+    rows = {row["id"] for row in profile.discover_models(command=command)}
+    assert "claude-opus-5-7" in rows and "claude-opus-5-7[1m]" not in rows
+    # A refusal holds only for the plugin version that saw it (and a week): a new version tries 1M again.
+    recorded = json.loads(refusals.read_text())
+    recorded["claude-opus-5-7"]["plugin_version"] = "0.0.1"
+    refusals.write_text(json.dumps(recorded))
+    monkeypatch.delenv("NATIVE_ERROR")
+    profile = _load_plugin(home, monkeypatch)
+    assert sent(profile.create_client(command=command), "claude-opus-5-7") == "claude-opus-5-7[1m]"

@@ -37,13 +37,13 @@ except ImportError:
 try:
     from . import cli_facts, extra_usage
     from .admission import Admission
-    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
+    from .model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model, no_long_context
     from .process_tree import kill_process_tree, own_process_group
 except ImportError:
     import cli_facts
     import extra_usage
     from admission import Admission
-    from model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model
+    from model_catalog import MODEL_METADATA, PICKER_ROUTES, native_model, no_long_context
     from process_tree import kill_process_tree, own_process_group
 try:
     from agent.secret_scope import UnscopedSecretError
@@ -1129,8 +1129,8 @@ def discover_models(command=None, env=None, timeout=40):
             # A `value` the CLI did not resolve (`default`, `best`) is an alias row, not a model.
             if not row.get("resolvedModel"):
                 continue
-            if base in long_context:
-                route = base + "[1m]"
+            if base in long_context and base not in no_long_context(snapshot):
+                route = base + "[1m]"  # never for a model the API refused a 1M window
         # A model name, never the "Default (recommended)" alias label. The served (first-party) catalog
         # names the model in displayName ("Opus 5.5"); the generic list names only the family there
         # ("Opus") and the model before the "·" in its description ("Opus 5.5 · Best for ...").

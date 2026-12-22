@@ -127,7 +127,7 @@ PINNED_PICKER = [
 UNPINNED_PICKER = [
     {"value": "opus", "resolvedModel": "claude-opus-9", "displayName": "Opus", "description": "Opus 9 · Best for everyday, complex tasks"},
     {"value": "opus[1m]", "resolvedModel": "claude-opus-9[1m]", "displayName": "Opus (1M context)", "description": "Opus 9 with 1M context · Draws from usage credits · $5/$25 per Mtok"},
-    {"value": "claude-sonnet-4-9", "resolvedModel": "claude-sonnet-4-9", "displayName": "Sonnet", "description": "Sonnet 4.9 · Efficient for routine tasks"},
+    {"value": "claude-sonnet-5-1", "resolvedModel": "claude-sonnet-5-1", "displayName": "Sonnet", "description": "Sonnet 5.1 · Efficient for routine tasks"},
     {"value": "claude-fable-9[1m]", "resolvedModel": "claude-fable-9[1m]", "displayName": "Fable", "description": "Fable 9 · Most capable for your hardest tasks"},
     # An alias row the CLI leaves unresolved is not a model and must not become a route.
     {"value": "default", "displayName": "Default (recommended)", "description": "Opus 9 · Best for everyday, complex tasks"},
@@ -239,7 +239,7 @@ def test_a_generic_1m_row_keeps_its_version_in_the_label(profile, tmp_path):
 def test_every_model_the_cli_advertises_is_selectable(profile, tmp_path):
     """The pinned table adds metadata (1M route, window, aliases); it never decides visibility. A model
     it does not know keeps the CLI's own id and label and is marked unpinned; outside the long-context family rule
-    (an older Sonnet here; test_cli_model_facts covers newer ones) it gains no [1m]."""
+    (Sonnet 5.1 here, older than the newest pinned Sonnet: core guesses 1M for it, the rule keeps 200K; test_cli_model_facts covers newer ones) it gains no [1m]."""
     pinned = _discover(profile, tmp_path, PINNED_PICKER)
     models = _discover(profile, tmp_path, PINNED_PICKER + UNPINNED_PICKER)
     # Newcomers leave the pinned rows exactly as they were.
@@ -247,12 +247,12 @@ def test_every_model_the_cli_advertises_is_selectable(profile, tmp_path):
     fresh = {m["id"]: m for m in models if "unpinned" in m["note"]}
     # Every advertised model is listed under an id the CLI announced: the plain-only id stays plain,
     # and a plain + [1m] pair collapses onto its [1m] form, as pinned 1M models do.
-    assert sorted(fresh) == ["claude-fable-9[1m]", "claude-opus-9[1m]", "claude-sonnet-4-9"]
+    assert sorted(fresh) == ["claude-fable-9[1m]", "claude-opus-9[1m]", "claude-sonnet-5-1"]
     assert {m["id"]: m["label"] for m in fresh.values()} == {
-        "claude-opus-9[1m]": "Opus 9", "claude-sonnet-4-9": "Sonnet 4.9", "claude-fable-9[1m]": "Fable 9"}
+        "claude-opus-9[1m]": "Opus 9", "claude-sonnet-5-1": "Sonnet 5.1", "claude-fable-9[1m]": "Fable 9"}
     # Unpinned is visible, never at the cost of the CLI's own billing warning, which reads first.
     assert fresh["claude-opus-9[1m]"]["note"] == "usage credits · unpinned"
-    assert fresh["claude-sonnet-4-9"]["note"] == fresh["claude-fable-9[1m]"]["note"] == "unpinned"
+    assert fresh["claude-sonnet-5-1"]["note"] == fresh["claude-fable-9[1m]"]["note"] == "unpinned"
     assert all(m["upstream_requests"] is None for m in fresh.values())
 
 
@@ -315,11 +315,11 @@ def test_privacy_flags_shrunk_picker_is_unioned_with_the_pinned_table(profile, t
 
 def test_hermes_never_budgets_a_discovered_row_past_the_native_window(profile, tmp_path):
     """Behind the relay native Claude Code runs a plain id within its 200K default and a [1m] id
-    within 1M. Left to itself Hermes sizes an id by family substring (claude-sonnet-4-9 -> 1M), so a
+    within 1M. Left to itself Hermes sizes an id by family substring (claude-sonnet-5-1 -> 1M), so a
     plain unpinned row would let a conversation outgrow the window the native client enforces."""
     from agent.model_metadata import get_model_context_length
     models = _discover(profile, tmp_path, PINNED_PICKER + UNPINNED_PICKER)
-    assert "claude-sonnet-4-9" in {m["id"] for m in models}
+    assert "claude-sonnet-5-1" in {m["id"] for m in models}
     for m in models:
         native = 1_000_000 if m["id"].endswith("[1m]") else 200_000
         assert get_model_context_length(m["id"], provider=profile.name, base_url=profile.base_url) <= native, m["id"]

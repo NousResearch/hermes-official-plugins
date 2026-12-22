@@ -149,10 +149,18 @@ class LinearTeam:
         with self._lock:
             try:
                 self._refresh()
-                if not self._problem and self._startable():
-                    self._refresh(now=True)  # it may have gone to someone else since
-                    while not self._problem and (ready := self._startable()):
+                started = False
+                while not self._problem and (ready := self._startable()):
+                    try:
                         self._begin(ready[0], swarm=False)
+                        started = True
+                    except LinearError as exc:
+                        if not exc.refused:
+                            raise
+                        # It moved on in Linear meanwhile. Nobody clicked anything, so there is nothing to say.
+                        self._problem, started = "", True  # read again, which also forgets the start
+                        break
+                if started:
                     self._read_soon()
                 if not self._problem:
                     self._report()

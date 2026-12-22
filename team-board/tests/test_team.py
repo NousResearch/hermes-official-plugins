@@ -249,6 +249,7 @@ def test_reassigned_work_is_never_started_twice(office):
     alex.now("act", "alex", "assign", task, {"to": "jordan"})
     assert len(jordan.now("tick")["launch"]) + len(sam.now("tick")["launch"]) == 1
     assert alex.task("X")["assignee"] == "jordan"
+    assert not sam.view()["problem"], "Sam clicked nothing, so there is nothing to tell him"
 
 
 def test_work_that_is_taken_away_stops_its_agent_wherever_it_runs(office):

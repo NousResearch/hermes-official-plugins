@@ -319,3 +319,20 @@ def test_slowing_down_never_throws_away_a_saved_change(office, answer):
     store._linear._post = post
     office.now += 30
     assert office.board("alex")[task.id].status is Status.WORKING
+
+
+def test_a_start_that_crosses_a_reassignment_never_gives_the_task_back_to_its_old_owner(office):
+    """Linear has no compare-and-set: a reassignment can land between the check and the write."""
+    [task] = office.act("alex", "launch", "X", "", "sam")
+    store = office.store("sam")
+    changed = store.load().start("sam", task.id)
+    check = store._current
+
+    def reassigned_right_after(moves):
+        now = check(moves)
+        office.linear.issues[task.id]["assigneeId"] = "jordan"
+        return now
+
+    store._current = reassigned_right_after
+    store.save(changed)
+    assert office.board("alex")[task.id].assignee == "jordan"

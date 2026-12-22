@@ -50,6 +50,7 @@ export interface Task {
   /** The chat working on it, on your own machine only. */
   session?: null | string
   thinking?: null | string
+  version?: string
 }
 
 export interface Agent {

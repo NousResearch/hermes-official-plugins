@@ -11,6 +11,7 @@ The page calls the ``plugin.team-board.*`` methods registered here, in the same 
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -29,6 +30,19 @@ FINISH_TOOL = {
         "required": ["result"],
     },
 }
+
+
+class Scoped:
+    """``ctx.state`` with one corner per account, so one person's pending results and held tasks stay theirs."""
+
+    def __init__(self, state, account: str):
+        self._state, self._prefix = state, f"{account}:"
+
+    def get(self, key: str, default: object = None) -> object:
+        return self._state.get(self._prefix + key, default)
+
+    def set(self, key: str, value: object) -> None:
+        self._state.set(self._prefix + key, value)
 
 
 def register(ctx) -> None:
@@ -65,16 +79,21 @@ def register(ctx) -> None:
         return LinearStore(Linear(key), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
 
     def team():
-        """The connected Linear team, or the sample one until there is a connection."""
-        chosen = ctx.get_config("team")
-        if not chosen or not key():
+        """The connected Linear team, or the sample one until there is a connection.
+
+        One per team and Linear key: a different key is a different person, who starts from nothing of the last
+        one's, not even a board read a moment ago.
+        """
+        chosen, secret = ctx.get_config("team"), key()
+        if not chosen or not secret:
             return sample
+        account = f"{chosen}:{hashlib.sha256(secret.encode()).hexdigest()[:16]}"
         with lock:
-            if chosen not in live:
+            if account not in live:
                 live.clear()
-                live[chosen] = LinearTeam(
-                    store(chosen), Mind(ask), runs, memory=ctx.state, switches=switches, spawn=spawn)
-            return live[chosen]
+                live[account] = LinearTeam(store(chosen), Mind(ask), runs, memory=Scoped(ctx.state, account),
+                                           switches=switches, spawn=spawn)
+            return live[account]
 
     def board(p):
         return team().view(p.get("as", ""))

@@ -27,6 +27,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import asdict, replace
+from typing import NamedTuple
 from pathlib import Path
 
 from .flow import Board, Org, Person, Status, Task
@@ -38,6 +39,8 @@ BASE_URL = "https://hermes-agent.nousresearch.com/team-board"
 TASK_URL = f"{BASE_URL}/task"
 #: Someone whose Hermes has not reported for this long is shown as offline.
 ONLINE_SECONDS = 180
+#: Linear's own page size, and what one request may carry.
+PAGE = 100
 
 #: Status -> (Linear's fixed category, our state's name, colour). Categories keep Linear's own views right.
 STATES = {
@@ -120,6 +123,11 @@ class LinearStore:
         self._managers: dict[str, str] = {}
         self._remote: dict[str, Task] = {}
         self._parked: dict[str, Task] = {}
+        self._team_pages = 1
+        #: Requests one full read of the board takes.
+        self.pages_per_read = 2
+        #: What Linear stores for each task, as last read: the base every action is checked against.
+        self._raw: dict[str, tuple] = {}
         self._staged: dict[str, Task] = {}
         self._states: dict[str, str] = {}
         self._known: set[str] = set()
@@ -141,8 +149,13 @@ class LinearStore:
         waited_on = {b for t in tasks.values() for b in t.blocked_by}
         board = Board(org, tasks, lambda: str(uuid.uuid4()),
                       parked={i: t for i, t in self._parked.items() if i in waited_on})
-        # Everyone sees the caught-up board, and each person writes only what is theirs.
-        self.save([t for t in board.settle() if t.assignee == self.me])
+        # Everyone sees the caught-up board, and each person writes only what is theirs. If someone else moved one
+        # of those meanwhile, theirs stands, and the next read catches up again.
+        try:
+            self.save([t for t in board.settle() if t.assignee == self.me])
+        except LinearError as exc:
+            if not exc.refused:
+                raise
         return board
 
     def online(self) -> dict[str, bool]:
@@ -153,8 +166,9 @@ class LinearStore:
         members: dict[str, dict] = {}
         entries: dict[str, dict] = {}
         after: dict[str, str | None] = {"members": None, "entries": None}
-        more = True
+        more, self._team_pages = True, 0
         while more:
+            self._team_pages += 1
             data = self._linear.query(_TEAM, team=self._team, setup=self._setup_url, **after)
             found = data["attachmentsForURL"]["nodes"]
             pages = {"members": data["team"]["members"]}
@@ -194,7 +208,8 @@ class LinearStore:
         return person if person in known else None
 
     def _load_tasks(self, org: Org) -> None:
-        self._remote, self._staged, self._parked, after = {}, {}, {}, None
+        self._remote, self._staged, self._parked, self._raw, after = {}, {}, {}, {}, None
+        self.pages_per_read = self._team_pages
         while True:
             page = self._linear.query(_ISSUES, team=self._team, url=TASK_URL, after=after)["issues"]
             for issue in page["nodes"]:
@@ -204,8 +219,10 @@ class LinearStore:
                     self._staged[issue["id"]] = self._task(issue, org)
                 elif issue["state"]["type"] not in OFF_BOARD:
                     self._remote[issue["id"]] = self._task(issue, org)
+                    self._raw[issue["id"]] = _raw(issue)
                 else:
                     self._parked[issue["id"]] = self._task(issue, org)
+            self.pages_per_read += 1
             if not page["pageInfo"]["hasNextPage"]:
                 return
             after = page["pageInfo"]["endCursor"]
@@ -263,7 +280,9 @@ class LinearStore:
 
         Linear has no transactions, so this is the rule that keeps two people from undoing each other: just before
         writing, the tasks are read again, and when anyone else moved one of them the whole action is dropped. The
-        board then shows what they did. A save that was cut off is finished later by the same rule.
+        board then shows what they did. A save that was cut off is finished later by the same rule. What is compared
+        is what Linear stores, never what this computer made of it, so a change elsewhere (someone leaving the team)
+        is not mistaken for someone overtaking the action.
         """
         changed = {t.id: t for t in changed}
         if not changed:
@@ -277,10 +296,10 @@ class LinearStore:
         # A plan stays a draft until Linear has all of it, so a refusal leaves it on the page to try again.
         _save(self._drafts, [d for d in _read(self._drafts) if d.id not in changed or d.id in sent]
               + [t for t in changed.values() if t.status is Status.DRAFT])
-        moves = [(self._remote.get(t.id), t) for t in real]
+        moves = [Move(self._remote.get(t.id), t, self._raw.get(t.id)) for t in real]
         if not moves:
             return
-        _save(self._outbox, [t for move in moves for t in move])
+        _save_moves(self._outbox, moves)
         try:
             self._send(moves, self._current(moves))
         except LinearError as exc:
@@ -290,65 +309,77 @@ class LinearStore:
 
     def _finish_save(self, org: Org) -> None:
         """An earlier save was cut off: finish it, or drop it if someone has moved those tasks since."""
-        rows = _read(self._outbox)
-        if not rows:
+        moves = _read_moves(self._outbox)
+        if not moves:
             return
-        moves = list(zip(rows[::2], rows[1::2], strict=True))
         try:
-            self._send(moves, {t.id: t for t in self._remote.values()} | self._staged)
+            self._send(moves, self._current(moves))
+            self._load_tasks(org)  # parts that had arrived were left as others have them now
         except LinearError as exc:
             if not exc.refused:
                 raise
             # Linear will never take it. Show what Linear does have; retrying would lock this person out for good.
             self._outbox.unlink(missing_ok=True)
             self._load_tasks(org)
-            self.rejected = (", ".join(f"“{after.title}”" for _, after in moves), str(exc))
+            self.rejected = (", ".join(f"“{m.after.title}”" for m in moves), str(exc))
 
-
-    def _current(self, moves: list[tuple[Task | None, Task]]) -> dict[str, Task]:
-        ids = [after.id for _, after in moves]
-        if not ids:
-            return {}
-        org, now = self._org, {}
-        for issue in self._linear.query(_THESE, ids=ids, url=TASK_URL)["issues"]["nodes"]:
-            if issue["state"]["name"] == STAGED[1]:
-                now[issue["id"]] = self._staged[issue["id"]] = self._task(issue, org)
-            elif issue["state"]["type"] not in OFF_BOARD and issue["state"]["type"] != "canceled":
-                now[issue["id"]] = self._task(issue, org)
+    def _current(self, moves: list[Move]) -> dict[str, tuple[Task, tuple]]:
+        """These tasks as Linear has them right now, canceled ones included, with what Linear stores for each."""
+        now: dict[str, tuple[Task, tuple]] = {}
+        ids = [m.after.id for m in moves]
+        for start in range(0, len(ids), PAGE):
+            for issue in self._linear.query(_THESE, ids=ids[start:start + PAGE], url=TASK_URL)["issues"]["nodes"]:
+                task = self._task(issue, self._org)
+                if issue["state"]["type"] in ("canceled", "duplicate"):
+                    task = replace(task, status=Status.CANCELED)
+                elif issue["state"]["name"] == STAGED[1]:
+                    self._staged[issue["id"]] = task
+                now[issue["id"]] = task, _raw(issue)
         return now
 
-    def _send(self, moves: list[tuple[Task | None, Task]], now: dict[str, Task]) -> None:
+    def _send(self, moves: list[Move], now: dict[str, tuple[Task, tuple]]) -> None:
         """Write the moves that are still wanted. All of them are one action: if any was overtaken, none is sent."""
-        done = [after for before, after in moves if (seen := now.get(after.id)) and _same(seen, after)]
-        if len(done) == len(moves):
-            self._say(moves)  # all of it arrived before the connection dropped, perhaps not its comments
-            return self._settled(moves)
-        for before, after in moves:
-            seen = now.get(after.id)
-            if before is None:
-                continue  # new: only the person sending it has it, and the action as a whole decides
-            if seen is None or not (_same(seen, before) or _same(seen, after) or _partly(seen, before, after)):
-                # Overtaken. Pieces this action had already put in Linear are taken away again.
-                self._linear.change([Change("issueUpdate", "IssueUpdateInput", {"stateId": self._state(Status.CANCELED)},
-                                            after.id) for b, after in moves if b is None and after.id in now])
-                self._outbox.unlink(missing_ok=True)
-                raise LinearError("Someone else changed it first. The board shows what they did.", refused=True)
-        self._write([(before, after) for before, after in moves if not (now.get(after.id) and _same(now[after.id], after))],
-                    now)
+        left = []
+        for move in moves:
+            seen = now.get(move.after.id)
+            if move.before is None:
+                # New. Once published it is everyone's: never written again from here, whatever happened to it since.
+                if seen is None or seen[1][1] == STAGED[1]:
+                    left.append(move)
+                continue
+            if seen is None:
+                return self._overtaken(moves, now)  # deleted in Linear meanwhile
+            if seen[1] == _wanted(move.after):
+                continue  # this part arrived before the connection dropped
+            if seen[1] != move.raw and not _partly(seen[1], move):
+                return self._overtaken(moves, now)
+            left.append(move)
+        if left:
+            self._write(left, {i: task for i, (task, _) in now.items()})
+        self._say(moves)
         self._settled(moves)
 
-    def _settled(self, moves: list[tuple[Task | None, Task]]) -> None:
-        for _, after in moves:
-            self._remote[after.id] = after
-            self._staged.pop(after.id, None)
+    def _overtaken(self, moves: list[Move], now: dict[str, tuple[Task, tuple]]) -> None:
+        # Pieces this action had put in Linear but not yet shown to anyone are taken away again.
+        self._linear.change([Change("issueUpdate", "IssueUpdateInput", {"stateId": self._state(Status.CANCELED)},
+                                    m.after.id) for m in moves
+                             if m.before is None and m.after.id in now and now[m.after.id][1][1] == STAGED[1]])
         self._outbox.unlink(missing_ok=True)
-        sent = {after.id for _, after in moves}
+        raise LinearError("Someone else changed it first. The board shows what they did.", refused=True)
+
+    def _settled(self, moves: list[Move]) -> None:
+        for move in moves:
+            self._remote[move.after.id] = move.after
+            self._raw[move.after.id] = _wanted(move.after)
+            self._staged.pop(move.after.id, None)
+        self._outbox.unlink(missing_ok=True)
+        sent = {m.after.id for m in moves}
         if drafts := _read(self._drafts):
             _save(self._drafts, [d for d in drafts if d.id not in sent])
 
-    def _write(self, moves: list[tuple[Task | None, Task]], now: dict[str, Task]) -> None:
+    def _write(self, moves: list[Move], now: dict[str, Task]) -> None:
         creates, details, publish = [], [], []
-        for before, after in _blockers_first(moves):
+        for before, after, _ in _blockers_first(moves):
             known = now.get(after.id) or before
             if known is None:
                 creates.append(Change("issueCreate", "IssueCreateInput", {
@@ -365,15 +396,18 @@ class LinearStore:
                 fields["assigneeId"] = after.assignee
             if known is None or after.id in self._staged or (known.assignee, known.status) != (after.assignee, after.status):
                 publish.append(Change("issueUpdate", "IssueUpdateInput", fields, after.id))
-        self._linear.change(creates + details + publish)
-        self._say(moves)
+        changes = creates + details + publish
+        # In parts, so a large action stays within what Linear takes in one request. A cut between parts is a
+        # cut-off save like any other.
+        for start in range(0, len(changes), PAGE // 2):
+            self._linear.change(changes[start:start + PAGE // 2])
 
-    def _say(self, moves: list[tuple[Task | None, Task]]) -> None:
+    def _say(self, moves: list[Move]) -> None:
         """Results and notes as comments too, for whoever follows along in Linear.
 
         Each comment's id comes from what it says, so a retry is refused as a duplicate instead of posting it twice.
         """
-        for before, after in moves:
+        for before, after, _ in moves:
             for label, text, earlier in (("Result", after.result, before and before.result),
                                          ("Sent back", after.note, before and before.note)):
                 if not text or text == earlier:
@@ -452,30 +486,45 @@ def create_team(linear: Linear, name: str) -> str:
     return team
 
 
-def _key(task: Task) -> tuple:
-    """What an action is based on: who has it, where it stands, and everything the board keeps on it (which agent
-    holds it, what was handed in, how many rounds went out)."""
-    return task.assignee, task.status, tuple(sorted(_extras(task).items()))
+class Move(NamedTuple):
+    """One task changed by an action: as it was, as it is to be, and what Linear stored when the action was taken."""
+
+    before: Task | None
+    after: Task
+    raw: tuple | None
 
 
-def _same(seen: Task, wanted: Task) -> bool:
-    return _key(seen) == _key(wanted)
+def _raw(issue: dict) -> tuple:
+    found = issue["attachments"]["nodes"]
+    return ((issue["assignee"] or {}).get("id"), issue["state"]["name"], _plain(found[0]["metadata"] if found else {}))
 
 
-def _partly(seen: Task, before: Task, after: Task) -> bool:
+def _wanted(task: Task) -> tuple:
+    """What Linear will store once this task is written."""
+    return task.assignee, STATES[task.status][1], _plain(_extras(task))
+
+
+def _plain(metadata: dict) -> tuple:
+    """Metadata in one form, whatever form Linear hands numbers back in."""
+    def one(value: object) -> str:
+        return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+    return tuple(sorted((k, one(v)) for k, v in metadata.items()))
+
+
+def _partly(seen: tuple, move: Move) -> bool:
     """Our own save, cut off after its details and before its last step."""
-    return (seen.assignee, seen.status) == (before.assignee, before.status) and _extras(seen) == _extras(after)
+    return move.raw is not None and seen[:2] == move.raw[:2] and seen[2] == _wanted(move.after)[2]
 
 
-def _blockers_first(moves: list[tuple[Task | None, Task]]) -> list[tuple[Task | None, Task]]:
+def _blockers_first(moves: list[Move]) -> list[Move]:
     """A piece may only appear once everything it waits on has, or it would look free to start."""
-    waiting, out = {after.id: (before, after) for before, after in moves}, []
+    waiting, out = {m.after.id: m for m in moves}, []
     while waiting:
-        free = [i for i, (_, t) in waiting.items() if not any(b in waiting for b in t.blocked_by)] or list(waiting)
+        free = [i for i, m in waiting.items() if not any(b in waiting for b in m.after.blocked_by)] or list(waiting)
         out += [waiting.pop(i) for i in free]
     # The task that was split goes last: until then its owner still has the whole plan.
-    parents = {after.parent for _, after in moves}
-    return sorted(out, key=lambda move: move[1].id in parents)
+    parents = {m.after.parent for m in moves}
+    return sorted(out, key=lambda move: move.after.id in parents)
 
 
 def _extras(task: Task) -> dict:
@@ -487,6 +536,26 @@ def _extras(task: Task) -> dict:
 def _attach(issue: str, url: str, title: str, metadata: dict) -> Change:
     return Change("attachmentCreate", "AttachmentCreateInput",
                   {"issueId": issue, "url": url, "title": title, "metadata": metadata})
+
+
+def _save_moves(path: Path, moves: list[Move]) -> None:
+    part = path.with_suffix(".part")
+    part.write_text(json.dumps([{"before": m.before and asdict(m.before), "after": asdict(m.after), "raw": m.raw}
+                                for m in moves]), encoding="utf-8")
+    part.replace(path)
+
+
+def _read_moves(path: Path) -> list[Move]:
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    raw = lambda r: r and (r[0], r[1], tuple(tuple(kv) for kv in r[2]))  # noqa: E731
+    return [Move(row["before"] and _row(row["before"]), _row(row["after"]), raw(row["raw"])) for row in rows]
+
+
+def _row(row: dict) -> Task:
+    return Task(**{**row, "status": Status(row["status"]), "blocked_by": tuple(row["blocked_by"])})
 
 
 def _read(path: Path) -> list:

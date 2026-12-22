@@ -56,7 +56,8 @@ A task you planned yourself, or stopped the agent on, never starts by itself aga
 ## Good to know
 
 - Your Hermes takes part while Desktop is open. While it is closed you show as offline and your tasks wait.
-- Changes by others arrive within about 15 seconds.
+- Changes by others arrive within about 15 seconds. On a board of more than about 500 open tasks the board reads
+  Linear less often, so reading it stays within the hourly limit Linear sets for each person.
 - Use one Hermes per person. Two computers with the same Linear key would report over each other.
 - A change is saved only if Linear still has the task as you last saw it. If someone else changed it first, theirs
   stands and the board says so.

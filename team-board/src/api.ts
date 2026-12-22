@@ -43,7 +43,13 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
   try {
     chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
     // Known to the board before it can use its first tool, so the live tree misses nothing.
-    ours = (await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })).yours
+    try {
+      ours = (await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })).yours
+    } catch (error) {
+      // The answer was lost, so the board may have given this chat the task. Give back only what this chat holds.
+      await call('act', { action: 'stop', args: { run, session: chat.stored_session_id }, as: '', task }).catch(() => undefined)
+      throw error
+    }
 
     if (!ours) {
       // Stopped in the meantime, another window was first, or Linear could not confirm it yet (asked again later).

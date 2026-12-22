@@ -3,6 +3,7 @@
 import itertools
 import json
 import random
+import uuid
 
 import pytest
 
@@ -599,3 +600,125 @@ def test_another_linear_account_on_this_computer_never_sees_the_last_ones_chats(
     sam.team._store._linear._post = post
     office.now += 20
     assert [t["session"] for t in sam.team.view()["tasks"]] == [None]
+
+
+# -- the third review's cases --------------------------------------------------------------------
+
+
+def test_a_result_waiting_to_be_sent_survives_its_reviewer_leaving(office):
+    jordan, casey = Desk(office, "jordan"), Desk(office, "casey")
+    task = jordan.act("launch", title="X", assignee="casey")["tasks"][0]["id"]
+    casey.page(casey.act("agent", task))
+    [chat] = casey.chats
+    office.linear.fail_after = 0
+    assert "Saved" in casey.do("finish_from", chat, "RESULT")
+    office.linear.fail_after = None
+    office.linear.people["jordan"]["active"] = False
+    casey.view()
+    seen = Desk(office, "alex").task("X")
+    assert (seen["status"], seen["result"], seen["handed_by"]) == ("review", "RESULT", "alex")
+
+
+def test_a_piece_already_handed_out_is_never_reset_by_a_late_retry(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    root = alex.act("launch", title="X", plan=True)["tasks"][0]["id"]
+    alex.act("plan", root, drafts=[{"title": "p", "assignee": "sam"}])
+    office.linear.fail_after = 4  # the piece is out, the request is not yet marked handed out
+    alex.act("send", root)
+    office.linear.fail_after = None
+    piece = sam.task("p")["id"]
+    sam.act("self", piece)
+    sam.act("finish", piece, text="REAL")
+    alex.view()
+    assert (alex.task("p")["status"], alex.task("p")["result"]) == ("review", "REAL")
+
+
+def test_a_cancel_cut_off_halfway_is_finished_without_starting_what_it_canceled(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam", auto_start=True)
+    root = alex.act("launch", title="X", plan=True)["tasks"][0]["id"]
+    alex.act("plan", root, drafts=[{"title": "first", "assignee": "sam"}, {"title": "second", "assignee": "sam"}])
+    alex.act("send", root)
+    office.linear.fail_after = 1
+    alex.act("cancel", root)
+    office.linear.fail_after = None
+    alex.view()
+    assert alex.view()["tasks"] == [] and sam.do("tick")["launch"] == []
+
+
+def test_a_result_linear_will_never_take_does_not_lock_its_person_out(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.page(sam.act("agent", task))
+    [chat] = sam.chats
+    post = sam.team._store._linear._post
+
+    def refuse_it(text, variables):
+        if "OVERSIZED" in json.dumps(variables):
+            raise LinearError("Linear refused: too large", refused=True)
+        if not text.startswith("mutation") and office.now < 2000:
+            raise LinearError("Linear could not be reached.")
+        return post(text, variables)
+
+    sam.team._store._linear._post = refuse_it
+    sam.do("finish_from", chat, "OVERSIZED")
+    office.now = 2000
+    assert "could not be handed in" in sam.view()["problem"]
+    assert sam.act("launch", title="Something else")["tasks"]
+
+
+def test_switching_linear_accounts_on_one_computer_keeps_each_persons_things_apart(office, tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from team_board import register
+    from team_board.linear_api import Linear
+
+    keys = {"key": "lin_api_sam"}
+    fake = types.ModuleType("agent.secret_scope")
+    fake.get_secret = lambda name: keys["key"]
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", fake)
+
+    def post(self, text, variables):
+        office.linear.me = keys["key"].removeprefix("lin_api_")
+        return office.linear.post(text, variables)
+
+    monkeypatch.setattr(Linear, "_post", post)
+    state = Memory()
+    state.data_dir = str(tmp_path / "plugin")
+    rpcs = {}
+    ctx = types.SimpleNamespace(
+        llm=None, state=state, get_config={"team": "team-1"}.get, set_config=lambda *_: None,
+        register_rpc=rpcs.__setitem__, register_tool=lambda *_, **__: None, register_hook=lambda *_, **__: None)
+    register(ctx)
+
+    Desk(office, "alex").act("launch", title="X", assignee="sam")
+    task = rpcs["board"]({})["tasks"][0]["id"]
+    [launch] = rpcs["act"]({"action": "agent", "task": task})["launch"]
+    assert rpcs["attach"]({"run": launch["run"], "session": "sams-chat"})["yours"]
+    keys["key"] = "lin_api_jordan"
+    seen = rpcs["board"]({})
+    assert seen["me"] == "jordan" and [t["session"] for t in seen["tasks"]] == [None]
+    keys["key"] = "lin_api_sam"
+    assert [t["session"] for t in rpcs["board"]({})["tasks"]] == ["sams-chat"]
+
+
+def test_a_click_on_an_older_picture_of_a_task_is_not_acted_on(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]
+    sam.page(sam.act("agent", task["id"]))
+    with pytest.raises(FlowError, match="changed since you looked"):
+        alex.act("cancel", task["id"], seen=task["version"])
+    assert sam.view()["tasks"][0]["status"] == "working" and sam.chats
+
+
+def test_many_corrections_at_once_never_keep_anyone_off_the_board(office):
+    linear = office.linear
+    for n in range(101):  # handed out, and every piece already closed in Linear
+        parent, child = str(uuid.uuid4()), str(uuid.uuid4())
+        linear.issues[parent] = {"id": parent, "teamId": "team-1", "title": f"P{n}", "stateId": "state-Handed out",
+                                 "assigneeId": "alex", "creator": "alex"}
+        linear.issues[child] = {"id": child, "teamId": "team-1", "title": f"C{n}", "stateId": "state-Done",
+                                "assigneeId": "sam", "creator": "alex", "parentId": parent}
+    alex = Desk(office, "alex")
+    assert {t["status"] for t in alex.view()["tasks"] if t["parent"] is None} == {"wrap_up"}
+    assert alex.act("launch", title="Something else")["tasks"]

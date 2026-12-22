@@ -57,7 +57,9 @@ function Page() {
   }
 
   const run = async (action: string, task: null | string, args: Record<string, unknown> = {}) => {
-    const next = await update(() => api.act(as, action, task, args))
+    // What the person was looking at when they clicked, so a click on an older picture is not acted on.
+    const seen = queryClient.getQueryData<BoardView>(key)?.tasks.find(t => t.id === task)?.version
+    const next = await update(() => api.act(as, action, task, { ...args, seen }))
     follow(next ?? {})
 
     return next

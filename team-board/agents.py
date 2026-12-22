@@ -147,9 +147,17 @@ class Runs:
                 self._keep()
             return [self._now.pop(run.main) for run in gone]
 
-    def claims(self) -> set[str]:
+    def held_by(self, claim: str, session: str) -> bool:
+        """Whether this chat holds that start, or nothing does yet."""
         with self._lock:
-            return self._starts.keys() | self._runs.keys()
+            run = self._runs.get(claim)
+            return run is None or run.main == self._agent(session) or self._now.get(run.main) == session
+
+    def claims(self, person: str | None = None) -> set[str]:
+        """Every start not yet over, or only one person's: someone else's on this computer is theirs to judge."""
+        with self._lock:
+            return ({c for c, s in self._starts.items() if person in (None, s.person)}
+                    | {c for c, r in self._runs.items() if person in (None, r.person)})
 
     def claim_of(self, session: str) -> str | None:
         """The start this chat was opened for. A subagent does not count: only the main agent hands work back."""

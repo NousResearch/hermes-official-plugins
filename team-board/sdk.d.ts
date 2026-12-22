@@ -28,7 +28,10 @@ export const host: {
   request: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
   notify: (input: { kind: 'error' | 'info' | 'success' | 'warning'; message: string }) => string
 }
-export const queryClient: { setQueryData: (key: unknown[], data: unknown) => void }
+export const queryClient: {
+  getQueryData: <T>(key: unknown[]) => T | undefined
+  setQueryData: (key: unknown[], data: unknown) => void
+}
 export function useQuery<T>(options: {
   queryFn: () => Promise<T>
   queryKey: unknown[]

@@ -59,7 +59,7 @@ def render(board: Board, me: str, runs: Iterable[dict], online: Mapping[str, boo
             {"id": t.id, "title": t.title, "brief": t.brief, "parent": t.parent, "handed_by": t.handed_by,
              "assignee": t.assignee, "status": t.status.value, "human_only": t.human_only,
              "blocked_by": [b.id for b in board.open_blockers(t)], "waiting_on": board.waiting_on(t),
-             "round": t.round, "result": t.result, "note": t.note, "can": actions(board, me, t),
+             "round": t.round, "result": "" if t.status is Status.WORKING else t.result, "note": t.note, "can": actions(board, me, t),
              # The review an agent wrote is advice to the reviewer, not a public verdict on a colleague.
              "advice": advice.get(t.id) if me == _checker(t) else None}
             for t in shown

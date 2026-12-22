@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 #: How often Linear is read, and how often a quiet Hermes says it is still here.
 REFRESH_SECONDS = 15
+#: Of the 2,500 requests an hour Linear allows each person, what reading the board may use. The rest is for clicks.
+READS_PER_HOUR = 1500
 HEARTBEAT_SECONDS = 60
 
 
@@ -120,6 +122,9 @@ class LinearTeam:
                     self._split(changed[0])
             elif task is None:
                 raise FlowError("Pick a task first.")
+            elif args.get("seen") and task in board.tasks and version(board, board[task]) != args["seen"]:
+                # The click was made on the page as it was; acting on what changed since would surprise.
+                raise FlowError("This changed since you looked at it. Here it is as it is now.")
             elif action == "divvy":
                 mine = board.mine(me, task, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
                 self._hold(task)
@@ -128,6 +133,8 @@ class LinearTeam:
                 self._hold(task)  # started by hand: what happens to it next is the person's call too
                 self._begin(board[task], swarm=action == "swarm")
                 self._read_soon()
+            elif action == "stop" and args.get("session") and not self._runs.held_by(str(args.get("run")), args["session"]):
+                return {**self._render(), **self._for_the_page()}  # another chat holds it: that one keeps going
             else:
                 changed = click(board, me, action, task, args)
                 if action in ("plan", "send", "stop"):
@@ -223,15 +230,23 @@ class LinearTeam:
         in Linear) goes back to its person, rather than looking busy forever.
         """
         working = {t.run: t for t in self._mine_working()}
-        self._interrupt += self._runs.end(self._runs.claims() - working.keys())
+        self._interrupt += self._runs.end(self._runs.claims(self._store.me) - working.keys())
         for run, task in working.items():
-            if run in self._hand_ins:
-                self._save(self._board.finish(self._store.me, task.id, self._hand_ins[run]))
-            elif run not in self._runs.claims():
-                self._save(self._board.stop(self._store.me, task.id))
-        if self._hand_ins:
-            self._hand_ins = {}  # handed in, or the task was taken back meanwhile
-            self._memory.set("hand_ins", {})
+            try:
+                if run in self._hand_ins:
+                    self._save(self._board.finish(self._store.me, task.id, self._hand_ins[run]))
+                elif run not in self._runs.claims(self._store.me):
+                    self._save(self._board.stop(self._store.me, task.id))
+            except (FlowError, LinearError) as exc:
+                if isinstance(exc, LinearError) and not exc.refused:
+                    return  # Linear is away: kept for the next read
+                # Never retried: it would fail again on every read and stand in the way of everything else.
+                self._problem = (f"Your agent's result for “{task.title}” could not be handed in. {exc} "
+                                 "It is still in the agent's chat.")
+            self._hand_ins.pop(run, None)
+        # Whatever is left was taken back meanwhile, so there is nothing to hand it in to.
+        self._hand_ins = {}
+        self._memory.set("hand_ins", {})
 
     def _for_the_page(self) -> dict:
         """Chats to open and chats to stop. Nothing is opened before Linear has confirmed whose task it is."""
@@ -291,13 +306,17 @@ class LinearTeam:
                 raise
             self._problem = self._problem or f"{exc} This is the board as last seen. It catches up by itself."
             return
-        self._next_read = self._clock() + REFRESH_SECONDS
+        self._next_read = self._clock() + self._interval()
         self._drop_lost_runs()
         held = {t for t in self._held if t in self._board.tasks and self._board[t].assignee == self._store.me
                 and self._board[t].status not in CLOSED}
         if held != self._held:
             self._held = held
             self._memory.set("held", sorted(held))
+
+    def _interval(self) -> float:
+        """Every 15 seconds, or less often on a board so large that reading it would use up Linear's hourly limit."""
+        return max(REFRESH_SECONDS, 3600 * self._store.pages_per_read / READS_PER_HOUR)
 
     def _report(self) -> None:
         switches = self._switches()
@@ -322,6 +341,7 @@ class LinearTeam:
         view = render(self._board, me, [*mine, *others], online, {t: a for t in self._board.tasks
                                                                   if (a := self._advice.get(self._key(t)))})
         for task in view["tasks"]:
+            task["version"] = version(self._board, self._board[task["id"]])
             task["session"] = sessions.get(task["id"])
             task["thinking"] = self._thinking.get(task["id"])
             if task["id"] in idle and task["status"] == "working":
@@ -425,6 +445,13 @@ class LinearTeam:
             logger.exception("Team Board: %s could not start", doing)
             self._thinking.pop(task, None)
             give_up("Your agent could not do this. You can still decide it yourself, or ask again.")
+
+
+def version(board: Board, task: Task) -> str:
+    """Names what the person saw of a task, so a click on an older picture of it is not acted on."""
+    return hash_text(json.dumps([task.assignee, task.status.value, task.run, task.result, task.note,
+                                 [(p.id, p.status.value) for p in board.live_pieces(task.id)
+                                  if p.status is not Status.DRAFT]]))
 
 
 def hash_text(text: str) -> str:

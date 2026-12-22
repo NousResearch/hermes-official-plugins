@@ -1335,6 +1335,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             data = await _download_and_decrypt_media(
                 self._poll_session, cdn_base_url=self._cdn_base_url, encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=aes_key_b64, full_url=media.get("full_url"), timeout_seconds=timeout_seconds)
+            # iLink CDN content dedup can reuse an encrypted blob while
+            # returning a different media.aes_key. Validate the sender's
+            # plaintext MD5 before caching so a failed decrypt is reported
+            # instead of silently becoming a corrupt document (#150499).
+            if item_key == "file_item" and payload.get("md5"):
+                expected_md5 = str(payload["md5"]).strip().lower()
+                if hashlib.md5(data, usedforsecurity=False).hexdigest() != expected_md5:
+                    raise ValueError("decrypted file checksum does not match file_item.md5")
             if item_key == "voice_item":
                 wav_data = await asyncio.to_thread(_transcode_silk_to_wav_bytes, data)
                 if wav_data is not None:

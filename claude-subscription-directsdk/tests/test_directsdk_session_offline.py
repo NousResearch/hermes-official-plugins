@@ -204,7 +204,7 @@ def two_turns(tmp_path, monkeypatch):
     def per_call_request(self, *args):
         raise Resumed()
 
-    def launch(self, *args):
+    def launch(self, *args, **kwargs):
         raise Launched(args[11], args[12])
     monkeypatch.setattr(directsdk.Client, '_resume', matching)
     monkeypatch.setattr(directsdk.Client, '_per_call_request', per_call_request)

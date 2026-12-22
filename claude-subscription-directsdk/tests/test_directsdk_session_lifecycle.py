@@ -4,6 +4,7 @@ Real Claude Code CLI against the scripted loopback upstream of ``test_directsdk_
 inference. Skipped without the CLI; ``CLAUDE_CODE_BIN`` picks a binary.
 """
 import gc
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -299,7 +300,9 @@ def test_max_sessions_bounds_the_hermes_process_across_profiles(home, upstream, 
     version = directsdk.claude_version([CLAUDE])[1]
     try:
         for label in ('profile-a', 'profile-b'):
-            name = providers._user_module_name(root, str(tmp_path / label))
+            # Core names a user provider package by its directory name (``label``); an older core took the path.
+            by_label = next(iter(inspect.signature(providers._user_module_name).parameters)) == 'label'
+            name = providers._user_module_name(root.name if by_label else root, str(tmp_path / label))
             names.append(name)
             providers._exec_plugin_module(root, 'user', name)
             c = captures[-1].create_client(command=CLAUDE, timeout=30, env=prototype.env)

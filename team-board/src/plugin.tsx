@@ -36,7 +36,7 @@ function Page() {
   const newest = (next: BoardView): BoardView => {
     const shown = queryClient.getQueryData<BoardView>(key)
 
-    return shown && shown.connection > next.connection ? shown : next
+    return shown && shown.era === next.era && shown.connection > next.connection ? shown : next
   }
 
   /** Show a board Connect answered with, unless a newer one is already on screen. Whether it was shown. */

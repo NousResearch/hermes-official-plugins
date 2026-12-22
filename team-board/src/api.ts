@@ -59,15 +59,23 @@ async function startChat({ board, prompt, run, task, title }: Launch): Promise<v
 
   try {
     chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
+    starting.set(chat.stored_session_id, { stopped: false })
     // Known to the board before it can use its first tool, so the live tree misses nothing.
     ours = await attachOnce(board, run, task, chat.stored_session_id)
 
-    if (!ours) {
+    if (!ours || starting.get(chat.stored_session_id)?.stopped) {
       // Stopped in the meantime, another window was first, or Linear could not confirm it yet (asked again later).
       return await discard(chat.stored_session_id)
     }
 
-    await host.request('prompt.submit', { session_id: chat.session_id, text: prompt })
+    const sent = host.request('prompt.submit', { session_id: chat.session_id, text: prompt }).then(() => undefined)
+    starting.get(chat.stored_session_id)!.sent = sent
+    await sent
+
+    // A Stop another window was given may have arrived before the brief did: then it is stopped now.
+    if (!(await call<{ yours: boolean }>('holds', { run, session: chat.stored_session_id })).yours) {
+      await stopChat(chat.stored_session_id)
+    }
   } catch (error) {
     host.notify({ kind: 'error', message: `No agent could start on “${title}”. ${reason(error)}` })
 
@@ -76,6 +84,10 @@ async function startChat({ board, prompt, run, task, title }: Launch): Promise<v
     if (chat && ours) {
       await stopChat(chat.stored_session_id)
       follow(await call<Orders>('act', { action: 'stop', args: { run }, as: '', board, task }).catch(() => ({})))
+    }
+  } finally {
+    if (chat) {
+      starting.delete(chat.stored_session_id)
     }
   }
 }
@@ -107,7 +119,25 @@ const discard = (session: string) =>
     () => undefined // an empty chat is left in the list; nothing runs in it
   )
 
+/**
+ * Chats this window is still starting. A Stop for one keeps its brief from being sent; one that arrives while the
+ * brief is on its way waits for it, so the stop always comes after it.
+ */
+const starting = new Map<string, { sent?: Promise<void>; stopped: boolean }>()
+
 async function stopChat(session: string): Promise<void> {
+  const start = starting.get(session)
+
+  if (start) {
+    start.stopped = true
+
+    if (!start.sent) {
+      return // its brief will not be sent, and the empty chat is dropped
+    }
+
+    await start.sent.catch(() => undefined)
+  }
+
   try {
     await host.request('session.interrupt', { session_id: session })
   } catch (error) {

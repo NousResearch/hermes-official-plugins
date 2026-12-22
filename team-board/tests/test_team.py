@@ -1164,3 +1164,43 @@ def test_the_board_moves_only_once_nothing_of_this_team_is_left_to_send(office, 
     assert rpcs["connect"]({"team": "team-1"})["me"] == "sam"  # Linear answers (connecting again reads at once)
     assert Desk(office, "alex").task("X")["result"] == "DONE"
     assert rpcs["connect"]({"name": "Elsewhere"})["board"] != "team-1"
+
+
+def test_a_result_saved_before_a_restart_keeps_the_board_on_its_team(office, tmp_path, monkeypatch):
+    reads_fail, keys, settings = [False], {"key": "lin_api_sam"}, []
+    rpcs, tools, state, cfg = _registered(office, tmp_path, monkeypatch, keys, reads_fail, [None], settings)
+    x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"]
+    reads_fail[0] = True
+    assert "Saved" in json.loads(tools["team_board_finish"]({"result": "DONE"}, session_id="sams-chat"))["message"]
+    # Hermes restarts, and the old team cannot be read yet: the board still knows what it owes that team.
+    rpcs, tools, state, cfg = _registered(office, tmp_path, monkeypatch, keys, reads_fail, [None], settings, state, cfg)
+    assert "refused" in rpcs["board"]({})
+    reads_fail[0] = False
+    assert "still being sent" in rpcs["connect"]({"name": "Elsewhere", "board": "team-1"})["refused"]
+    assert state.get("owner")["team"] == "team-1"
+
+
+def test_a_connect_that_fails_to_save_moves_nothing(office, tmp_path, monkeypatch):
+    rpcs, _, state, _ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, [False], [None], [])
+    rpcs["board"]({})
+    saved, writes = state.set, []
+
+    def second_write_fails(name, value):  # the disk fills up partway through the move
+        if name in ("owner", "connections"):
+            writes.append(name)
+            if len(writes) > 1:
+                raise OSError("disk full")
+        return saved(name, value)
+
+    monkeypatch.setattr(state, "set", second_write_fails)
+    try:
+        moved = rpcs["connect"]({"name": "Elsewhere", "board": "team-1"})["board"]
+    except OSError:
+        moved = None
+    monkeypatch.setattr(state, "set", saved)
+    # Either it moved, completely, or nothing moved and the board works where it was: never half of each.
+    view = rpcs["board"]({})
+    assert view["board"] == state.get("owner")["team"] == (moved or "team-1")
+    assert "tasks" in rpcs["act"]({"action": "launch", "args": {"title": "Still here"}, "board": view["board"]})

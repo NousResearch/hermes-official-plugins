@@ -82,6 +82,8 @@ export interface BoardView {
   board: string
   /** Rises with every Connect: an answer with a lower one is from before, and is never shown over a newer board. */
   connection: number
+  /** Which run of Hermes answered: numbers are compared only within one run (a restart answers for itself). */
+  era: string
 }
 
 export interface Launch {

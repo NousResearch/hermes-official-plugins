@@ -69,6 +69,7 @@ class SampleTeam:
     def __init__(self, clock: Callable[[], float] = time.time):
         self._clock = clock
         self._lock = threading.Lock()
+        self.era = ""  # set by the plugin: which run of Hermes this is
         self.reset()
 
     def reset(self) -> None:
@@ -83,7 +84,7 @@ class SampleTeam:
             self._advance()
             online = {p.id: p.id not in OFFLINE for p in TEAM}
             return {**render(self.board, me, [live.run.public() for live in self._live.values()], online, self._advice),
-                    "sample": True, "board": "sample", "connection": -1}
+                    "sample": True, "board": "sample", "connection": -1, "era": self.era}
 
     def act(self, me: str, action: str, task: str | None, args: dict) -> dict:
         with self._lock:

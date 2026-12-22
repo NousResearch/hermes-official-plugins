@@ -14,6 +14,7 @@ import contextvars
 import json
 import logging
 import threading
+import uuid
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -56,9 +57,11 @@ def register(ctx) -> None:
     from .store import LinearStore, create_team
     from .team import LinearTeam, Replaced, Switches, busy_elsewhere
 
+    era = uuid.uuid4().hex  # this run of Hermes: numbers from another run are never compared with ours
     lock = threading.RLock()  # Connect, the switches and choosing a connection; taken before any connection's lock
     runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
     sample = SampleTeam()
+    sample.era = era
     live: list[LinearTeam] = []  # the one connection this Hermes has
 
     def key() -> str:
@@ -85,8 +88,14 @@ def register(ctx) -> None:
         # What it keeps is filed under the team and the person Linear says the key belongs to.
         made = LinearTeam(store(team_id, secret), Mind(ask), runs, memory=Scoped(ctx.state, team_id),
                           switches=switches, spawn=spawn, owner=ctx.state)
-        made.number = int(ctx.state.get("connections", 0) or 0)
+        made.number, made.era = int((ctx.state.get("owner") or {}).get("connection", 0) or 0), era
         return made
+
+    def left_to_send(bound: dict) -> bool:
+        """Whether anything of the owner's on their current team is still to reach Linear: a change on its way, or a
+        result to hand in. Read from what is kept on disk, so it holds just after a restart too."""
+        folder = Path(ctx.state.data_dir) / "linear" / bound["team"] / bound["viewer"]
+        return (folder / "outbox.json").exists() or bool(Scoped(ctx.state, bound["team"]).get(f"{bound['viewer']}:hand_ins"))
 
     def team():
         """The connected Linear team, or the sample one until there is a connection.
@@ -141,6 +150,9 @@ def register(ctx) -> None:
         return change(p, lambda now: now.act(p.get("as", ""), str(p.get("action", "")), p.get("task"),
                                              p.get("args") or {}))
 
+    def holds(p):
+        return {"yours": runs.holds(str(p["run"]), str(p["session"]))}  # only this computer's record: no Linear call
+
     def attach(p):
         try:
             return {"yours": team().attach(str(p["run"]), str(p["session"]))}
@@ -181,7 +193,7 @@ def register(ctx) -> None:
                 raise refused
 
         with lock:
-            old = live[0] if live else None
+            old = now if (now := team()) is not sample else None
             check(wanted)
             if p.get("board") != identity(team()):  # another Connect came first
                 raise FlowError("The board was connected meanwhile, so nothing was changed. Have a look, and connect "
@@ -193,13 +205,14 @@ def register(ctx) -> None:
                 # The last word, while nothing of the old connection is in flight, and one write: if it fails, the
                 # old connection carries on as it was; once it passes, the old one does nothing more.
                 check(chosen)
-                ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name})
-                ctx.state.set("connections", int(ctx.state.get("connections", 0) or 0) + 1)
+                bound = ctx.state.get("owner") or {}
+                if bound.get("team") not in (None, chosen) and left_to_send(bound):
+                    raise LinearError("Some of your work on this team is still being sent to Linear. Wait until "
+                                      "Linear answers, then move the board.", refused=True)
+                ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name,
+                                        "connection": int(bound.get("connection", 0) or 0) + 1})
 
-            if old:
-                old.replace(commit, moving=old.team_id != chosen)
-            else:
-                commit()
+            (old.replace if old else lambda step: step())(commit)
             live[:] = [connection(chosen, secret)]
             try:
                 ctx.set_config("team", chosen)  # only the copy Settings shows
@@ -221,7 +234,7 @@ def register(ctx) -> None:
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
-                          "tick": lambda _: current(lambda now: now.tick()), "teams": teams, "connect": connect, "reset": reset,
+                          "tick": lambda _: current(lambda now: now.tick()), "holds": holds, "teams": teams, "connect": connect, "reset": reset,
                           }.items():
         ctx.register_rpc(name, method(handler))
 

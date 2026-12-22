@@ -140,8 +140,7 @@ class Runs:
                 self._runs[claim] = Run.begin(start.task, start.person, session, self._clock())
                 self._now[session] = session
                 self._keep()
-            run = self._runs.get(claim)
-            return run is not None and session in run.agents and run.agents[session].parent is None
+            return self._is_main(claim, session)
 
     def end(self, claims: set[str], *, stop: bool = True) -> None:
         """Forget these starts. Chats still on them wait here to be stopped by their person's page, unless the chat
@@ -166,6 +165,15 @@ class Runs:
         """Chats of this person's to stop now; each is handed out once."""
         with self._lock:
             return self._stops.pop(person, [])
+
+    def holds(self, claim: str, session: str) -> bool:
+        """Whether this chat is the one working on that start right now."""
+        with self._lock:
+            return self._is_main(claim, session)
+
+    def _is_main(self, claim: str, session: str) -> bool:
+        run = self._runs.get(claim)
+        return run is not None and session in run.agents and run.agents[session].parent is None
 
     def held_by(self, claim: str, session: str) -> bool:
         """Whether this chat holds that start, or nothing does yet."""

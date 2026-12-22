@@ -455,10 +455,20 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+def _dismiss_popups(page) -> None:
+    """Close Meet's hint bubbles ("Got it" / "Dismiss") that can sit on top of the join buttons."""
+    for label in ("Got it", "Dismiss"):
+        for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
+            if _quiet(el.is_visible):
+                _quiet(el.click, timeout=1_500)
+
+
 def _visible_join_here_too(page):
     """Find Meet's 'Join here too' action (rendered as a button or menuitem under 'Other ways to join')."""
+    # Meet can render a hidden copy first, so ``.first`` alone may miss the visible one.
     for role in ("button", "menuitem"):
-        target = _visible(page.get_by_role(role, name="Join here too", exact=False))
+        locator = page.get_by_role(role, name="Join here too", exact=False)
+        target = _visible(locator) or _quiet(lambda: next((el for el in locator.all() if el.is_visible()), None))
         if target is not None:
             return target
     return None
@@ -473,10 +483,33 @@ def _set_caption_language(page, language: str) -> bool:
             region = _visible(page.locator('[role="region"][aria-label*="aption" i]'))
             if region is not None:
                 _quiet(region.hover, timeout=1_000)
-            settings = page.get_by_role("button", name=re.compile(r"Open caption settings", re.IGNORECASE)).first
-            settings.click(timeout=2_000)
-        combo.click(timeout=2_000)
-    option.click(timeout=2_000)
+            settings = _visible(page.get_by_role("button", name=re.compile(r"Open caption settings", re.IGNORECASE)))
+            if settings is not None:
+                settings.click(timeout=2_000)
+            else:
+                # Newer Meet: toolbar "More options" (the last one; tiles have their own) → Settings → Captions tab.
+                _quiet(lambda: page.mouse.move(640, 360))
+                more = [b for b in page.get_by_role("button", name="More options", exact=True).all() if b.is_visible()]
+                more[-1].click(timeout=2_000)
+                page.wait_for_timeout(800)
+                item = [m for m in page.get_by_role("menuitem").all()
+                        if m.is_visible() and re.search(r"\bSettings\b", m.inner_text())]
+                item[0].click(timeout=2_000)
+                page.wait_for_timeout(1_200)
+                page.get_by_role("tab", name=re.compile(r"Captions", re.IGNORECASE)).first.click(timeout=2_000)
+                page.wait_for_timeout(800)
+                combo = [c for c in page.get_by_role("combobox").all()
+                         if c.is_visible() and "Meeting language" in c.inner_text()][0]
+        # Meet overlays can intercept pointer events on the combobox: fall back to keyboard.
+        if not _quiet(lambda: (combo.click(timeout=2_000), True)):
+            combo.focus(timeout=2_000)
+            page.keyboard.press("Enter")
+        page.wait_for_timeout(600)
+    if not _quiet(lambda: (option.click(timeout=2_000), True)):
+        option.scroll_into_view_if_needed(timeout=2_000)
+        option.click(timeout=2_000, force=True)
+    page.wait_for_timeout(500)
+    page.keyboard.press("Escape")
     return True
 
 
@@ -503,7 +536,9 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         join_here = _visible_join_here_too(page)
         if join_here is not None:
             _mute_local_av(page, keep_mic=keep_mic)
-            if _quiet(lambda: (join_here.click(timeout=3_000), True)):
+            _dismiss_popups(page)
+            if (_quiet(lambda: (join_here.click(timeout=3_000), True))
+                    or _quiet(lambda: (join_here.click(timeout=3_000, force=True), True))):
                 return
         if _visible(page.get_by_role("button", name="Switch here", exact=False)) is not None:
             other_ways = _visible(page.get_by_role("button", name="Other ways to join", exact=False))

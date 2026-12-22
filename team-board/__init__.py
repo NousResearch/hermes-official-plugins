@@ -75,6 +75,10 @@ def register(ctx) -> None:
     def switches() -> Switches:
         return Switches(ctx.get_config("auto_start") is True, ctx.get_config("auto_follow_up") is True)
 
+    def switches_off() -> None:
+        for name in ("auto_start", "auto_follow_up"):
+            ctx.set_config(name, False)
+
     def store(team_id: str) -> LinearStore:
         return LinearStore(Linear(key), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
 
@@ -93,7 +97,7 @@ def register(ctx) -> None:
                 live.clear()
                 # What it keeps is filed under the team and the person Linear says the key belongs to.
                 live[account] = LinearTeam(store(chosen), Mind(ask), runs, memory=Scoped(ctx.state, chosen),
-                                           switches=switches, spawn=spawn)
+                                           switches=switches, spawn=spawn, owner=ctx.state, on_new_person=switches_off)
             return live[account]
 
     def board(p):
@@ -137,11 +141,12 @@ def register(ctx) -> None:
             try:
                 return handler(params or {})
             except (FlowError, LinearError) as exc:
-                return {"refused": str(exc)}
+                return {"refused": str(exc), "elsewhere": getattr(exc, "name", None)}
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
-                          "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset}.items():
+                          "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset,
+                          "release": lambda _: getattr(team(), "release", dict)()}.items():
         ctx.register_rpc(name, method(handler))
 
     def finish(args, *, session_id=None, **_):

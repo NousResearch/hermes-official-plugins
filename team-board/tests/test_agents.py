@@ -31,10 +31,10 @@ def test_a_compressed_chat_is_still_the_same_agent_after_a_restart():
     r.on_tool("chat-2", "chat")
     r.on_spawn("chat-2", "child")
     r = runs(kept)
-    assert r.claim_of("chat-2") == "claim" and r.claim_of("child") is None
+    assert r.claim_of("chat-2", "sam") == "claim" and r.claim_of("child", "sam") is None
     r.on_tool("chat-2", "chat")
     r.on_tool("chat-3", "chat")
-    assert tree(r) == [(None, "running", 2)] and r.end({"claim"}) == ["chat-3"]
+    assert tree(r) == [(None, "running", 2)] and r.end({"claim"}) is None and r.stops("sam") == ["chat-3"]
 
 
 def test_a_chat_is_asked_for_again_only_when_nobody_opened_it():

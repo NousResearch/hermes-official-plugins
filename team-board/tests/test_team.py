@@ -474,7 +474,7 @@ def _busy_day(office, rng, seen):
             seen.add("someone left")
         elif roll < 0.63:
             desk.restart()  # chats that were being stopped died with it
-            desk.chats = {c: t for c, t in desk.chats.items() if desk.runs.claim_of(c)}
+            desk.chats = {c: t for c, t in desk.chats.items() if desk.runs.claim_of(c, desk.person)}
         elif view := quietly(lambda: desk.now("view")):
             options = [(t["id"], a) for t in view["tasks"] for a in t["can"] if a != "cancel" or rng.random() < 0.1]
             if options:
@@ -582,27 +582,6 @@ def test_a_check_never_replaces_a_plan_that_is_already_there(office):
     assert seen["My own idea"] == "draft" and "Automatic" not in seen
 
 
-def test_another_linear_account_on_this_computer_never_sees_the_last_ones_chats(office):
-    sam = Desk(office, "sam", auto_start=True)
-    Desk(office, "alex").act("launch", title="X", assignee="sam")
-    sam.page(sam.do("tick"))
-    office.linear.me = "jordan"
-    office.now += 20
-    post = sam.team._store._linear._post
-
-    def issues_fail(text, variables):
-        if "issues(" in text:
-            raise LinearError("Linear could not be reached.")
-        return post(text, variables)
-
-    sam.team._store._linear._post = issues_fail
-    with pytest.raises(LinearError):
-        sam.team.view()
-    sam.team._store._linear._post = post
-    office.now += 20
-    assert [t["session"] for t in sam.team.view()["tasks"]] == [None]
-
-
 # -- the third review's cases --------------------------------------------------------------------
 
 
@@ -674,7 +653,7 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     from team_board import register
     from team_board.linear_api import Linear
 
-    keys, reads_fail = {"key": "lin_api_sam"}, [False]
+    keys, reads_fail, settings = {"key": "lin_api_sam"}, [False], []
     fake = types.ModuleType("agent.secret_scope")
     fake.get_secret = lambda name: keys["key"]
     monkeypatch.setitem(sys.modules, "agent.secret_scope", fake)
@@ -690,7 +669,7 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     state.data_dir = str(tmp_path / "plugin")
     rpcs, tools = {}, {}
     ctx = types.SimpleNamespace(
-        llm=None, state=state, get_config={"team": "team-1"}.get, set_config=lambda *_: None,
+        llm=None, state=state, get_config={"team": "team-1"}.get, set_config=lambda *kv: settings.append(kv),
         register_rpc=rpcs.__setitem__, register_tool=lambda name, _set, _schema, handler, **_: tools.update({name: handler}),
         register_hook=lambda *_, **__: None)
     register(ctx)
@@ -702,13 +681,15 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     [y] = rpcs["act"]({"action": "agent", "task": tasks["Y"]})["launch"]
     assert rpcs["attach"]({"run": x["run"], "session": "sams-chat"})["yours"]
 
-    # Someone else signs in on this computer: none of Sam's starts, chats or links are theirs.
+    # Someone else signs in while Sam's agents are working here: the board refuses to run for them.
     keys["key"] = "lin_api_jordan"
     seen = rpcs["board"]({})
-    assert seen["me"] == "jordan" and {t["session"] for t in seen["tasks"]} == {None}
-    assert rpcs["tick"]({})["launch"] == [] and not rpcs["attach"]({"run": y["run"], "session": "jordans-chat"})["yours"]
+    assert seen.get("elsewhere") == "Sam" and "tasks" not in seen
+    assert rpcs["tick"]({}) == {"interrupt": [], "launch": []}
+    assert not rpcs["attach"]({"run": y["run"], "session": "jordans-chat"}).get("yours")
+    assert "error" in json.loads(tools["team_board_finish"]({"result": "NOT YOURS"}, session_id="sams-chat"))
 
-    # Sam back, then a result handed in while Linear cannot be read, then a new key for Sam.
+    # Sam back, then a result handed in while Linear cannot be read, then a new key for Sam: nothing is lost.
     keys["key"] = "lin_api_sam"
     assert {t["session"] for t in rpcs["board"]({})["tasks"]} == {"sams-chat", None}
     reads_fail[0] = True
@@ -716,6 +697,14 @@ def test_what_this_computer_keeps_follows_the_person_linear_signs_in_not_the_key
     keys["key"], reads_fail[0] = "lin_api_sam_renewed", False
     rpcs["board"]({})
     assert Desk(office, "alex").task("X")["result"] == "RESULT"
+
+    # Jordan may still use this computer once Sam's remaining agent is stopped here; Sam's switches do not carry over.
+    keys["key"] = "lin_api_jordan"
+    assert "elsewhere" in rpcs["board"]({})
+    rpcs["release"]({})
+    seen = rpcs["board"]({})
+    assert seen["me"] == "jordan" and {t["session"] for t in seen["tasks"]} == {None}
+    assert ("auto_start", False) in settings and rpcs["tick"]({})["launch"] == []
 
 def test_a_click_on_an_older_picture_of_a_task_is_not_acted_on(office):
     alex, sam = Desk(office, "alex"), Desk(office, "sam")
@@ -790,3 +779,53 @@ def test_a_change_saved_by_another_version_of_the_board_never_locks_anyone_out(o
     alex.team._store._outbox.write_text(json.dumps([[None, {"id": "x"}]]), encoding="utf-8")
     seen = alex.view()
     assert "set aside" in seen["problem"] and alex.act("launch", title="Something")["tasks"]
+
+
+# -- the fifth review's cases --------------------------------------------------------------------
+
+
+def test_a_result_linear_refused_is_never_started_again_by_itself_even_after_a_restart(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam", auto_start=True)
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.page(sam.do("tick"))
+    [chat] = sam.chats
+    post = sam.team._store._linear._post
+
+    away = [True]
+
+    def refuse(text, variables):
+        if away[0] and not text.startswith("mutation"):
+            raise LinearError("Linear could not be reached.")
+        if "TOO BIG" in json.dumps(variables):
+            raise LinearError("Linear refused: too large", refused=True)
+        return post(text, variables)
+
+    sam.team._store._linear._post = refuse
+    assert "Saved" in sam.do("finish_from", chat, "TOO BIG")  # kept here while Linear is away
+    away[0] = False
+    assert "could not be handed in" in sam.view()["problem"]
+    sam.restart()
+    sam.team._store._linear._post = refuse
+    # Back with Sam to look at, and held: auto-start never runs it a second time by itself.
+    assert sam.do("tick")["launch"] == [] and office.linear._state(task)["type"] == "unstarted"
+
+
+def test_a_start_waits_while_its_task_waits_on_something(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    other = alex.act("launch", title="First", assignee="alex")["tasks"][0]["id"]
+    sam.act("agent", task)  # the page never opened its chat
+    office.linear.relations.append((other, task))  # someone in Linear: X now waits on First
+    office.now += 120
+    assert sam.do("tick")["launch"] == []
+
+
+def test_a_finished_task_no_longer_shows_its_agent_to_teammates(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.page(sam.act("agent", task))
+    sam.do("tick")
+    assert [r["task"] for r in alex.view()["runs"]] == [task]
+    [chat] = sam.chats
+    sam.now("finish_from", chat, "done")
+    assert alex.view()["runs"] == []

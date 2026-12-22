@@ -104,6 +104,8 @@ class Runs:
         self._runs: dict[str, Run] = {}
         #: Hermes gives a long chat a new id when it compresses it: main agent -> its id now.
         self._now: dict[str, str] = {}
+        #: Person -> chats on work that is no longer theirs, until their page stops them.
+        self._stops: dict[str, list[str]] = {}
         #: Subagents whose end was reported before their start.
         self._ended: dict[str, str] = {}
         for claim, row in kept.get("runs", {}).items():
@@ -144,14 +146,23 @@ class Runs:
             return (run is not None and run.person == person and session in run.agents
                     and run.agents[session].parent is None)
 
-    def end(self, claims: set[str]) -> list[str]:
-        """Forget these starts; returns the chats that were on them."""
+    def end(self, claims: set[str], *, stop: bool = True) -> None:
+        """Forget these starts. Chats still on them wait here to be stopped by their person's page, unless the chat
+        itself is what ended it (it handed its work in)."""
         with self._lock:
             gone = [self._runs.pop(claim) for claim in claims & self._runs.keys()]
             starts = [self._starts.pop(claim) for claim in claims & self._starts.keys()]
+            for run in gone:
+                chat = self._now.pop(run.main)
+                if stop:
+                    self._stops.setdefault(run.person, []).append(chat)
             if gone or starts:
                 self._keep()
-            return [self._now.pop(run.main) for run in gone]
+
+    def stops(self, person: str) -> list[str]:
+        """Chats of this person's to stop now; each is handed out once."""
+        with self._lock:
+            return self._stops.pop(person, [])
 
     def held_by(self, claim: str, session: str) -> bool:
         """Whether this chat holds that start, or nothing does yet."""
@@ -165,11 +176,12 @@ class Runs:
             return ({c for c, s in self._starts.items() if person in (None, s.person)}
                     | {c for c, r in self._runs.items() if person in (None, r.person)})
 
-    def claim_of(self, session: str) -> str | None:
-        """The start this chat was opened for. A subagent does not count: only the main agent hands work back."""
+    def claim_of(self, session: str, person: str) -> str | None:
+        """The start this chat was opened for, if it is this person's. Only the main agent hands work back."""
         with self._lock:
             agent = self._agent(session)
-            return next((claim for claim, run in self._runs.items() if run.main == agent), None)
+            return next((claim for claim, run in self._runs.items() if run.main == agent and run.person == person),
+                        None)
 
     def _keep(self) -> None:
         self.version += 1

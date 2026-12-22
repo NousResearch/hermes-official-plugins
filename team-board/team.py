@@ -78,8 +78,11 @@ class Memory(Protocol):
 
 class LinearTeam:
     def __init__(self, store: LinearStore, mind: Mind, runs: Runs, *, memory: Memory, switches: Callable[[], Switches],
-                 spawn: Callable[[Callable[[], None]], None], clock: Callable[[], float] = time.time):
+                 spawn: Callable[[Callable[[], None]], None], clock: Callable[[], float] = time.time,
+                 owner: Memory | None = None, on_new_person: Callable[[], None] = lambda: None):
         self._store, self._mind, self._runs, self._switches = store, mind, runs, switches
+        #: Which person and team this Hermes works for: kept for the whole computer, not per team.
+        self._owner, self._on_new_person = owner if owner is not None else memory, on_new_person
         self._memory, self._spawn, self._clock = memory, spawn, clock
         self._lock = threading.RLock()
         self._board: Board | None = None
@@ -94,8 +97,6 @@ class LinearTeam:
         self._held: set[str] = set()
         #: Task -> what this person's model is doing with it now.
         self._thinking: dict[str, str] = {}
-        #: Chats still working on something that is no longer theirs; the page stops them.
-        self._interrupt: list[str] = []
         #: Results agents handed in while Linear could not confirm the task was still theirs: claim -> result.
         self._hand_ins: dict[str, str] = {}
         self._board_of = ""
@@ -185,7 +186,7 @@ class LinearTeam:
 
     def finish_from(self, session: str, result: str) -> str:
         """The agent hands its own task back. Nothing is written until Linear confirms it is still this agent's."""
-        run = self._runs.claim_of(session)
+        run = self._runs.claim_of(session, self._store.me)
         if run is None:
             raise FlowError("This chat has no team board task: it was not started from the board, or its task was "
                             "taken back. There is nothing to hand in.")
@@ -197,13 +198,13 @@ class LinearTeam:
                     raise
                 self._hand_ins[run] = result
                 self._keep("hand_ins", self._hand_ins)
-                self._runs.end({run})
+                self._runs.end({run}, stop=False)
                 return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
             task = next((t for t in self._mine_working() if t.run == run), None)
             if task is None:
                 raise FlowError("This task was taken back, so the result was not handed in.")
             self._save(self._board.finish(self._store.me, task.id, result))
-            self._runs.end({run})
+            self._runs.end({run}, stop=False)
             if self._problem:
                 return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
             done = self._board[task.id]
@@ -239,7 +240,7 @@ class LinearTeam:
         in Linear) goes back to its person, rather than looking busy forever.
         """
         working = {t.run: t for t in self._mine_working()}
-        self._interrupt += self._runs.end(self._runs.claims(self._store.me) - working.keys())
+        self._runs.end(self._runs.claims(self._store.me) - working.keys())
         for run, task in working.items():
             try:
                 if run in self._hand_ins:
@@ -249,9 +250,11 @@ class LinearTeam:
             except (FlowError, LinearError) as exc:
                 if isinstance(exc, LinearError) and (not exc.refused or exc.retry_after is not None):
                     return  # Linear is away, or asked to wait: everything not yet handed in is kept for later
-                # Never retried: it would fail again on every read and stand in the way of everything else.
+                # Never retried: it would fail again on every read and stand in the way of everything else. Never
+                # started over either: the person looks first.
                 self._problem = (f"Your agent's result for “{task.title}” could not be handed in. {exc} "
                                  "It is still in the agent's chat.")
+                self._hold(task.id)
             self._hand_ins.pop(run, None)
         # Whatever is left was taken back meanwhile, so there is nothing to hand it in to.
         self._hand_ins = {}
@@ -260,10 +263,40 @@ class LinearTeam:
     def _for_the_page(self) -> dict:
         """Chats to open and chats to stop. Nothing is opened before Linear has confirmed whose task it is."""
         starts = [] if self._problem or self._next_read == 0.0 else self._runs.offer(self._store.me)
-        interrupt, self._interrupt = self._interrupt, []
-        return {"interrupt": interrupt, "launch": [
+        # A start whose task now waits on something is offered again once it is free.
+        starts = [(run, task, swarm) for run, task, swarm in starts if not self._board.open_blockers(self._board[task])]
+        return {"interrupt": self._runs.stops(self._store.me), "launch": [
             {"run": run, "task": task, "title": self._board[task].title,
              "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
+
+    def _belongs_here(self) -> None:
+        """One Hermes works for one person on one team at a time.
+
+        While its agents are still on one person's tasks, signing in as someone else or opening another team is
+        refused, so nothing of theirs can be handed in, stopped or started under another name. Switching to a
+        different person also turns the automatic switches off: they were the last person's choice.
+        """
+        me = self._store.me
+        here = {"team": self._store.team, "viewer": me, "name": self._board.org[me].name if me in self._board.org.people else me}
+        owner = self._owner.get("owner")
+        if owner and (owner["team"], owner["viewer"]) != (here["team"], here["viewer"]):
+            if self._runs.claims(owner["viewer"]):
+                self._board = None
+                raise Elsewhere(owner["name"])
+            if owner["viewer"] != here["viewer"]:
+                self._on_new_person()
+        if owner != here:
+            self._owner.set("owner", here)
+
+    def release(self) -> dict:
+        """Stop the agents this Hermes still runs for its last person, so someone else can use the board here."""
+        with self._lock:
+            owner = self._owner.get("owner")
+            if not owner:
+                return {"interrupt": [], "launch": []}
+            self._runs.end(self._runs.claims(owner["viewer"]))
+            self._next_read = 0.0  # the next read hands the board to whoever is signed in now
+            return {"interrupt": self._runs.stops(owner["viewer"]), "launch": []}
 
     def _keep(self, name: str, value: object) -> None:
         self._memory.set(f"{self._kept_for}:{name}", value)
@@ -316,11 +349,13 @@ class LinearTeam:
             self._board = self._store.load()
             self._board_of = self._store.me
             self._problem = ""
+            self._belongs_here()
+            self._load_kept()
             if rejected := self._store.rejected:
                 self._store.rejected = None
                 self._problem = f"Your earlier change to {rejected[0]} was not saved. {rejected[1]}"
                 for task in rejected[2]:  # never quietly started over: the person looks first
-                    self._held.add(task)
+                    self._hold(task)
         except LinearError as exc:
             if self._store.me != self._board_of:
                 self._board = None  # another Linear account: nothing from the last one may show
@@ -332,7 +367,6 @@ class LinearTeam:
             self._problem = self._problem or f"{exc} This is the board as last seen. It catches up by itself."
             return
         self._next_read = self._clock() + self._interval()
-        self._load_kept()
         self._drop_lost_runs()
         held = {t for t in self._held if t in self._board.tasks and self._board[t].assignee == self._store.me
                 and self._board[t].status not in CLOSED}
@@ -359,7 +393,9 @@ class LinearTeam:
         me = self._store.me
         # Chats are only ever shown to the person whose they are.
         mine, sessions, idle = self._runs.snapshot(me)
-        others = [r for r in self._store.runs() if r["person"] != me]
+        # A teammate's last report can be a moment old: only agents on tasks they are still working on are shown.
+        others = [r for r in self._store.runs() if r["person"] != me and r["task"] in self._board.tasks
+                  and self._board[r["task"]].status is Status.WORKING and self._board[r["task"]].assignee == r["person"]]
         online = {**self._store.online(), me: True}
         switches = self._switches()
         view = render(self._board, me, [*mine, *others], online, {t: a for t in self._board.tasks
@@ -469,6 +505,15 @@ class LinearTeam:
             logger.exception("Team Board: %s could not start", doing)
             self._thinking.pop(task, None)
             give_up("Your agent could not do this. You can still decide it yourself, or ask again.")
+
+
+class Elsewhere(LinearError):
+    """This Hermes still has agents working for someone else, or on another team."""
+
+    def __init__(self, name: str):
+        super().__init__(f"This Hermes still has agents working on {name}'s team board tasks. Use {name}'s Linear key "
+                         f"and team until they finish, or stop them here first.", refused=True)
+        self.name = name
 
 
 def version(board: Board, task: Task) -> str:

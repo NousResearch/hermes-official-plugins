@@ -118,6 +118,7 @@ class LinearStore:
         #: The same for everyone, so two people setting up at once cannot make two.
         self._setup_issue = str(uuid.UUID(bytes=hashlib.sha256(self._setup_url.encode()).digest()[:16], version=4))
         self._is_set_up = False
+        self.team = team
         self.me = ""
         self.presence: dict[str, dict] = {}
         self._managers: dict[str, str] = {}
@@ -504,13 +505,15 @@ class Move(NamedTuple):
 
 
 def _raw(issue: dict) -> tuple:
+    """What Linear stores for a task: whose it is, where it stands, the board's details, and what it says to do."""
     found = issue["attachments"]["nodes"]
-    return ((issue["assignee"] or {}).get("id"), issue["state"]["name"], _plain(found[0]["metadata"] if found else {}))
+    return ((issue["assignee"] or {}).get("id"), issue["state"]["name"], _plain(found[0]["metadata"] if found else {}),
+            issue["title"], issue.get("description") or "")
 
 
 def _wanted(task: Task) -> tuple:
     """What Linear will store once this task is written."""
-    return task.assignee, STATES[task.status][1], _plain(_extras(task))
+    return task.assignee, STATES[task.status][1], _plain(_extras(task)), task.title, task.brief or ""
 
 
 def _plain(metadata: dict) -> tuple:
@@ -530,12 +533,13 @@ def _expected(move: Move) -> tuple:
         return _wanted(move.after)
     assignee = move.after.assignee if move.before.assignee != move.after.assignee else move.raw[0]
     details = _plain(_extras(move.after)) if _extras(move.before) != _extras(move.after) else move.raw[2]
-    return assignee, STATES[move.after.status][1], details
+    # The board never rewrites a task's title or what it says: a change there is someone else's.
+    return assignee, STATES[move.after.status][1], details, move.raw[3], move.raw[4]
 
 
 def _partly(seen: tuple, move: Move) -> bool:
     """Our own save, cut off after its details and before its last step."""
-    return move.raw is not None and seen[:2] == move.raw[:2] and seen[2] == _expected(move)[2]
+    return move.raw is not None and seen[:2] == move.raw[:2] and seen[2:] == _expected(move)[2:]
 
 
 def _blockers_first(moves: list[Move]) -> list[Move]:
@@ -572,7 +576,9 @@ def _read_moves(path: Path) -> list[Move]:
         rows = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
-    raw = lambda r: r and (r[0], r[1], tuple(tuple(kv) for kv in r[2]))  # noqa: E731
+    if any(row["raw"] is not None and len(row["raw"]) != 5 for row in rows):
+        raise ValueError("written by another version")
+    raw = lambda r: r and (r[0], r[1], tuple(tuple(kv) for kv in r[2]), *r[3:])  # noqa: E731
     return [Move(row["before"] and _row(row["before"]), _row(row["after"]), raw(row["raw"])) for row in rows]
 
 

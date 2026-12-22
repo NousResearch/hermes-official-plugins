@@ -11,7 +11,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { type FormEvent, type ReactNode, useState } from 'react'
 
-import { api, follow, reason } from './api'
+import { api, follow, reason, Refused } from './api'
 import { Connect } from './connect'
 import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
@@ -38,8 +38,10 @@ function Page() {
     refetchInterval: 2000
   })
 
+  // This Hermes still works for someone else: nothing of theirs is shown, only the way to free it.
+  const elsewhere = error instanceof Refused ? error.elsewhere : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
-  const view = last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
+  const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
 
   /** Runs one request, shows its board at once, and explains a refusal. */
   const update = async <T extends BoardView>(request: () => Promise<T>): Promise<null | T> => {
@@ -80,6 +82,24 @@ function Page() {
     }
 
     return next !== null
+  }
+
+  if (elsewhere) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520, padding: 24 }}>
+        <p style={{ color: text.soft, fontSize: 13, lineHeight: 1.5, margin: 0 }}>{reason(error)}</p>
+        <div>
+          <Button
+            disabled={busy}
+            onClick={() => void update(async () => (follow(await api.release()), await api.board(as)))}
+            size="sm"
+            variant="secondary"
+          >
+            Stop {elsewhere}'s agents on this computer
+          </Button>
+        </div>
+      </div>
+    )
   }
 
   if (!view) {

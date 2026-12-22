@@ -168,7 +168,9 @@ def test_an_npm_copy_outside_the_global_folder_is_updated_in_its_own_folder(tmp_
     expected = ["install", "--prefix", str(tmp_path / "scratch-cli"), "@anthropic-ai/claude-code@2.1.355"]
     assert cli_update.update_command([str(claude)], env)[1:] == expected
     # npm's own shim (a plain file in node_modules/.bin on Windows) names the same copy.
-    shim = _executable(package.parent.parent / ".bin", "claude", "")
+    shim = package.parent.parent / ".bin" / ("claude.cmd" if os.name == "nt" else "claude")
+    shim.parent.mkdir()
+    shim.write_text('@"%dp0%\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n')  # npm's cmd-shim shape
     assert cli_update.update_command([str(shim)], env)[1:] == expected
     # A project's own dependency is the project's to update: its package.json and lockfile stay untouched.
     (tmp_path / "scratch-cli" / "package.json").write_text(json.dumps(

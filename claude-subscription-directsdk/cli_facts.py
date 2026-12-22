@@ -13,6 +13,7 @@ import os
 import tempfile
 import threading
 from contextlib import suppress
+from pathlib import Path
 
 FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
@@ -41,15 +42,54 @@ def state_dir(create=False):
     return path
 
 
+PACKAGE_PARTS = ('@anthropic-ai', 'claude-code')
+
+
+def npm_modules(exe):
+    """The ``node_modules`` folder holding the npm copy of Claude Code that ``exe`` runs, or None.
+
+    A symlink into the package (npm on POSIX), or one of npm's own shim files for it: Windows npm writes
+    ``claude.cmd`` (and ``claude``/``claude.ps1``) into ``node_modules/.bin`` for a ``--prefix`` copy, or next to
+    ``node_modules`` for a global one. A shim counts only when it is named ``claude`` and names the package."""
+    real = Path(os.path.realpath(exe))
+    for package in real.parents:
+        if (package.name, package.parent.name, package.parent.parent.name) == (PACKAGE_PARTS[1], PACKAGE_PARTS[0], 'node_modules'):
+            return package.parent.parent
+    if os.path.splitext(real.name)[0].lower() != 'claude':
+        return None
+    folder = real.parent
+    for modules in ((folder.parent,) if folder.name == '.bin' else ()) + (folder / 'node_modules',):
+        if modules.name == 'node_modules' and modules.joinpath(*PACKAGE_PARTS).is_dir() and _names_package(real):
+            return modules
+    return None
+
+
+def _names_package(shim):
+    try:
+        if shim.stat().st_size > 65536:
+            return False
+        text = shim.read_text(encoding='utf-8', errors='replace').replace('\\', '/')
+    except OSError:
+        return False
+    return '/'.join(PACKAGE_PARTS) in text
+
+
 def identity(resolved):
-    """The installed binary a resolved command runs: its real path, mtime and size, plus any fixed arguments.
+    """The installed binary a resolved command runs: its real path, mtime and size, plus any fixed arguments, and
+    the npm package's manifest when an npm shim runs it (an update replaces the package, not the shim).
     None when the binary cannot be read."""
     try:
         exe = os.path.realpath(resolved[0])
         stat = os.stat(exe)
     except (OSError, IndexError, TypeError):
         return None
-    return json.dumps([os.path.normcase(exe), stat.st_mtime_ns, stat.st_size, *map(str, resolved[1:])])
+    key = [os.path.normcase(exe), stat.st_mtime_ns, stat.st_size, *map(str, resolved[1:])]
+    modules = npm_modules(exe)
+    if modules is not None:
+        with suppress(OSError):
+            manifest = os.stat(modules.joinpath(*PACKAGE_PARTS, 'package.json'))
+            key += ['package.json', manifest.st_mtime_ns, manifest.st_size]
+    return json.dumps(key)
 
 
 def from_picker(rows, version=None):
@@ -69,8 +109,10 @@ def from_picker(rows, version=None):
             continue
         if value and value != resolved and not value.startswith('claude-') and value not in _PICKER_ONLY:
             aliases.setdefault(value, resolved)
+        levels = row.get('supportedEffortLevels')
+        if resolved in models and models[resolved]['efforts'] is None and isinstance(levels, list) and levels:
+            models[resolved]['efforts'] = [str(level) for level in levels]  # a later row naming the model fills it in
         if 'supportsThinkingOff' in row and resolved not in models:
-            levels = row.get('supportedEffortLevels')
             models[resolved] = {
                 'thinking_off': row.get('supportsThinkingOff') is True,
                 'adaptive': row.get('supportsAdaptiveThinking') is True,

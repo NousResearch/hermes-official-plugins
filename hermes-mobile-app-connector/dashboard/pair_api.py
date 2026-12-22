@@ -36,11 +36,13 @@ _pairing = _load_push_module("pairing", "pairing.py")
 _privacy = _load_push_module("privacy", "privacy.py")
 _PROFILE_ID_FALLBACK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # Hermes' own reconcile-platforms callers wait this long (the gateway answers within 10 s, else
-# "pending" while a connect runs on). It is also the request's wall-clock deadline.
+# "pending" while a connect runs on). It is the timeout the worker passes to Hermes' client and the
+# wall-clock deadline a blocking caller waits for the worker (POST /pair does not wait for it).
 _RECONCILE_TIMEOUT_SECS = 15.0
 # Core's Unix client restarts its read timeout per chunk, so a gateway that trickles its answer can
-# outlast the timeout it is given. The nudge runs on a worker the request stops waiting for at the
-# deadline; at most this many abandoned workers run at once (a further nudge is skipped meanwhile).
+# outlast the timeout it is given. The nudge runs on a daemon worker; a blocking caller stops waiting
+# for it at the deadline, while the worker runs on. At most this many workers run at once (a further
+# nudge is skipped meanwhile).
 _RECONCILE_MAX_WORKERS = 4
 _reconcile_workers = threading.BoundedSemaphore(_RECONCILE_MAX_WORKERS)
 
@@ -107,25 +109,16 @@ def _profile_name(target_home: Path) -> str:
     return resolved.name if resolved.parent.name == "profiles" and not resolved.name.startswith(".") else "default"
 
 
-def reconcile_running_gateway(target_home) -> dict | None:
-    """Ask the running gateway serving *target_home* to reconcile its platforms now, so the push
-    platform starts after a pairing and stops after an unpairing without a gateway restart.
-
-    Hermes' ``reconcile_running_gateway_platforms`` finds the gateway serving the profile (its own,
-    or the multiplexer serving a named profile). Best effort: the gateway's answer, or None when none
-    answered (no gateway, one that predates the verb, a timeout, no such Hermes seam here). Never
-    raises. Blocking: call it off the event loop. A request never waits longer than
-    ``_RECONCILE_TIMEOUT_SECS``: the nudge runs on a daemon worker that is abandoned (its answer
-    dropped) at the deadline, since a trickling answer can keep core's client reading past the
-    timeout it is given."""
-    try:
-        from hermes_cli.gateway_platform_live import reconcile_running_gateway_platforms
-    except Exception:
-        return None
+def _start_reconcile_worker(target_home) -> tuple[threading.Thread, list] | None:
+    """Start the daemon worker that asks the running gateway serving *target_home* to reconcile its
+    platforms now. The worker looks up Hermes' published seam itself, so starting it never waits on
+    that import either. Returns ``(worker, outcome)`` (the worker appends the gateway's answer to
+    *outcome*), or None when every worker slot is busy (a further nudge is skipped meanwhile) or when
+    the worker cannot start. Never raises. The worker releases its slot when it ends, whether or not
+    a caller still waits for it."""
     try:
         target_home = Path(target_home)
         profile_name = _profile_name(target_home)
-        deadline = time.monotonic() + _RECONCILE_TIMEOUT_SECS
         if not _reconcile_workers.acquire(blocking=False):
             logger.debug("push pairing: earlier gateway nudges still running; skipping this one")
             return None
@@ -133,6 +126,10 @@ def reconcile_running_gateway(target_home) -> dict | None:
 
         def work() -> None:
             try:
+                try:
+                    from hermes_cli.gateway_platform_live import reconcile_running_gateway_platforms
+                except Exception:
+                    return
                 outcome.append(reconcile_running_gateway_platforms(
                     profile_name, target_home, timeout=_RECONCILE_TIMEOUT_SECS))
             except Exception:
@@ -141,20 +138,45 @@ def reconcile_running_gateway(target_home) -> dict | None:
                 _reconcile_workers.release()
 
         worker = threading.Thread(target=work, name="hermes-mobile-reconcile", daemon=True)
-        wait = max(0.0, deadline - time.monotonic())
         try:
             worker.start()
         except Exception:
             _reconcile_workers.release()
             raise
-        worker.join(wait)
-        if worker.is_alive():
-            logger.debug("push pairing: gateway reconcile-platforms nudge passed its deadline")
-            return None
-        return outcome[0] if outcome else None
+        return worker, outcome
     except Exception:
         logger.debug("push pairing: gateway reconcile-platforms nudge failed", exc_info=True)
         return None
+
+
+def nudge_reconcile(target_home) -> None:
+    """Start the gateway reconcile-platforms nudge for *target_home* and return at once: a pairing
+    response never waits for the reconcile. The daemon worker keeps running after the response,
+    bounded by ``_RECONCILE_TIMEOUT_SECS`` and ``_RECONCILE_MAX_WORKERS``. Never raises."""
+    _start_reconcile_worker(target_home)
+
+
+def reconcile_running_gateway(target_home) -> dict | None:
+    """Ask the running gateway serving *target_home* to reconcile its platforms now, so the push
+    platform starts after a pairing and stops after an unpairing without a gateway restart.
+
+    Hermes' ``reconcile_running_gateway_platforms`` finds the gateway serving the profile (its own,
+    or the multiplexer serving a named profile). Best effort: the gateway's answer, or None when none
+    answered (no gateway, one that predates the verb, a timeout, no such Hermes seam here). Never
+    raises. Blocking: call it off the event loop. A caller never waits longer than
+    ``_RECONCILE_TIMEOUT_SECS``: the nudge runs on a daemon worker that is abandoned (its answer
+    dropped) at the deadline, since a trickling answer can keep core's client reading past the
+    timeout it is given."""
+    deadline = time.monotonic() + _RECONCILE_TIMEOUT_SECS
+    started = _start_reconcile_worker(target_home)
+    if started is None:
+        return None
+    worker, outcome = started
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        logger.debug("push pairing: gateway reconcile-platforms nudge passed its deadline")
+        return None
+    return outcome[0] if outcome else None
 
 
 def _invalid(field: str, rule: str = "") -> HTTPException:
@@ -215,8 +237,11 @@ async def post_pair(request: Request, profile: str | None = None):
         raise HTTPException(409, str(error)) from None
     except _pairing.PairingStorageError as error:
         raise HTTPException(503, str(error)) from None
-    # The gateway watches config.yaml and .env, not pairing.json: start push there now.
-    await run_in_threadpool(reconcile_running_gateway, target_home)
+    # The gateway watches config.yaml and .env, not pairing.json: nudge it to start push there now.
+    # The response does not wait for that reconcile: the pairing is already stored, the nudge runs
+    # on a daemon worker (bounded by its deadline and the worker cap) and the gateway starts push
+    # without a restart while the app polls /pair or its setup as before.
+    await run_in_threadpool(nudge_reconcile, target_home)
     return result
 
 

@@ -12,6 +12,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -738,14 +740,33 @@ def _install_reconcile_seam(monkeypatch, fake):
 _RECONCILED = {"applied": True, "changed": True, "started": ["push"], "platforms": {"push": "connected"}}
 
 
+def _wait_for(predicate, timeout=5.0):
+    """Poll *predicate* until it is truthy (or *timeout* passes); returns its last value."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value or time.monotonic() >= deadline:
+            return value
+        time.sleep(0.01)
+
+
+def _join_reconcile_workers(timeout=5.0):
+    """Wait for the daemon nudge workers a test started to end (each releases its slot)."""
+    for thread in threading.enumerate():
+        if thread.name == "hermes-mobile-reconcile" and thread is not threading.current_thread():
+            thread.join(timeout)
+
+
 def test_post_pair_reconciles_the_running_gateway_for_the_paired_home(monkeypatch, clean_env):
     fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     client, _ = _make_client()
     resp = client.post(PAIR, json={"relay_url": "https://relay.example"})
     assert resp.status_code == 200
     assert set(resp.json()) == {"install_key", "install_id", "preview_key", "relay_url", "source", "notifications_ready"}
-    assert fake.calls == [("default", clean_env, 15.0)]
+    # The nudge runs beside the response: wait for it, then for the worker to end.
+    assert _wait_for(lambda: fake.calls) == [("default", clean_env, 15.0)]
     assert fake.loop_running == [False]  # a blocking call, never on the event loop
+    _join_reconcile_workers()
 
 
 def test_post_pair_for_a_named_profile_names_that_profile(monkeypatch, clean_env):
@@ -755,7 +776,8 @@ def test_post_pair_for_a_named_profile_names_that_profile(monkeypatch, clean_env
     client, _ = _make_client()
     assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
     assert (work / "plugin-data" / "hermes-mobile-push" / "pairing.json").is_file()
-    assert fake.calls == [("work", work, 15.0)]
+    assert _wait_for(lambda: fake.calls) == [("work", work, 15.0)]
+    _join_reconcile_workers()
 
 
 def test_a_bound_profile_dashboard_reconciles_its_own_profile(monkeypatch, clean_env):
@@ -765,7 +787,109 @@ def test_a_bound_profile_dashboard_reconciles_its_own_profile(monkeypatch, clean
     fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam())
     client, _ = _make_client()
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
-    assert fake.calls == [("work", work, 15.0)]
+    assert _wait_for(lambda: fake.calls) == [("work", work, 15.0)]
+    _join_reconcile_workers()
+
+
+def test_post_pair_does_not_wait_for_a_slow_reconcile_and_push_still_starts(monkeypatch, clean_env):
+    """POST /pair answers as soon as the pairing is stored; the reconcile-platforms nudge (the call
+    that makes the gateway start push without a restart) runs on a worker the response does not wait
+    for, and still reaches the gateway and releases its slot afterwards."""
+    release = threading.Event()
+    fake = _FakeReconcileSeam()
+    original = fake.reconcile_running_gateway_platforms
+
+    def slow(profile_name, home, *, timeout=15.0):
+        original(profile_name, home, timeout=timeout)
+        release.wait(10)
+        return _RECONCILED
+
+    fake.reconcile_running_gateway_platforms = slow
+    _install_reconcile_seam(monkeypatch, fake)
+    client, api = _make_client()
+    monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 3.0)
+    try:
+        started = time.monotonic()
+        resp = client.post(PAIR, json={"relay_url": "https://relay.example"})
+        elapsed = time.monotonic() - started
+        assert resp.status_code == 200
+        assert set(resp.json()) == {"install_key", "install_id", "preview_key", "relay_url", "source", "notifications_ready"}
+        assert elapsed < 1.5, f"POST /pair waited {elapsed:.2f}s for the reconcile"
+        assert _wait_for(lambda: fake.calls) == [("default", clean_env, 3.0)]
+        assert not release.is_set()  # the nudge is still waiting on the slow gateway
+        assert client.get(PAIR).json()["paired"] is True  # pairing is already stored and readable
+    finally:
+        release.set()
+        _join_reconcile_workers()
+    assert not any(t.name == "hermes-mobile-reconcile" for t in threading.enumerate())  # slot back
+    monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 5.0)
+    assert api.pair_api.reconcile_running_gateway(clean_env) == _RECONCILED  # asks again
+    assert len(fake.calls) == 2
+
+
+def test_a_nudge_outliving_its_deadline_still_finishes_in_the_background(monkeypatch, clean_env):
+    """A reconcile slower than ``_RECONCILE_TIMEOUT_SECS`` keeps running after the response, ends on
+    its own (starting push there) and hands its worker slot back."""
+    started, release = threading.Event(), threading.Event()
+    fake = _FakeReconcileSeam()
+    original = fake.reconcile_running_gateway_platforms
+
+    def slow(profile_name, home, *, timeout=15.0):
+        original(profile_name, home, timeout=timeout)
+        started.set()
+        release.wait(10)
+        return _RECONCILED
+
+    fake.reconcile_running_gateway_platforms = slow
+    _install_reconcile_seam(monkeypatch, fake)
+    client, api = _make_client()
+    monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 0.2)
+    try:
+        assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+        assert started.wait(3.0)
+        time.sleep(0.35)  # past the 0.2 s deadline
+        assert any(t.name == "hermes-mobile-reconcile" for t in threading.enumerate())
+        release.set()
+        _join_reconcile_workers()
+        assert not any(t.name == "hermes-mobile-reconcile" for t in threading.enumerate())
+        monkeypatch.setattr(api.pair_api, "_RECONCILE_TIMEOUT_SECS", 5.0)
+        assert api.pair_api.reconcile_running_gateway(clean_env) == _RECONCILED  # slot released; asks again
+        assert [call[2] for call in fake.calls] == [0.2, 5.0]
+    finally:
+        release.set()
+        _join_reconcile_workers()
+
+
+def test_delete_pair_still_waits_for_the_stop_reconcile_answer(monkeypatch, clean_env):
+    """Unpairing keeps its stop semantics: DELETE /pair waits for the gateway's reconcile answer (up
+    to the deadline), unlike POST /pair which returns as soon as the pairing is stored."""
+    client, _ = _make_client()
+    assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+    _join_reconcile_workers()
+    release = threading.Event()
+    fake = _FakeReconcileSeam()
+    original = fake.reconcile_running_gateway_platforms
+
+    def slow(profile_name, home, *, timeout=15.0):
+        original(profile_name, home, timeout=timeout)
+        release.wait(10)
+        return {"applied": True, "stopped": ["push"]}
+
+    fake.reconcile_running_gateway_platforms = slow
+    _install_reconcile_seam(monkeypatch, fake)
+    timer = threading.Timer(0.3, release.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        resp = client.delete(PAIR)
+        elapsed = time.monotonic() - started
+    finally:
+        timer.cancel()
+        release.set()
+        _join_reconcile_workers()
+    assert resp.status_code == 200 and resp.json()["paired"] is False
+    assert fake.calls == [("default", clean_env, 15.0)]
+    assert elapsed >= 0.25, elapsed  # the response waited for the gateway's answer
 
 
 @pytest.mark.parametrize("profile", [None, "work"])
@@ -774,6 +898,7 @@ def test_delete_pair_reconciles_the_running_gateway(monkeypatch, clean_env, prof
     client, _ = _make_client()
     query = "" if profile is None else "?profile=work"
     assert client.post(PAIR + query, json={"relay_url": "https://relay.example"}).status_code == 200
+    _join_reconcile_workers()
     fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({target: {"applied": True}}))
     resp = client.delete(PAIR + query)
     assert resp.status_code == 200 and resp.json()["paired"] is False
@@ -789,7 +914,8 @@ def test_a_failing_gateway_nudge_never_fails_pairing(monkeypatch, clean_env, rai
     assert posted.status_code == 200 and posted.json()["notifications_ready"] is True
     deleted = client.delete(PAIR)
     assert deleted.status_code == 200 and deleted.json()["paired"] is False
-    assert len(fake.calls) == 2
+    assert _wait_for(lambda: len(fake.calls) == 2)
+    _join_reconcile_workers()
 
 
 def test_no_running_gateway_is_not_an_error(monkeypatch, clean_env):
@@ -797,7 +923,8 @@ def test_no_running_gateway_is_not_an_error(monkeypatch, clean_env):
     client, api = _make_client()
     assert client.post(PAIR + "?profile=work", json={"relay_url": "https://relay.example"}).status_code == 200
     assert client.delete(PAIR + "?profile=work").status_code == 200
-    assert len(fake.calls) == 2  # one ask per request
+    assert _wait_for(lambda: len(fake.calls) == 2)  # one ask per request
+    _join_reconcile_workers()
     assert api.pair_api.reconcile_running_gateway(clean_env) is None
 
 
@@ -811,6 +938,7 @@ def test_without_the_reconcile_seam_pairing_still_works(monkeypatch, clean_env, 
     assert api.pair_api.reconcile_running_gateway(clean_env) is None
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
     assert client.delete(PAIR).status_code == 200
+    _join_reconcile_workers()
 
 
 def test_the_reconcile_keeps_its_15_second_deadline_and_never_reads_private_gateway_modules():
@@ -993,6 +1121,7 @@ def test_rejected_pair_requests_do_not_reconcile(monkeypatch, clean_env, body, s
 def test_non_json_and_conflicting_pair_requests_do_not_reconcile(monkeypatch, clean_env):
     client, _ = _make_client()
     assert client.post(PAIR, json={"relay_url": "https://relay.example"}).status_code == 200
+    _join_reconcile_workers()
     fake = _install_reconcile_seam(monkeypatch, _FakeReconcileSeam({clean_env: _RECONCILED}))
     body = json.dumps({"relay_url": "https://relay.example"}).encode()
     assert client.post(PAIR, content=body, headers={"Content-Type": "text/plain"}).status_code == 415
@@ -1240,6 +1369,15 @@ def settled_push_state(expected, seconds=20.0):
     return state
 
 
+def wait_for_ask(seen, seconds=20.0):
+    # POST /pair schedules its reconcile on a worker its response does not wait for: wait, bounded,
+    # until that ask landed before reading it.
+    deadline = time.monotonic() + seconds
+    while len(asks) <= seen and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return asks[seen:]
+
+
 url = "/api/plugins/hermes-mobile-app-connector/pair" + (f"?profile={profile}" if profile else "")
 pairing = target / "plugin-data" / "hermes-mobile-push" / "pairing.json"
 steps = {}
@@ -1250,8 +1388,9 @@ for name, call, expected in (
 ):
     seen = len(asks)
     resp = call()
-    steps[name] = {"status": resp.status_code, "push": settled_push_state(expected),
-                   "paired_file": pairing.is_file(), "asks": asks[seen:]}
+    push = settled_push_state(expected)
+    steps[name] = {"status": resp.status_code, "push": push,
+                   "paired_file": pairing.is_file(), "asks": wait_for_ask(seen)}
 srv.shutdown()
 Path(out_path).write_text(json.dumps({"before": before, "steps": steps, "root": str(root), "target": str(target)}))
 os._exit(0)

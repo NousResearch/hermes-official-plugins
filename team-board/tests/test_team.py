@@ -682,6 +682,17 @@ def _registered(office, tmp_path, monkeypatch, keys, reads_fail, flip_after_read
         register_rpc=rpcs.__setitem__, register_tool=lambda name, _set, _schema, handler, **_: tools.update({name: handler}),
         register_hook=lambda *_, **__: None)
     register(ctx)
+    raw = dict(rpcs)
+
+    def as_the_page(name, handler):
+        # The page sends the board it shows with every change; a test that names none means the board as it is now.
+        def call(params, **kw):
+            if name in ("act", "role", "switch", "connect") and "board" not in params:
+                params = {**params, "board": raw["teams"]({}).get("board")}
+            return handler(params, **kw)
+        return call
+
+    rpcs.update({name: as_the_page(name, handler) for name, handler in raw.items()})
     return rpcs, tools, state, cfg
 
 
@@ -1053,10 +1064,10 @@ def test_a_chat_attaching_while_the_key_is_renewed_is_offered_again_not_lost(off
 def test_a_change_made_on_a_board_that_has_since_moved_is_never_made_on_the_new_one(office, tmp_path, monkeypatch):
     settings = []
     rpcs, _, state, _ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, [False], [None], settings)
-    seen = rpcs["board"]({})["team"]
+    seen = rpcs["board"]({})["board"]
     assert seen == "team-1"
-    moved = rpcs["connect"]({"from": seen, "name": "Finance"})
-    assert moved["team"] != seen
+    moved = rpcs["connect"]({"board": seen, "name": "Finance"})
+    assert moved["board"] != seen
     before = json.dumps(office.linear.issues, sort_keys=True, default=str)
 
     # Clicks made on the team-1 board, arriving after the move: refused, nothing written anywhere.
@@ -1065,8 +1076,44 @@ def test_a_change_made_on_a_board_that_has_since_moved_is_never_made_on_the_new_
                          ("switch", {"auto_start": True}),
                          ("connect", {"team": "team-1"}),
                          ("connect", {"name": "Another"})]:
-        assert "meanwhile" in rpcs[name]({**params, "team": seen, "from": seen})["refused"], name
+        assert "meanwhile" in rpcs[name]({**params, "board": seen})["refused"], name
     assert json.dumps(office.linear.issues, sort_keys=True, default=str) == before
-    assert state.get("owner")["team"] == moved["team"] and ("auto_start", True) not in settings
-    # The same clicks on the board as it is now go through.
-    assert rpcs["act"]({"action": "launch", "args": {"title": "For Finance"}, "team": moved["team"]})["tasks"]
+    assert state.get("owner")["team"] == moved["board"] and ("auto_start", True) not in settings
+    # The same clicks on the board as it is now go through; a click on the sample board never reaches Linear.
+    assert rpcs["act"]({"action": "launch", "args": {"title": "For Finance"}, "board": moved["board"]})["tasks"]
+    for name, params in [("act", {"action": "launch", "args": {"title": "For the sample"}}),
+                         ("connect", {"team": "team-1"}), ("switch", {"auto_start": True})]:
+        assert "meanwhile" in rpcs[name]({**params, "board": "sample"})["refused"], name
+        assert "meanwhile" in rpcs[name]({**params, "board": None})["refused"], name
+
+
+def test_a_switch_made_on_a_board_never_lands_after_the_board_moved(office, tmp_path, monkeypatch):
+    import threading
+
+    paused, go = threading.Event(), threading.Event()
+
+    class Settings(list):
+        def append(self, item):
+            if item == ("auto_follow_up", True) and not paused.is_set():  # team-1's switch is slow to write
+                paused.set()
+                go.wait(3)
+            super().append(item)
+
+    settings = Settings()
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, [False], [None], settings)
+    seen = rpcs["board"]({})["board"]
+    on = threading.Thread(target=rpcs["switch"], args=({"auto_follow_up": True, "board": seen},))
+    on.start()
+    assert paused.wait(10)
+    moved = []
+    move = threading.Thread(target=lambda: moved.append(rpcs["connect"]({"board": seen, "name": "Finance"})))
+    move.start()
+    move.join(1)  # a Connect that does not wait for the switch moves the board here
+    go.set()
+    on.join(10)
+    move.join(10)
+    new = moved[0]["board"]
+    assert rpcs["switch"]({"auto_follow_up": False, "board": new})["switches"]["auto_follow_up"] is False
+    # Whatever order they ran in, team-1's switch came before the move: it never overrides the newer choice.
+    assert [v for n, v in settings if n == "auto_follow_up"][-1] is False
+    assert [n for n, _ in settings].index("auto_follow_up") < [n for n, v in settings].index("team")

@@ -11,7 +11,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { type FormEvent, type ReactNode, useState } from 'react'
 
-import { api, showing, follow, reason, Refused } from './api'
+import { api, follow, reason, Refused } from './api'
 import { Connect } from './connect'
 import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
@@ -44,7 +44,8 @@ function Page() {
   const elsewhere = error instanceof Refused ? error.elsewhere : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
   const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
-  showing(view)
+  // The board this render shows. Each click below carries it, through every step it takes.
+  const board = view?.board ?? ''
 
   /** Runs one request, shows its board at once, and explains a refusal. */
   const update = async <T extends BoardView>(request: () => Promise<T>): Promise<null | T> => {
@@ -67,7 +68,7 @@ function Page() {
   const run = async (action: string, task: null | string, args: Record<string, unknown> = {}) => {
     // What the person was looking at when they clicked, so a click on an older picture is not acted on.
     const seen = queryClient.getQueryData<BoardView>(key)?.tasks.find(t => t.id === task)?.version
-    const next = await update(() => api.act(as, action, task, { ...args, seen }))
+    const next = await update(() => api.act(board, as, action, task, { ...args, seen }))
     follow(next ?? {})
 
     return next
@@ -92,7 +93,7 @@ function Page() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520, padding: 24 }}>
         {side?.kind === 'connect' ? (
-          <Connect onBack={() => setSide(null)} onDone={next => (queryClient.setQueryData(key, next), setSide(null))} />
+          <Connect board={null} onBack={() => setSide(null)} onDone={next => (queryClient.setQueryData(key, next), setSide(null))} />
         ) : (
           <>
             <p style={{ color: text.quiet, fontSize: 13, margin: 0 }}>
@@ -119,6 +120,7 @@ function Page() {
   if (side?.kind === 'connect') {
     instead = (
       <Connect
+        board={board}
         onBack={() => setSide(null)}
         onDone={next => {
           queryClient.setQueryData(key, next)
@@ -129,11 +131,11 @@ function Page() {
   } else if (person) {
     instead = (
       <PersonDetail
-        key={person.id}
+        key={`${board} ${person.id}`}
         onBack={() => setSide(null)}
-        onSave={async (...role) => (await update(() => api.role(...role))) !== null}
+        onSave={async (...role) => (await update(() => api.role(board, ...role))) !== null}
         onSelect={openTask}
-        onSwitch={change => void update(() => api.switches(as, change))}
+        onSwitch={change => void update(() => api.switches(board, as, change))}
         person={person}
         view={view}
       />
@@ -152,7 +154,8 @@ function Page() {
           padding: '12px 16px'
         }}
       >
-        <Request busy={busy} onLaunch={launch} view={view} />
+        {/* What you were typing belongs to the board you typed it on. */}
+        <Request busy={busy} key={board} onLaunch={launch} view={view} />
         <div style={{ alignItems: 'center', display: 'flex', gap: 12, marginLeft: 'auto', minHeight: 34 }}>
           {view.sample && (
             <>
@@ -208,7 +211,7 @@ function Page() {
         ) : (
           <Columns onSelect={openTask} selected={selected} view={view} />
         )}
-        <Panel act={act} busy={busy} instead={instead} onSelect={openTask} selected={selected} view={view} />
+        <Panel act={act} busy={busy} instead={instead} key={board} onSelect={openTask} selected={selected} view={view} />
       </div>
     </div>
   )

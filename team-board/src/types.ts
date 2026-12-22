@@ -78,8 +78,8 @@ export interface BoardView {
   switches?: { auto_follow_up: boolean; auto_start: boolean }
   /** Linear could not be read just now; this is the last board that could. */
   problem?: string
-  /** The Linear team this board is; absent on the sample board. */
-  team?: string
+  /** Which board this is: its Linear team, or "sample". */
+  board: string
 }
 
 export interface Launch {
@@ -98,6 +98,8 @@ export interface Orders {
 export type ActResult = BoardView & Orders
 
 export interface TeamsResult {
+  /** The board this picker was opened on. */
+  board: string
   connected: boolean
   teams: Array<{ id: string; key: string; name: string }>
 }

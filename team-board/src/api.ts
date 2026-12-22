@@ -28,19 +28,19 @@ async function call<T>(method: string, params: Record<string, unknown> = {}, tim
   return answer
 }
 
-/** The team of the board on screen. Every change carries it, so none lands on a board that moved in the meantime. */
-let shown: null | string = null
-export const showing = (view: Pick<BoardView, 'team'> | undefined) => void (shown = view?.team ?? null)
-
+/**
+ * Every change names the board it was made on (`board`, as that board was rendered), so none is ever made on a board
+ * that changed in the meantime: the plugin refuses it, untouched.
+ */
 export const api = {
-  act: (as: string, action: string, task: null | string, args: Record<string, unknown>) =>
-    call<ActResult>('act', { action, args, as, task, team: shown }),
+  act: (board: string, as: string, action: string, task: null | string, args: Record<string, unknown>) =>
+    call<ActResult>('act', { action, args, as, board, task }),
   board: (as: string) => call<BoardView>('board', { as }),
-  connect: (team: string, name: string) => call<BoardView>('connect', { from: shown, name, team }),
-  role: (person: string, manager: null | string, title: string, focus: string[]) =>
-    call<BoardView>('role', { focus, manager, person, team: shown, title }),
-  switches: (as: string, change: Record<string, boolean>) =>
-    call<BoardView>('switch', { as, ...change, team: shown }),
+  connect: (board: string, team: string, name: string) => call<BoardView>('connect', { board, name, team }),
+  role: (board: string, person: string, manager: null | string, title: string, focus: string[]) =>
+    call<BoardView>('role', { board, focus, manager, person, title }),
+  switches: (board: string, as: string, change: Record<string, boolean>) =>
+    call<BoardView>('switch', { as, board, ...change }),
   teams: () => call<TeamsResult>('teams'),
   tick: () => call<Orders>('tick')
 }

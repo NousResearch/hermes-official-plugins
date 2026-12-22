@@ -56,7 +56,7 @@ def register(ctx) -> None:
     from .store import LinearStore, create_team
     from .team import LinearTeam, Replaced, Switches, busy_elsewhere
 
-    lock = threading.Lock()
+    lock = threading.RLock()  # Connect, the switches and choosing a connection; taken before any connection's lock
     runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
     sample = SampleTeam()
     live: list[LinearTeam] = []  # the one connection this Hermes has
@@ -113,13 +113,19 @@ def register(ctx) -> None:
     def board(p):
         return current(lambda now: now.view(p.get("as", "")))
 
+    def identity(now) -> str:
+        """Which board this is: its Linear team, or the sample one. Every change says which board it was made on."""
+        return getattr(now, "team_id", None) or "sample"
+
     def meant(p):
-        """The board a change from the page was meant for: the one it showed, or none if the board moved since."""
-        now = team()
-        if p.get("team") and p["team"] != getattr(now, "team_id", None):
-            raise FlowError("The board moved to another team meanwhile, so nothing was changed. Have a look, and ask "
-                            "again if you still want this.")
-        return now
+        """The board a change was made on, if it is still the one here. (Once past this, a Connect only retires that
+        connection, which then refuses before reading or writing anything: nothing lands anywhere else.)"""
+        with lock:
+            now = team()
+            if p.get("board") != identity(now):
+                raise FlowError("The board changed to another team meanwhile, so nothing was changed. Have a look, "
+                                "and ask again if you still want this.")
+            return now
 
     def act(p):
         return meant(p).act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
@@ -131,11 +137,12 @@ def register(ctx) -> None:
             return {"yours": False}
 
     def switch(p):
-        if (now := meant(p)) is not sample:
-            now.ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
-        for name in ("auto_start", "auto_follow_up"):
-            if isinstance(p.get(name), bool):
-                ctx.set_config(name, p[name])
+        with lock:  # checked and written in one step, so no Connect comes in between
+            if (now := meant(p)) is not sample:
+                now.ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
+            for name in ("auto_start", "auto_follow_up"):
+                if isinstance(p.get(name), bool):
+                    ctx.set_config(name, p[name])
         return board(p)
 
     def role(p):
@@ -143,10 +150,11 @@ def register(ctx) -> None:
         return board(p)
 
     def teams(_):
+        here = identity(team())  # a Connect from this picker is made only on the board it was picked on
         if not key():
-            return {"connected": False, "teams": []}
+            return {"connected": False, "teams": [], "board": here}
         rows = Linear(key).query("query { teams(first: 250) { nodes { id name key } } }")["teams"]["nodes"]
-        return {"connected": True, "teams": rows}
+        return {"connected": True, "teams": rows, "board": here}
 
     def connect(p):
         """Where the board's Linear key, or team, changes. Only ever for the person whose board this Hermes's is."""
@@ -163,9 +171,7 @@ def register(ctx) -> None:
         with lock:
             old = live[0] if live else None
             check(wanted)
-            if p.get("from") and p["from"] != (ctx.state.get("owner") or {}).get("team"):
-                # Asked for while looking at a board this Hermes has since left: another Connect came first. (A page
-                # that could show no board, say after a revoked key, says nothing and may always connect.)
+            if p.get("board") != identity(team()):  # another Connect came first
                 raise FlowError("The board was connected meanwhile, so nothing was changed. Have a look, and connect "
                                 "again if you still want this.")
             chosen = wanted or create_team(linear, str(p.get("name", "")))

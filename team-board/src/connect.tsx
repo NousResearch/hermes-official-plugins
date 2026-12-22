@@ -1,14 +1,30 @@
 /** Leaving the sample team: pick the Linear team the board lives in, or make a new one. */
 import { Button, Codicon, useQuery } from '@hermes/plugin-sdk'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api, reason } from './api'
 import { field, text } from './look'
 import type { BoardView } from './types'
 
 /** Also where a new Linear key, or another team, takes effect: the board keeps its key until you connect again. */
-export function Connect({ onBack, onDone }: { onBack: () => void; onDone: (view: BoardView) => void }) {
+export function Connect({
+  board: shown,
+  onBack,
+  onDone
+}: {
+  /** The board on screen, or null when none could be shown (then the one this picker first found). */
+  board: null | string
+  onBack: () => void
+  onDone: (view: BoardView) => void
+}) {
   const { data, error } = useQuery({ queryFn: api.teams, queryKey: ['team-board', 'teams'], refetchInterval: 5000 })
+  // Connecting changes the board this picker was opened on, or nothing: never one connected since.
+  const [board, setBoard] = useState(shown)
+  useEffect(() => {
+    if (board === null && data) {
+      setBoard(data.board)
+    }
+  }, [board, data])
   const [team, setTeam] = useState('')
   const [name, setName] = useState('Team Board')
   const [busy, setBusy] = useState(false)
@@ -18,7 +34,7 @@ export function Connect({ onBack, onDone }: { onBack: () => void; onDone: (view:
     setProblem('')
 
     try {
-      onDone(await api.connect(team, name))
+      onDone(await api.connect(board ?? '', team, name))
     } catch (e) {
       setProblem(reason(e))
       setBusy(false)

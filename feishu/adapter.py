@@ -1225,6 +1225,22 @@ _WS_STUCK_BUSY_LIMIT_SECONDS = 1800.0  # ... but a wedged session must not keep 
 _WS_CONNECT_PER_IP_TIMEOUT = 4.0
 
 
+def _env_websocket_proxy(uri: str) -> "Optional[str]":
+    """The proxy the standard proxy environment (``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY``) picks for *uri*.
+
+    ``lark_oapi`` 1.9 passes ``proxy=None`` to ``websockets>=15`` so the WS dial never uses a proxy,
+    while its REST calls do. Behind a TUN/Fake-IP proxy the endpoint resolves to an address only the
+    proxy can route, so that direct dial times out in the handshake. None when no proxy applies, or
+    when ``websockets`` is older than 15 and has no proxy support.
+    """
+    try:
+        from websockets.uri import get_proxy, parse_uri
+
+        return get_proxy(parse_uri(uri))
+    except Exception:
+        return None
+
+
 async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:
     """Dial each resolved IP behind the WS endpoint instead of whichever the resolver listed first.
 
@@ -1339,6 +1355,12 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             # A bare URI (the SDK's call shape) dials through the per-IP failover; anything else
             # (extra positionals, an already-pinned host) passes through untouched.
             if len(args) == 1 and isinstance(args[0], str):
+                # The SDK's explicit ``proxy=None`` opts out of proxies for the WS dial; honor the
+                # proxy environment instead, and let the proxy resolve the endpoint (no IP failover).
+                if "proxy" in kwargs and kwargs["proxy"] is None:
+                    kwargs["proxy"] = _env_websocket_proxy(args[0])
+                if kwargs.get("proxy") is not None:
+                    return real_connect(*args, **kwargs)
                 return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 

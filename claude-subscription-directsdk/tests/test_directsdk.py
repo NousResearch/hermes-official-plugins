@@ -200,6 +200,17 @@ class Contract(unittest.TestCase):
                 self.assertEqual(client.chat.completions.create(**req).choices[0].message.content, "done")
             client.close()
 
+    def test_reply_names_the_model_that_answered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.client(tmp)
+            req = dict(self.request(), model="opus")
+            for named, expected in (("'model':'claude-opus-5-6',", "claude-opus-5-6"), ("", "opus")):
+                (Path(tmp) / "native.py").write_text(FAKE.replace("'model':'sonnet',", named))
+                with self.subTest(expected=expected):
+                    self.assertEqual(client.chat.completions.create(**req).model, expected)
+                    self.assertEqual(list(client.chat.completions.create(**req, stream=True))[-1].model, expected)
+            client.close()
+
     def test_tool_outside_the_inventory_reaches_the_host(self):
         """Hermes Tool Search defers MCP tools behind tool_search/tool_describe/tool_call, so they
         are not in this request's inventory. Claude sometimes calls one directly by the name it read

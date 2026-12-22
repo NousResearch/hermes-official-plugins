@@ -880,9 +880,20 @@ def _store_delivery(content, metadata):
     with open_persistence(profile_scope()) as store:
         store.sessions.create(NewSession(session_id=session_id, source=source))
         store.messages.append(session_id, NewMessage(role="assistant", content=str(content)))
-        title = _first_string(metadata, ("subtitle", "job_name", "job", "name"))
+        title = (_first_string(metadata, ("subtitle", "job_name", "job", "name"))
+                 or ("Scheduled delivery" if is_cron else "Push delivery"))
         try:
-            store.sessions.set_title(session_id, title or ("Scheduled delivery" if is_cron else "Push delivery"))
+            from persistence.conversation.sessions import TitleConflict
+            # Session titles are unique, so a repeat delivery takes its lineage's
+            # next "#N"; retrying covers a concurrent delivery claiming it first.
+            for attempt in range(3):
+                try:
+                    store.sessions.set_title(session_id, title)
+                    break
+                except TitleConflict:
+                    if attempt == 2:
+                        raise
+                    title = store.sessions.next_title_in_lineage(title)
         except Exception:
             # Duplicate/invalid titles (e.g. TitleConflict) must not discard a saved route.
             logger.debug("Push delivery title unavailable", exc_info=True)

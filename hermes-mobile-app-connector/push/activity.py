@@ -80,6 +80,9 @@ DROPPED_TURNS = 64
 # What a relay last holds after a report that got no clear answer: unknown, so
 # it matches no snapshot and the next one is posted, idle included.
 UNCONFIRMED = object()
+# How long unload() waits for the worker to exit. The worker only sits here when
+# a post is in flight; once the post returns it checks the stop flag and exits.
+UNLOAD_JOIN_SECONDS = 5.0
 
 THINKING, TOOL, WRITING, WAITING = "thinking", "tool", "writing", "waiting"
 
@@ -176,6 +179,9 @@ class Tracker:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._worker = None
+        # Set by unload() so the worker exits and a late hook never starts a new one;
+        # on a plugin reload the gateway makes a new Tracker, so this is one-way.
+        self._stop = False
         self._sessions = {}  # session id -> agent state, including its relay and turn id
         self._dropped = {}  # turn id -> (started_at, tool_calls) of a turn dropped as silent
         self._relays = {}  # (url, install key) -> its profile label and what was last posted there
@@ -251,16 +257,29 @@ class Tracker:
         self._kick()
 
     def unload(self):
-        """The plugin unloads: say idle now, best effort, without the worker."""
+        """The plugin unloads: say idle now, best effort, then stop the worker so a
+        gateway reload (hermes-agent#170974, this plugin's issue #1073) does not
+        leak a ``hermes-push-activity`` thread (and its pinned module copy) per
+        reload. A late hook that calls ``_kick`` after this never starts a new worker.
+        """
         with self._lock:
             self._sessions.clear()
             snapshots = [(relay, self._snapshot(relay)) for relay, install in self._relays.items()
                          if install["essentials"] not in (None, ())]
+            self._stop = True
+            worker = self._worker
         for relay, snapshot in snapshots:
             try:
                 self._post(relay, snapshot)
             except Exception:
                 logger.debug("Could not report idle on unload", exc_info=True)
+        # Wake the worker outside the lock so it can exit; join under a bound in
+        # case a post to another relay is still in flight (REQUEST_TIMEOUT_SECONDS).
+        # Never join from inside the worker itself (unload called from a hook on
+        # that thread would deadlock).
+        self._wake.set()
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=UNLOAD_JOIN_SECONDS)
 
     def _update(self, session_id, turn_id="", *, status, tool=False):
         with self._lock:
@@ -402,8 +421,12 @@ class Tracker:
 
     def _kick(self):
         self._wake.set()
+        if self._stop:
+            return  # Unloaded: a late hook never spawns a zombie worker.
         if self._worker is None or not self._worker.is_alive():
             with self._lock:
+                if self._stop:
+                    return
                 if self._worker is None or not self._worker.is_alive():
                     self._worker = threading.Thread(target=self._run, daemon=True, name="hermes-push-activity")
                     self._worker.start()
@@ -411,11 +434,15 @@ class Tracker:
     def _run(self):
         while True:
             self._wake.clear()
+            if self._stop:
+                return
             try:
                 wait = self.flush()
             except Exception:
                 logger.warning("Live Activity report failed", exc_info=True)
                 wait = RETRY_SECONDS
+            if self._stop:
+                return
             self._wake.wait(timeout=wait)
 
     def _post_http(self, relay, snapshot):

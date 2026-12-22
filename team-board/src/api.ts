@@ -5,25 +5,24 @@ import type { ActResult, BoardView, Launch, Orders, TeamsResult } from './types'
 
 /** Written for the person using the board; show it as is. */
 export class Refused extends Error {
-  /** Set when this Hermes still has agents working for someone else: their name, and the team to connect to. */
+  /** Set when this Hermes's board is someone else's: their name. */
   constructor(
     message: string,
-    readonly elsewhere: null | string = null,
-    readonly team: null | string = null
+    readonly elsewhere: null | string = null
   ) {
     super(message)
   }
 }
 
 async function call<T>(method: string, params: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<T> {
-  const answer = await host.request<T & { elsewhere?: null | string; refused?: string; team?: null | string }>(
+  const answer = await host.request<T & { elsewhere?: null | string; refused?: string }>(
     `plugin.team-board.${method}`,
     params,
     timeoutMs
   )
 
   if (answer.refused) {
-    throw new Refused(answer.refused, answer.elsewhere ?? null, answer.team ?? null)
+    throw new Refused(answer.refused, answer.elsewhere ?? null)
   }
 
   return answer
@@ -33,8 +32,7 @@ export const api = {
   act: (as: string, action: string, task: null | string, args: Record<string, unknown>) =>
     call<ActResult>('act', { action, args, as, task }),
   board: (as: string) => call<BoardView>('board', { as }),
-  /** `stop` also stops the agents this Hermes still runs for someone else, in the same step. */
-  connect: (team: string, name: string, stop = false) => call<BoardView & Orders>('connect', { name, stop, team }),
+  connect: (team: string, name: string) => call<BoardView>('connect', { name, team }),
   role: (person: string, manager: null | string, title: string, focus: string[]) =>
     call<BoardView>('role', { focus, manager, person, title }),
   switches: (as: string, change: Record<string, boolean>) => call<BoardView>('switch', { as, ...change }),

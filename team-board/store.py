@@ -448,7 +448,10 @@ class LinearStore:
 
     def setup(self) -> None:
         """Prepare a Linear team for the board. Safe to run again: it only adds what is missing."""
-        self._load_team()
+        org = self._load_team()  # also learns who is signed in
+        if self.me not in org.people:
+            raise LinearError("You are not a member of this Linear team. Join it in Linear, then connect again.",
+                              refused=True)
         self._linear.change([Change("workflowStateCreate", "WorkflowStateCreateInput",
                                     {"teamId": self._team, "type": category, "name": name, "color": color})
                              for category, name, color in (*STATES.values(), STAGED) if name not in self._states])

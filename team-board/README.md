@@ -56,12 +56,11 @@ A task you planned yourself, or stopped the agent on, never starts by itself aga
 ## Good to know
 
 - Your Hermes takes part while Desktop is open. While it is closed you show as offline and your tasks wait.
-- The board keeps the Linear key it was connected with. A new key (or another team) takes effect when you press
-  **Connect again**; connecting as yourself keeps everything waiting on this computer.
-- One Hermes works for one person on one team at a time. While its agents are on your tasks, connecting as someone
-  else or to another team is refused, so nothing of yours is handed in, stopped or started under another name. The
-  page offers to stop those agents and connect in one step. A different person starts with the automatic switches
-  off.
+- One Hermes per person: a Hermes's board is the first person's who connects it, for good. Someone else (by
+  connecting, or with their key in Settings) is refused and nothing changes; they use their own Hermes profile.
+- The board keeps the Linear key it was connected with. A renewed key, or another team, takes effect when you press
+  **Connect again**; everything waiting on this computer is kept. Moving the board to another team waits until your
+  agents here are done.
 - Changes by others arrive within about 15 seconds. On a team with more than about 500 issues (finished ones count
   too) the board reads Linear less often, so reading it stays within the hourly limit Linear sets for each person.
 - Use one Hermes per person. Two computers with the same Linear key would report over each other.

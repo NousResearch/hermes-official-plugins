@@ -42,7 +42,6 @@ function Page() {
 
   // This Hermes still works for someone else: nothing of theirs is shown, only the way to free it.
   const elsewhere = error instanceof Refused ? error.elsewhere : null
-  const elsewhereTeam = error instanceof Refused ? error.team : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
   const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
 
@@ -89,33 +88,32 @@ function Page() {
 
   if (elsewhere) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520, padding: 24 }}>
-        <p style={{ color: text.soft, fontSize: 13, lineHeight: 1.5, margin: 0 }}>{reason(error)}</p>
-        <div>
-          <Button
-            disabled={busy}
-            onClick={() =>
-              void update(async () => {
-                const next = await api.connect(elsewhereTeam ?? '', '', true)
-                follow(next)
-
-                return next
-              })
-            }
-            size="sm"
-            variant="secondary"
-          >
-            Stop {elsewhere}'s agents and continue
-          </Button>
-        </div>
-      </div>
+      <p style={{ color: text.soft, fontSize: 13, lineHeight: 1.5, margin: 0, maxWidth: 520, padding: 24 }}>
+        {reason(error)}
+      </p>
     )
   }
 
   if (!view) {
+    // Nothing to show yet, or Linear stopped accepting the key: connecting again is always one click away.
     return (
-      <div style={{ color: text.quiet, fontSize: 13, padding: 24 }}>
-        {error ? `The team board could not load. ${reason(error)}` : 'Loading the team…'}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520, padding: 24 }}>
+        {side?.kind === 'connect' ? (
+          <Connect onBack={() => setSide(null)} onDone={next => (queryClient.setQueryData(key, next), setSide(null))} />
+        ) : (
+          <>
+            <p style={{ color: text.quiet, fontSize: 13, margin: 0 }}>
+              {error ? `The team board could not load. ${reason(error)}` : 'Loading the team…'}
+            </p>
+            {error && (
+              <div>
+                <Button onClick={() => setSide({ kind: 'connect' })} size="sm" variant="secondary">
+                  Connect again
+                </Button>
+              </div>
+            )}
+          </>
+        )}
       </div>
     )
   }
@@ -130,7 +128,6 @@ function Page() {
       <Connect
         onBack={() => setSide(null)}
         onDone={next => {
-          follow(next)
           queryClient.setQueryData(key, next)
           setSide({ id: next.me, kind: 'person' })
         }}

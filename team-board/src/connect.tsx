@@ -2,28 +2,24 @@
 import { Button, Codicon, useQuery } from '@hermes/plugin-sdk'
 import { useState } from 'react'
 
-import { api, reason, Refused } from './api'
+import { api, reason } from './api'
 import { field, text } from './look'
-import type { BoardView, Orders } from './types'
+import type { BoardView } from './types'
 
 /** Also where a new Linear key, or another team, takes effect: the board keeps its key until you connect again. */
-export function Connect({ onBack, onDone }: { onBack: () => void; onDone: (view: BoardView & Orders) => void }) {
+export function Connect({ onBack, onDone }: { onBack: () => void; onDone: (view: BoardView) => void }) {
   const { data, error } = useQuery({ queryFn: api.teams, queryKey: ['team-board', 'teams'], refetchInterval: 5000 })
   const [team, setTeam] = useState('')
   const [name, setName] = useState('Team Board')
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState('')
-  // Someone else's agents still work on this Hermes: connecting can stop them in the same step.
-  const [busyFor, setBusyFor] = useState<null | string>(null)
-
-  const connect = async (stop = false) => {
+  const connect = async () => {
     setBusy(true)
     setProblem('')
 
     try {
-      onDone(await api.connect(team, name, stop))
+      onDone(await api.connect(team, name))
     } catch (e) {
-      setBusyFor(e instanceof Refused ? e.elsewhere : null)
       setProblem(reason(e))
       setBusy(false)
     }
@@ -68,13 +64,7 @@ export function Connect({ onBack, onDone }: { onBack: () => void; onDone: (view:
         </>
       )}
       {problem && <p style={{ color: 'var(--ui-red)', fontSize: 12.5, margin: 0 }}>{problem}</p>}
-      {busyFor && (
-        <div>
-          <Button disabled={busy} onClick={() => void connect(true)} size="sm" variant="secondary">
-            Stop {busyFor}'s agents and connect
-          </Button>
-        </div>
-      )}
+
     </div>
   )
 }

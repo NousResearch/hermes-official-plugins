@@ -79,11 +79,11 @@ class Memory(Protocol):
 class LinearTeam:
     def __init__(self, store: LinearStore, mind: Mind, runs: Runs, *, memory: Memory, switches: Callable[[], Switches],
                  spawn: Callable[[Callable[[], None]], None], clock: Callable[[], float] = time.time,
-                 owner: Memory | None = None, on_new_person: Callable[[], None] = lambda: None):
+                 owner: Memory | None = None):
         self._store, self._mind, self._runs, self._switches = store, mind, runs, switches
-        #: Which person and team this Hermes works for: kept for the whole computer, not per team.
-        self._owner, self._on_new_person = owner if owner is not None else memory, on_new_person
-        self._elsewhere: Elsewhere | None = None
+        #: Whose board this Hermes's is, and on which team: kept for the whole computer, not per team.
+        self._owner = owner if owner is not None else memory
+        self._elsewhere: LinearError | None = None
         self._retired = False
         store.gate = self._belongs_here
         self._memory, self._spawn, self._clock = memory, spawn, clock
@@ -289,22 +289,22 @@ class LinearTeam:
              "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
 
     def _belongs_here(self, me: str, name: str = "") -> None:
-        """One Hermes works for one person on one team at a time.
-
-        Asked by the store as soon as Linear says who the key belongs to, before anything is read further, replayed
-        or written. While this Hermes's agents are still on another person's (or another team's) tasks, this
-        connection refuses everything, every time, until those agents finish or are stopped here. Switching to a
-        different person also turns the automatic switches off: they were the last person's choice.
-        """
+        """Asked by the store as soon as Linear says who the key belongs to, before anything is read further, replayed
+        or written: a board that is someone else's refuses everything, every time."""
         if busy := busy_elsewhere(self._owner, self._runs, self._store.team, me):
             self._elsewhere = busy
             raise busy
         self._elsewhere = None
         owner = self._owner.get("owner")
-        if owner and owner["viewer"] != me:
-            self._on_new_person()
-        if not owner or (owner["team"], owner["viewer"]) != (self._store.team, me) or (name and owner["name"] != name):
+        if not owner or (owner["team"], owner["name"]) != (self._store.team, name or owner["name"]):
             self._owner.set("owner", {"team": self._store.team, "viewer": me, "name": name or me})
+
+    def replace(self, check: Callable[[], None]) -> None:
+        """Hand over to a new connection: `check` runs while nothing of this one is in flight, and once it passes,
+        this connection reads and writes nothing more."""
+        with self._lock:
+            check()
+            self._retired = True
 
     def _here(self) -> None:
         """Refuse at once while this Hermes is someone else's (no Linear call needed to say so again)."""
@@ -324,8 +324,7 @@ class LinearTeam:
 
     def retire(self) -> None:
         """A newer connection took over: nothing this one still has going may read or write any more."""
-        with self._lock:
-            self._retired = True
+        self.replace(lambda: None)
 
     def _keep(self, name: str, value: object) -> None:
         self._memory.set(f"{self._kept_for}:{name}", value)
@@ -543,23 +542,29 @@ class LinearTeam:
 
 
 class Elsewhere(LinearError):
-    """This Hermes still has agents working for someone else, or on another team."""
+    """This Hermes's team board belongs to someone else."""
 
-    def __init__(self, name: str, viewer: str, team: str):
-        super().__init__(f"This Hermes still has agents working on {name}'s team board tasks. Use {name}'s Linear key "
-                         f"and team until they finish, or stop them here first.", refused=True)
-        #: Who still has agents here, and the team the person signed in now wants to use.
-        self.name, self.viewer, self.team = name, viewer, team
+    def __init__(self, name: str):
+        super().__init__(f"This Hermes's team board is {name}'s. Put {name}'s Linear key back in Settings, or use "
+                         "another Hermes profile for yourself.", refused=True)
+        self.name = name
 
 
-def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str | None = None) -> Elsewhere | None:
-    """Refusal for using this Hermes as `me` on `team` while its agents work for someone (or somewhere) else."""
+def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str) -> LinearError | None:
+    """Why `me` may not use this Hermes's board on `team`, if they may not.
+
+    A Hermes's board is the first person's who connects it, for good: one Hermes per person. That person may move it
+    to another team once their agents here have finished.
+    """
     bound = owner.get("owner")
-    if not bound or not runs.claims(bound["viewer"]):
+    if not bound:
         return None
-    if bound["team"] == team and (me is None or bound["viewer"] == me):
-        return None
-    return Elsewhere(bound["name"], bound["viewer"], team)
+    if bound["viewer"] != me:
+        return Elsewhere(bound["name"])
+    if bound["team"] != team and runs.claims(me):
+        return LinearError("Your agents are still working on this team's tasks. Let them finish, or stop them, "
+                           "before moving the board to another team.", refused=True)
+    return None
 
 
 def version(board: Board, task: Task) -> str:

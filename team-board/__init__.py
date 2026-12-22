@@ -74,10 +74,6 @@ def register(ctx) -> None:
     def switches() -> Switches:
         return Switches(ctx.get_config("auto_start") is True, ctx.get_config("auto_follow_up") is True)
 
-    def switches_off() -> None:
-        for name in ("auto_start", "auto_follow_up"):
-            ctx.set_config(name, False)
-
     def store(team_id: str, secret: str) -> LinearStore:
         # The key is fixed for this connection's whole life: a new key is a new connection, never a mid-call switch.
         return LinearStore(Linear(lambda: secret), team_id, Path(ctx.state.data_dir) / "linear" / team_id)
@@ -85,7 +81,7 @@ def register(ctx) -> None:
     def connection(team_id: str, secret: str) -> LinearTeam:
         # What it keeps is filed under the team and the person Linear says the key belongs to.
         return LinearTeam(store(team_id, secret), Mind(ask), runs, memory=Scoped(ctx.state, team_id),
-                          switches=switches, spawn=spawn, owner=ctx.state, on_new_person=switches_off)
+                          switches=switches, spawn=spawn, owner=ctx.state)
 
     def team():
         """The connected Linear team, or the sample one until there is a connection.
@@ -130,27 +126,27 @@ def register(ctx) -> None:
         return {"connected": True, "teams": rows}
 
     def connect(p):
-        """The only place the board changes who it works for, or with which key. Refused while this Hermes's agents
-        work for someone else (or on another team), unless asked to stop those agents first, in the same step."""
+        """Where the board's Linear key, or team, changes. Only ever for the person whose board this Hermes's is."""
         secret, wanted = key(), str(p.get("team") or "")
         if not secret:
             raise LinearError("Add your Linear key in Settings first.", refused=True)
         linear = Linear(lambda: secret)
         me = linear.query("query { viewer { id } }")["viewer"]["id"]
+
+        def check(team_id: str) -> None:
+            if refused := busy_elsewhere(ctx.state, runs, team_id, me):
+                raise refused
+
         with lock:
-            stops: list[str] = []
-            if busy := busy_elsewhere(ctx.state, runs, wanted, me):
-                if not p.get("stop"):
-                    raise busy
-                runs.end(runs.claims(busy.viewer))
-                stops = runs.stops(busy.viewer)
+            old = live[0] if live else None
+            check(wanted)
             chosen = wanted or create_team(linear, str(p.get("name", "")))
-            store(chosen, secret).setup()
+            store(chosen, secret).setup()  # safe to repeat; refuses someone who is not on that team
+            # The last word, while nothing of the old connection is in flight; it does nothing afterwards.
+            (old.replace if old else lambda step: step())(lambda: check(chosen))
             ctx.set_config("team", chosen)
-            for old in live:
-                old.retire()
             live[:] = [connection(chosen, secret)]
-        return {**board({}), "interrupt": stops}
+        return board({})
 
     def reset(_):
         sample.reset()
@@ -162,8 +158,7 @@ def register(ctx) -> None:
             try:
                 return handler(params or {})
             except (FlowError, LinearError) as exc:
-                return {"refused": str(exc), "elsewhere": getattr(exc, "name", None),
-                        "team": getattr(exc, "team", None)}
+                return {"refused": str(exc), "elsewhere": getattr(exc, "name", None)}
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,

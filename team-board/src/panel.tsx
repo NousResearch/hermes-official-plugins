@@ -19,7 +19,7 @@ interface Props {
 const heading: CSSProperties = { color: text.quiet, fontSize: 11, fontWeight: 600, margin: '0 0 6px' }
 
 const field: CSSProperties = {
-  background: 'var(--ui-bg-input, var(--ui-bg-tertiary))',
+  background: 'var(--ui-bg-tertiary)',
   border: '1px solid var(--ui-stroke-secondary)',
   borderRadius: 6,
   boxSizing: 'border-box',
@@ -405,9 +405,11 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
             {more ? 'Send follow-ups' : `Send to ${new Set(drafts.map(d => d.assignee)).size} people`}
           </Button>
         ) : (
-          <Button disabled={busy} onClick={() => void act('divvy', task.id)} size="sm" variant="secondary">
-            Ask agent to divvy it up
-          </Button>
+          task.status !== 'delegated' && (
+            <Button disabled={busy} onClick={() => void act('divvy', task.id)} size="sm" variant="secondary">
+              {more ? 'Ask agent for follow-ups' : 'Ask agent to divvy it up'}
+            </Button>
+          )
         )}
         <Button
           onClick={() => {
@@ -417,7 +419,7 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
           size="sm"
           variant="ghost"
         >
-          {drafts.length > 0 ? 'Add a piece' : 'Assign manually'}
+          {drafts.length > 0 || more ? 'Add a piece' : 'Assign manually'}
         </Button>
       </div>
     </div>

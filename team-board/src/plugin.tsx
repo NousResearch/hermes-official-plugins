@@ -104,7 +104,7 @@ function Page({ ctx }: { ctx: PluginContext }) {
             onChange={e => setRequest(e.target.value)}
             placeholder={`What do you want done, ${self?.name}?`}
             style={{
-              background: 'var(--ui-bg-input, var(--ui-bg-tertiary))',
+              background: 'var(--ui-bg-tertiary)',
               border: '1px solid var(--ui-stroke-secondary)',
               borderRadius: 8,
               color: text.main,
@@ -193,7 +193,7 @@ function Columns({
         const tasks = view.tasks.filter(t => column.has(view, t))
 
         return (
-          <section key={column.title} style={{ flex: '1 0 200px', maxWidth: 300 }}>
+          <section key={column.title} style={{ flex: '1 1 0', maxWidth: 300, minWidth: 140 }}>
             <h2 style={{ color: text.quiet, fontSize: 12, fontWeight: 600, margin: '0 0 8px' }}>
               {column.title} <span style={{ color: text.faint, fontWeight: 400 }}>{tasks.length}</span>
             </h2>

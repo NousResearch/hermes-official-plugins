@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
-from agents import Run
-from flow import CLOSED, Board, Status, Task
+from .agents import Run
+from .flow import CLOSED, Board, Status, Task
 
 
 def actions(board: Board, me: str, task: Task) -> list[str]:

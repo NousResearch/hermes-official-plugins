@@ -1,14 +1,10 @@
 """The sample team drives the whole loop through the same view and actions the page uses."""
 
-import pathlib
-import sys
 
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-
-from flow import FlowError  # noqa: E402
-from sample import SampleTeam  # noqa: E402
+from team_board.flow import FlowError
+from team_board.sample import SampleTeam
 
 
 class Clock:

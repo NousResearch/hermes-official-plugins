@@ -13,9 +13,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from agents import RUNNING, Run
-from flow import Board, Draft, FlowError, Org, Person, Status, Task
-from view import render
+from .agents import RUNNING, Run
+from .flow import Board, Draft, FlowError, Org, Person, Status, Task
+from .view import render
 
 TEAM = (
     Person("alex", "Alex", "CEO"),

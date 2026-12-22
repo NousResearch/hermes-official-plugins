@@ -1,15 +1,11 @@
 """The down / up / down-again contract, on the team from the original sketch."""
 
 import itertools
-import pathlib
 import random
-import sys
 
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-
-from flow import CLOSED, Board, Draft, FlowError, Org, Person, Status  # noqa: E402
+from team_board.flow import CLOSED, Board, Draft, FlowError, Org, Person, Status
 
 TEAM = [
     Person("alex", "Alex", "CEO"),

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,16 +16,32 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-# The plugin host imports this file on its own, outside any package, so its siblings need a path.
-_ROOT = str(Path(__file__).resolve().parents[1])
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
+_PACKAGE = "hermes_team_board"
 
-from flow import FlowError  # noqa: E402
-from sample import SampleTeam  # noqa: E402
+
+def _load(module: str):
+    """A module beside this folder, imported fresh under a name of our own.
+
+    The plugin host imports this file outside any package. Plain imports would share names like ``view``
+    with every other plugin in that process, and keep serving the old code after an update.
+    """
+    root = Path(__file__).resolve().parents[1]
+    for name in [n for n in sys.modules if n == _PACKAGE or n.startswith(f"{_PACKAGE}.")]:
+        del sys.modules[name]
+    spec = importlib.util.spec_from_file_location(_PACKAGE, root / "__init__.py",
+                                                  submodule_search_locations=[str(root)])
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[_PACKAGE] = package
+    spec.loader.exec_module(package)
+    return importlib.import_module(f"{_PACKAGE}.{module}")
+
+
+_sample = _load("sample")
+# The very class the sample raises, not a second copy of it.
+FlowError = _sample.FlowError
 
 router = APIRouter()
-_team = SampleTeam()
+_team = _sample.SampleTeam()
 
 
 class Action(BaseModel):

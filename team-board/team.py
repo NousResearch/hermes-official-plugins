@@ -177,9 +177,7 @@ class LinearTeam:
                 self._refresh(now=True)
             except LinearError:
                 return False  # the start is kept and offered again later
-            if not any(t.run == run for t in self._mine_working()):
-                self._runs.end({run})
-                return False
+            # Reading Linear just now already ended every start whose task is no longer this start's.
             return self._runs.attach(run, session)
 
     def finish_from(self, session: str, result: str) -> str:

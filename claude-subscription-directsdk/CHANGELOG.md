@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-22
+
+### Fixed
+
+- The 0.5.8 Claude Code update could leave Claude Code unable to start. For an npm copy under a global prefix the user owns, the plugin ran `npm install --global --prefix <P> @anthropic-ai/claude-code@<newest>`; npm 12 (the npm Hermes bundles) blocks install scripts by default, so Claude Code's postinstall, which downloads the native binary, never ran and `claude` answered every call with "claude native binary not installed". The update recorded `unverified` and logged no error. Now npm gets `--allow-scripts=@anthropic-ai/claude-code` (npm 10.9 accepts it and installs as before); after any update the binary must answer `--version`, else the package's own `install.cjs` runs once with the node npm uses; still broken is `failed`, logged with the exact repair command and not marked done, so the next start tries again; and npm is not run at all when the installed copy is already the newest version.
+
 ## [0.5.8] - 2026-12-22
 
 ### Added

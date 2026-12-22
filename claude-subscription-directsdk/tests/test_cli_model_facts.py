@@ -207,12 +207,34 @@ def test_a_new_plugin_version_updates_claude_code_once(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name == "nt", reason="npm links are symlinks on POSIX; Windows shims go to `claude update`")
 def test_npm_runs_only_for_npms_link_into_a_user_owned_global_prefix(tmp_path, monkeypatch):
     """`claude update` on an npm copy outside npm's global folder updates npm's GLOBAL folder instead (measured on
-    2.1.346). npm updates such a copy only when the CLI is npm's link into a global prefix the user owns; any other
-    npm copy (a `--prefix` folder) is left alone: neither npm nor `claude update` runs."""
+    2.1.346). npm updates such a copy only when the CLI is npm's link into a global prefix the user owns, with install
+    scripts allowed (npm 12 blocks them: the binary stays a stub). A binary that does not answer after the update gets
+    the package's own postinstall once; still broken is `failed` and not stamped. npm never runs for the newest
+    version, and any other npm copy (a `--prefix` folder) is left alone: neither npm nor `claude update` runs."""
     npm_log = tmp_path / "npm.log"
-    _executable(tmp_path / "npm-bin", "npm", f"""import sys
+    # npm 12 by default: the package lands with its install script blocked, so bin/claude.exe is a stub.
+    _executable(tmp_path / "npm-bin", "npm", f"""import pathlib, sys
 open({str(npm_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')
+if sys.argv[1] == 'install':
+    prefix = pathlib.Path(sys.argv[sys.argv.index('--prefix') + 1])
+    modules = prefix / 'lib' / 'node_modules'
+    package = modules / '@anthropic-ai' / 'claude-code'
+    (modules / 'version.txt').write_text('2.1.355')
+    (package / 'install.cjs').write_text('// downloads the native binary')
+    binary = package / 'bin' / 'claude.exe'
+    if not (package / 'bin' / 'native.download').exists():  # the binary the postinstall would download
+        binary.replace(package / 'bin' / 'native.download')
+    binary.write_text('#!/bin/sh\\necho "Error: claude native binary not installed." >&2\\nexit 1\\n')
+    binary.chmod(0o755)
+    sys.exit(0)
 print('2.1.355' if sys.argv[1] == 'view' else {str(tmp_path / 'npm-global' / 'lib' / 'node_modules')!r})
+""")
+    # The node next to that npm: `node -e "require('./install.cjs')"` in the package puts the native binary in place.
+    _executable(tmp_path / "npm-bin", "node", f"""import os, pathlib, sys
+open({str(tmp_path / 'node.log')!r}, 'a').write(os.getcwd() + ' ' + ' '.join(sys.argv[1:]) + '\\n')
+download = pathlib.Path('bin') / 'native.download'
+if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
+    download.replace(pathlib.Path('bin') / 'claude.exe')
 """)
     monkeypatch.setenv("PATH", str(tmp_path / "npm-bin") + os.pathsep + os.environ.get("PATH", os.defpath))
     monkeypatch.delenv("_CLAUDE_DIRECTSDK_NO_BACKGROUND", raising=False)
@@ -225,19 +247,46 @@ print('2.1.355' if sys.argv[1] == 'view' else {str(tmp_path / 'npm-global' / 'li
         link.symlink_to(payload)
         return modules / "claude.log"
 
-    # npm's link into <P>/lib/node_modules under a prefix the user owns: npm updates it there, to an exact version.
+    def update(name, prefix):
+        copy(prefix / "lib" / "node_modules", prefix / "bin" / "claude")
+        monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(prefix / "bin" / "claude"))
+        home = tmp_path / name
+        _load_plugin(home, monkeypatch).create_client()
+        _settle()
+        stamp = json.loads((home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json").read_text())
+        return stamp, [line for line in _calls(npm_log, "install") if f" {prefix} " in line]
+
+    # npm's link into <P>/lib/node_modules under a prefix the user owns: npm updates it there, to an exact version,
+    # with install scripts allowed; the stub it leaves anyway gets the package's postinstall, and then answers.
     prefix = tmp_path / "user-prefix"
-    claude_log = copy(prefix / "lib" / "node_modules", prefix / "bin" / "claude")
-    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(prefix / "bin" / "claude"))
-    _load_plugin(tmp_path / "home-a", monkeypatch).create_client()
+    stamp, installs = update("home-a", prefix)
+    assert installs == [f"install --global --allow-scripts=@anthropic-ai/claude-code --prefix {prefix} "
+                        "@anthropic-ai/claude-code@2.1.355"]
+    assert (stamp["outcome"], stamp["after"]) == ("updated", "2.1.355") and stamp["plugin_version"]
+    assert stamp["postinstall"] == "exit 0"
+    # Still broken after the postinstall: `failed` (never `unverified`), with the repair, not stamped as done.
+    monkeypatch.setenv("FAKE_DOWNLOAD_FAILS", "1")
+    stamp, _ = update("home-b", tmp_path / "broken-prefix")
+    assert (stamp["outcome"], stamp["plugin_version"]) == ("failed", None)
+    assert stamp["repair"].startswith("node ") and stamp["repair"].endswith("install.cjs")
+    monkeypatch.delenv("FAKE_DOWNLOAD_FAILS")
+    # The next start retries that copy (not stamped); the binary it repairs had no version before: `updated`.
+    _load_plugin(tmp_path / "home-b", monkeypatch).create_client()
     _settle()
-    assert _calls(npm_log, "install") == [f"install --global --prefix {prefix} @anthropic-ai/claude-code@2.1.355"]
-    assert _calls(claude_log, "update") == []
+    stamp = json.loads((tmp_path / "home-b" / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json")
+                       .read_text())
+    assert (stamp["before"], stamp["after"], stamp["outcome"]) == (None, "2.1.355", "updated") and stamp["plugin_version"]
+    # Already the newest version: npm does not run at all.
+    newest = tmp_path / "newest-prefix"
+    (newest / "lib" / "node_modules").mkdir(parents=True)
+    (newest / "lib" / "node_modules" / "version.txt").write_text("2.1.355")
+    stamp, installs = update("home-c", newest)
+    assert stamp["outcome"] == "current" and installs == []
     # A `--prefix <dir>` copy: `claude update` would act on npm's global folder, and npm has no evidence. Left alone.
     local = tmp_path / "scratch-cli"
     claude_log = copy(local / "node_modules", local / "node_modules" / ".bin" / "claude")
     monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(local / "node_modules" / ".bin" / "claude"))
-    _load_plugin(tmp_path / "home-b", monkeypatch).create_client()
+    _load_plugin(tmp_path / "home-d", monkeypatch).create_client()
     _settle()
-    assert len(_calls(npm_log, "install")) == 1
+    assert len(_calls(npm_log, "install")) == 3  # the updates above (one retried), nothing for this copy
     assert _calls(claude_log, "update") == []

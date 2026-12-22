@@ -805,6 +805,33 @@ def account_store(tmp_path, monkeypatch):
     return store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
 
 
+@pytest.mark.parametrize(
+    ("grant_seconds_left", "prompt"),
+    [(-60, "consent"), (3_600, "consent"), (6 * 86_400, None)],
+    ids=["expired", "expires-in-an-hour", "fresh"],
+)
+def test_sign_in_again_asks_for_consent_when_the_grant_needs_renewal(account_store, grant_seconds_left, prompt):
+    """Without ``prompt=consent`` Google returns no refresh token, so the old 7-day deadline would stay."""
+    import time
+
+    auth = load_plugin_module("account_auth")
+    store = load_plugin_module("account_store")
+    account_store.save_account(
+        store.GoogleAccountRecord(
+            sub="100000000000000000003",
+            email="renew@example.com",
+            access_token="ya29.old",
+            refresh_token="1//old",
+            refresh_token_expires_at=int(time.time()) + grant_seconds_left,
+        ),
+        set_active=True,
+    )
+
+    cfg = auth.google_oauth_config(client_id="test-client", store=account_store)
+
+    assert cfg.extra_authorize_params.get("prompt") == prompt
+
+
 def test_google_account_status_empty_store_and_pool(account_store):
     auth = load_plugin_module("account_auth")
     assert auth.google_account_status(store=account_store) == {"logged_in": False, "source": None}

@@ -13,8 +13,7 @@ import json
 import os
 import tempfile
 import threading
-import time
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 
 try:
@@ -159,30 +158,6 @@ def _well_formed(facts):
 _write_lock = threading.Lock()
 
 
-@contextmanager
-def _file_lock(path, wait=2.0, stale=30.0):
-    """An O_EXCL lock across Hermes processes for one read-merge-write; after ``wait`` (or on any error) the write
-    goes ahead unlocked, so at worst one process's entry is lost and re-recorded at its next discovery."""
-    held, deadline = False, time.monotonic() + wait
-    while not held and time.monotonic() < deadline:
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            held = True
-        except FileExistsError:
-            with suppress(OSError):
-                if time.time() - os.stat(path).st_mtime > stale:
-                    os.unlink(path)  # left by a process that died mid-write
-            time.sleep(0.02)
-        except OSError:
-            break
-    try:
-        yield
-    finally:
-        if held:
-            with suppress(OSError):
-                os.unlink(path)
-
-
 def save(resolved, facts, asked=None):
     """Record ``facts`` for the binary ``resolved`` runs (atomic replace; the newest few binaries are kept).
     ``asked``: the binary's identity when it was asked; a binary replaced meanwhile drops the answer."""
@@ -193,8 +168,10 @@ def save(resolved, facts, asked=None):
     if folder is None:
         return False
     path = folder / FILE_NAME
-    with _write_lock, _file_lock(folder / (FILE_NAME + '.lock')):
-        entries = dict(_read(path))  # read under the lock: another process's entry is merged, not lost
+    with _write_lock:
+        # No cross-process lock: two processes saving at once can drop one binary's entry, which only means that
+        # binary uses the pinned table until its next refresh.
+        entries = dict(_read(path))
         entries.pop(key, None)
         entries[key] = facts
         entries = dict(list(entries.items())[-_KEEP:])

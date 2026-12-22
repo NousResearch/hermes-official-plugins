@@ -10,7 +10,7 @@ Standalone Hermes Agent model-provider plugin: `claude-subscription-directsdk-ex
 
 - Hermes Agent 0.21.4 or newer, or `main` at/after `118984d7a02f` (hermes-agent PR #117451, the core half of #105863). On an older Hermes the plugin fails to load with a clear `Failed to load user provider plugin` warning rather than half-working.
 - Python 3.10+ on Linux, macOS or Windows. Native runs in its own process group (POSIX session / Windows `CREATE_NEW_PROCESS_GROUP`) and cancellation kills the whole tree (`killpg` / `taskkill /T`), so the `node` child behind the npm `claude.cmd` shim never outlives a cancelled request. The suite runs on all three in CI.
-- **The official Claude Code CLI, installed and logged in.** This plugin has no credentials of its own; everything goes through `claude`. Fable 5.2 (the `fable` alias) needs Claude Code **2.1.321** or newer, Haiku 5.5 (the `haiku` alias) needs **2.1.293** or newer, Sonnet 5.5 (the `sonnet` alias) needs **2.1.284** or newer and Opus 5.5 (the `opus` alias) needs **2.1.280** or newer; Mythos 5.1 is qualified on **2.1.316** (Anthropic documents no minimum); Mythos 5.1 and 5.2 are available only to organizations verified through Anthropic's verification programs ([Mythos 5.1](https://platform.claude.com/docs/en/models/mythos-5-1/overview), [Mythos 5.2](https://platform.claude.com/docs/en/models/mythos-5-2/overview)). An older CLI answers `400 Claude Code … does not support this model`, so run `claude update` first ([model configuration](https://code.claude.com/docs/en/model-config#model-aliases)).
+- **The official Claude Code CLI, installed and logged in.** This plugin has no credentials of its own; everything goes through `claude`. Opus 5.6 (the `opus` alias) and Sonnet 5.6 (the `sonnet` alias) need Claude Code **2.1.354** or newer, Fable 5.2 (the `fable` alias) needs **2.1.321** or newer, Haiku 5.5 (the `haiku` alias) needs **2.1.293** or newer, Sonnet 5.5 needs **2.1.284** or newer and Opus 5.5 needs **2.1.280** or newer; Mythos 5.1 is qualified on **2.1.316** (Anthropic documents no minimum); Mythos 5.1 and 5.2 are available only to organizations verified through Anthropic's verification programs ([Mythos 5.1](https://platform.claude.com/docs/en/models/mythos-5-1/overview), [Mythos 5.2](https://platform.claude.com/docs/en/models/mythos-5-2/overview)). An older CLI answers `400 Claude Code … does not support this model`, so run `claude update` first ([model configuration](https://code.claude.com/docs/en/model-config#model-aliases)).
 
 The plugin checks for `claude` at every seam and never guesses:
 
@@ -384,10 +384,12 @@ The picker exposes these explicit native routes:
 
 | Model | Native selection | Context |
 | --- | --- | --- |
+| Sonnet 5.6 (requires Claude Code 2.1.354 or later) | `claude-sonnet-5-6[1m]` | 1,000,000 |
 | Sonnet 5.5 | `claude-sonnet-5-5[1m]` | 1,000,000 |
 | Sonnet 5 | `claude-sonnet-5[1m]` | 1,000,000 |
 | Haiku 5.5 | `claude-haiku-5-5[1m]` | 1,000,000 |
 | Haiku 4.5 | `claude-haiku-4-5-20251001` | 200,000 |
+| Opus 5.6 (requires Claude Code 2.1.354 or later) | `claude-opus-5-6[1m]` | 1,000,000 |
 | Opus 5.5 | `claude-opus-5-5[1m]` | 1,000,000 |
 | Opus 5 | `claude-opus-5[1m]` | 1,000,000 |
 | Opus 4.8 | `claude-opus-4-8[1m]` | 1,000,000 |
@@ -396,7 +398,7 @@ The picker exposes these explicit native routes:
 | Mythos 5.2 (verified organizations; listed only when the account's picker offers it) | `claude-mythos-5-2[1m]` | 1,000,000 |
 | Mythos 5.1 (verified organizations; listed only when the account's picker offers it) | `claude-mythos-5-1[1m]` | 1,000,000 |
 
-Short names `sonnet`, `haiku`, `opus` and `fable` resolve to the corresponding pinned routes above (`fable` is Fable 5.2; select `claude-fable-5-1` to keep Fable 5.1). Known 1M model IDs also receive the native `[1m]` suffix automatically; Haiku 4.5 does not. Unknown model IDs pass through unchanged and are never promised 1M: a plain one reports the 200K window native Claude Code applies to an unverifiable id behind the relay, so Hermes' own family-name guess (which would size `claude-opus-5-5` at 1M before it was pinned) cannot budget past it; an unknown `[1m]` id reports nothing, and no Hermes estimate for it exceeds the native 1M. An explicit Hermes `model.context_length` still overrides the host's window, including a smaller compaction budget.
+Short names `sonnet`, `haiku`, `opus` and `fable` resolve to the corresponding pinned routes above (`sonnet` is Sonnet 5.6, `opus` is Opus 5.6, `fable` is Fable 5.2; select `claude-sonnet-5-5`, `claude-opus-5-5` or `claude-fable-5-1` to keep the previous version). Known 1M model IDs also receive the native `[1m]` suffix automatically; Haiku 4.5 does not. Unknown model IDs pass through unchanged and are never promised 1M: a plain one reports the 200K window native Claude Code applies to an unverifiable id behind the relay, so Hermes' own family-name guess (which would size `claude-opus-5-5` at 1M before it was pinned) cannot budget past it; an unknown `[1m]` id reports nothing, and no Hermes estimate for it exceeds the native 1M. An explicit Hermes `model.context_length` still overrides the host's window, including a smaller compaction budget.
 
 Another vendor's model id (`gpt-5.1`, `o3`, `gemini-3-pro`, `openai/gpt-5.1`), typically left over after a provider switch or a fallback mix-up, is refused before Claude Code starts with `Model not found for provider claude-subscription-directsdk-experimental`, which the profile classifies as non-retryable `model_not_found` so Hermes moves to its fallback at once. The check (`model_catalog.names_foreign_model`) only refuses ids led by a listed non-Anthropic family or vendor; any id containing `claude`, every alias, and an id it does not recognise still reach native, so a new Claude model or CLI alias works the day it ships. The picker is unchanged.
 

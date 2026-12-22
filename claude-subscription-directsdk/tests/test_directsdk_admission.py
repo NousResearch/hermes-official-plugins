@@ -307,7 +307,8 @@ def _hermes_reply(response):
         _extract_reasoning=lambda message: getattr(message, 'reasoning', None),
         _invoke_api_request_error_hook=noop, _has_pending_fallback=lambda: False, _try_activate_fallback=lambda **k: False,
         _buffer_diagnostic_status=noop, _flush_status_buffer=noop, _emit_diagnostic_status=noop,
-        _cleanup_task_resources=noop, _persist_session=noop)
+        _cleanup_task_resources=noop, _persist_session=noop,
+        _pre_turn_history=None, _current_turn_staged=None, _current_turn_message_uid=None)
     verdict = handle_content_policy_refusal(
         agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
         active_system_prompt=None, conversation_history=None, api_call_count=1, effective_task_id=None, turn_id=None,

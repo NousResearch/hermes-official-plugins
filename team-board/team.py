@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 from .agents import Runs
-from .flow import Board, Draft, FlowError, Status, Task
+from .flow import CLOSED, Board, Draft, FlowError, Status, Task
 from .linear_api import LinearError
-from .mind import Mind, run_prompt
+from .mind import Mind, facts, run_prompt
 from .store import LinearStore
 from .view import render
 
@@ -39,9 +41,9 @@ def click(board: Board, me: str, action: str, task: str, args: dict) -> list[Tas
         case "send":
             return board.send(me, task)
         case "agent" | "swarm" | "self":
-            return board.start(me, task)
+            return board.start(me, task, agent=action != "self")
         case "stop":
-            return board.stop(me, task)
+            return board.stop(me, task, args.get("run"))
         case "finish":
             return board.finish(me, task, text or "Done.")
         case "approve":
@@ -65,19 +67,30 @@ class Switches:
     auto_follow_up: bool = False
 
 
+class Memory(Protocol):
+    """A little storage on this computer: ``ctx.state`` in Hermes."""
+
+    def get(self, key: str, default: object = None) -> object: ...
+    def set(self, key: str, value: object) -> None: ...
+
+
 class LinearTeam:
-    def __init__(self, store: LinearStore, mind: Mind, runs: Runs, *, switches: Callable[[], Switches],
-                 advice: dict[str, dict], keep_advice: Callable[[dict], None],
+    def __init__(self, store: LinearStore, mind: Mind, runs: Runs, *, memory: Memory, switches: Callable[[], Switches],
                  spawn: Callable[[Callable[[], None]], None], clock: Callable[[], float] = time.time):
         self._store, self._mind, self._runs, self._switches = store, mind, runs, switches
-        self._advice, self._keep_advice, self._spawn, self._clock = advice, keep_advice, spawn, clock
+        self._memory, self._spawn, self._clock = memory, spawn, clock
         self._lock = threading.RLock()
         self._board: Board | None = None
         self._problem = ""
         self._next_read = self._next_report = 0.0
         self._reported: tuple | None = None
+        self._advice: dict[str, dict] = dict(memory.get("advice", {}))
+        #: Tasks this person took in hand (planned, or stopped the agent on). Those never start by themselves.
+        self._held: set[str] = set(memory.get("held", []))
         #: Task -> what this person's model is doing with it now.
         self._thinking: dict[str, str] = {}
+        #: Chats still working on something that is no longer theirs; the page stops them.
+        self._interrupt: list[str] = []
 
     # -- what the page calls ---------------------------------------------------------------------
 
@@ -90,54 +103,75 @@ class LinearTeam:
     def act(self, _person: str, action: str, task: str | None, args: dict) -> dict:
         with self._lock:
             self._refresh(now=True)
-            board, me, launches, interrupt = self._board, self._store.me, [], []
+            board, me = self._board, self._store.me
             if action == "launch":
                 changed = board.launch(me, str(args.get("title", "")), str(args.get("brief", "")),
                                        args.get("assignee") or None, args.get("human_only") is True)
-                self._store.save(changed)
+                if args.get("plan") is True:
+                    self._hold(changed[0].id)
+                self._save(changed)
                 if args.get("plan") is True:
                     self._split(changed[0])
             elif task is None:
                 raise FlowError("Pick a task first.")
             elif action == "divvy":
-                self._split(board.mine(me, task, Status.INBOX, Status.DELEGATED, Status.WRAP_UP))
+                mine = board.mine(me, task, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
+                self._hold(task)
+                self._split(mine)
+            elif action in ("agent", "swarm"):
+                self._begin(board[task], swarm=action == "swarm")
+                self._read_soon()
             else:
                 changed = click(board, me, action, task, args)
-                self._store.save(changed)
-                if action in ("agent", "swarm"):
-                    launches.append(self._launch(board[task], swarm=action == "swarm"))
-                closed = [t.id for t in changed if t.status is not Status.WORKING and t.assignee == me]
-                interrupt = [s for t in closed if (s := self._runs.end(t))]
+                if action in ("plan", "send", "stop"):
+                    self._hold(task)
+                self._save(changed)
+                self._drop_lost_runs()
             self._think()
-            return {**self._render(), "launch": launches, "interrupt": interrupt}
+            return {**self._render(), **self._for_the_page()}
 
     def tick(self) -> dict:
         """Called every few seconds while Desktop is open: say hello, and start what may start by itself."""
         with self._lock:
-            self._refresh()
-            launches = []
-            if self._board is not None and not self._problem:
-                self._report()
-                for task in [t for t in self._board.tasks.values()
-                             if t.assignee == self._store.me and self._board.may_start_alone(t)]:
-                    self._store.save(self._board.start(self._store.me, task.id))
-                    launches.append(self._launch(self._board[task.id], swarm=False))
-            self._think()
-            return {"launch": launches}
+            try:
+                self._refresh()
+                if not self._problem and self._startable():
+                    self._refresh(now=True)  # it may have gone to someone else since
+                    for task in self._startable():
+                        self._begin(task, swarm=False)
+                    self._read_soon()
+                if not self._problem:
+                    self._report()
+            except LinearError as exc:
+                self._problem = str(exc)
+            if self._board is not None:
+                self._think()
+            return self._for_the_page()
 
-    def attach(self, task: str, session: str) -> None:
-        self._runs.attach(session, task, self._store.me)
+    def attach(self, run: str, session: str) -> bool:
+        """Whether this chat may start on it."""
+        return self._runs.attach(run, session)
 
     def finish_from(self, session: str, result: str) -> str:
         """The agent hands its own task back."""
-        task = self._runs.task_of(session)
-        if task is None:
-            raise FlowError("This chat was not started from the team board, so there is nothing to hand back.")
+        run = self._runs.claim_of(session)
+        if run is None:
+            raise FlowError("This chat has no team board task: it was not started from the board, or its task was "
+                            "taken back. There is nothing to hand in.")
         with self._lock:
             self._refresh(now=True)
-            self._store.save(self._board.finish(self._store.me, task, result))
-            self._runs.end(task)
-            done = self._board[task]
+            task = next((t for t in self._mine_working() if t.run == run), None)
+            if task is None:
+                raise FlowError("This task was taken back, so the result was not handed in.")
+            try:
+                self._save(self._board.finish(self._store.me, task.id, result))
+            except LinearError as exc:
+                if exc.refused:
+                    raise
+                self._runs.end({run})
+                return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
+            self._runs.end({run})
+            done = self._board[task.id]
         if done.status is Status.DONE:
             return "Done. It was your own task, so nobody needs to approve it."
         return f"Handed back to {self._board.org[done.handed_by].name} for review."
@@ -147,11 +181,58 @@ class LinearTeam:
             self._store.set_role(person, manager, title, focus)
             self._refresh(now=True)
 
+    # -- agents ----------------------------------------------------------------------------------
+
+    def _startable(self) -> list[Task]:
+        return [t for t in self._board.tasks.values() if t.assignee == self._store.me
+                and t.id not in self._held and t.id not in self._thinking and self._board.may_start_alone(t)]
+
+    def _begin(self, task: Task, *, swarm: bool) -> None:
+        changed = self._board.start(self._store.me, task.id, agent=True)
+        # Noted here first: if the answer from Linear is lost, the next read tells whether this start counts.
+        self._runs.start(changed[0].run, task.id, self._store.me, swarm=swarm)
+        self._held.discard(task.id)
+        self._save(changed)
+
+    def _mine_working(self) -> list[Task]:
+        return [t for t in self._board.tasks.values()
+                if t.status is Status.WORKING and t.assignee == self._store.me and t.run]
+
+    def _drop_lost_runs(self) -> None:
+        """Stop agents on work that was stopped, reassigned, canceled or closed, here or anywhere else."""
+        self._interrupt += self._runs.end(self._runs.claims() - {t.run for t in self._mine_working()})
+
+    def _for_the_page(self) -> dict:
+        """Chats to open and chats to stop. Nothing is opened before Linear has confirmed whose task it is."""
+        starts = [] if self._problem or self._next_read == 0.0 else self._runs.offer()
+        interrupt, self._interrupt = self._interrupt, []
+        return {"interrupt": interrupt, "launch": [
+            {"run": run, "task": task, "title": self._board[task].title,
+             "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
+
+    def _hold(self, task: str) -> None:
+        self._held.add(task)
+        self._memory.set("held", sorted(self._held))
+
     # -- keeping up ------------------------------------------------------------------------------
+
+    def _save(self, changed: list[Task]) -> None:
+        try:
+            self._store.save(changed)
+        except Exception:
+            self._next_read = 0.0  # what is on screen may not be what Linear has
+            raise
+
+    def _read_soon(self) -> None:
+        """Check a start against Linear. If that fails now, a later read does it."""
+        self._next_read = 0.0
+        self._refresh()
 
     def _refresh(self, *, now: bool = False) -> None:
         if now or self._clock() >= self._next_read:
             self._read(now)
+        if self._board is None:
+            raise LinearError(self._problem or "Linear could not be reached. The board will retry.")
         # My own switches are the ones set here, not the copy my teammates see in Linear.
         me, switches = self._store.me, self._switches()
         self._board.org.people[me] = replace(self._board.org[me], auto_start=switches.auto_start,
@@ -164,10 +245,16 @@ class LinearTeam:
         except LinearError as exc:
             self._next_read = self._clock() + (exc.retry_after or REFRESH_SECONDS)
             self._problem = str(exc)
-            if must or self._board is None:
+            if must:
                 raise
             return  # the page keeps showing the last board, and says it is behind
         self._next_read = self._clock() + REFRESH_SECONDS
+        self._drop_lost_runs()
+        held = {t for t in self._held if t in self._board.tasks and self._board[t].assignee == self._store.me
+                and self._board[t].status not in CLOSED}
+        if held != self._held:
+            self._held = held
+            self._memory.set("held", sorted(held))
 
     def _report(self) -> None:
         switches = self._switches()
@@ -197,21 +284,20 @@ class LinearTeam:
         view["problem"] = self._problem
         return view
 
-    def _launch(self, task: Task, *, swarm: bool) -> dict:
-        return {"task": task.id, "title": task.title, "prompt": run_prompt(self._board, task, swarm=swarm)}
-
     # -- thinking --------------------------------------------------------------------------------
 
     def _key(self, task_id: str) -> str:
         """Names one state of a task, so each is checked once and a changed one is checked again."""
         task = self._board[task_id]
-        sent = sorted(p.id for p in self._board.pieces(task_id) if p.status not in (Status.DRAFT, Status.CANCELED))
-        return f"{task_id}:{task.status.value}:{hash_text(task.result + '|'.join(sent))}"
+        return f"{task_id}:{task.status.value}:{hash_text(json.dumps(facts(self._board, task)))}"
+
+    def _plan_key(self, task_id: str) -> tuple:
+        if task_id not in self._board.tasks:
+            return ()
+        return self._key(task_id), [p.id for p in self._board.live_pieces(task_id) if p.status is Status.DRAFT]
 
     def _think(self) -> None:
         """Check whatever came back to this person, once."""
-        if self._board is None:
-            return
         me = self._store.me
         for task in list(self._board.tasks.values()):
             if task.id in self._thinking or self._key(task.id) in self._advice:
@@ -224,13 +310,15 @@ class LinearTeam:
     def _split(self, task: Task) -> None:
         if task.id in self._thinking:
             return
-        board, me = self._board, self._store.me
+        board, me, before = self._board, self._store.me, self._plan_key(task.id)
 
         def work() -> None:
             drafts = self._mind.split(board, me, task)
             with self._lock:
                 self._refresh(now=True)
-                self._store.save(self._board.plan(me, task.id, drafts))
+                if self._plan_key(task.id) != before:
+                    raise FlowError("This changed while your agent was planning it. Ask again if you still want a plan.")
+                self._save(self._board.plan(me, task.id, drafts))
 
         self._in_background(task.id, "splitting", work)
 
@@ -241,43 +329,50 @@ class LinearTeam:
             check = (self._mind.check_whole if whole else self._mind.check_piece)(board, me, task)
             with self._lock:
                 self._refresh(now=True)
-                if self._key(task.id) != key:
+                if task.id not in self._board.tasks or self._key(task.id) != key:
                     return  # it moved on while we were reading
                 if check.follow_ups:
-                    self._store.save(self._board.plan(me, task.id, check.follow_ups))
-                    if self._board.may_follow_up_alone(self._board[task.id]):
-                        self._store.save(self._board.send(me, task.id))
+                    self._save(self._board.plan(me, task.id, check.follow_ups))
                 self._remember(key, {"ok": check.ok, "text": check.text})
+                if check.follow_ups and self._board.may_follow_up_alone(self._board[task.id]):
+                    self._save(self._board.send(me, task.id))
 
         self._in_background(task.id, "checking", work)
 
     def _remember(self, key: str, advice: dict) -> None:
         live = {self._key(t) for t in self._board.tasks} | {key}
         self._advice = {k: v for k, v in self._advice.items() if k in live} | {key: advice}
-        self._keep_advice(self._advice)
+        self._memory.set("advice", self._advice)
 
     def _in_background(self, task: str, doing: str, work: Callable[[], None]) -> None:
         self._thinking[task] = doing
         key = self._key(task)
 
+        def give_up(reason: str) -> None:
+            # Kept like an answer, so a failing model is not called again every few seconds. A plan that failed is
+            # explained on the task as it is now; a check only ever speaks about the state it looked at.
+            with self._lock:
+                now = self._key(task) if doing == "splitting" and task in self._board.tasks else key
+                self._advice = {**self._advice, now: {"ok": None, "text": reason}}
+
         def run() -> None:
             try:
                 work()
             except (FlowError, LinearError) as exc:
-                self._give_up(key, str(exc))
+                give_up(str(exc))
             except Exception:
                 logger.exception("Team Board: %s failed", doing)
-                self._give_up(key, "Your agent could not do this. You can still decide it yourself, or ask again.")
+                give_up("Your agent could not do this. You can still decide it yourself, or ask again.")
             finally:
                 with self._lock:
                     self._thinking.pop(task, None)
 
-        self._spawn(run)
-
-    def _give_up(self, key: str, reason: str) -> None:
-        # Kept like an answer, so a failing model is not called again every few seconds.
-        with self._lock:
-            self._advice = {**self._advice, key: {"ok": None, "text": reason}}
+        try:
+            self._spawn(run)
+        except Exception:
+            logger.exception("Team Board: %s could not start", doing)
+            self._thinking.pop(task, None)
+            give_up("Your agent could not do this. You can still decide it yourself, or ask again.")
 
 
 def hash_text(text: str) -> str:

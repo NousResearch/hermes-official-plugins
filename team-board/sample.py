@@ -92,9 +92,9 @@ class SampleTeam:
         return self.view(me)
 
     def tick(self) -> dict:
-        return {"launch": []}  # its agents are scripted, so there is never a chat to open
+        return {"interrupt": [], "launch": []}  # its agents are scripted, so there is never a chat to open
 
-    def attach(self, task: str, session: str) -> None:
+    def attach(self, run: str, session: str) -> bool:
         raise FlowError("The sample team has no real agents.")
 
     def finish_from(self, session: str, result: str) -> str:
@@ -152,7 +152,7 @@ class SampleTeam:
                 self._end(task_id)
         for task in list(self.board.tasks.values()):
             if self.board.may_start_alone(task):
-                self.board.start(task.assignee, task.id)
+                self.board.start(task.assignee, task.id, agent=True)
                 self._begin(task.assignee, task, swarm=True)
             elif task.status is Status.REVIEW and not task.note and task.id not in self._checked:
                 self._checked.add(task.id)

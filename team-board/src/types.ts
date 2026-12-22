@@ -81,14 +81,18 @@ export interface BoardView {
 
 export interface Launch {
   prompt: string
+  /** This start of an agent; the task carries it too. */
+  run: string
   task: string
   title: string
 }
 
-export interface ActResult extends BoardView {
+export interface Orders {
   interrupt?: string[]
   launch?: Launch[]
 }
+
+export type ActResult = BoardView & Orders
 
 export interface TeamsResult {
   connected: boolean

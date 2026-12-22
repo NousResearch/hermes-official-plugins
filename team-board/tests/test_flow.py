@@ -128,7 +128,7 @@ def test_agents_never_act_alone_where_a_human_is_required():
     assert not b.may_start_alone(find(b, "Sign the lease"))
 
     b.launch("jordan", "Endless")
-    for n in range(1, b.max_auto_rounds + 1):
+    for n in range(b.max_auto_rounds + 1):  # the plan itself, then three rounds of follow-ups
         assert b.may_follow_up_alone(find(b, "Endless"))
         split(b, "jordan", find(b, "Endless"), Draft(f"Piece {n}", assignee="taylor"))
         do(b, "taylor", f"Piece {n}")

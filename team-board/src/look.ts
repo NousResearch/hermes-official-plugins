@@ -33,6 +33,9 @@ const list = (view: BoardView, ids: string[]) => {
   return names.length > 2 ? `${names[0]} and ${names.length - 1} others` : names.join(' and ')
 }
 
+/** Whose column a task sits in. One that nobody has stays with the person who can hand it out. */
+export const holder = (task: Task) => task.assignee ?? task.handed_by
+
 /** One short line a colleague can act on: what state it is in and, when it is stuck, on whom. */
 export function describe(view: BoardView, task: Task): { hue: string; label: string } {
   const running = view.runs.find(r => r.task === task.id)
@@ -40,6 +43,10 @@ export function describe(view: BoardView, task: Task): { hue: string; label: str
 
   if (task.thinking) {
     return { hue: HUES.idle, label: task.thinking === 'splitting' ? 'Your agent is splitting it up' : 'Your agent is checking it' }
+  }
+
+  if (!task.assignee && task.status !== 'draft' && task.status !== 'review' && task.status !== 'done') {
+    return { hue: HUES.needs, label: `Nobody has it, ${nameOf(view, task.handed_by)} can choose` }
   }
 
   switch (task.status) {

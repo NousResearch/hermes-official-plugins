@@ -1,7 +1,7 @@
 /** Talking to this plugin's Python half, and opening the chats it asks for. */
 import { host } from '@hermes/plugin-sdk'
 
-import type { ActResult, BoardView, Launch, TeamsResult } from './types'
+import type { ActResult, BoardView, Launch, Orders, TeamsResult } from './types'
 
 /** Written for the person using the board; show it as is. */
 export class Refused extends Error {}
@@ -25,29 +25,57 @@ export const api = {
     call<BoardView>('role', { focus, manager, person, title }),
   switches: (as: string, change: Record<string, boolean>) => call<BoardView>('switch', { as, ...change }),
   teams: () => call<TeamsResult>('teams'),
-  tick: () => call<{ launch: Launch[] }>('tick')
+  tick: () => call<Orders>('tick')
 }
 
 export const reason = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-/** Open one real chat per task and send it its brief. The chat runs on without the page. */
-export async function startChats(launches: Launch[]): Promise<void> {
-  for (const { prompt, task, title } of launches) {
-    try {
-      const chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
-      // Known to the board before it can use its first tool, so the live tree misses nothing.
-      await call('attach', { session: chat.stored_session_id, task })
-      await host.request('prompt.submit', { session_id: chat.session_id, text: prompt })
-    } catch (error) {
-      host.notify({ kind: 'error', message: `No agent could start on “${title}”. ${reason(error)}` })
-      await call('act', { action: 'stop', as: '', task }).catch(() => undefined)
+/** Do what the board answered with: open the chats it asks for, stop the ones that are no longer theirs. */
+export function follow({ interrupt = [], launch = [] }: Orders): void {
+  void Promise.all([...launch.map(startChat), ...interrupt.map(stopChat)])
+}
+
+/** Open a real chat for one task and send it its brief. The chat runs on without the page. */
+async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
+  let chat: undefined | { session_id: string; stored_session_id: string }
+
+  try {
+    chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
+    // Known to the board before it can use its first tool, so the live tree misses nothing.
+    const { yours } = await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })
+
+    if (!yours) {
+      // Stopped in the meantime, or another window was first.
+      return await discard(chat.stored_session_id)
     }
+
+    await host.request('prompt.submit', { session_id: chat.session_id, text: prompt })
+  } catch (error) {
+    host.notify({ kind: 'error', message: `No agent could start on “${title}”. ${reason(error)}` })
+
+    // The brief may have arrived even though the answer did not, so stop the chat before giving the task back.
+    if (chat) {
+      await host.request('session.interrupt', { session_id: chat.stored_session_id }).catch(() => undefined)
+    }
+
+    // Only takes back this start: a newer one keeps going. If this fails too, the page shows the task as in progress.
+    await call('act', { action: 'stop', args: { run }, as: '', task }).catch(() => undefined)
   }
 }
 
-/** The person took the task back: stop the agent that was on it. */
-export async function stopChats(sessions: string[]): Promise<void> {
-  for (const session of sessions) {
-    await host.request('session.interrupt', { session_id: session }).catch(() => undefined)
+const discard = (session: string) =>
+  host.request('session.delete', { session_id: session }).then(
+    () => undefined,
+    () => undefined // an empty chat is left in the list; nothing runs in it
+  )
+
+async function stopChat(session: string): Promise<void> {
+  try {
+    await host.request('session.interrupt', { session_id: session })
+  } catch (error) {
+    host.notify({
+      kind: 'warning',
+      message: `An agent may still be working on a task that is no longer yours. Stop it in its chat. ${reason(error)}`
+    })
   }
 }

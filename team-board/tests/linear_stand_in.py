@@ -9,8 +9,15 @@ import pathlib
 import uuid
 
 from graphql import build_schema, graphql_sync
+from team_board.linear_api import LinearError
 
 SCHEMA = build_schema(pathlib.Path(__file__).with_name("linear.graphql").read_text(encoding="utf-8"))
+
+
+def _page(rows, first, after):
+    start = int(after or 0)
+    return {"nodes": rows[start:start + first],
+            "pageInfo": {"hasNextPage": len(rows) > start + first, "endCursor": str(start + first)}}
 
 
 class StandIn:
@@ -18,7 +25,8 @@ class StandIn:
         self.people = {p: {"id": p, "name": p.title(), "title": None, "app": False, "active": True} for p in people}
         self.me = me
         self.states = {n: {"id": f"state-{n}", "name": n, "type": t}
-                       for n, t in (("Todo", "unstarted"), ("Done", "completed"), ("Canceled", "canceled"))}
+                       for n, t in (("Backlog", "backlog"), ("Todo", "unstarted"), ("Done", "completed"),
+                                    ("Canceled", "canceled"))}
         self.issues, self.attachments, self.relations, self.comments = {}, {}, [], []
         self.requests, self.made = 0, []
         #: Stop after this many more mutations, like a connection lost halfway through a save.
@@ -38,7 +46,7 @@ class StandIn:
 
     def team(self, info, id):
         return {"id": id, "name": "Board", "states": lambda info, **_: {"nodes": list(self.states.values())},
-                "members": lambda info, **_: {"nodes": list(self.people.values())}}
+                "members": lambda info, first, after=None, **_: _page(list(self.people.values()), first, after)}
 
     def teams(self, info, **_):
         return {"nodes": self.made}
@@ -48,9 +56,7 @@ class StandIn:
 
     def issues_page(self, after):
         rows = [i for i in self.issues if self._state(i)["type"] != "canceled"]
-        start = int(after or 0)
-        return {"nodes": [self._issue(i) for i in rows[start:start + 100]],
-                "pageInfo": {"hasNextPage": len(rows) > start + 100, "endCursor": str(start + 100)}}
+        return _page([self._issue(i) for i in rows], 100, after)
 
     def _state(self, issue):
         return next(s for s in self.states.values() if s["id"] == self.issues[issue]["stateId"])
@@ -64,9 +70,9 @@ class StandIn:
             "assignee": person("assigneeId"), "creator": person("creator"),
             "inverseRelations": lambda info, **_: {
                 "nodes": [{"type": "blocks", "issue": {"id": a}} for a, b in self.relations if b == issue]},
-            "attachments": lambda info, filter=None, **_: {
-                "nodes": [{"url": u, "metadata": m} for (i, u), m in self.attachments.items()
-                          if i == issue and (not filter or u == filter["url"]["eq"])]},
+            "attachments": lambda info, first, after=None, filter=None, **_: _page(
+                [{"url": u, "metadata": m} for (i, u), m in self.attachments.items()
+                 if i == issue and (not filter or u == filter["url"]["eq"])], first, after),
         }
 
     # -- mutations -------------------------------------------------------------------------------
@@ -74,13 +80,14 @@ class StandIn:
     def _step(self):
         if self.fail_after is not None:
             if self.fail_after == 0:
-                raise ConnectionError("cut off")
+                raise LinearError("Linear could not be reached. The board will retry.")
             self.fail_after -= 1
         return {"success": True}
 
     def issueCreate(self, info, input):
         ok = self._step()
-        assert input["id"] not in self.issues, "Linear refuses a second issue with the same id"
+        if input["id"] in self.issues:
+            raise LinearError("Linear refused: this id is taken", refused=True)
         assert input.get("parentId") is None or input["parentId"] in self.issues
         self.issues[str(uuid.UUID(input["id"]))] = {"stateId": "state-Todo", "creator": self.me, **input}
         return ok

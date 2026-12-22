@@ -1,4 +1,5 @@
 /** Where everything sits on the org tree. Pure geometry: no React, no DOM. */
+import { holder } from './look'
 import type { Agent, BoardView, Person, Run, Task } from './types'
 
 export const COLUMN = 208
@@ -42,7 +43,7 @@ const WEIGHT: Record<Task['status'], number> = {
 
 export function cardsFor(view: BoardView, person: string): Task[] {
   return view.tasks
-    .filter(t => t.assignee === person && t.status !== 'draft' && t.status !== 'done')
+    .filter(t => holder(t) === person && t.status !== 'draft' && t.status !== 'done')
     .sort((a, b) => WEIGHT[a.status] - WEIGHT[b.status])
 }
 
@@ -72,7 +73,7 @@ export function agentRadius(agents: Agent[], agent: Agent, width: number): numbe
   const parents = new Set(agents.map(a => a.parent))
   const ends = agents.filter(a => !parents.has(a.id)).length
 
-  return Math.max(2, Math.min(agent.parent === null ? AGENT_RADIUS.main : AGENT_RADIUS.sub, width / ends / 2 - 1))
+  return Math.max(1, Math.min(agent.parent === null ? AGENT_RADIUS.main : AGENT_RADIUS.sub, width / ends / 2 - 1))
 }
 
 /** Each agent sits centred over its own children, so a nested swarm reads as a tree. */

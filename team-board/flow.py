@@ -54,6 +54,21 @@ class Org:
                 raise FlowError(f"{person.name} reports to someone who is not on this team.")
             self._chain(person.id)
 
+    @classmethod
+    def mended(cls, people: Iterable[Person]) -> Org:
+        """For a chart read from Linear, where two people's edits can add up to a loop neither of them made.
+
+        The link that would close the loop is left out, so everyone can still open the board and repair it.
+        """
+        people = {p.id: p for p in people}
+        links: dict[str, str | None] = {}
+        for person_id in sorted(people):
+            above = people[person_id].manager
+            while above is not None and above != person_id:
+                above = links.get(above)
+            links[person_id] = None if above == person_id else people[person_id].manager
+        return cls(replace(p, manager=links[p.id]) for p in people.values())
+
     def _chain(self, person_id: str) -> list[str]:
         """Managers from the nearest up; refuses a loop, which would make every walk endless."""
         chain: list[str] = []
@@ -117,6 +132,8 @@ class Task:
     result: str = ""
     #: Why it came back, when its reviewer or assignee sent it back.
     note: str = ""
+    #: Which start of an agent holds it. A new one every time, so an agent that was stopped cannot hand it in.
+    run: str = ""
 
 
 def _action(method: Callable[..., None]) -> Callable[..., list[Task]]:
@@ -141,7 +158,7 @@ class Board:
     org: Org
     tasks: dict[str, Task]
     new_id: Callable[[], str]
-    #: After this many rounds of follow-ups nothing is sent automatically: a human has to look.
+    #: After this many rounds of follow-ups, not counting the plan, a human has to look.
     max_auto_rounds: int = 3
     _changed: dict[str, Task] = field(default_factory=dict, init=False, repr=False)
 
@@ -156,24 +173,38 @@ class Board:
     def pieces(self, task_id: str) -> list[Task]:
         return [t for t in self.tasks.values() if t.parent == task_id]
 
+    def live_pieces(self, task_id: str) -> list[Task]:
+        return [p for p in self.pieces(task_id) if p.status is not Status.CANCELED]
+
+    def may_direct(self, by: str, task: Task) -> bool:
+        """Whoever handed it out, and anyone above the person who has it."""
+        return by == task.handed_by or self.org.is_below(task.assignee or task.handed_by, by)
+
+    def ownerless(self, task: Task) -> bool:
+        """Its assignee left the team, or it was made in Linear without one. Someone has to be chosen."""
+        return task.assignee is None and task.status not in CLOSED and task.status not in (Status.DRAFT, Status.REVIEW)
+
     def open_blockers(self, task: Task) -> list[Task]:
         found = (self.tasks.get(b) for b in task.blocked_by)
         return [b for b in found if b is not None and b.status not in CLOSED]
 
-    def waiting_on(self, task: Task) -> list[str]:
+    def waiting_on(self, task: Task, _seen: frozenset[str] = frozenset()) -> list[str]:
         """The people this task cannot move without right now, most useful first."""
-        if task.status in CLOSED:
+        if task.status in CLOSED or task.id in _seen:  # Linear lets people link issues in a circle
             return []
+        _seen |= {task.id}
+        if self.ownerless(task):
+            return [task.handed_by]
         if task.status is Status.DRAFT:
             return [task.handed_by]
         if task.status is Status.REVIEW:
             return [task.handed_by]
         if task.status is Status.DELEGATED:
             open_pieces = [p for p in self.pieces(task.id) if p.status not in CLOSED]
-            return _unique(w for p in open_pieces for w in self.waiting_on(p))
+            return _unique(w for p in open_pieces for w in self.waiting_on(p, _seen)) or [task.assignee]
         blockers = self.open_blockers(task)
         if task.status is Status.INBOX and blockers:
-            return _unique(w for b in blockers for w in self.waiting_on(b))
+            return _unique(w for b in blockers for w in self.waiting_on(b, _seen)) or [task.assignee]
         return [task.assignee] if task.assignee else [task.handed_by]
 
     def needs(self, person_id: str) -> list[Task]:
@@ -181,7 +212,7 @@ class Board:
         out = []
         for task in self.tasks.values():
             mine = task.assignee == person_id
-            if task.status is Status.REVIEW and task.handed_by == person_id:
+            if (task.status is Status.REVIEW or self.ownerless(task)) and task.handed_by == person_id:
                 out.append(task)
             elif mine and task.status is Status.WRAP_UP:
                 out.append(task)
@@ -197,17 +228,14 @@ class Board:
             and self.org[task.assignee].auto_start
             and not task.human_only
             and not self.open_blockers(task)
-            and not self.pieces(task.id)
+            and not self.live_pieces(task.id)
         )
 
     def may_follow_up_alone(self, task: Task) -> bool:
         """Whether the owner's Hermes may send the follow-ups it found without a click."""
         if task.assignee is None or not self.org[task.assignee].auto_follow_up:
             return False
-        return self._last_round(task.id) < self.max_auto_rounds
-
-    def _last_round(self, task_id: str) -> int:
-        return max((p.round for p in self.pieces(task_id)), default=0)
+        return self._last_sent_round(task.id) <= self.max_auto_rounds
 
     # -- going down ------------------------------------------------------------------------------
 
@@ -240,19 +268,21 @@ class Board:
 
     @_action
     def assign(self, by: str, task_id: str, to: str) -> None:
-        """Choose or change who gets a piece, until that person has started on it."""
+        """Choose or change who gets a piece, until that person has started on it. Work nobody has can always go on."""
         task = self[task_id]
-        if task.handed_by != by and not (task.assignee and self.org.is_below(task.assignee, by)):
+        if not self.may_direct(by, task):
             raise FlowError("Only the person who handed this out, or someone above its assignee, can reassign it.")
-        if task.status not in (Status.DRAFT, Status.INBOX) or self.pieces(task_id):
+        untouched = task.status in (Status.DRAFT, Status.INBOX) and not self.live_pieces(task_id)
+        if not untouched and not self.ownerless(task):
             raise FlowError("Work on this has already started.")
         self._check_hand(by, to)
-        self._put(replace(task, assignee=to))
+        self._put(replace(task, assignee=to, status=Status.INBOX if task.status is Status.WORKING else task.status))
 
     @_action
     def send(self, by: str, task_id: str) -> None:
         """Hand out every drafted piece at once."""
         task = self.mine(by, task_id, Status.INBOX, Status.DELEGATED, Status.WRAP_UP)
+        self._check_ready(task)
         drafts = [p for p in self.pieces(task_id) if p.status is Status.DRAFT]
         if not drafts:
             raise FlowError("There is nothing to send yet.")
@@ -278,18 +308,20 @@ class Board:
     # -- doing it --------------------------------------------------------------------------------
 
     @_action
-    def start(self, by: str, task_id: str) -> None:
+    def start(self, by: str, task_id: str, *, agent: bool = False) -> None:
         task = self.mine(by, task_id, Status.INBOX)
-        blockers = self.open_blockers(task)
-        if blockers:
-            raise FlowError(f"This waits on “{blockers[0].title}”.")
-        if any(p.status is not Status.CANCELED for p in self.pieces(task_id)):
+        self._check_ready(task)
+        if agent and task.human_only:
+            raise FlowError("Only a person can do this one.")
+        if self.live_pieces(task_id):
             raise FlowError("This is being split up. Send the pieces, or clear the plan first.")
-        self._put(replace(task, status=Status.WORKING))
+        self._put(replace(task, status=Status.WORKING, run=self.new_id() if agent else ""))
 
     @_action
-    def stop(self, by: str, task_id: str) -> None:
-        """Take a task back from an agent (or yourself) without finishing it."""
+    def stop(self, by: str, task_id: str, run: str | None = None) -> None:
+        """Take a task back from an agent (or yourself) without finishing it. With ``run``, only from that agent."""
+        if run is not None and self[task_id].run != run:
+            return
         self._put(replace(self.mine(by, task_id, Status.WORKING), status=Status.INBOX))
 
     # -- coming back up --------------------------------------------------------------------------
@@ -301,7 +333,9 @@ class Board:
         The person has the last word: follow-ups their agent proposed and they never sent are dropped.
         """
         task = self.mine(by, task_id, Status.WORKING, Status.WRAP_UP)
-        for piece in self.pieces(task_id):
+        for piece in self.live_pieces(task_id):
+            if piece.status is not Status.DRAFT and piece.status is not Status.DONE:
+                raise FlowError(f"“{piece.title}” is not finished yet.")
             if piece.status is Status.DRAFT:
                 self._put(replace(piece, status=Status.CANCELED))
         alone = task.handed_by == by
@@ -338,7 +372,7 @@ class Board:
     def cancel(self, by: str, task_id: str) -> None:
         """Stop a task and everything under it."""
         task = self[task_id]
-        if by != task.handed_by and not (task.assignee and self.org.is_below(task.assignee, by)):
+        if not self.may_direct(by, task):
             raise FlowError("Only the person who handed this out, or someone above its assignee, can cancel it.")
         if task.status in CLOSED:
             raise FlowError("This is already closed.")
@@ -352,15 +386,18 @@ class Board:
 
     @_action
     def settle(self) -> None:
-        """Catch up with pieces that were closed outside the board, straight in Linear."""
+        """Catch up with pieces that were closed or reopened outside the board, straight in Linear."""
         for task in list(self.tasks.values()):
+            if task.status is Status.WRAP_UP and any(p.status not in CLOSED and p.status is not Status.DRAFT
+                                                     for p in self.pieces(task.id)):
+                self._put(replace(task, status=Status.DELEGATED))
             self._roll_up(task.id)
 
     # -- internals -------------------------------------------------------------------------------
 
     def _roll_up(self, parent_id: str | None) -> None:
         """When the last open piece closes, the owner checks the whole. It never closes by itself."""
-        if parent_id is None:
+        if parent_id not in self.tasks:  # nothing above it, or what was above it was closed in Linear
             return
         parent = self[parent_id]
         pieces = self.pieces(parent_id)
@@ -389,6 +426,10 @@ class Board:
         if task.status is not Status.REVIEW:
             raise FlowError("This is not waiting for review.")
         return task
+
+    def _check_ready(self, task: Task) -> None:
+        if blockers := self.open_blockers(task):
+            raise FlowError(f"This waits on “{blockers[0].title}”.")
 
     def _check_hand(self, by: str, to: str) -> None:
         if not self.org.can_hand_to(by, to):

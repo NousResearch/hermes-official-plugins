@@ -10,12 +10,12 @@ from .flow import CLOSED, Board, Status, Task
 def actions(board: Board, me: str, task: Task) -> list[str]:
     """What this person can do right now. The page draws exactly these, so it never offers a refusal."""
     mine, handed = task.assignee == me, task.handed_by == me
-    pieces = [p for p in board.pieces(task.id) if p.status is not Status.CANCELED]
+    pieces = board.live_pieces(task.id)
     drafts = [p for p in pieces if p.status is Status.DRAFT]
     out: list[str] = []
     if mine and task.status in (Status.INBOX, Status.DELEGATED, Status.WRAP_UP):
         out.append("plan")
-        if drafts:
+        if drafts and not board.open_blockers(task):
             out.append("send")
     if mine and task.status is Status.INBOX and not pieces:
         if not board.open_blockers(task):
@@ -28,9 +28,8 @@ def actions(board: Board, me: str, task: Task) -> list[str]:
         out.append("stop")
     if handed and task.status is Status.REVIEW:
         out += ["redirect"] if task.note else ["approve", "send_back"]
-    above = task.assignee is not None and board.org.is_below(task.assignee, me)
-    if (handed or above) and task.status not in CLOSED:
-        if task.status in (Status.DRAFT, Status.INBOX) and not pieces:
+    if board.may_direct(me, task) and task.status not in CLOSED:
+        if board.ownerless(task) or (task.status in (Status.DRAFT, Status.INBOX) and not pieces):
             out.append("assign")
         out.append("cancel")
     return out

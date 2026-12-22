@@ -2,7 +2,7 @@
 import { Button, Codicon } from '@hermes/plugin-sdk'
 import { type FormEvent, useState } from 'react'
 
-import { field, heading, text } from './look'
+import { field, heading, holder, text } from './look'
 import { Card } from './tree'
 import type { BoardView, Person } from './types'
 
@@ -16,7 +16,7 @@ interface Props {
 }
 
 export function PersonDetail({ onBack, onSave, onSelect, onSwitch, person, view }: Props) {
-  const tasks = view.tasks.filter(t => t.assignee === person.id && t.status !== 'done' && t.status !== 'draft')
+  const tasks = view.tasks.filter(t => holder(t) === person.id && t.status !== 'done' && t.status !== 'draft')
   const manager = view.people.find(p => p.id === person.manager)
   const me = person.id === view.me
 

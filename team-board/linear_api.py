@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 
 ENDPOINT = "https://api.linear.app/graphql"
 TIMEOUT_SECONDS = 20
+SLOW_DOWN = "Linear asked us to slow down. The board will catch up shortly."
 
 
 class LinearError(RuntimeError):
@@ -33,12 +35,13 @@ class Change:
 
 
 class Linear:
-    def __init__(self, credential: Callable[[], str]):
+    def __init__(self, credential: Callable[[], str], clock: Callable[[], float] = time.time):
         #: Read on every request, so a renewed sign-in applies without a restart.
         self._credential = credential
+        self._clock, self._closed_until = clock, 0.0
 
     def query(self, text: str, **variables) -> dict:
-        return self._post(text, variables)
+        return self._send(text, variables)
 
     def change(self, changes: list[Change]) -> None:
         """Send every change in one request. Linear runs them in order and stops at the first failure."""
@@ -54,7 +57,19 @@ class Linear:
                 variables[f"id{n}"] = c.id
                 target = f"id: $id{n}, "
             calls.append(f"c{n}: {c.field}({target}input: $v{n}) {{ success }}")
-        self._post(f"mutation({', '.join(params)}) {{ {' '.join(calls)} }}", variables)
+        self._send(f"mutation({', '.join(params)}) {{ {' '.join(calls)} }}", variables)
+
+    def _send(self, text: str, variables: dict) -> dict:
+        """Once Linear says to slow down, nothing at all is sent until the time it gave is over."""
+        wait = self._closed_until - self._clock()
+        if wait > 0:
+            raise LinearError(SLOW_DOWN, retry_after=wait)
+        try:
+            return self._post(text, variables)
+        except LinearError as exc:
+            if exc.retry_after:
+                self._closed_until = self._clock() + exc.retry_after
+            raise
 
     def _post(self, text: str, variables: dict) -> dict:
         key = self._credential()
@@ -84,7 +99,7 @@ def _refusal(exc: urllib.error.HTTPError) -> LinearError:
             wait = float(exc.headers.get("Retry-After") or 60)
         except ValueError:
             wait = 60.0
-        return LinearError("Linear asked us to slow down. The board will catch up shortly.", retry_after=wait)
+        return LinearError(SLOW_DOWN, retry_after=max(1.0, wait))
     if exc.code == 401:
         return LinearError("Linear no longer accepts this sign-in. Connect it again.")
     try:

@@ -118,19 +118,26 @@ def _rules(text: str, person: Person) -> str:
     return text.format(name=person.name, title=f", {person.title}" if person.title else "")
 
 
+def facts(board: Board, task: Task) -> dict:
+    """Everything about a task that a check of it rests on. When any of it changes, the old answer no longer holds."""
+    return {
+        "task": {"title": task.title, "brief": task.brief, "result": task.result, "sent_back_because": task.note},
+        "pieces": [{"title": p.title, "brief": p.brief, "status": p.status.value, "result": p.result}
+                   for p in board.live_pieces(task.id) if p.status is not Status.DRAFT],
+    }
+
+
 def _context(board: Board, me: str, task: Task, people: list[Person]) -> str:
     chain, above = [], task.parent
-    while above and above in board.tasks:
+    while above in board.tasks:
         chain.append(board[above].title)
         above = board[above].parent
     data = {
-        "task": {"title": task.title, "brief": task.brief, "result": task.result, "sent_back_because": task.note},
+        **facts(board, task),
         "part_of": chain,
         "people": {f"p{n}": {"name": p.name + (" (you)" if p.id == me else ""), "title": p.title, "focus": list(p.focus),
                              "leads": [r.title or r.name for r in board.org.reports(p.id)]}
                    for n, p in enumerate(people)},
-        "pieces": [{"title": p.title, "brief": p.brief, "status": p.status.value, "result": p.result}
-                   for p in board.pieces(task.id) if p.status not in (Status.DRAFT, Status.CANCELED)],
     }
     return json.dumps(data, ensure_ascii=False)
 

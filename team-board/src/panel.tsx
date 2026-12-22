@@ -113,7 +113,9 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
           <p style={{ color: text.soft, fontSize: 12.5, lineHeight: 1.5, margin: '10px 0 0' }}>{task.brief}</p>
         )}
         <p style={{ color: text.quiet, fontSize: 11.5, lineHeight: 1.5, margin: '8px 0 0' }}>
-          {task.handed_by === task.assignee
+          {!task.assignee
+            ? `Handed out by ${nameOf(view, task.handed_by)}`
+            : task.handed_by === task.assignee
             ? `Started by ${nameOf(view, task.handed_by)}`
             : `${sentence(nameOf(view, task.handed_by))} handed this to ${nameOf(view, task.assignee)}`}
           {parent ? `, part of “${parent.title}”` : ''}
@@ -249,6 +251,15 @@ function Detail({ act, busy, onSelect, task, view }: Props & { task: Task }) {
               view={view}
             />
           )}
+          {can('assign') && (
+            <Pick
+              label={task.assignee ? 'Give it to someone else' : 'Give it to'}
+              onPick={to => void act('assign', task.id, { to })}
+              people={view.candidates.filter(id => id !== task.assignee)}
+              value={null}
+              view={view}
+            />
+          )}
           {can('stop') && (
             <Button disabled={busy} onClick={() => void act('stop', task.id)} size="sm" variant="secondary">
               {run ? 'Stop the agent' : 'Put it back'}
@@ -370,6 +381,13 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
     }
   }
 
+  const clear = async () => {
+    if (saved.length === 0 || (await act('plan', task.id, { drafts: [] }))) {
+      setDrafts([])
+      setEdited(false)
+    }
+  }
+
   const ready = drafts.length > 0 && drafts.every(d => d.title.trim() && d.assignee)
   const more = task.status !== 'inbox'
 
@@ -418,7 +436,7 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
       )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {drafts.length > 0 ? (
-          <Button disabled={busy || !ready || Boolean(task.thinking)} onClick={() => void send()} size="sm">
+          <Button disabled={busy || !ready || task.blocked_by.length > 0 || Boolean(task.thinking)} onClick={() => void send()} size="sm">
             {more ? 'Send follow-ups' : recipients(drafts, view)}
           </Button>
         ) : (
@@ -438,6 +456,11 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
         >
           {drafts.length > 0 || more ? 'Add a piece' : 'Assign manually'}
         </Button>
+        {(drafts.length > 0 || saved.length > 0) && (
+          <Button disabled={busy} onClick={() => void clear()} size="sm" variant="ghost">
+            {more ? 'Clear follow-ups' : 'Clear plan'}
+          </Button>
+        )}
       </div>
     </div>
   )

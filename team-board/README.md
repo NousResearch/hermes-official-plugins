@@ -48,13 +48,21 @@ Both are yours alone and off by default. They are also on your own card on the T
 
 - **Start my agent automatically**: a task that reaches you begins without a click. Tasks marked "Only a person can
   do this" always wait for you.
-- **Send follow-ups automatically**: missing work your agent finds is handed out without a click. After 3 rounds it
-  waits for you.
+- **Send follow-ups automatically**: missing work your agent finds is handed out without a click. After 3 rounds of
+  follow-ups it waits for you.
+
+A task you planned yourself, or stopped the agent on, never starts by itself again.
 
 ## Good to know
 
 - Your Hermes takes part while Desktop is open. While it is closed you show as offline and your tasks wait.
 - Changes by others arrive within about 15 seconds.
+- Use one Hermes per person. Two computers with the same Linear key would report over each other.
+- If Linear stops answering halfway through a change, the change is kept on your computer and finished later. If
+  someone else moved the task in the meantime, theirs stands.
+- When someone leaves the Linear team, whoever was above them takes over what they handed out, and chooses who gets
+  what they had.
+- A task that is canceled, reassigned or closed stops the agent that was on it, also when that happens in Linear.
 - Agents can only start their own subagents if you raise `delegation.max_spawn_depth` to 2 or more. Hermes' default
   is one level.
 - After a subagent reports back, Hermes treats the rest of that turn as unattended and refuses commands that need
@@ -65,7 +73,8 @@ Both are yours alone and off by default. They are also on your own card on the T
 A task is an issue. Pieces are sub-issues, "waits on" is a blocked-by relation, and the assignee is the issue's
 assignee. The board adds its own statuses to the team. What Linear has no field for (who handed it out, which round
 it is) is on an attachment on the issue, and the org chart is on one setup issue. Closing an issue in Linear closes
-it on the board.
+it on the board. Issues in Linear's Backlog or Triage are not on the board, so nobody's agent picks up old ones; move
+one to another status to bring it in.
 
 ## Development
 

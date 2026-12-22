@@ -27,7 +27,7 @@ class Office:
 
     def store(self, person):
         self.linear.me = person
-        client = Linear(lambda: "key")
+        client = Linear(lambda: "key", lambda: self.now)
         client._post = self.linear.post
         return LinearStore(client, "team-1", self.folder / person, lambda: self.now)
 
@@ -72,14 +72,14 @@ def test_replanning_leaves_nothing_behind_in_linear(office):
     assert set(office.linear.issues) == before
 
 
-@pytest.mark.parametrize("steps", range(9))
+@pytest.mark.parametrize("steps", range(13))
 def test_a_save_cut_off_anywhere_is_finished_by_the_next_load(office, steps):
     [root] = office.act("alex", "launch", "Mobile app")
     office.act("alex", "plan", root.id, [Draft("A", "a", "jordan", True), Draft("B", "b", "sam", after=(0,))])
     office.linear.fail_after = steps
     try:
         office.act("alex", "send", root.id)
-    except ConnectionError:
+    except LinearError:
         pass
     office.linear.fail_after = None
     office.board("alex")
@@ -167,3 +167,98 @@ def _wander(office, rng, reached):
         store.save(changed)
         after = office.store(who).load()
         assert after.tasks == {i: t for i, t in board.tasks.items() if t.status is not Status.CANCELED}
+
+
+def test_what_is_in_linears_backlog_is_not_on_the_board(office):
+    [task] = office.act("alex", "launch", "Old idea")
+    office.linear.issues[task.id]["stateId"] = "state-Backlog"
+    assert office.board("alex").tasks == {}
+
+
+def test_when_someone_leaves_their_work_goes_to_whoever_was_above_them(office):
+    [theirs] = office.act("alex", "launch", "Has it", "", "jordan")
+    [handed] = office.act("jordan", "launch", "Handed it out", "", "casey")
+    office.act("casey", "start", handed.id)
+    office.act("casey", "finish", handed.id, "ok")
+    office.linear.people["jordan"]["active"] = False
+    board = office.board("alex")
+    assert board.org["casey"].manager == "alex"
+    assert {t.id for t in board.needs("alex")} == {theirs.id, handed.id}
+    office.act("alex", "assign", theirs.id, "casey")
+    office.act("alex", "approve", handed.id)
+    assert office.board("casey").needs("casey")[0].id == theirs.id
+
+
+def test_an_issue_nobody_has_waits_for_its_creator_to_choose(office):
+    [task] = office.act("alex", "launch", "Made in Linear")
+    office.linear.issues[task.id]["assigneeId"] = None
+    office.linear.attachments.clear()
+    office.store("alex").setup()
+    board = office.board("alex")
+    assert board.needs("alex")[0].assignee is None and actions(board, "alex", board[task.id]) == ["assign", "cancel"]
+
+
+def test_two_edits_that_make_a_loop_can_still_be_repaired(office):
+    first, second = office.store("alex"), office.store("jordan")
+    write = first._linear.change
+
+    def at_the_same_moment(changes):
+        second.set_role("sam", "jordan", "", [])
+        write(changes)
+
+    first._linear.change = at_the_same_moment
+    first.set_role("jordan", "sam", "", [])
+    assert set(office.board("casey").org.people) == set(MANAGERS)
+    office.store("alex").set_role("jordan", "alex", "", [])
+    assert office.board("casey").org["sam"].manager == "jordan"
+
+
+def test_two_people_setting_up_at_once_make_one_board(tmp_path):
+    office = Office.__new__(Office)
+    office.folder, office.now, office.linear = tmp_path, 1000.0, StandIn(MANAGERS, "alex")
+    first, second = office.store("alex"), office.store("jordan")
+    write = first._linear.change
+
+    def at_the_same_moment(changes):
+        if any(c.field == "issueCreate" for c in changes):
+            second.setup()
+        write(changes)
+
+    first._linear.change = at_the_same_moment
+    first.setup()
+    assert len(office.linear.issues) == 1 and office.board("sam").tasks == {}
+
+
+def test_a_large_team_is_read_whole(office):
+    office.linear.people |= StandIn([f"p{n}" for n in range(300)], "p0").people
+    for n in range(300):
+        office.linear.attachments[office.store("alex")._setup_issue, office.store("alex")._entry("role", f"p{n}")] = \
+            {"manager": "alex", "title": f"No. {n}", "focus": ""}
+    org = office.board("p299").org
+    assert len(org.people) == 306 and org["p299"].title == "No. 299"
+
+
+def test_another_persons_key_on_this_computer_does_not_find_your_plan(office):
+    [root] = office.act("alex", "launch", "Mobile app")
+    office.act("alex", "plan", root.id, [Draft("Secret", assignee="sam")])
+    office.linear.issues[root.id]["assigneeId"] = "jordan"
+    store = office.store("alex")
+    office.linear.me = "jordan"
+    assert [t.title for t in store.load().tasks.values()] == ["Mobile app"]
+
+
+def test_a_piece_reopened_in_linear_reopens_the_whole(office):
+    [root] = office.act("alex", "launch", "Mobile app")
+    office.act("alex", "plan", root.id, [Draft("A", assignee="jordan")])
+    [piece, _] = office.act("alex", "send", root.id)
+    office.linear.issues[piece.id]["stateId"] = "state-Done"
+    assert office.board("alex")[root.id].status is Status.WRAP_UP
+    office.linear.issues[piece.id]["stateId"] = "state-Todo"
+    assert office.board("alex")[root.id].status is Status.DELEGATED
+
+
+def test_issues_linked_in_a_circle_do_not_break_the_board(office):
+    [a], [b] = office.act("alex", "launch", "A"), office.act("alex", "launch", "B")
+    office.linear.relations += [(a.id, b.id), (b.id, a.id)]
+    board = office.board("alex")
+    assert board.waiting_on(board[a.id]) == ["alex"]

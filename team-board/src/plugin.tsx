@@ -11,7 +11,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { type FormEvent, type ReactNode, useState } from 'react'
 
-import { api, reason, startChats, stopChats } from './api'
+import { api, follow, reason } from './api'
 import { Connect } from './connect'
 import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
@@ -58,8 +58,7 @@ function Page() {
 
   const run = async (action: string, task: null | string, args: Record<string, unknown> = {}) => {
     const next = await update(() => api.act(as, action, task, args))
-    void startChats(next?.launch ?? [])
-    void stopChats(next?.interrupt ?? [])
+    follow(next ?? {})
 
     return next
   }
@@ -330,7 +329,7 @@ const plugin: HermesPlugin = {
 
     // Quiet on failure: the page itself says when Linear cannot be reached.
     const timer = window.setInterval(() => {
-      api.tick().then(({ launch }) => startChats(launch)).catch(() => undefined)
+      api.tick().then(follow).catch(() => undefined)
     }, TICK_MS)
 
     ctx.onDispose(() => window.clearInterval(timer))

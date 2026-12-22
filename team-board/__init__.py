@@ -73,8 +73,7 @@ def register(ctx) -> None:
             if chosen not in live:
                 live.clear()
                 live[chosen] = LinearTeam(
-                    store(chosen), Mind(ask), runs, switches=switches, spawn=spawn,
-                    advice=ctx.state.get("advice", {}), keep_advice=lambda kept: ctx.state.set("advice", kept))
+                    store(chosen), Mind(ask), runs, memory=ctx.state, switches=switches, spawn=spawn)
             return live[chosen]
 
     def board(p):
@@ -84,8 +83,7 @@ def register(ctx) -> None:
         return team().act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
 
     def attach(p):
-        team().attach(str(p["task"]), str(p["session"]))
-        return {}
+        return {"yours": team().attach(str(p["run"]), str(p["session"]))}
 
     def switch(p):
         for name in ("auto_start", "auto_follow_up"):

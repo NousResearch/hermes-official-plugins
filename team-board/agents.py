@@ -38,6 +38,10 @@ class Run:
         return cls(task, person, now, {session: Agent(session, None)})
 
     @property
+    def main(self) -> str:
+        return next(iter(self.agents))
+
+    @property
     def idle(self) -> bool:
         """Nothing is running any more, and the task is not finished."""
         return all(a.state != RUNNING for a in self.agents.values())
@@ -70,75 +74,138 @@ class Run:
         }
 
 
+@dataclass(slots=True)
+class _Start:
+    """An agent that was asked for, until a chat has taken it on."""
+
+    task: str
+    person: str
+    swarm: bool
+    offered_at: float = float("-inf")
+
+
+#: A page that was asked to open a chat and has not after this long is taken to be gone; the next one is asked.
+OFFER_SECONDS = 60
+
+
 class Runs:
-    """Every session of this Hermes that is working on a board task. Hooks call in from any thread."""
+    """Every session of this Hermes that is working on a board task. Hooks call in from any thread.
+
+    Each start of an agent has a claim, which the task on the board carries too. Asking for a chat may be repeated
+    safely, because only the first chat to attach gets the claim, and a claim the board no longer carries is over.
+    """
 
     def __init__(self, load: Callable[[], dict], save: Callable[[dict], None], clock: Callable[[], float] = time.time):
         self._lock, self._save, self._clock = threading.Lock(), save, clock
         #: Bumped on every change a teammate could see.
         self.version = 0
-        self._renamed: dict[str, str] = {}
-        # After a restart the subagents are gone, and the chat stays idle until something happens in it.
-        self._by_session = {session: Run.begin(kept["task"], kept["person"], session, kept["started_at"])
-                            for session, kept in load().items()}
-        for session, run in self._by_session.items():
-            run.stopped(session)
+        kept = load()
+        self._starts = {claim: _Start(**row) for claim, row in kept.get("starts", {}).items()}
+        self._runs: dict[str, Run] = {}
+        #: Hermes gives a long chat a new id when it compresses it: main agent -> its id now.
+        self._now: dict[str, str] = {}
+        #: Subagents whose end was reported before their start.
+        self._ended: dict[str, str] = {}
+        for claim, row in kept.get("runs", {}).items():
+            # After a restart the subagents are gone, and the chat stays idle until something happens in it.
+            self._runs[claim] = run = Run.begin(row["task"], row["person"], row["session"], row["started_at"])
+            run.stopped(row["session"])
+            self._now[row["session"]] = row["now"]
 
-    def attach(self, session: str, task: str, person: str) -> None:
+    # -- starting and ending ---------------------------------------------------------------------
+
+    def start(self, claim: str, task: str, person: str, *, swarm: bool) -> None:
         with self._lock:
-            self._by_session[session] = Run.begin(task, person, session, self._clock())
+            self._starts[claim] = _Start(task, person, swarm)
             self._keep()
 
-    def end(self, task: str) -> str | None:
-        """Forget the run behind a task; returns its session."""
+    def offer(self) -> list[tuple[str, str, bool]]:
+        """(claim, task, swarm) for every start that still needs a chat and that no page is busy opening one for."""
+        now = self._clock()
         with self._lock:
-            session = next((s for s, r in self._by_session.items() if r.task == task), None)
-            if session is not None:
-                del self._by_session[session]
+            due = [(claim, s) for claim, s in self._starts.items() if now - s.offered_at >= OFFER_SECONDS]
+            for _, start in due:
+                start.offered_at = now
+            return [(claim, s.task, s.swarm) for claim, s in due]
+
+    def attach(self, claim: str, session: str) -> bool:
+        """Give a start to a chat. False when it was taken back, or another chat already has it."""
+        with self._lock:
+            if start := self._starts.pop(claim, None):
+                self._runs[claim] = Run.begin(start.task, start.person, session, self._clock())
+                self._now[session] = session
                 self._keep()
-            return session
+            run = self._runs.get(claim)
+            return run is not None and session in run.agents and run.agents[session].parent is None
+
+    def end(self, claims: set[str]) -> list[str]:
+        """Forget these starts; returns the chats that were on them."""
+        with self._lock:
+            gone = [self._runs.pop(claim) for claim in claims & self._runs.keys()]
+            starts = [self._starts.pop(claim) for claim in claims & self._starts.keys()]
+            if gone or starts:
+                self._keep()
+            return [self._now.pop(run.main) for run in gone]
+
+    def claims(self) -> set[str]:
+        with self._lock:
+            return self._starts.keys() | self._runs.keys()
+
+    def claim_of(self, session: str) -> str | None:
+        """The start this chat was opened for. A subagent does not count: only the main agent hands work back."""
+        with self._lock:
+            agent = self._agent(session)
+            return next((claim for claim, run in self._runs.items() if run.main == agent), None)
 
     def _keep(self) -> None:
         self.version += 1
-        self._save({s: {"task": r.task, "person": r.person, "started_at": r.started_at}
-                    for s, r in self._by_session.items()})
+        self._save({
+            "starts": {c: {"task": s.task, "person": s.person, "swarm": s.swarm} for c, s in self._starts.items()},
+            "runs": {c: {"task": r.task, "person": r.person, "started_at": r.started_at, "session": r.main,
+                         "now": self._now[r.main]} for c, r in self._runs.items()},
+        })
 
-    def _of(self, session: str | None) -> Run | None:
-        return next((r for r in self._by_session.values() if session in r.agents), None)
+    # -- what the hooks report -------------------------------------------------------------------
+
+    def _agent(self, session: str | None) -> str | None:
+        return next((agent for agent, now in self._now.items() if now == session), session)
+
+    def _of(self, agent: str | None) -> Run | None:
+        return next((r for r in self._runs.values() if agent in r.agents), None)
 
     def on_spawn(self, parent: str | None, child: str | None) -> None:
         with self._lock:
-            parent = self._renamed.get(parent, parent)
+            parent = self._agent(parent)
             if child and (run := self._of(parent)):
                 run.spawned(child, parent)
+                if child in self._ended:
+                    run.stopped(child, self._ended.pop(child))
                 self.version += 1
 
     def on_tool(self, session: str | None, conversation: str | None = None) -> None:
         with self._lock:
-            if session and conversation in self._by_session and self._of(session) is None:
-                # Hermes gives a long chat a new id when it compresses it. Same agent, same place in the tree.
-                self._renamed[session] = conversation
-            session = self._renamed.get(session, session)
-            if run := self._of(session):
-                run.used_tool(session)
+            if session and conversation in self._now and self._of(self._agent(session)) is None:
+                self._now[conversation] = session
+                self._keep()
+            agent = self._agent(session)
+            if run := self._of(agent):
+                run.used_tool(agent)
                 self.version += 1
 
     def on_stop(self, session: str | None, state: str = "completed") -> None:
         with self._lock:
-            session = self._renamed.get(session, session)
-            if run := self._of(session):
-                run.stopped(session, state)
+            agent = self._agent(session)
+            if run := self._of(agent):
+                run.stopped(agent, state)
                 self.version += 1
-
-    def task_of(self, session: str) -> str | None:
-        """The task this session was started for. A subagent does not count: only the main agent hands work back."""
-        with self._lock:
-            run = self._by_session.get(self._renamed.get(session, session))
-            return run.task if run else None
+            elif agent:
+                self._ended[agent] = state
+                if len(self._ended) > 200:  # most belong to chats that have nothing to do with the board
+                    del self._ended[next(iter(self._ended))]
 
     def snapshot(self) -> tuple[list[dict], dict[str, str], set[str]]:
-        """Public runs, the session behind each task, and the tasks whose agent stopped to wait."""
+        """Public runs, the chat behind each task, and the tasks whose agent stopped to wait."""
         with self._lock:
-            runs = self._by_session
-            return ([r.public() for r in runs.values()], {r.task: s for s, r in runs.items()},
-                    {r.task for r in runs.values() if r.idle})
+            runs = self._runs.values()
+            return ([r.public() for r in runs], {r.task: self._now[r.main] for r in runs},
+                    {r.task for r in runs if r.idle})

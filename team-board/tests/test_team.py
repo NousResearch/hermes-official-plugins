@@ -1,12 +1,18 @@
 """Several people's Hermes working one board: planning, agents, hand-back, review and follow-ups."""
 
+import itertools
+import json
+import random
+
 import pytest
 
 pytest.importorskip("graphql", reason="needs graphql-core; evals/ci.sh installs it")
 
 from team_board.agents import Runs  # noqa: E402
-from team_board.flow import Draft, FlowError  # noqa: E402
+from team_board.flow import CLOSED, Draft, FlowError, Status  # noqa: E402
+from team_board.linear_api import LinearError  # noqa: E402
 from team_board.mind import Check, Mind  # noqa: E402
+from team_board.store import TASK_URL  # noqa: E402
 from team_board.team import LinearTeam, Switches  # noqa: E402
 from test_store import Office  # noqa: E402
 
@@ -32,20 +38,38 @@ class ScriptedMind:
         return Check(False, "Offline use is missing.", (Draft("Offline mode", "", board.org.reports(me)[0].id),))
 
 
+class Memory(dict):
+    """``ctx.state``: what stays on this computer."""
+
+    def set(self, key, value):
+        self[key] = json.loads(json.dumps(value))
+
+
 class Desk:
-    """One person's running Hermes."""
+    """One person's running Hermes, with the Desktop page next to it."""
 
     def __init__(self, office, person, **switches):
-        self.office, self.person, self.mind = office, person, ScriptedMind()
-        self.runs = Runs(dict, lambda kept: None, lambda: office.now)
-        self.team = LinearTeam(office.store(person), self.mind, self.runs, switches=lambda: Switches(**switches),
-                               advice={}, keep_advice=lambda kept: None, spawn=lambda work: work(),
+        self.office, self.person, self.mind, self.switches = office, person, ScriptedMind(), switches
+        self.memory = Memory()
+        #: Chats this page opened that are still working.
+        self.chats = {}
+        self.restart()
+
+    def restart(self):
+        office = self.office
+        self.runs = Runs(lambda: self.memory.get("runs", {}), lambda kept: self.memory.set("runs", kept), lambda: office.now)
+        self.team = LinearTeam(office.store(self.person), self.mind, self.runs, memory=self.memory,
+                               switches=lambda: Switches(**self.switches), spawn=lambda work: work(),
                                clock=lambda: office.now)
 
-    def do(self, call, *args):
+    def now(self, call, *args):
+        """Act on the board as this page last saw it."""
         self.office.linear.me = self.person
-        self.office.now += 20  # past the refresh interval: everyone sees what the others did
         return getattr(self.team, call)(*args)
+
+    def do(self, call, *args):
+        self.office.now += 20  # past the refresh interval: everyone sees what the others did
+        return self.now(call, *args)
 
     def act(self, action, task=None, **args):
         return self.do("act", self.person, action, task, args)
@@ -55,6 +79,19 @@ class Desk:
 
     def task(self, title):
         return next(t for t in self.view()["tasks"] if t["title"] == title)
+
+    def page(self, answer):
+        """What the page does with an answer: open the chats it asks for, stop the ones it names."""
+        for chat in answer["interrupt"]:
+            self.chats.pop(chat, None)
+        for launch in answer["launch"]:
+            chat = f"chat-{self.person}-{next(CHATS)}"
+            if self.team.attach(launch["run"], chat):
+                self.chats[chat] = launch["task"]
+        return answer
+
+
+CHATS = itertools.count(1)
 
 
 @pytest.fixture
@@ -80,7 +117,7 @@ def test_the_whole_loop_with_real_agent_events(office):
     [launch] = casey.do("tick")["launch"]
     assert "App / Jordan / Casey" in launch["prompt"] and "team_board_finish" in launch["prompt"]
     assert taylor.do("tick")["launch"] == []
-    casey.team.attach(launch["task"], "chat-1")
+    assert casey.team.attach(launch["run"], "chat-1")
     casey.runs.on_spawn("chat-1", "sub-1")
     casey.runs.on_spawn("sub-1", "sub-2")
     casey.runs.on_tool("sub-2")
@@ -104,7 +141,7 @@ def test_the_whole_loop_with_real_agent_events(office):
     other = taylor.task("App / Jordan / Taylor")
     [started] = taylor.act("swarm", other["id"])["launch"]
     assert "subagents" in started["prompt"]
-    taylor.team.attach(other["id"], "chat-2")
+    taylor.team.attach(started["run"], "chat-2")
     taylor.do("finish_from", "chat-2", "Screens done")
     jordan.act("approve", other["id"])
 
@@ -147,8 +184,8 @@ def test_the_person_can_overrule_an_agent_that_keeps_finding_gaps(office):
 def test_an_agent_that_stops_to_ask_puts_the_task_in_front_of_its_person(office):
     sam = Desk(office, "sam")
     task = sam.act("launch", title="Pick a bank")["tasks"][0]["id"]
-    sam.act("agent", task)
-    sam.team.attach(task, "chat")
+    [launch] = sam.act("agent", task)["launch"]
+    sam.team.attach(launch["run"], "chat")
     assert sam.view()["needs"] == []
     sam.runs.on_spawn("chat", "sub")
     sam.runs.on_stop("chat")
@@ -189,3 +226,257 @@ def test_a_plan_survives_whatever_the_model_answers(office):
     assert first.assignee in {"jordan", "sam"} and first.after == ()
     assert second.assignee is None and not second.human_only and second.after == (0,)
     org_people.plan("alex", task.id, [first, second])
+
+
+# -- people acting at the same moment ------------------------------------------------------------
+
+
+def test_reassigned_work_is_never_started_twice(office):
+    alex, sam, jordan = Desk(office, "alex"), Desk(office, "sam", auto_start=True), Desk(office, "jordan", auto_start=True)
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.view()
+    alex.now("act", "alex", "assign", task, {"to": "jordan"})
+    assert len(jordan.now("tick")["launch"]) + len(sam.now("tick")["launch"]) == 1
+    assert alex.task("X")["assignee"] == "jordan"
+
+
+def test_work_that_is_taken_away_stops_its_agent_wherever_it_runs(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    for take_away in (
+        lambda task: alex.act("cancel", task),
+        lambda task: office.linear.issues[task].update(stateId="state-Done"),
+        lambda task: office.linear.issues[task].update(assigneeId="jordan"),
+    ):
+        task = alex.act("launch", title="X", assignee="sam")["tasks"][-1]["id"]
+        sam.page(sam.act("agent", task))
+        [chat] = sam.chats
+        take_away(task)
+        sam.page(sam.do("tick"))
+        assert sam.chats == {} and sam.view()["runs"] == []
+        with pytest.raises(FlowError):
+            sam.do("finish_from", chat, "too late")
+
+
+def test_a_stopped_agent_stays_stopped_and_cannot_hand_in_its_replacement(office):
+    sam = Desk(office, "sam", auto_start=True)
+    Desk(office, "alex").act("launch", title="X", assignee="sam")
+    [first] = sam.do("tick")["launch"]
+    sam.act("stop", first["task"])
+    assert not sam.team.attach(first["run"], "late"), "it was stopped before its chat was open"
+    sam.restart()
+    assert sam.do("tick")["launch"] == [], "a stopped task waits for its person, also after a restart"
+    [second] = sam.act("agent", first["task"])["launch"]
+    assert sam.team.attach(second["run"], "new") and not sam.team.attach(second["run"], "another window")
+    with pytest.raises(FlowError):
+        sam.do("finish_from", "late", "stale")
+    assert "Alex" in sam.do("finish_from", "new", "fresh") and sam.task("X")["result"] == "fresh"
+
+
+def test_asking_for_a_plan_keeps_auto_start_away(office):
+    alex, later = Desk(office, "alex", auto_start=True), []
+    alex.team._spawn = later.append
+    alex.act("launch", title="App", plan=True)
+    assert alex.do("tick")["launch"] == []
+    alex.restart()
+    assert alex.do("tick")["launch"] == []
+    later.pop()()
+    assert alex.task("App")["status"] == "inbox"
+
+
+def test_an_answer_about_an_older_version_is_not_shown(office):
+    alex, sam, later = Desk(office, "alex"), Desk(office, "sam"), []
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.act("self", task)
+    sam.act("finish", task, text="v1")
+    assert alex.task("X")["advice"]["ok"]
+    office.linear.issues[task]["description"] = "New requirements"
+    alex.view()
+    assert alex.mind.calls == [("piece", "X")] * 2
+
+    alex.team._spawn = later.append
+    root = next(t for t in alex.act("launch", title="Y", plan=True)["tasks"] if t["title"] == "Y")["id"]
+    office.linear.issues[root]["title"] = "Something else"
+    later.pop()()
+    assert alex.task("Something else")["advice"]["ok"] is None
+    assert not [t for t in alex.view()["tasks"] if t["status"] == "draft"]
+
+
+# -- Linear not answering ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("steps", range(5))
+def test_a_result_is_never_lost_or_seen_half_written(office, steps):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.page(sam.act("agent", task))
+    [chat] = sam.chats
+    office.linear.fail_after = steps
+    sam.do("finish_from", chat, "delivered")
+    seen = alex.task("X")
+    assert seen["status"] == "working" or seen["result"] == "delivered"
+    office.linear.fail_after = None
+    sam.view()
+    assert (alex.task("X")["status"], alex.task("X")["result"]) == ("review", "delivered")
+    assert (task, "**Result:** delivered") in office.linear.comments
+
+
+def test_a_retry_never_undoes_what_someone_did_since(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.act("self", task)
+    office.linear.fail_after = 0
+    with pytest.raises(LinearError):
+        sam.act("finish", task, text="delivered")
+    office.linear.fail_after = None
+    alex.act("cancel", task)
+    assert sam.view()["tasks"] == [] and alex.view()["tasks"] == []
+
+
+def test_a_lost_answer_still_starts_the_agent_once(office):
+    sam = Desk(office, "sam")
+    task = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.view()
+    post = sam.team._store._linear._post
+
+    def lose_the_answer(text, variables):
+        answer = post(text, variables)
+        if text.startswith("mutation"):
+            raise LinearError("Linear could not be reached.")
+        return answer
+
+    sam.team._store._linear._post = lose_the_answer
+    with pytest.raises(LinearError):
+        sam.act("agent", task)
+    sam.team._store._linear._post = post
+    sam.page(sam.do("tick"))
+    sam.page(sam.do("tick"))
+    assert list(sam.chats.values()) == [task]
+
+
+def test_nothing_is_sent_while_linear_asks_for_a_pause(office):
+    alex = Desk(office, "alex")
+    asked = []
+
+    def busy(text, variables):
+        asked.append(office.now)
+        raise LinearError("Linear asked us to slow down.", retry_after=300)
+
+    post, alex.team._store._linear._post = alex.team._store._linear._post, busy
+    for _ in range(10):
+        with pytest.raises(LinearError):
+            alex.view()
+    assert len(asked) == 1
+    office.now += 300
+    alex.team._store._linear._post = post
+    assert alex.view()["people"]
+
+
+def test_a_background_thread_that_cannot_start_does_not_leave_it_thinking(office):
+    alex = Desk(office, "alex")
+
+    def full(_):
+        raise RuntimeError("can't start new thread")
+
+    alex.team._spawn = full
+    alex.act("launch", title="App", plan=True)
+    assert alex.task("App")["thinking"] is None and alex.task("App")["advice"]["ok"] is None
+
+
+# -- everything at once --------------------------------------------------------------------------
+
+
+def test_whatever_happens_the_board_and_the_agents_end_up_agreeing(tmp_path):
+    seen = set()
+    for seed in range(40):
+        _busy_day(Office(tmp_path / str(seed)), random.Random(seed), seen)
+    assert seen >= {"launched", "cut off", "stopped elsewhere", "someone left", "finished", "handed in late"}
+
+
+IDLE = {"interrupt": [], "launch": []}
+
+
+def _busy_day(office, rng, seen):
+    linear = office.linear
+    desks = {p: Desk(office, p, auto_start=rng.random() < 0.6, auto_follow_up=rng.random() < 0.5)
+             for p in ("alex", "jordan", "sam", "casey", "taylor", "morgan")}
+
+    def quietly(call):
+        try:
+            return call()
+        except (FlowError, LinearError):
+            return None
+
+    for _ in range(90):
+        desk = rng.choice([d for p, d in desks.items() if linear.people[p]["active"]])
+        office.now += rng.choice([0, 1, 5, 16])
+        linear.fail_after = rng.randrange(6) if rng.random() < 0.2 else None
+        roll = rng.random()
+        if roll < 0.35:
+            if (answer := quietly(lambda: desk.now("tick"))) is not None:
+                seen |= {"launched"} if answer["launch"] else set()
+                seen |= {"stopped elsewhere"} if set(answer["interrupt"]) & desk.chats.keys() else set()
+                for launch in answer["launch"]:
+                    task = linear.issues[launch["task"]]
+                    assert linear.attachments[launch["task"], TASK_URL]["human_only"] == "no"
+                    assert all(linear._state(a)["type"] in ("completed", "canceled")
+                               for a, b in linear.relations if b == launch["task"]), task["title"]
+                desk.page(answer)
+        elif roll < 0.5 and desk.chats:
+            chat = rng.choice(list(desk.chats))
+            said = quietly(lambda: desk.now("finish_from", chat, f"by {chat}"))
+            if said:
+                seen |= {"handed in late" if "as soon as" in said else "finished"}
+                desk.chats.pop(chat)
+        elif roll < 0.56:
+            args = {"title": f"T{rng.random():.4f}", "plan": rng.random() < 0.7, "human_only": rng.random() < 0.2,
+                    "assignee": rng.choice([None, "sam", "casey"])}
+            desk.page(quietly(lambda: desk.now("act", desk.person, "launch", None, args)) or IDLE)
+        elif roll < 0.6 and linear.issues:
+            issue = rng.choice([i for i in linear.issues if "setup" not in linear.issues[i]["title"]] or [None])
+            if issue:  # someone edits it in Linear itself
+                linear.issues[issue].update(rng.choice([
+                    {"stateId": "state-Done"}, {"stateId": "state-Canceled"}, {"stateId": "state-Todo"},
+                    {"assigneeId": "taylor"}, {"assigneeId": None}]))
+        elif roll < 0.61 and linear.people["jordan"]["active"]:
+            linear.people["jordan"]["active"] = False
+            desks["jordan"].chats.clear()
+            seen.add("someone left")
+        elif roll < 0.63:
+            desk.restart()  # chats that were being stopped died with it
+            desk.chats = {c: t for c, t in desk.chats.items() if desk.runs.claim_of(c)}
+        elif view := quietly(lambda: desk.now("view")):
+            options = [(t["id"], a) for t in view["tasks"] for a in t["can"] if a != "cancel" or rng.random() < 0.1]
+            if options:
+                task, action = rng.choice(options)
+                args = {"text": "note", "to": rng.choice(view["candidates"]), "drafts": [
+                    {"title": "a", "assignee": rng.choice(view["candidates"]), "human_only": rng.random() < 0.3},
+                    {"title": "b", "assignee": rng.choice(view["candidates"]), "after": [0]}]}
+                desk.page(quietly(lambda: desk.now("act", desk.person, action, task, args)) or IDLE)
+        if linear.fail_after == 0:
+            seen.add("cut off")
+
+    # The connection is back and every page gets a few turns: nothing may be left half done.
+    linear.fail_after = None
+    here = {p: d for p, d in desks.items() if linear.people[p]["active"]}
+    for desk in here.values():
+        desk.switches = {}
+    for _ in range(6):
+        for desk in here.values():
+            desk.page(desk.do("tick"))
+    views = {p: d.view() for p, d in here.items()}
+    boards = [{t["id"]: (t["title"], t["status"], t["assignee"], t["result"]) for t in v["tasks"] if t["status"] != "draft"}
+              for v in views.values()]
+    assert all(b == boards[0] for b in boards), "everyone sees the same board"
+    for issue in boards[0]:
+        if boards[0][issue][1] in {s.value for s in CLOSED}:
+            continue
+        assert any(t["can"] for v in views.values() for t in v["tasks"] if t["id"] == issue), "someone can move it on"
+        waits = next(t for t in views["alex"]["tasks"] if t["id"] == issue)["waiting_on"]
+        assert waits and set(waits) <= here.keys(), "it waits on someone who is here"
+    chats = [task for desk in here.values() for task in desk.chats.values()]
+    assert len(chats) == len(set(chats)), "one agent per task"
+    for person, desk in here.items():
+        for task in desk.chats.values():
+            assert boards[0][task][1:3] == (Status.WORKING.value, person), "no agent on work that is not theirs"
+        sent = {t["id"] for t in views[person]["tasks"] if t["status"] == "working" and t["session"]}
+        assert sent == set(desk.chats.values()), "the page shows exactly the chats that run"

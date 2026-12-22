@@ -334,8 +334,8 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
 NEW_MODELS = [
     # A newer Opus than the table's newest (5.6, a 1M pin): long-context by the family rule, no pin needed. Its rows
     # carry no thinking flags: the model is still listed, and still declared.
-    {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     {"value": "claude-opus-5-7[1m]", "resolvedModel": "claude-opus-5-7[1m]", "displayName": "Opus 5.7 (1M context)"},
+    {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     # The installed CLI's `opus` is that model.
     {"value": "opus", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     # Older unpinned models keep Claude Code's 200K default.
@@ -391,6 +391,7 @@ def test_an_inferred_model_is_offered_at_1m_and_at_200k_and_its_alias_defaults_t
     profile = _load_plugin(home, monkeypatch)
     rows = {row["id"]: row for row in profile.discover_models()}
     assert "claude-opus-5-7[1m]" in rows and "200K" in rows["claude-opus-5-7"]["note"]
+    assert rows["claude-opus-5-7"]["label"] == "Opus 5.7"  # never the 1M row's "(1M context)"
     client = profile.create_client()
     for selection, route, window in (("claude-opus-5-7[1m]", "claude-opus-5-7[1m]", 1_000_000),
                                      ("claude-opus-5-7", "claude-opus-5-7", 200_000),

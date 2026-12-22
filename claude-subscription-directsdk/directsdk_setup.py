@@ -1112,8 +1112,9 @@ def discover_models(command=None, env=None, timeout=40):
     # The pinned table adds metadata (1M route, window, aliases) to the models it knows; it never
     # decides visibility, so a model the CLI ships before the table does is listed the same day.
     announced = [str(row.get("resolvedModel") or row.get("value") or "") for row in native]
-    # An unpinned model gets [1m] only from the CLI itself; offered both ways it collapses onto [1m]
-    # like the pinned 1M models (behind the relay the suffix is the client-side window selection, #8).
+    # An unpinned model outside the long-context family rule gets [1m] only from the CLI itself; offered both ways it
+    # collapses onto [1m] like the pinned 1M models (behind the relay the suffix is the client-side window selection,
+    # #8). A model inside the rule is offered both ways instead (below).
     long_context = {model.removesuffix("[1m]") for model in announced if model.endswith("[1m]")}
     # The process's frozen snapshot decides routes here as on every request. A newer model of a long-context family
     # (model_catalog.inferred_long_context) is offered both ways: its [1m] row and its plain 200K row, so a user whose
@@ -1145,7 +1146,9 @@ def discover_models(command=None, env=None, timeout=40):
         for route in offered:
             plain = len(offered) > 1 and not route.endswith("[1m]")
             marker = "unpinned · 200K" if plain else "unpinned"
-            entry = routes.setdefault(route, {"id": route, "label": label, "note": "" if pinned else marker,
+            # The synthesized 200K row never carries the 1M row's window qualifier ("Opus 5.7 (1M context)").
+            shown = _ONE_M_QUALIFIER.sub("", label).strip() or route if plain else label
+            entry = routes.setdefault(route, {"id": route, "label": shown, "note": "" if pinned else marker,
                                               "upstream_requests": upstream})
             # The CLI's own billing wording describes the row it came on: a plain row's note never inherits the
             # [1m] row's "Draws from usage credits" (and the other way round).
@@ -1170,6 +1173,10 @@ def discover_models(command=None, env=None, timeout=40):
                          "note": credit_note if canonical in credit_billed_on_plan else "",
                          "upstream_requests": upstream}
     return list(routes.values())
+
+
+# A 1M window qualifier in a picker label: "(1M context)", "[1m]", "with 1M context".
+_ONE_M_QUALIFIER = re.compile(r"\s*(?:\(\s*1m(?:\s+context)?\s*\)|\[1m\]|\bwith\s+1m\s+context\b)", re.IGNORECASE)
 
 
 # Set by the plugin's own test suite: no background facts refresh or Claude Code update from its fake CLIs.

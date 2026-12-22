@@ -60,7 +60,8 @@ A task you planned yourself, or stopped the agent on, never starts by itself aga
   connecting, or with their key in Settings) is refused and nothing changes; they use their own Hermes profile.
 - The board keeps the Linear key it was connected with. A renewed key, or another team, takes effect when you press
   **Connect again**; everything waiting on this computer is kept. Moving the board to another team waits until your
-  agents here are done.
+  agents here are done (someone taken off a team while their agents had its tasks asks to be added back to wrap
+  up first, so nothing of theirs is lost).
 - Changes by others arrive within about 15 seconds. On a team with more than about 500 issues (finished ones count
   too) the board reads Linear less often, so reading it stays within the hourly limit Linear sets for each person.
 - Use one Hermes per person. Two computers with the same Linear key would report over each other.

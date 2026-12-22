@@ -366,7 +366,7 @@ class LinearTeam:
     def _refresh(self, *, now: bool = False) -> None:
         # Every read and write starts here: a replaced connection does neither, not even tidying what is kept here.
         if self._retired:
-            raise FlowError("The board was connected again meanwhile. Ask again if you still want this.")
+            raise Replaced("The board was connected again meanwhile. Ask again if you still want this.")
         if now or self._clock() >= self._next_read:
             self._read(now)
         if self._board is None:
@@ -542,6 +542,10 @@ class LinearTeam:
             give_up("Your agent could not do this. You can still decide it yourself, or ask again.")
 
 
+class Replaced(FlowError):
+    """A call reached a connection that Connect has just replaced; it did nothing, so it is safe to make again."""
+
+
 class Elsewhere(LinearError):
     """This Hermes's team board belongs to someone else."""
 
@@ -563,8 +567,10 @@ def busy_elsewhere(owner: Memory, runs: Runs, team: str, me: str) -> LinearError
     if bound["viewer"] != me:
         return Elsewhere(bound["name"])
     if bound["team"] != team and runs.claims(me):
-        return LinearError("Your agents are still working on this team's tasks. Let them finish, or stop them, "
-                           "before moving the board to another team.", refused=True)
+        # Kept, so nothing of theirs is lost; someone taken off the team asks to be added back to wrap up first.
+        return LinearError("Your agents still have this team's tasks. Let them finish, or stop them, before moving the "
+                           "board to another team (if you were taken off the team, ask to be added back first).",
+                           refused=True)
     return None
 
 

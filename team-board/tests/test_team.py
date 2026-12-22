@@ -726,7 +726,7 @@ def test_a_hermes_board_is_the_first_persons_who_connects_it_for_good(office, tm
     w = next(t["id"] for t in rpcs["board"]({})["tasks"] if t["title"] == "W")
     [wr] = rpcs["act"]({"action": "agent", "task": w})["launch"]
     assert rpcs["attach"]({"run": wr["run"], "session": "sams-chat-3"})["yours"]
-    assert "still working" in rpcs["connect"]({"name": "Elsewhere"})["refused"]
+    assert "still have this team's tasks" in rpcs["connect"]({"name": "Elsewhere"})["refused"]
 
     # Hermes restarts with someone else's key in Settings (Jordan, or Zed who is not even on the team): everything
     # refuses with the same answer every time, and nothing reaches Linear, the switches or Sam's agents. Even once
@@ -924,27 +924,26 @@ def test_the_board_is_the_first_persons_as_soon_as_their_connect_succeeds(office
 
 
 def test_a_connect_that_fails_to_save_leaves_the_board_working(office, tmp_path, monkeypatch):
-    class Settings(list):
-        broken = False
-
-        def append(self, item):
-            if self.broken:
-                raise OSError("The settings file could not be written.")
-            super().append(item)
-
-    keys, settings = {"key": "lin_api_sam"}, Settings()
-    rpcs, tools, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], settings)
+    keys, settings = {"key": "lin_api_sam"}, []
+    rpcs, tools, state, _ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], settings)
     x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
     [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
     assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"]
-    keys["key"], settings.broken = "lin_api_sam_renewed", True
+    keys["key"] = "lin_api_sam_renewed"
+    saved = state.set
+    monkeypatch.setattr(state, "set", lambda name, value: (_ for _ in ()).throw(OSError("disk full"))
+                        if name == "owner" else saved(name, value))
     with pytest.raises(OSError):
         rpcs["connect"]({"team": "team-1"})
-    settings.broken = False
     # The board Sam had keeps working, agent and all.
     assert rpcs["board"]({})["me"] == "sam"
     assert "Handed back" in json.loads(tools["team_board_finish"]({"result": "done"}, session_id="sams-chat"))["message"]
-
+    # Nothing of his is working now, and moving to a new team fails the same way: the board stays where it was.
+    with pytest.raises(OSError):
+        rpcs["connect"]({"name": "Elsewhere"})
+    monkeypatch.setattr(state, "set", saved)
+    rpcs["board"]({})
+    assert state.get("owner")["team"] == "team-1" and {value for name, value in settings if name == "team"} <= {"team-1"}
 
 def test_a_tick_paused_while_the_board_moves_teams_never_works_on_the_team_left(office, tmp_path, monkeypatch):
     import threading
@@ -953,31 +952,37 @@ def test_a_tick_paused_while_the_board_moves_teams_never_works_on_the_team_left(
     cfg = {"team": "team-1", "auto_start": True}
     pause, paused, go = [False], threading.Event(), threading.Event()
 
-    class Config(dict):
-        def get(self, name, default=None):
-            if name == "team" and pause[0]:
-                pause[0] = False
-                paused.set()
-                go.wait(10)
-            return super().get(name, default)
-
-    cfg = Config(cfg)
-    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], settings, cfg=cfg)
+    rpcs, _, state, cfg = _registered(office, tmp_path, monkeypatch, keys, [False], [None], settings, cfg=cfg)
     rpcs["board"]({})
+    read = state.get
+
+    def read_then_pause(name, *default):
+        value = read(name, *default)
+        if name == "owner" and pause[0]:
+            pause[0] = False
+            paused.set()
+            go.wait(10)
+        return value
+
+    monkeypatch.setattr(state, "get", read_then_pause)
     Desk(office, "alex").act("launch", title="Y", assignee="sam")
     pause[0] = True
     ticked = threading.Thread(target=rpcs["tick"], args=({},))
     ticked.start()
     assert paused.wait(10)
-    moved = threading.Thread(target=rpcs["connect"], args=({"name": "Elsewhere"},))
+    out = []
+    moved = threading.Thread(target=lambda: out.append(rpcs["connect"]({"name": "Elsewhere"})))
     moved.start()
     moved.join(2)  # a move that does not wait for the tick finishes here
     go.set()
     ticked.join(10)
     moved.join(10)
-    y = Desk(office, "alex").task("Y")
-    # Either the board stayed on team-1 with Sam's agent on Y, or it moved and nothing started on the team it left.
-    assert (cfg["team"] == "team-1") or y["status"] != "working", (cfg["team"], y["status"])
+    y, now = Desk(office, "alex").task("Y"), read("owner")["team"]
+    # Either the move was refused and the board works on team-1, or it moved for good and nothing started on team-1.
+    if out and "me" in out[0]:
+        assert now != "team-1" and y["status"] != "working", (now, y["status"])
+    else:
+        assert now == "team-1", now
 
 
 def test_an_agent_starting_at_the_moment_the_board_moves_teams_keeps_the_board_where_it_is(office, tmp_path, monkeypatch):
@@ -1014,3 +1019,23 @@ def test_an_agent_starting_at_the_moment_the_board_moves_teams_keeps_the_board_w
     moved.join(10)
     working = Desk(office, "alex").task("X")["status"] == "working"
     assert cfg["team"] == "team-1" or not working, (cfg["team"], working)
+
+
+def test_a_chat_attaching_while_the_key_is_renewed_still_starts(office, tmp_path, monkeypatch):
+    from team_board import team as team_module
+
+    keys = {"key": "lin_api_sam"}
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], [])
+    x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
+    attach, renewed = team_module.LinearTeam.attach, []
+
+    def renew_first(self, *a):
+        if not renewed:  # Sam renews his key and connects just as his new chat attaches
+            keys["key"] = "lin_api_sam_renewed"
+            renewed.append(rpcs["connect"]({"team": "team-1"})["me"])
+        return attach(self, *a)
+
+    monkeypatch.setattr(team_module.LinearTeam, "attach", renew_first)
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"] and renewed == ["sam"]
+    assert Desk(office, "alex").task("X")["status"] == "working"

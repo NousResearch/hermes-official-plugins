@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import threading
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 KEY = "TEAM_BOARD_LINEAR_KEY"
 
@@ -51,7 +54,7 @@ def register(ctx) -> None:
     from .mind import Mind
     from .sample import SampleTeam
     from .store import LinearStore, create_team
-    from .team import LinearTeam, Switches, busy_elsewhere
+    from .team import LinearTeam, Replaced, Switches, busy_elsewhere
 
     lock = threading.Lock()
     runs = Runs(lambda: ctx.state.get("runs", {}), lambda kept: ctx.state.set("runs", kept))
@@ -90,7 +93,8 @@ def register(ctx) -> None:
         a key changed in Settings applies when you connect again, so nothing in flight ever changes hands.
         """
         with lock:  # read with the connection, so a Connect in between is never undone by a late caller
-            chosen = ctx.get_config("team")
+            # The owner record is where Connect writes the team, in one step; Settings shows a copy of it.
+            chosen = (ctx.state.get("owner") or {}).get("team") or ctx.get_config("team")
             if live and live[0].team_id == chosen:
                 return live[0]
             if not chosen or not (secret := key()):
@@ -144,14 +148,17 @@ def register(ctx) -> None:
             name = store(chosen, secret).setup().people[me].name  # safe to repeat; refuses someone not on the team
 
             def commit() -> None:
-                # The last word, while nothing of the old connection is in flight. If any of it fails, the old
-                # connection carries on as it was; once it passes, the old one does nothing more.
+                # The last word, while nothing of the old connection is in flight, and one write: if it fails, the
+                # old connection carries on as it was; once it passes, the old one does nothing more.
                 check(chosen)
-                ctx.set_config("team", chosen)
                 ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name})
 
             (old.replace if old else lambda step: step())(commit)
             live[:] = [now := connection(chosen, secret)]
+            try:
+                ctx.set_config("team", chosen)  # only the copy Settings shows
+            except Exception:  # noqa: BLE001 - the board has moved either way
+                log.warning("team board: could not show the new team in Settings", exc_info=True)
         return now.view("")
 
     def reset(_):
@@ -162,7 +169,10 @@ def register(ctx) -> None:
         """Refusals written for people travel as data; anything else is a real error."""
         def call(params, **_):
             try:
-                return handler(params or {})
+                try:
+                    return handler(params or {})
+                except Replaced:  # it reached the connection Connect just replaced, and did nothing there
+                    return handler(params or {})
             except (FlowError, LinearError) as exc:
                 return {"refused": str(exc), "elsewhere": getattr(exc, "name", None)}
         return call
@@ -173,8 +183,13 @@ def register(ctx) -> None:
         ctx.register_rpc(name, method(handler))
 
     def finish(args, *, session_id=None, **_):
+        result = str(args.get("result", ""))
         try:
-            return json.dumps({"ok": True, "message": team().finish_from(session_id or "", str(args.get("result", "")))})
+            try:
+                message = team().finish_from(session_id or "", result)
+            except Replaced:
+                message = team().finish_from(session_id or "", result)
+            return json.dumps({"ok": True, "message": message})
         except (FlowError, LinearError) as exc:
             return json.dumps({"error": str(exc)})
 

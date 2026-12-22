@@ -333,16 +333,16 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
 
 NEW_MODELS = [
     # A newer Opus than the table's newest (5.6, a 1M pin): long-context by the family rule, no pin needed. Its rows
-    # carry no thinking flags: the model is still listed, and still declared 1M.
+    # carry no thinking flags: the model is still listed, and still declared.
     {"value": "claude-opus-5-7", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     {"value": "claude-opus-5-7[1m]", "resolvedModel": "claude-opus-5-7[1m]", "displayName": "Opus 5.7 (1M context)"},
+    # The installed CLI's `opus` is that model.
+    {"value": "opus", "resolvedModel": "claude-opus-5-7", "displayName": "Opus 5.7"},
     # Older unpinned models keep Claude Code's 200K default.
     {"value": "claude-opus-4-7", "resolvedModel": "claude-opus-4-7", "displayName": "Opus 4.7", "supportsThinkingOff": True,
      "supportsAdaptiveThinking": True},
     {"value": "claude-haiku-5-1", "resolvedModel": "claude-haiku-5-1", "displayName": "Haiku 5.1", "supportsThinkingOff": True},
 ]
-# What the API answers a 1M window on a model without long context, relayed by Claude Code as its own error.
-REFUSAL = "invalid_request:The long context beta is not yet available for this model."
 
 
 def _family_rule_setup(tmp_path, monkeypatch):
@@ -350,9 +350,7 @@ def _family_rule_setup(tmp_path, monkeypatch):
     # The Claude Code the plugin finds when it loads (so the next process's snapshot holds what discovery recorded).
     body = HEAD + FAKE.replace(
         "settings=json.loads(",
-        "pathlib.Path(os.environ['CAPTURE']).write_text(json.dumps({'argv': sys.argv}))\nsettings=json.loads(").replace(
-        "if os.environ.get('NATIVE_ERROR'):",
-        "if os.environ.get('NATIVE_ERROR') and sys.argv[sys.argv.index('--model')+1].endswith('[1m]'):")
+        "pathlib.Path(os.environ['CAPTURE']).write_text(json.dumps({'argv': sys.argv}))\nsettings=json.loads(")
     native = _executable(tmp_path / "bin", "claude", body)
     home = tmp_path / "hermes-home"
     home.mkdir()
@@ -360,7 +358,6 @@ def _family_rule_setup(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(native))
     monkeypatch.setenv("PICKER", json.dumps(NEW_MODELS))
     monkeypatch.setenv("CAPTURE", str(capture))
-    command = None
 
     def sent(client, model):
         client.create(model=model, messages=[{"role": "user", "content": "fixture"}],
@@ -368,57 +365,36 @@ def _family_rule_setup(tmp_path, monkeypatch):
                                                                "parameters": {"type": "object", "properties": {}}}}])
         argv = json.loads(capture.read_text())["argv"]
         return argv[argv.index("--model") + 1]
-    return home, command, sent
+    return home, sent
 
 
 def test_a_newer_model_of_a_long_context_family_gets_1m_without_a_pin(tmp_path, monkeypatch):
-    home, command, sent = _family_rule_setup(tmp_path, monkeypatch)
+    home, sent = _family_rule_setup(tmp_path, monkeypatch)
     profile = _load_plugin(home, monkeypatch)
-    rows = {row["id"] for row in profile.discover_models(command=command)}
+    rows = {row["id"] for row in profile.discover_models()}
     assert {"claude-opus-5-7[1m]", "claude-opus-4-7", "claude-haiku-5-1"} <= rows
-    assert not {"claude-opus-5-7", "claude-opus-4-7[1m]", "claude-haiku-5-1[1m]"} & rows
-    client = profile.create_client(command=command)
-    assert sent(client, "claude-opus-5-7") == "claude-opus-5-7[1m]"
-    assert profile.get_model_context_length("claude-opus-5-7") == profile.get_model_context_length("claude-opus-5-7[1m]") == 1_000_000
+    assert not {"claude-opus-4-7[1m]", "claude-haiku-5-1[1m]"} & rows
+    client = profile.create_client()
+    assert sent(client, "claude-opus-5-7[1m]") == "claude-opus-5-7[1m]"
+    assert profile.get_model_context_length("claude-opus-5-7[1m]") == 1_000_000
     for older in ("claude-opus-4-7", "claude-haiku-5-1"):
         assert sent(client, older) == older
         assert profile.get_model_context_length(older) == 200_000
-    # The next process's capabilities declare the 1M model it learned from the CLI, like a pinned one.
-    profile = _load_plugin(home, monkeypatch)
-    assert profile.model_capabilities["claude-opus-5-7[1m]"]["context_window"] == 1_000_000
 
 
-def test_a_refused_1m_window_is_named_and_the_next_process_runs_the_model_at_200k(tmp_path, monkeypatch):
-    home, command, sent = _family_rule_setup(tmp_path, monkeypatch)
-    refusals = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-no-1m.json"
+def test_an_inferred_model_is_offered_at_1m_and_at_200k_and_its_alias_defaults_to_1m(tmp_path, monkeypatch):
+    """No negative cache: both rows are offered, so a user whose account or model refuses the 1M window (seeing the
+    API's own error) picks the plain 200K row; a pin fixes such an exception for everyone. Route, window and
+    capabilities agree on each row, from the frozen snapshot."""
+    home, sent = _family_rule_setup(tmp_path, monkeypatch)
+    _load_plugin(home, monkeypatch).discover_models()  # records the CLI's answer for the next process
     profile = _load_plugin(home, monkeypatch)
-    client = profile.create_client(command=command)
-    # A rate limit, or the account's billing / entitlement answer about long context, is not the model's refusal.
-    for answer in ("rate_limit:Long context requests are rate limited right now.",
-                   "invalid_request:Extra usage is required for long context requests.",
-                   "invalid_request:Usage credits are required for long context."):
-        monkeypatch.setenv("NATIVE_ERROR", answer)
-        with pytest.raises(Exception):
-            sent(client, "claude-opus-5-7")
-    assert not refusals.exists()
-    monkeypatch.setenv("NATIVE_ERROR", REFUSAL)
-    with pytest.raises(Exception) as refused:
-        sent(client, "claude-opus-5-7")
-    assert "claude-opus-5-7 has no 1M context window" in str(refused.value) and "restart Hermes" in str(refused.value)
-    assert getattr(refused.value, "status_code", None) == 400  # not retried: this process keeps its route and window
-    # The next process runs it bare at 200K, everywhere: route, window, picker row (even though the CLI announces a
-    # `[1m]` row), and a saved `[1m]` selection or `opus[1m]`-style suffix too.
-    profile = _load_plugin(home, monkeypatch)
-    client = profile.create_client(command=command)
-    for selection in ("claude-opus-5-7", "claude-opus-5-7[1m]"):
-        assert sent(client, selection) == "claude-opus-5-7"
-        assert profile.get_model_context_length(selection) == 200_000
-    rows = {row["id"] for row in profile.discover_models(command=command)}
-    assert "claude-opus-5-7" in rows and "claude-opus-5-7[1m]" not in rows
-    # A refusal holds only for the plugin version that saw it (and a week): a new version tries 1M again.
-    recorded = json.loads(refusals.read_text())
-    recorded["claude-opus-5-7"]["plugin_version"] = "0.0.1"
-    refusals.write_text(json.dumps(recorded))
-    monkeypatch.delenv("NATIVE_ERROR")
-    profile = _load_plugin(home, monkeypatch)
-    assert sent(profile.create_client(command=command), "claude-opus-5-7") == "claude-opus-5-7[1m]"
+    rows = {row["id"]: row for row in profile.discover_models()}
+    assert "claude-opus-5-7[1m]" in rows and "200K" in rows["claude-opus-5-7"]["note"]
+    client = profile.create_client()
+    for selection, route, window in (("claude-opus-5-7[1m]", "claude-opus-5-7[1m]", 1_000_000),
+                                     ("claude-opus-5-7", "claude-opus-5-7", 200_000),
+                                     ("opus", "claude-opus-5-7[1m]", 1_000_000)):
+        assert sent(client, selection) == route
+        assert profile.get_model_context_length(selection) == window
+        assert profile.model_capabilities[selection]["context_window"] == window

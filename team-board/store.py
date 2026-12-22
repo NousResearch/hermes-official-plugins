@@ -446,7 +446,7 @@ class LinearStore:
 
     # -- the team --------------------------------------------------------------------------------
 
-    def setup(self) -> None:
+    def setup(self) -> Org:
         """Prepare a Linear team for the board. Safe to run again: it only adds what is missing."""
         org = self._load_team()  # also learns who is signed in
         if self.me not in org.people:
@@ -465,7 +465,7 @@ class LinearStore:
                     raise
                 # Someone else just made it. If it was refused for another reason, the next step says so.
             self._linear.change([_attach(self._setup_issue, self._setup_url, "Team Board setup", {})])
-        self._load_team()
+        return self._load_team()
 
     def set_role(self, person: str, manager: str | None, title: str, focus: Iterable[str]) -> None:
         org = self._load_team()

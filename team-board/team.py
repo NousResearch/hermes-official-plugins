@@ -315,6 +315,7 @@ class LinearTeam:
         """For changes made outside the board (the switches): only once Linear has just said who is signed in, they
         are on the team, and this Hermes is theirs."""
         with self._lock:
+            self._here()  # known already: refuse without asking Linear again
             self._refresh(now=True)
             self._here()
 
@@ -545,8 +546,8 @@ class Elsewhere(LinearError):
     """This Hermes's team board belongs to someone else."""
 
     def __init__(self, name: str):
-        super().__init__(f"This Hermes's team board is {name}'s. Put {name}'s Linear key back in Settings, or use "
-                         "another Hermes profile for yourself.", refused=True)
+        super().__init__(f"This Hermes's team board is {name}'s. Put {name}'s Linear key back in Settings and connect "
+                         "again, or use another Hermes profile for yourself.", refused=True)
         self.name = name
 
 

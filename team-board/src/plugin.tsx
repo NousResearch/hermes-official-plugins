@@ -86,14 +86,6 @@ function Page() {
     return next !== null
   }
 
-  if (elsewhere) {
-    return (
-      <p style={{ color: text.soft, fontSize: 13, lineHeight: 1.5, margin: 0, maxWidth: 520, padding: 24 }}>
-        {reason(error)}
-      </p>
-    )
-  }
-
   if (!view) {
     // Nothing to show yet, or Linear stopped accepting the key: connecting again is always one click away.
     return (
@@ -103,7 +95,7 @@ function Page() {
         ) : (
           <>
             <p style={{ color: text.quiet, fontSize: 13, margin: 0 }}>
-              {error ? `The team board could not load. ${reason(error)}` : 'Loading the team…'}
+              {elsewhere ? reason(error) : error ? `The team board could not load. ${reason(error)}` : 'Loading the team…'}
             </p>
             {error && (
               <div>

@@ -89,8 +89,8 @@ def register(ctx) -> None:
         The board keeps the Linear key it was connected with (or found when Hermes started) until the next Connect:
         a key changed in Settings applies when you connect again, so nothing in flight ever changes hands.
         """
-        chosen = ctx.get_config("team")
-        with lock:
+        with lock:  # read with the connection, so a Connect in between is never undone by a late caller
+            chosen = ctx.get_config("team")
             if live and live[0].team_id == chosen:
                 return live[0]
             if not chosen or not (secret := key()):
@@ -141,12 +141,18 @@ def register(ctx) -> None:
             old = live[0] if live else None
             check(wanted)
             chosen = wanted or create_team(linear, str(p.get("name", "")))
-            store(chosen, secret).setup()  # safe to repeat; refuses someone who is not on that team
-            # The last word, while nothing of the old connection is in flight; it does nothing afterwards.
-            (old.replace if old else lambda step: step())(lambda: check(chosen))
-            ctx.set_config("team", chosen)
-            live[:] = [connection(chosen, secret)]
-        return board({})
+            name = store(chosen, secret).setup().people[me].name  # safe to repeat; refuses someone not on the team
+
+            def commit() -> None:
+                # The last word, while nothing of the old connection is in flight. If any of it fails, the old
+                # connection carries on as it was; once it passes, the old one does nothing more.
+                check(chosen)
+                ctx.set_config("team", chosen)
+                ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name})
+
+            (old.replace if old else lambda step: step())(commit)
+            live[:] = [now := connection(chosen, secret)]
+        return now.view("")
 
     def reset(_):
         sample.reset()

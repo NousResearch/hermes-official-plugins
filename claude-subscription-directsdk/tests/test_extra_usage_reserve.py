@@ -81,3 +81,53 @@ def test_the_event_reserve_needs_permitted_overage_and_a_refusing_mode():
     eu.observe("k7", _event(0.99), setting({"extra_usage": "notify", "extra_usage_reserve_percent": "97"}))
     eu.observe("k8", _event(0.99), setting({"extra_usage": "stop"}))
     eu.admit("k8", setting({"extra_usage": "stop"}), no_probe)
+
+
+def test_tightening_from_notify_to_stop_refuses_cached_observation_above_reserve():
+    import pytest
+    no_probe = lambda: pytest.fail("observation already crosses the stricter reserve")
+    eu.reset()
+    eu.observe("k9", _event(0.98), setting({"extra_usage": "notify", "extra_usage_reserve_percent": "97"}))
+    with pytest.raises(eu.ClaudeExtraUsageBlocked, match="97% extra_usage_reserve_percent"):
+        eu.admit("k9", setting({"extra_usage": "stop", "extra_usage_reserve_percent": "97"}), no_probe)
+
+
+def test_tightening_from_notify_to_stop_reprobes_when_single_event_was_below_reserve():
+    probed = []
+    eu.reset()
+    eu.observe("k10", _event(0.50), setting({"extra_usage": "notify", "extra_usage_reserve_percent": "97"}))
+    eu.admit(
+        "k10",
+        setting({"extra_usage": "stop", "extra_usage_reserve_percent": "97"}),
+        lambda: (probed.append(True), (limits_at(50), None))[1],
+    )
+    assert probed == [True]
+
+
+def test_changing_reserve_on_cached_usage_snapshot_re_evaluates_without_stale_verdict():
+    import pytest
+    no_probe = lambda: pytest.fail("full usage snapshot must be re-evaluated in place")
+    eu.reset()
+    eu.observe_usage("k11", limits_at(96), threshold=97.0)
+    eu.admit("k11", setting({"extra_usage": "stop", "extra_usage_reserve_percent": "97"}), no_probe)
+    with pytest.raises(eu.ClaudeExtraUsageBlocked, match="95% extra_usage_reserve_percent"):
+        eu.admit("k11", setting({"extra_usage": "stop", "extra_usage_reserve_percent": "95"}), no_probe)
+    eu.admit("k11", setting({"extra_usage": "stop", "extra_usage_reserve_percent": "99"}), no_probe)
+
+
+def test_loosening_reserve_does_not_extend_non_spilling_cache_past_recheck_window(monkeypatch):
+    t = [1_700_000_000.0]
+    monkeypatch.setattr(eu.time, "time", lambda: t[0])
+    probed = []
+    eu.reset()
+    # Snapshot is spilling at 95% reserve with a reset far in the future.
+    eu.observe_usage("k12", limits_at(96), threshold=95.0)
+    # 20 minutes later (> _RECHECK_S), loosening reserve to 99% makes it non-spilling, so it must re-probe
+    # rather than reusing the far-future resets_at as the non-spilling cache expiry.
+    t[0] += eu._RECHECK_S + 60
+    eu.admit(
+        "k12",
+        setting({"extra_usage": "stop", "extra_usage_reserve_percent": "99"}),
+        lambda: (probed.append(True), (limits_at(96), None))[1],
+    )
+    assert probed == [True]

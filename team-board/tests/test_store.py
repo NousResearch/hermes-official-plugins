@@ -262,3 +262,17 @@ def test_issues_linked_in_a_circle_do_not_break_the_board(office):
     office.linear.relations += [(a.id, b.id), (b.id, a.id)]
     board = office.board("alex")
     assert board.waiting_on(board[a.id]) == ["alex"]
+
+
+@pytest.mark.parametrize("steps", range(8))
+def test_a_piece_never_looks_free_before_what_it_waits_on_is_in_linear(office, steps):
+    [root] = office.act("alex", "launch", "Mobile app")
+    office.act("alex", "plan", root.id, [Draft("Test", assignee="sam", after=(1,)), Draft("Build", assignee="jordan")])
+    office.linear.fail_after = steps
+    try:
+        office.act("alex", "send", root.id)
+    except LinearError:
+        pass
+    office.linear.fail_after = None
+    seen = {t.title: t for t in office.board("sam").tasks.values()}
+    assert "Test" not in seen or seen["Test"].blocked_by, "it would start before Build was done"

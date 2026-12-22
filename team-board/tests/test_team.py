@@ -325,8 +325,7 @@ def test_a_retry_never_undoes_what_someone_did_since(office):
     task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
     sam.act("self", task)
     office.linear.fail_after = 0
-    with pytest.raises(LinearError):
-        sam.act("finish", task, text="delivered")
+    assert "will be sent" in sam.act("finish", task, text="delivered")["problem"]
     office.linear.fail_after = None
     alex.act("cancel", task)
     assert sam.view()["tasks"] == [] and alex.view()["tasks"] == []
@@ -345,12 +344,32 @@ def test_a_lost_answer_still_starts_the_agent_once(office):
         return answer
 
     sam.team._store._linear._post = lose_the_answer
-    with pytest.raises(LinearError):
-        sam.act("agent", task)
+    assert sam.act("agent", task)["launch"] == [], "not before Linear says whose it is"
     sam.team._store._linear._post = post
     sam.page(sam.do("tick"))
     sam.page(sam.do("tick"))
     assert list(sam.chats.values()) == [task]
+
+
+def test_the_page_never_says_saved_when_it_is_not(office):
+    """Linear stops answering at all, before a click and while an agent finishes."""
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    first, second = (alex.act("launch", title=n, assignee="sam")["tasks"][-1]["id"] for n in "XY")
+    sam.act("self", first)
+    sam.page(sam.act("agent", second))
+    [chat] = sam.chats
+
+    def silent(text, variables):
+        raise LinearError("Linear could not be reached.")
+
+    post, sam.team._store._linear._post = sam.team._store._linear._post, silent
+    with pytest.raises(LinearError, match="Nothing was changed"):
+        sam.act("finish", first, text="by hand")
+    assert "Saved" in sam.do("finish_from", chat, "by agent")
+    sam.restart()
+    sam.team._store._linear._post = post
+    sam.view()
+    assert (alex.task("X")["status"], alex.task("Y")["result"]) == ("working", "by agent")
 
 
 def test_nothing_is_sent_while_linear_asks_for_a_pause(office):
@@ -480,3 +499,25 @@ def _busy_day(office, rng, seen):
             assert boards[0][task][1:3] == (Status.WORKING.value, person), "no agent on work that is not theirs"
         sent = {t["id"] for t in views[person]["tasks"] if t["status"] == "working" and t["session"]}
         assert sent == set(desk.chats.values()), "the page shows exactly the chats that run"
+
+
+def test_no_agent_is_opened_until_linear_has_confirmed_whose_task_it_is(office):
+    sam = Desk(office, "sam")
+    task = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.view()
+    office.linear.fail_after = 0
+    assert sam.act("agent", task)["launch"] == []
+    office.linear.fail_after = None
+    assert [launch["task"] for launch in sam.do("tick")["launch"]] == [task]
+
+
+def test_a_retry_never_takes_back_what_someone_else_did_meanwhile(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.view()
+    office.linear.fail_after = 0
+    sam.act("self", task)
+    office.linear.fail_after = None
+    alex.act("assign", task, to="jordan")
+    sam.view()
+    assert (alex.task("X")["status"], alex.task("X")["assignee"]) == ("inbox", "jordan")

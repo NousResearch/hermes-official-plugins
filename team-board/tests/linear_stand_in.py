@@ -80,7 +80,7 @@ class StandIn:
     def _step(self):
         if self.fail_after is not None:
             if self.fail_after == 0:
-                raise LinearError("Linear could not be reached. The board will retry.")
+                raise LinearError("Linear could not be reached.")
             self.fail_after -= 1
         return {"success": True}
 

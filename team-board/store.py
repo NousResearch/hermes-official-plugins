@@ -116,7 +116,7 @@ class LinearStore:
         drafts = self._load_drafts()
         tasks = {t.id: t for t in self._remote.values() if t.status is not Status.CANCELED}
         # A plan belongs to whoever has the task. If it moved to someone else, they make their own.
-        tasks |= {d.id: d for d in drafts if tasks[d.parent].assignee == self.me}
+        tasks |= {d.id: d for d in drafts if d.parent in tasks and tasks[d.parent].assignee == self.me}
         board = Board(org, tasks, lambda: str(uuid.uuid4()))
         # Everyone sees the caught-up board, and each person writes only what is theirs.
         self.save([t for t in board.settle() if t.assignee == self.me])
@@ -238,7 +238,7 @@ class LinearStore:
         if not changed:
             return
         if self._outbox.exists():
-            raise LinearError("Your last change is still being saved. Try again in a moment.")
+            raise LinearError("Your last change is still being sent. Try again in a moment.", refused=True)
         # A draft that was dropped before it was ever sent simply disappears.
         real = [t for t in changed.values() if t.status is not Status.DRAFT
                 and (t.status is not Status.CANCELED or t.id in self._remote)]

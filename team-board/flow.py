@@ -400,7 +400,8 @@ class Board:
         if parent_id not in self.tasks:  # nothing above it, or what was above it was closed in Linear
             return
         parent = self[parent_id]
-        pieces = self.pieces(parent_id)
+        # Unsent drafts are only on their planner's computer; counting them would split the board in two.
+        pieces = [p for p in self.pieces(parent_id) if p.status is not Status.DRAFT]
         if parent.status is not Status.DELEGATED or any(p.status not in CLOSED for p in pieces):
             return
         # Everything canceled: nothing was achieved, so the owner decides again from the start.

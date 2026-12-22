@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 ENDPOINT = "https://api.linear.app/graphql"
 TIMEOUT_SECONDS = 20
-SLOW_DOWN = "Linear asked us to slow down. The board will catch up shortly."
+SLOW_DOWN = "Linear asked us to slow down for a moment."
 
 
 class LinearError(RuntimeError):
@@ -87,7 +87,7 @@ class Linear:
         except urllib.error.HTTPError as exc:
             raise _refusal(exc) from exc
         except (OSError, ValueError) as exc:
-            raise LinearError("Linear could not be reached. The board will retry.") from exc
+            raise LinearError("Linear could not be reached.") from exc
         if errors := answer.get("errors"):
             raise LinearError(_message(errors), refused=True)
         return answer["data"]

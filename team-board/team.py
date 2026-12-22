@@ -102,7 +102,10 @@ class LinearTeam:
 
     def act(self, _person: str, action: str, task: str | None, args: dict) -> dict:
         with self._lock:
-            self._refresh(now=True)
+            try:
+                self._refresh(now=True)
+            except LinearError as exc:
+                raise LinearError(f"{exc} Nothing was changed, so try again in a moment.") from exc
             board, me = self._board, self._store.me
             if action == "launch":
                 changed = board.launch(me, str(args.get("title", "")), str(args.get("brief", "")),
@@ -137,8 +140,8 @@ class LinearTeam:
                 self._refresh()
                 if not self._problem and self._startable():
                     self._refresh(now=True)  # it may have gone to someone else since
-                    for task in self._startable():
-                        self._begin(task, swarm=False)
+                    while not self._problem and (ready := self._startable()):
+                        self._begin(ready[0], swarm=False)
                     self._read_soon()
                 if not self._problem:
                     self._report()
@@ -159,18 +162,19 @@ class LinearTeam:
             raise FlowError("This chat has no team board task: it was not started from the board, or its task was "
                             "taken back. There is nothing to hand in.")
         with self._lock:
-            self._refresh(now=True)
+            try:
+                self._refresh(now=True)
+            except LinearError:
+                if self._board is None:
+                    raise
+                # Finished work is kept even now. The save checks again whose task it is before anything is sent.
             task = next((t for t in self._mine_working() if t.run == run), None)
             if task is None:
                 raise FlowError("This task was taken back, so the result was not handed in.")
-            try:
-                self._save(self._board.finish(self._store.me, task.id, result))
-            except LinearError as exc:
-                if exc.refused:
-                    raise
-                self._runs.end({run})
-                return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
+            self._save(self._board.finish(self._store.me, task.id, result))
             self._runs.end({run})
+            if self._problem:
+                return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
             done = self._board[task.id]
         if done.status is Status.DONE:
             return "Done. It was your own task, so nobody needs to approve it."
@@ -219,20 +223,24 @@ class LinearTeam:
     def _save(self, changed: list[Task]) -> None:
         try:
             self._store.save(changed)
-        except Exception:
-            self._next_read = 0.0  # what is on screen may not be what Linear has
-            raise
+        except LinearError as exc:
+            if exc.refused:
+                self._next_read = 0.0  # what is on screen is not what Linear has
+                raise
+            self._next_read = self._clock() + (exc.retry_after or REFRESH_SECONDS)
+            self._problem = f"{exc} Your change is kept on this computer and will be sent by itself."
 
     def _read_soon(self) -> None:
-        """Check a start against Linear. If that fails now, a later read does it."""
-        self._next_read = 0.0
-        self._refresh()
+        """Check a start against Linear. If that cannot be done now, a later read does it."""
+        if not self._problem:
+            self._next_read = 0.0
+            self._refresh()
 
     def _refresh(self, *, now: bool = False) -> None:
         if now or self._clock() >= self._next_read:
             self._read(now)
         if self._board is None:
-            raise LinearError(self._problem or "Linear could not be reached. The board will retry.")
+            raise LinearError(self._problem)
         # My own switches are the ones set here, not the copy my teammates see in Linear.
         me, switches = self._store.me, self._switches()
         self._board.org.people[me] = replace(self._board.org[me], auto_start=switches.auto_start,
@@ -244,10 +252,11 @@ class LinearTeam:
             self._problem = ""
         except LinearError as exc:
             self._next_read = self._clock() + (exc.retry_after or REFRESH_SECONDS)
-            self._problem = str(exc)
-            if must:
+            if must or self._board is None:
+                self._problem = self._problem or str(exc)
                 raise
-            return  # the page keeps showing the last board, and says it is behind
+            self._problem = self._problem or f"{exc} This is the board as last seen. It catches up by itself."
+            return
         self._next_read = self._clock() + REFRESH_SECONDS
         self._drop_lost_runs()
         held = {t for t in self._held if t in self._board.tasks and self._board[t].assignee == self._store.me

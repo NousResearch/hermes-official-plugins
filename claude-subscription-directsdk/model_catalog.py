@@ -268,10 +268,11 @@ MODEL_CAPABILITIES = {
 
 
 def capabilities(facts=None):
-    """MODEL_CAPABILITIES as the installed CLI's ``facts`` (the process snapshot) resolve the family aliases, so
-    core's capability lookup for `opus` / `opus[1m]` reports the window the profile and the route use: the pinned
-    window when the alias lands on a pinned model, 200K for `opus` and nothing for `opus[1m]` when it lands on an
-    unpinned one (as for any unpinned id)."""
+    """MODEL_CAPABILITIES as the installed CLI's ``facts`` (the process snapshot) resolve the family aliases and list
+    its models, so core's capability lookup reports the window the profile and the route use. An alias landing on a
+    pinned model or on an inferred long-context one (``inferred_long_context``) reports that model's 1M (or pinned)
+    window for `opus` and `opus[1m]`; one landing on any other unpinned model reports 200K for `opus` and nothing for
+    `opus[1m]`. A listed inferred model reports 1M for its `[1m]` row and 200K for its plain row."""
     caps = dict(MODEL_CAPABILITIES)
     # A model the CLI lists (its ids, whether or not its row carried thinking flags) that runs at 1M by the family
     # rule: its [1m] row at 1M, its plain row at 200K, as the routes send them.

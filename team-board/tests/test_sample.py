@@ -55,3 +55,13 @@ def test_an_unsent_plan_and_a_review_stay_private():
     assert len(team.view("jordan")["tasks"]) == 1
     with pytest.raises(FlowError):
         team.act("jordan", "send", team.view("jordan")["tasks"][0]["id"], {})
+
+
+def test_a_person_is_marked_needed_only_when_something_stops_without_them():
+    team = SampleTeam(Clock())
+    needed = lambda: {p["id"] for p in team.view("alex")["people"] if p["needed"]}  # noqa: E731
+    [task] = [t for t in team.act("avery", "launch", None, {"title": "Launch post"})["tasks"] if t["parent"] is None]
+    assert needed() == {"avery"}
+    team.act("avery", "plan", task["id"], {"drafts": []})
+    team.act("avery", "agent", task["id"], {})
+    assert needed() == set(), "a running agent needs nobody"

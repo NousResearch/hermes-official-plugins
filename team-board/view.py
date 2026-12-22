@@ -50,7 +50,8 @@ def render(board: Board, me: str, runs: Iterable[Run], online: Mapping[str, bool
         "me": me,
         "people": [
             {"id": p.id, "name": p.name, "title": p.title, "focus": list(p.focus), "manager": p.manager,
-             "online": online.get(p.id, False), "auto_start": p.auto_start, "auto_follow_up": p.auto_follow_up}
+             "online": online.get(p.id, False), "auto_start": p.auto_start, "auto_follow_up": p.auto_follow_up,
+             "needed": bool(board.needs(p.id))}
             for p in org.people.values()
         ],
         "candidates": [p.id for p in org.candidates(me)],

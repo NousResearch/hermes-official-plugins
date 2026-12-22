@@ -92,7 +92,6 @@ function Lines({ placed, view }: { placed: Map<string, Placed>; view: BoardView 
 function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> & { placed: Placed; view: BoardView }) {
   const { cards, hidden, person, run, x, y } = placed
   const me = person.id === view.me
-  const needsThem = view.tasks.some(t => t.waiting_on.includes(person.id) && t.status !== 'working')
 
   return (
     <div
@@ -111,7 +110,7 @@ function PersonBlock({ onSelect, placed, selected, view }: Omit<Props, 'view'> &
         style={{
           alignItems: 'center',
           background: me ? solid('var(--ui-accent)', 16) : solid('var(--ui-text-primary)', 4),
-          border: `1.5px solid ${me ? 'var(--ui-accent)' : needsThem ? 'var(--ui-yellow)' : 'var(--ui-stroke-primary)'}`,
+          border: `1.5px solid ${me ? 'var(--ui-accent)' : person.needed ? 'var(--ui-yellow)' : 'var(--ui-stroke-primary)'}`,
           borderRadius: '50%',
           boxSizing: 'border-box',
           display: 'flex',

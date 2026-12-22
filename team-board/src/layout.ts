@@ -6,8 +6,9 @@ export const CARD = { gap: 8, height: 58, width: 192 }
 export const CIRCLE = 92
 const GAP_ABOVE_CARDS = 12
 const LEVEL_GAP = 52
-export const SWARM_ROW = 30
-export const SWARM_TOP = 20
+export const SWARM_ROW = 40
+export const SWARM_TOP = 24
+export const AGENT_RADIUS = { main: 13, sub: 10 }
 export const MAX_CARDS = 3
 
 export interface Placed {
@@ -72,7 +73,7 @@ export function placeSwarm(agents: Agent[], width: number): Map<number, { x: num
   const spots = new Map<number, { x: number; y: number }>()
 
   const place = (id: number, left: number, right: number, depth: number) => {
-    spots.set(id, { x: (left + right) / 2, y: SWARM_TOP + depth * SWARM_ROW + 8 })
+    spots.set(id, { x: (left + right) / 2, y: SWARM_TOP + depth * SWARM_ROW + AGENT_RADIUS.main })
     const total = leaves(id)
     let from = left
 
@@ -115,8 +116,12 @@ export function layout(view: BoardView): Scene {
 
     for (const person of level) {
       const all = cardsFor(view, person.id)
-      const cards = all.slice(0, MAX_CARDS)
-      const run = view.runs.find(r => r.person === person.id && cards.some(c => c.id === r.task)) ?? null
+      const run = view.runs.find(r => r.person === person.id) ?? null
+      const worked = all.find(t => t.id === run?.task)
+      // The card being worked on goes last, so its agents hang from it and not from a neighbour.
+      const cards = worked
+        ? [...all.filter(t => t !== worked).slice(0, MAX_CARDS - 1), worked]
+        : all.slice(0, MAX_CARDS)
       const stack = cards.length > 0 ? GAP_ABOVE_CARDS + cards.length * (CARD.height + CARD.gap) - CARD.gap : 0
       const more = all.length > cards.length ? 18 : 0
       const height = CIRCLE + stack + more + swarmHeight(run)

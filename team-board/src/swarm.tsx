@@ -1,10 +1,11 @@
 /**
- * One task's agents, drawn as the tree they really are: a dot per agent, a line to whoever spawned it.
+ * One task's agents, drawn as the tree they really are: a dot per agent, a line to whoever spawned it, and
+ * in each dot the number of tools that agent has used.
  * A pulse travels up a line when that agent used a tool. No tool call, no pulse: nothing here moves for show.
  */
 import { useEffect, useRef } from 'react'
 
-import { placeSwarm, swarmHeight } from './layout'
+import { AGENT_RADIUS, placeSwarm, swarmHeight } from './layout'
 import type { Run } from './types'
 
 const stillMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -35,7 +36,7 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
 
       for (let n = 0; n < Math.min(MAX_PULSES, agent.tools - before); n += 1) {
         const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
-        dot.setAttribute('r', '2.6')
+        dot.setAttribute('r', '3.5')
         dot.setAttribute('fill', 'var(--ui-green)')
         layer.current.append(dot)
         const move = dot.animate(
@@ -79,7 +80,7 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
             key={`line-${agent.id}`}
             stroke="var(--ui-green)"
             strokeOpacity={running ? 0.55 : 0.18}
-            strokeWidth={1.25}
+            strokeWidth={1.75}
           />
         )
       })}
@@ -97,14 +98,24 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
             <circle
               fill={
                 running
-                  ? 'color-mix(in srgb, var(--ui-green) 45%, var(--ui-bg-editor, var(--ui-surface-background)))'
+                  ? 'color-mix(in srgb, var(--ui-green) 28%, var(--ui-bg-editor, var(--ui-surface-background)))'
                   : 'var(--ui-bg-editor, var(--ui-surface-background))'
               }
-              r={main ? 8.5 : 6.5}
+              r={main ? AGENT_RADIUS.main : AGENT_RADIUS.sub}
               stroke="var(--ui-green)"
               strokeOpacity={running ? 1 : 0.4}
-              strokeWidth={1.5}
+              strokeWidth={1.75}
             />
+            <text
+              dominantBaseline="central"
+              fill="var(--ui-text-primary)"
+              fillOpacity={running ? 1 : 0.55}
+              fontSize={main ? 11 : 9.5}
+              fontWeight={600}
+              textAnchor="middle"
+            >
+              {agent.tools}
+            </text>
           </g>
         )
       })}

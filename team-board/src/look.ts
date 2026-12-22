@@ -62,7 +62,9 @@ export function describe(view: BoardView, task: Task): { hue: string; label: str
         return { hue: HUES.quiet, label: `Not started, ${person.name}'s Hermes is offline` }
       }
 
-      return { hue: HUES.idle, label: task.assignee === view.me ? 'Needs your decision' : 'Not started' }
+      return task.assignee === view.me
+        ? { hue: HUES.needs, label: 'Needs your decision' }
+        : { hue: HUES.idle, label: 'Not started' }
     case 'delegated':
       return { hue: HUES.quiet, label: `Handed out, waiting on ${list(view, task.waiting_on)}` }
     case 'wrap_up':

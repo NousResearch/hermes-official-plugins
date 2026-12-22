@@ -25,6 +25,8 @@ export interface Person {
   online: boolean
   auto_start: boolean
   auto_follow_up: boolean
+  /** Something is stopped until this person acts. */
+  needed: boolean
 }
 
 export interface Task {

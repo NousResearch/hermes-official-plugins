@@ -102,17 +102,36 @@ def register(ctx) -> None:
             live[:] = [connection(chosen, secret)]
             return live[0]
 
+    def current(read):
+        """A read that reached the connection Connect just replaced is made again on the current one. Only reads:
+        a change is never made again, because the board it was meant for may no longer be the one connected."""
+        try:
+            return read(team())
+        except Replaced:
+            return read(team())
+
     def board(p):
-        return team().view(p.get("as", ""))
+        return current(lambda now: now.view(p.get("as", "")))
+
+    def meant(p):
+        """The board a change from the page was meant for: the one it showed, or none if the board moved since."""
+        now = team()
+        if p.get("team") and p["team"] != getattr(now, "team_id", None):
+            raise FlowError("The board moved to another team meanwhile, so nothing was changed. Have a look, and ask "
+                            "again if you still want this.")
+        return now
 
     def act(p):
-        return team().act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
+        return meant(p).act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
 
     def attach(p):
-        return {"yours": team().attach(str(p["run"]), str(p["session"]))}
+        try:
+            return {"yours": team().attach(str(p["run"]), str(p["session"]))}
+        except Replaced:  # the start is kept and offered again on the board as it is now
+            return {"yours": False}
 
     def switch(p):
-        if (now := team()) is not sample:
+        if (now := meant(p)) is not sample:
             now.ensure_here()  # a switch is that person's choice: never made while this Hermes is someone else's
         for name in ("auto_start", "auto_follow_up"):
             if isinstance(p.get(name), bool):
@@ -120,7 +139,7 @@ def register(ctx) -> None:
         return board(p)
 
     def role(p):
-        team().set_role(str(p["person"]), p.get("manager") or None, str(p.get("title", "")), list(p.get("focus", ())))
+        meant(p).set_role(str(p["person"]), p.get("manager") or None, str(p.get("title", "")), list(p.get("focus", ())))
         return board(p)
 
     def teams(_):
@@ -144,6 +163,11 @@ def register(ctx) -> None:
         with lock:
             old = live[0] if live else None
             check(wanted)
+            if p.get("from") and p["from"] != (ctx.state.get("owner") or {}).get("team"):
+                # Asked for while looking at a board this Hermes has since left: another Connect came first. (A page
+                # that could show no board, say after a revoked key, says nothing and may always connect.)
+                raise FlowError("The board was connected meanwhile, so nothing was changed. Have a look, and connect "
+                                "again if you still want this.")
             chosen = wanted or create_team(linear, str(p.get("name", "")))
             name = store(chosen, secret).setup().people[me].name  # safe to repeat; refuses someone not on the team
 
@@ -154,12 +178,12 @@ def register(ctx) -> None:
                 ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name})
 
             (old.replace if old else lambda step: step())(commit)
-            live[:] = [now := connection(chosen, secret)]
+            live[:] = [connection(chosen, secret)]
             try:
                 ctx.set_config("team", chosen)  # only the copy Settings shows
             except Exception:  # noqa: BLE001 - the board has moved either way
                 log.warning("team board: could not show the new team in Settings", exc_info=True)
-        return now.view("")
+        return board({})
 
     def reset(_):
         sample.reset()
@@ -169,16 +193,13 @@ def register(ctx) -> None:
         """Refusals written for people travel as data; anything else is a real error."""
         def call(params, **_):
             try:
-                try:
-                    return handler(params or {})
-                except Replaced:  # it reached the connection Connect just replaced, and did nothing there
-                    return handler(params or {})
+                return handler(params or {})
             except (FlowError, LinearError) as exc:
                 return {"refused": str(exc), "elsewhere": getattr(exc, "name", None)}
         return call
 
     for name, handler in {"board": board, "act": act, "attach": attach, "switch": switch, "role": role,
-                          "tick": lambda _: team().tick(), "teams": teams, "connect": connect, "reset": reset,
+                          "tick": lambda _: current(lambda now: now.tick()), "teams": teams, "connect": connect, "reset": reset,
                           }.items():
         ctx.register_rpc(name, method(handler))
 
@@ -188,6 +209,8 @@ def register(ctx) -> None:
             try:
                 message = team().finish_from(session_id or "", result)
             except Replaced:
+                # Made again, unlike other changes: a chat's task keeps the board on its team until it is handed in
+                # (moving is refused while agents have this team's tasks), so this is the same board, renewed.
                 message = team().finish_from(session_id or "", result)
             return json.dumps({"ok": True, "message": message})
         except (FlowError, LinearError) as exc:

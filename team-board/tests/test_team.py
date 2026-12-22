@@ -1021,21 +1021,52 @@ def test_an_agent_starting_at_the_moment_the_board_moves_teams_keeps_the_board_w
     assert cfg["team"] == "team-1" or not working, (cfg["team"], working)
 
 
-def test_a_chat_attaching_while_the_key_is_renewed_still_starts(office, tmp_path, monkeypatch):
+def test_a_chat_attaching_while_the_key_is_renewed_is_offered_again_not_lost(office, tmp_path, monkeypatch):
     from team_board import team as team_module
 
     keys = {"key": "lin_api_sam"}
-    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], [])
-    x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
-    [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
-    attach, renewed = team_module.LinearTeam.attach, []
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], [], cfg={"team": "team-1",
+                                                                                         "auto_start": True})
+    Desk(office, "alex").act("launch", title="X", assignee="sam")
+    [run] = rpcs["tick"]({})["launch"]
+    attach = team_module.LinearTeam.attach
+    renewals = iter(["lin_api_sam_renewed", "lin_api_sam_renewed_again"])
 
-    def renew_first(self, *a):
-        if not renewed:  # Sam renews his key and connects just as his new chat attaches
-            keys["key"] = "lin_api_sam_renewed"
-            renewed.append(rpcs["connect"]({"team": "team-1"})["me"])
+    def renew_first(self, *a):  # Sam renews his key (twice, even) just as his new chat attaches
+        if (key := next(renewals, None)) is not None:
+            keys["key"] = key
+            assert rpcs["connect"]({"team": "team-1"})["me"] == "sam"
         return attach(self, *a)
 
     monkeypatch.setattr(team_module.LinearTeam, "attach", renew_first)
-    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"] and renewed == ["sam"]
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"}) == {"yours": False}  # the page drops that chat
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat-2"}) == {"yours": False}
+    monkeypatch.setattr(team_module.LinearTeam, "attach", attach)
+    from team_board import agents
+    monkeypatch.setattr(agents, "OFFER_SECONDS", 0)  # a start nobody took is offered again a minute later
+    rpcs["board"]({})
+    [again] = [launch for launch in rpcs["tick"]({})["launch"] if launch["task"] == run["task"]]
+    assert rpcs["attach"]({"run": again["run"], "session": "sams-chat-3"})["yours"]
     assert Desk(office, "alex").task("X")["status"] == "working"
+
+
+def test_a_change_made_on_a_board_that_has_since_moved_is_never_made_on_the_new_one(office, tmp_path, monkeypatch):
+    settings = []
+    rpcs, _, state, _ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, [False], [None], settings)
+    seen = rpcs["board"]({})["team"]
+    assert seen == "team-1"
+    moved = rpcs["connect"]({"from": seen, "name": "Finance"})
+    assert moved["team"] != seen
+    before = json.dumps(office.linear.issues, sort_keys=True, default=str)
+
+    # Clicks made on the team-1 board, arriving after the move: refused, nothing written anywhere.
+    for name, params in [("act", {"action": "launch", "args": {"title": "For Engineering"}}),
+                         ("role", {"person": "sam", "title": "First team only", "focus": []}),
+                         ("switch", {"auto_start": True}),
+                         ("connect", {"team": "team-1"}),
+                         ("connect", {"name": "Another"})]:
+        assert "meanwhile" in rpcs[name]({**params, "team": seen, "from": seen})["refused"], name
+    assert json.dumps(office.linear.issues, sort_keys=True, default=str) == before
+    assert state.get("owner")["team"] == moved["team"] and ("auto_start", True) not in settings
+    # The same clicks on the board as it is now go through.
+    assert rpcs["act"]({"action": "launch", "args": {"title": "For Finance"}, "team": moved["team"]})["tasks"]

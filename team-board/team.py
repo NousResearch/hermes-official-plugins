@@ -443,6 +443,7 @@ class LinearTeam:
                 view["needs"].append(task["id"])
         view["switches"] = {"auto_start": switches.auto_start, "auto_follow_up": switches.auto_follow_up}
         view["problem"] = self._problem
+        view["team"] = self._store.team  # sent back with every change, so none lands on a board moved since
         return view
 
     # -- thinking --------------------------------------------------------------------------------

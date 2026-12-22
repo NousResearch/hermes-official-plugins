@@ -78,6 +78,8 @@ export interface BoardView {
   switches?: { auto_follow_up: boolean; auto_start: boolean }
   /** Linear could not be read just now; this is the last board that could. */
   problem?: string
+  /** The Linear team this board is; absent on the sample board. */
+  team?: string
 }
 
 export interface Launch {

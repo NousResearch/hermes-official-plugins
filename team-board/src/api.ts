@@ -28,14 +28,19 @@ async function call<T>(method: string, params: Record<string, unknown> = {}, tim
   return answer
 }
 
+/** The team of the board on screen. Every change carries it, so none lands on a board that moved in the meantime. */
+let shown: null | string = null
+export const showing = (view: Pick<BoardView, 'team'> | undefined) => void (shown = view?.team ?? null)
+
 export const api = {
   act: (as: string, action: string, task: null | string, args: Record<string, unknown>) =>
-    call<ActResult>('act', { action, args, as, task }),
+    call<ActResult>('act', { action, args, as, task, team: shown }),
   board: (as: string) => call<BoardView>('board', { as }),
-  connect: (team: string, name: string) => call<BoardView>('connect', { name, team }),
+  connect: (team: string, name: string) => call<BoardView>('connect', { from: shown, name, team }),
   role: (person: string, manager: null | string, title: string, focus: string[]) =>
-    call<BoardView>('role', { focus, manager, person, title }),
-  switches: (as: string, change: Record<string, boolean>) => call<BoardView>('switch', { as, ...change }),
+    call<BoardView>('role', { focus, manager, person, team: shown, title }),
+  switches: (as: string, change: Record<string, boolean>) =>
+    call<BoardView>('switch', { as, ...change, team: shown }),
   teams: () => call<TeamsResult>('teams'),
   tick: () => call<Orders>('tick')
 }

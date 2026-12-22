@@ -11,7 +11,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { type FormEvent, type ReactNode, useState } from 'react'
 
-import { api, follow, reason, Refused } from './api'
+import { api, showing, follow, reason, Refused } from './api'
 import { Connect } from './connect'
 import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
@@ -44,6 +44,7 @@ function Page() {
   const elsewhere = error instanceof Refused ? error.elsewhere : null
   // While the board cannot confirm who is signed in, the last picture stays, but nobody's chat can be opened from it.
   const view = elsewhere ? undefined : last && error ? { ...last, tasks: last.tasks.map(t => ({ ...t, session: null })) } : last
+  showing(view)
 
   /** Runs one request, shows its board at once, and explains a refusal. */
   const update = async <T extends BoardView>(request: () => Promise<T>): Promise<null | T> => {

@@ -1,4 +1,4 @@
-"""register(ctx) wiring: the platform and the four tools go through the public plugin API with the
+"""register(ctx) wiring: the platform and its tools go through the public plugin API with the
 exact names, kwargs and schemas a migrated install depends on."""
 
 import dataclasses
@@ -11,7 +11,9 @@ import homeassistant_plugin
 from homeassistant_plugin import adapter as ha_adapter
 from homeassistant_plugin import tools as ha_tools
 
-TOOL_NAMES = ["ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service"]
+TOOL_NAMES = [
+    "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service", "ha_get_errors",
+]
 NEW_ENTRY_KWARGS = {
     "trusted_inbound", "display_tier", "shared_env_prefixes", "parse_target_ref_fn",
 }
@@ -145,7 +147,7 @@ class TestCoreStillBundlesHomeAssistant:
 
 
 class TestToolRegistration:
-    def test_four_tools_in_homeassistant_toolset(self, ctx):
+    def test_tools_in_homeassistant_toolset(self, ctx):
         assert [t["name"] for t in ctx.tools] == TOOL_NAMES
         for t in ctx.tools:
             assert t["toolset"] == "homeassistant"

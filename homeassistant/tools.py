@@ -1,8 +1,8 @@
 """Home Assistant tools for controlling smart home devices via the REST API.
 
-Provides ``ha_list_entities``, ``ha_get_state``, ``ha_list_services``, ``ha_call_service`` in the
-``homeassistant`` toolset. Auth is a Long-Lived Access Token (``HASS_TOKEN``); the instance URL comes
-from ``HASS_URL`` (default http://homeassistant.local:8123).
+Provides ``ha_list_entities``, ``ha_get_state``, ``ha_list_services``, ``ha_call_service`` and
+``ha_get_errors`` in the ``homeassistant`` toolset. Auth is a Long-Lived Access Token (``HASS_TOKEN``);
+the instance URL comes from ``HASS_URL`` (default http://homeassistant.local:8123).
 
 Moved out of hermes-agent core (``tools/homeassistant_tool.py``) into the standalone
 ``hermes-homeassistant`` plugin with identical names, schemas and behaviour. Registration goes through
@@ -16,6 +16,9 @@ may control (see ``_service_call_violation``), and
 targeted queries (``name``, ``entity_ids``, ``max``) and resolves areas and
 devices through the WebSocket registries, so ``area`` filters work even when
 an entity's name does not mention its room.
+``ha_get_errors`` reads the instance's own error log (``/api/error_log``, plain text) so the model can
+answer "why is this entity unavailable" without host access; filtering and limiting happen client-side
+because the endpoint returns the whole log.
 """
 
 import asyncio
@@ -464,6 +467,29 @@ async def _api_json(method: str, path: str, timeout: float, payload: Any = None)
                     resp.request_info, resp.history, status=resp.status,
                     message=text or (resp.reason or ""))
             return await resp.json()
+
+
+async def _api_text(method: str, path: str, timeout: float) -> str:
+    """One HA REST call that returns the response BODY AS TEXT, raising on HTTP errors.
+
+    Same session, headers and error handling as ``_api_json``; only the body decoding differs, which
+    ``/api/error_log`` needs: it answers with the log file itself, not JSON.
+    """
+    import aiohttp
+    hass_url, hass_token = _get_config()
+    kwargs: Dict[str, Any] = {"headers": _get_headers(hass_token), "timeout": aiohttp.ClientTimeout(total=timeout)}
+    async with aiohttp.ClientSession(trust_env=_gateway_trust_env()) as session:
+        async with session.request(method, f"{hass_url}{path}", **kwargs) as resp:
+            if resp.status >= 400:
+                # Same reasoning as _api_json: HA's message is what the caller reacts to.
+                try:
+                    text = (await resp.text())[:500]
+                except Exception:
+                    text = ""
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history, status=resp.status,
+                    message=text or (resp.reason or ""))
+            return await resp.text()
 
 
 # ── async helpers (called from sync handlers via _run_async) ─────────────────
@@ -1011,6 +1037,144 @@ async def _async_list_services(domain: Optional[str] = None) -> Dict[str, Any]:
     return {"count": len(result), "domains": result}
 
 
+# ── ha_get_errors: read the instance's own error log ─────────────────────────
+# HA's HA_LOG_MESSAGE_LOG_FORMAT renders every entry as one line, so a new entry
+# always starts with a timestamp:
+#   2026-12-21 17:16:48.327+08:00 ERROR (MainThread) [habluetooth.manager] Message
+# Everything under it (traceback headers, stack frames, exception text) has no
+# such prefix and belongs to the entry above it.
+LOG_ENTRY_RE = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"(?:[+-]\d{2}:?\d{2}|Z)?)\s+"
+    r"(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL)"
+    r"(?:\s*\((?P<thread>[^)]*)\))?\s*"
+    r"(?:\[(?P<source>[^\]]+)\])?\s*"
+    r"(?P<message>.*)$")
+
+# Minimum severity per ``level`` parameter value. An entry passes when its own
+# rank is >= the requested one, so "error" means ERROR and CRITICAL only and
+# "warning" adds WARNING (the INFO/DEBUG noise stays out by default).
+_LOG_LEVEL_RANKS = {"debug": 10, "info": 20, "warning": 30, "error": 40, "critical": 50}
+DEFAULT_ERROR_LEVEL = "error"
+DEFAULT_ERROR_LIMIT = 20
+MAX_ERROR_LIMIT = 100
+
+
+def _parse_log_entries(text: str) -> List[Dict[str, Any]]:
+    """Split an HA error log into entries, in the order the log records them.
+
+    A line matching ``LOG_ENTRY_RE`` opens an entry; every line after it that
+    does not match (a ``Traceback (most recent call last):`` header, stack
+    frames, the exception line) is appended to the entry's ``traceback``. Lines
+    before the first entry — the rare log that starts mid-traceback — are
+    dropped rather than invented into an entry.
+
+    Pure: no HTTP, no config, no state, so tests can feed it sample text.
+    """
+    entries: List[Dict[str, Any]] = []
+    current: Optional[Dict[str, Any]] = None
+    continuation: List[str] = []
+    for raw_line in (text or "").splitlines():
+        match = LOG_ENTRY_RE.match(raw_line)
+        if not match:
+            if current is not None:
+                continuation.append(raw_line.rstrip())
+            continue
+        if current is not None:
+            current["traceback"] = "\n".join(continuation)
+            entries.append(current)
+        current = {
+            "timestamp": match.group("timestamp"),
+            "level": match.group("level"),
+            "source": match.group("source") or "",
+            "message": match.group("message").strip(),
+        }
+        thread = match.group("thread")
+        if thread:
+            current["thread"] = thread
+        continuation = []
+    if current is not None:
+        current["traceback"] = "\n".join(continuation)
+        entries.append(current)
+    return entries
+
+
+def _matches_error_filter(entry: Dict[str, Any], min_rank: int, contains: str) -> bool:
+    """Whether ``entry`` passes the severity floor and the optional substring filter.
+
+    ``contains`` is matched case-insensitively against the message and the source,
+    so ``xiaomi_home`` finds a source and ``hash check`` finds a message.
+    """
+    if _LOG_LEVEL_RANKS.get(entry.get("level", "").lower(), 0) < min_rank:
+        return False
+    if not contains:
+        return True
+    needle = contains.lower()
+    return needle in entry.get("message", "").lower() or needle in entry.get("source", "").lower()
+
+
+def _select_log_entries(
+    entries: List[Dict[str, Any]], level: str = DEFAULT_ERROR_LEVEL, limit: int = DEFAULT_ERROR_LIMIT,
+    contains: str = "",
+) -> List[Dict[str, Any]]:
+    """Filter ``entries`` by severity and substring, newest first, capped at ``limit``.
+
+    The log is chronological, so the newest ``limit`` entries are the tail of the
+    list, reversed to lead with the most recent. An entry with no traceback has
+    that key dropped, keeping the payload small.
+    """
+    min_rank = _LOG_LEVEL_RANKS.get((level or DEFAULT_ERROR_LEVEL).strip().lower(),
+                                    _LOG_LEVEL_RANKS[DEFAULT_ERROR_LEVEL])
+    matched = [e for e in entries if _matches_error_filter(e, min_rank, contains)]
+    selected = matched[-limit:] if limit else []
+    out = []
+    for entry in reversed(selected):
+        item = dict(entry)
+        if not item.get("traceback"):
+            item.pop("traceback", None)
+        out.append(item)
+    return out
+
+
+async def _async_get_errors(
+    level: str = DEFAULT_ERROR_LEVEL, limit: int = DEFAULT_ERROR_LIMIT, contains: str = "",
+) -> Dict[str, Any]:
+    """The most recent error-log entries at or above ``level``, filtered by ``contains``.
+
+    ``/api/error_log`` takes no query parameters and answers with the entire log
+    as plain text, so severity, the substring filter and the limit are all
+    applied here.
+    """
+    text = await _api_text("GET", "/api/error_log", 30)
+    entries = _parse_log_entries(text)
+    if not entries:
+        return {
+            "count": 0,
+            "note": ("Home Assistant returned an error log with no parsable entries; the log may be "
+                     "empty or in an unexpected format."),
+            "entries": [],
+        }
+    selected = _select_log_entries(entries, level=level, limit=limit, contains=contains)
+    result: Dict[str, Any] = {
+        "count": len(selected),
+        "level": (level or DEFAULT_ERROR_LEVEL).strip().lower(),
+    }
+    if contains:
+        result["contains"] = contains
+    result["entries"] = selected
+    if len(selected) == limit:
+        result["truncated"] = True
+        result["note"] = (
+            f"Showing the {limit} most recent entries at or above level {result['level']!r}. "
+            f"Raise limit (max {MAX_ERROR_LIMIT}), lower level, or use contains to narrow the search.")
+    if not selected:
+        result["note"] = (
+            f"No entries at or above level {result['level']!r}"
+            + (f" matching {contains!r}" if contains else "")
+            + f" in the log Home Assistant returned ({len(entries)} entries in total).")
+    return result
+
+
 # ── sync wrappers (handler signature: (args, **kw) -> str) ───────────────────
 def _run_async(coro):
     """Run a coroutine from a sync handler; hops to a thread if a loop is already running."""
@@ -1294,6 +1458,84 @@ HA_CALL_SERVICE_SCHEMA: Dict[str, Any] = {
 }
 
 
+HA_GET_ERRORS_SCHEMA: Dict[str, Any] = {
+    "name": "ha_get_errors",
+    "description": (
+        "Read Home Assistant's own error log (the instance's error log, newest entries "
+        "first) to find out why something is failing or an entity is unavailable. "
+        "Each entry has its timestamp, level, source (the integration that logged it) "
+        "and message; entries that raised keep their traceback, so a failing "
+        "integration can be diagnosed without shell access to the host. The endpoint "
+        "returns the whole log and needs an admin token, so the level, limit and "
+        "contains filters run here, not on the server. Start with the default "
+        "(ERROR and CRITICAL only); widen 'level' to 'warning' when the cause is a "
+        "degraded but non-fatal failure, and use 'contains' to search one integration."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "level": {
+                "type": "string",
+                "default": DEFAULT_ERROR_LEVEL,
+                "enum": ["debug", "info", "warning", "error", "critical"],
+                "description": (
+                    "Minimum severity to include. 'error' (the default) returns ERROR "
+                    "and CRITICAL only, which keeps the noisy WARNING/INFO traffic out. "
+                    "'warning' adds WARNING (retry/auth/expiring-cert style problems). "
+                    "'info' and 'debug' are for a close look at one integration only."
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "default": DEFAULT_ERROR_LIMIT,
+                "description": (
+                    "Maximum number of entries to return, most recent first (default 20, "
+                    "between 1 and 100). The result is marked 'truncated' when the cap "
+                    "was reached."
+                ),
+                "minimum": 1,
+                "maximum": 100,
+            },
+            "contains": {
+                "type": "string",
+                "description": (
+                    "Case-insensitive substring matched against both the message and the "
+                    "source, e.g. 'xiaomi_home' or 'hash check'. Omit to keep every "
+                    "entry at or above the level filter."
+                ),
+            },
+        },
+        "required": [],
+    },
+}
+
+
+def _handle_get_errors(args: dict, **kw) -> str:
+    """Validate the log query, then fetch and filter the instance's error log."""
+    level = str(args.get("level") or DEFAULT_ERROR_LEVEL).strip().lower()
+    if level not in _LOG_LEVEL_RANKS:
+        return tool_error(
+            f"Invalid 'level' value: {args.get('level')!r} (expected one of: "
+            f"{', '.join(sorted(_LOG_LEVEL_RANKS, key=_LOG_LEVEL_RANKS.get))})")
+    # Tool arguments arrive as strings in XML tool-calling mode, and a bad limit is a
+    # caller mistake worth naming rather than a crash inside the fetch.
+    raw_limit = args.get("limit")
+    if raw_limit is None or (isinstance(raw_limit, str) and not raw_limit.strip()):
+        limit = DEFAULT_ERROR_LIMIT
+    else:
+        try:
+            limit = int(str(raw_limit).strip())
+        except (TypeError, ValueError):
+            return tool_error(f"Invalid 'limit' value: {raw_limit!r} (expected an integer)")
+        if not 1 <= limit <= MAX_ERROR_LIMIT:
+            return tool_error(f"Invalid 'limit' value: {limit} (expected 1-{MAX_ERROR_LIMIT})")
+    contains = args.get("contains")
+    contains = contains.strip() if isinstance(contains, str) else ""
+    return _dispatch(
+        _async_get_errors(level=level, limit=limit, contains=contains),
+        "ha_get_errors", "Failed to read the Home Assistant error log")
+
+
 def _handle_list_services(args: dict, **kw) -> str:
     return _dispatch(
         _async_list_services(domain=args.get("domain")), "ha_list_services", "Failed to list services")
@@ -1304,11 +1546,12 @@ TOOLS = (
     (HA_GET_STATE_SCHEMA, _handle_get_state),
     (HA_LIST_SERVICES_SCHEMA, _handle_list_services),
     (HA_CALL_SERVICE_SCHEMA, _handle_call_service),
+    (HA_GET_ERRORS_SCHEMA, _handle_get_errors),
 )
 
 
 def register_tools(ctx) -> None:
-    """Register the four Home Assistant tools in the ``homeassistant`` toolset via the plugin API."""
+    """Register the Home Assistant tools in the ``homeassistant`` toolset via the plugin API."""
     for schema, handler in TOOLS:
         ctx.register_tool(
             name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,

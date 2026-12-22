@@ -79,6 +79,8 @@ lark = FeishuWSClient = None  # type: ignore[assignment]
 globals().update({name: None for _, names in _LARK_SDK_IMPORTS for name in names})
 FEISHU_AVAILABLE = False
 _lark_import_lock = threading.Lock()
+_lark_submit_lock = threading.Lock()
+_lark_pending: concurrent.futures.Future[bool] | None = None
 
 FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
 FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
@@ -1468,6 +1470,14 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         adapter._ws_thread_loop = None
 
 
+def _forget_lark_import(done: concurrent.futures.Future[bool]) -> None:
+    """Release the completed future, including any exception traceback, even if all waiters left."""
+    global _lark_pending
+    with _lark_submit_lock:
+        if _lark_pending is done:
+            _lark_pending = None
+
+
 def _load_lark_oapi() -> bool:
     """Import and bind the Feishu SDK after an explicit connection request."""
     if FEISHU_AVAILABLE:
@@ -1804,6 +1814,25 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         except TypeError:
             executor.shutdown(wait=False)
 
+    async def _ensure_sdk_loaded(self) -> bool:
+        """Join an import that outlived a cancelled connect, even from a replacement adapter."""
+        global _lark_pending
+        if FEISHU_AVAILABLE:
+            return True
+        # The worker holds _lark_import_lock throughout the import. Never take it on
+        # the event loop, or occupy more shared executor threads waiting for it.
+        with _lark_submit_lock:
+            pending = _lark_pending
+            submit = pending is None or pending.done()
+            if submit:
+                pending = self._get_sdk_executor().submit(contextvars.copy_context().run, _load_lark_oapi)
+                _lark_pending = pending
+        if submit:
+            # A completed future invokes its callback inline, so register outside the lock.
+            pending.add_done_callback(_forget_lark_import)
+        # Cancelling a caller must leave the import available to the next connect.
+        return await asyncio.shield(asyncio.wrap_future(pending))
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
         self._sdk_executor_closing = False  # re-arm the SDK executor after a prior disconnect
@@ -1819,7 +1848,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if self._connection_mode == "webhook" and not (self._verification_token or self._encrypt_key):
             logger.error("[Feishu] Webhook mode requires FEISHU_VERIFICATION_TOKEN or FEISHU_ENCRYPT_KEY.")
             return False
-        if not await asyncio.to_thread(_load_lark_oapi):
+        if not await self._ensure_sdk_loaded():
             logger.error("[Feishu] lark-oapi not installed")
             return False
 

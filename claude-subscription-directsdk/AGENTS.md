@@ -28,9 +28,11 @@ as too large, but this conversation is only 128K" error that blames the server.
   account facts) decides where the four family aliases go (never onto an `ACCESS_GATED` model; other alias rows are
   ignored), effort levels, and the thinking policy of models the pinned table does not pin (for pinned models the
   table wins). The pinned tables below are the fallback, and the only source of `[1m]` windows. ONE snapshot per
-  process (`installed_facts`), taken at the first read (plugin import) for the binary resolved then and never
-  re-keyed by anything that changes at runtime (realpath, pool row, login): the window, `/model` aliases and every
-  Client read it, or route and window split. The read is stat-only; discovery and the background refresh write the
+  loaded plugin module (`installed_facts`; core loads one per profile home), taken at the first read (plugin
+  import) for the binary resolved then, frozen even when none resolves (pinned table), and never re-keyed by
+  anything that changes at runtime (realpath, pool row, login): the window, `/model` aliases, `model_capabilities`
+  (`model_catalog.capabilities`) and every Client read it, or route and window split. Cached aliases are only the
+  four family keys onto non-gated Claude model ids; anything else is ignored. The read is stat-only; discovery and the background refresh write the
   file for the next process.
 - Discovery reads the account's own picker, which Claude Code serves only first-party (behind any
   `ANTHROPIC_BASE_URL` it logs `[servedCatalog] off (not_first_party)`). The `initialize`

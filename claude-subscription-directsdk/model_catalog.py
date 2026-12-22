@@ -1,4 +1,6 @@
 """Pinned native routes; a loopback gateway needs explicit long-context selection."""
+import re
+
 CONTEXT_WINDOWS = {
     'claude-sonnet-5-6': 1_000_000,
     'claude-sonnet-5-5': 1_000_000,
@@ -74,16 +76,24 @@ def _route_base(base):
 
 # The family aliases whose target the installed Claude Code decides (cli_facts); every other short name is pinned.
 FAMILY_ALIASES = ('opus', 'sonnet', 'haiku', 'fable')
+# What a Claude model id the CLI resolves an alias to looks like (`claude-opus-5-5`, `claude-haiku-4-5-20251001`).
+CLAUDE_MODEL_ID = re.compile(r'claude-[a-z0-9]+(?:-[a-z0-9]+)*')
+
+
+def family_target(alias, facts):
+    """The model the installed CLI's ``facts`` resolve a family ``alias`` to, or None (not a family alias, not a
+    Claude model id, or an access-gated model: those keep the pinned target)."""
+    target = ((facts or {}).get('aliases') or {}).get(alias) if alias in FAMILY_ALIASES else None
+    if not isinstance(target, str) or not CLAUDE_MODEL_ID.fullmatch(target) or target in ACCESS_GATED:
+        return None
+    return target
 
 
 def _canonical(model, facts=None):
     """The model id ``model`` names: a family alias follows the installed Claude Code (``facts``, see cli_facts)
     when it has answered for that alias (never onto an access-gated model), else the pinned ALIASES."""
     base = _route_base(model.removesuffix('[1m]'))
-    installed = (facts or {}).get('aliases') or {}
-    target = installed.get(base) if base in FAMILY_ALIASES else None
-    if not isinstance(target, str) or target in ACCESS_GATED:
-        target = None
+    target = family_target(base, facts)
     return target or ALIASES.get(base, base), target is not None
 
 
@@ -207,3 +217,22 @@ MODEL_CAPABILITIES = {
     for canonical, window in CONTEXT_WINDOWS.items()
     for model_id in _session_ids(canonical)
 }
+
+
+def capabilities(facts=None):
+    """MODEL_CAPABILITIES as the installed CLI's ``facts`` (the process snapshot) resolve the family aliases, so
+    core's capability lookup for `opus` / `opus[1m]` reports the window the profile and the route use: the pinned
+    window when the alias lands on a pinned model, 200K for `opus` and nothing for `opus[1m]` when it lands on an
+    unpinned one (as for any unpinned id)."""
+    caps = dict(MODEL_CAPABILITIES)
+    for alias in FAMILY_ALIASES:
+        target = family_target(alias, facts)
+        if target is None:
+            continue
+        caps.pop(alias, None)
+        caps.pop(alias + '[1m]', None)
+        window = CONTEXT_WINDOWS.get(target)
+        caps[alias] = {'supports_vision': True, 'context_window': window or 200_000}
+        if window == 1_000_000:
+            caps[alias + '[1m]'] = {'supports_vision': True, 'context_window': window}
+    return caps

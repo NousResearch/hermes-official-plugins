@@ -1185,8 +1185,12 @@ def installed_facts(command=None, env=None, refresh=True):
     source = dict(os.environ if env is None else env)
     with _snapshot_lock:
         if _snapshot is _UNSET:
-            first = _resolve(command, source, probe=False)
-            _snapshot = cli_facts.load(first) if first else None
+            _snapshot = None  # frozen even when nothing resolves now, or the file is unreadable: the pinned table
+            try:
+                first = _resolve(command, source, probe=False)
+                _snapshot = cli_facts.load(first) if first else None
+            except Exception:
+                _logger.debug("claude-subscription-directsdk: model facts unreadable; pinned table", exc_info=True)
         facts = _snapshot
     if refresh and not os.environ.get(BACKGROUND_OFF_ENV):
         resolved = _resolve(command, source, probe=False)

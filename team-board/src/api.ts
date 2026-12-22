@@ -53,14 +53,14 @@ export function follow({ interrupt = [], launch = [] }: Orders): void {
 }
 
 /** Open a real chat for one task and send it its brief. The chat runs on without the page. */
-async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
+async function startChat({ board, prompt, run, task, title }: Launch): Promise<void> {
   let chat: undefined | { session_id: string; stored_session_id: string }
   let ours = false
 
   try {
     chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
     // Known to the board before it can use its first tool, so the live tree misses nothing.
-    ours = await attachOnce(run, task, chat.stored_session_id)
+    ours = await attachOnce(board, run, task, chat.stored_session_id)
 
     if (!ours) {
       // Stopped in the meantime, another window was first, or Linear could not confirm it yet (asked again later).
@@ -75,7 +75,7 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
     // have arrived even though the answer did not, so the chat is stopped first.
     if (chat && ours) {
       await stopChat(chat.stored_session_id)
-      follow(await call<Orders>('act', { action: 'stop', args: { run }, as: '', task }).catch(() => ({})))
+      follow(await call<Orders>('act', { action: 'stop', args: { run }, as: '', board, task }).catch(() => ({})))
     }
   }
 }
@@ -85,11 +85,11 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
  * for exactly its own claim back. The chat is deleted only once the board confirms it holds nothing; otherwise it is
  * kept, and the task shows it, so the person can open or stop it.
  */
-async function attachOnce(run: string, task: string, session: string): Promise<boolean> {
+async function attachOnce(board: string, run: string, task: string, session: string): Promise<boolean> {
   try {
     return (await call<{ yours: boolean }>('attach', { run, session })).yours
   } catch (error) {
-    const released = await call<Orders>('act', { action: 'stop', args: { run, session }, as: '', task })
+    const released = await call<Orders>('act', { action: 'stop', args: { run, session }, as: '', board, task })
       .then(orders => (follow(orders), true))
       .catch(() => false)
 

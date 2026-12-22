@@ -53,6 +53,12 @@ function Page() {
 
     try {
       const next = await request()
+
+      // An answer from the board this click was made on. Once the page shows another board, it is not shown.
+      if (queryClient.getQueryData<BoardView>(key)?.board !== board) {
+        return null
+      }
+
       queryClient.setQueryData(key, next)
 
       return next

@@ -1117,3 +1117,33 @@ def test_a_switch_made_on_a_board_never_lands_after_the_board_moved(office, tmp_
     # Whatever order they ran in, team-1's switch came before the move: it never overrides the newer choice.
     assert [v for n, v in settings if n == "auto_follow_up"][-1] is False
     assert [n for n, _ in settings].index("auto_follow_up") < [n for n, v in settings].index("team")
+
+
+def test_a_click_meeting_a_renewed_key_on_the_same_board_goes_through_once(office, tmp_path, monkeypatch):
+    from team_board import team as team_module
+
+    keys = {"key": "lin_api_sam"}
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, keys, [False], [None], [])
+    seen = rpcs["board"]({})["board"]
+    act, renewed = team_module.LinearTeam.act, []
+
+    def renew_first(self, *a):  # Sam renews his key just as his click reaches the board
+        if not renewed:
+            keys["key"] = "lin_api_sam_renewed"
+            renewed.append(rpcs["connect"]({"board": seen, "team": seen})["board"])
+        return act(self, *a)
+
+    monkeypatch.setattr(team_module.LinearTeam, "act", renew_first)
+    rpcs["act"]({"action": "launch", "args": {"title": "Late", "assignee": "sam"}, "board": seen})
+    assert renewed == [seen]
+    assert [t["title"] for t in Desk(office, "alex").view()["tasks"]].count("Late") == 1
+
+
+def test_a_start_that_fails_is_handed_back_on_its_board(office, tmp_path, monkeypatch):
+    rpcs, *_ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, [False], [None], [])
+    x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"]
+    # The chat could not be sent its brief: the page hands the start back, naming the board the start came with.
+    stopped = rpcs["act"]({"action": "stop", "args": {"run": run["run"]}, "task": x, "board": run["board"]})
+    assert "refused" not in stopped and Desk(office, "alex").task("X")["status"] != "working"

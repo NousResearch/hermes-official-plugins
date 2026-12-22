@@ -285,7 +285,7 @@ class LinearTeam:
         # A start whose task now waits on something is offered again once it is free.
         starts = [(run, task, swarm) for run, task, swarm in starts if not self._board.open_blockers(self._board[task])]
         return {"interrupt": self._runs.stops(self._store.me), "launch": [
-            {"run": run, "task": task, "title": self._board[task].title,
+            {"run": run, "task": task, "title": self._board[task].title, "board": self._store.team,
              "prompt": run_prompt(self._board, self._board[task], swarm=swarm)} for run, task, swarm in starts]}
 
     def _belongs_here(self, me: str, name: str = "") -> None:

@@ -83,6 +83,8 @@ export interface BoardView {
 }
 
 export interface Launch {
+  /** The board the start belongs to; its clean-up names it. */
+  board: string
   prompt: string
   /** This start of an agent; the task carries it too. */
   run: string

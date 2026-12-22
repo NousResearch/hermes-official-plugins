@@ -127,8 +127,17 @@ def register(ctx) -> None:
                                 "and ask again if you still want this.")
             return now
 
+    def change(p, do):
+        """Make a change on the board it was made on. A connection Connect retires refuses before it reads or writes
+        anything (retiring waits for its lock), so a change that met one is made once more, on that same board."""
+        try:
+            return do(meant(p))
+        except Replaced:
+            return do(meant(p))
+
     def act(p):
-        return meant(p).act(p.get("as", ""), str(p.get("action", "")), p.get("task"), p.get("args") or {})
+        return change(p, lambda now: now.act(p.get("as", ""), str(p.get("action", "")), p.get("task"),
+                                             p.get("args") or {}))
 
     def attach(p):
         try:
@@ -146,7 +155,8 @@ def register(ctx) -> None:
         return board(p)
 
     def role(p):
-        meant(p).set_role(str(p["person"]), p.get("manager") or None, str(p.get("title", "")), list(p.get("focus", ())))
+        change(p, lambda now: now.set_role(str(p["person"]), p.get("manager") or None, str(p.get("title", "")),
+                                           list(p.get("focus", ()))))
         return board(p)
 
     def teams(_):

@@ -21,6 +21,7 @@ from .adapter import (
 )
 from .adapter_hint import PLATFORM_HINT
 from .dashboard_card import DASHBOARD_CARD
+from .feishu_chat_tool import register_tools as register_chat_tools
 from .feishu_doc_tool import register_tools as register_doc_tools
 from .feishu_drive_tool import register_tools as register_drive_tools
 from .send_targets import SEND_ENTRY_KWARGS
@@ -105,5 +106,6 @@ def register(ctx) -> None:
                     "the plugin stays inactive until core drops it")
         return
     ctx.register_platform(**platform_kwargs())
+    register_chat_tools(ctx)
     register_doc_tools(ctx)
     register_drive_tools(ctx)

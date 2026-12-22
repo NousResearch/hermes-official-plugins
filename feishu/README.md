@@ -108,6 +108,8 @@ In the Feishu developer console, go to **Permission Management** and add the fol
 | Scope | Purpose |
 |-------|---------|
 | `im:message.reactions:readonly` | Receive emoji reaction events |
+| `im:message.group_msg` | Read group chat history via `feishu_chat` (`list_messages`) |
+| `im:chat.members:read` | Resolve member display names via `feishu_chat` (`list_members`) |
 | `admin:app.info:readonly` | Auto-detect bot identity for @mention gating |
 | `contact:user.id:readonly` | Resolve user IDs for allowlist matching |
 
@@ -660,6 +662,11 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 
 ### Toolset
 
-Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers the `feishu_doc` and `feishu_drive` toolsets, used by the document-comment replies above and in chats. In chats they act with the app's own document permissions; the document-comment access rules do not apply. Turn them off for Feishu with `hermes tools` if you don't want that.
+Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers:
+
+- `feishu_chat` — read-only on-demand lookup via the `feishu_chat` tool (`list_messages`, `get_message`, `list_chats`, `list_members`). Requires `im:message.group_msg` for group chat history and optionally `im:chat.members:read` for member display names.
+- `feishu_doc` and `feishu_drive` — used by the document-comment replies above and in chats.
+
+In chats these tools act with the app's own permissions; the document-comment access rules do not apply. Turn them off for Feishu with `hermes tools` if you don't want that.
 
 Bugs and fixes: open an issue or PR on [hermes-official-plugins](https://github.com/NousResearch/hermes-official-plugins).

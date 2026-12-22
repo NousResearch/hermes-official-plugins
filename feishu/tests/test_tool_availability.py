@@ -17,7 +17,7 @@ import pytest
 from agent.secret_scope import reset_secret_scope, set_multiplex_active, set_secret_scope
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-FEISHU_TOOLS = {"feishu_doc_read", "feishu_drive_list_comments", "feishu_drive_list_comment_replies",
+FEISHU_TOOLS = {"feishu_chat", "feishu_doc_read", "feishu_drive_list_comments", "feishu_drive_list_comment_replies",
                 "feishu_drive_reply_comment", "feishu_drive_add_comment"}
 CREDS = ("FEISHU_APP_ID", "FEISHU_APP_SECRET")
 
@@ -54,7 +54,7 @@ def model_tool_names(monkeypatch, tmp_path):
         """Feishu tool names anywhere in the model's ``tools[]``: as tools, or listed in the tool_search
         catalog that stands in for deferred ones."""
         invalidate_check_fn_cache()  # the registry's 30 s verdict TTL elapsing between sessions
-        defs = model_tools.get_tool_definitions(enabled_toolsets=["feishu_doc", "feishu_drive"], quiet_mode=True)
+        defs = model_tools.get_tool_definitions(enabled_toolsets=["feishu_chat", "feishu_doc", "feishu_drive"], quiet_mode=True)
         blob = json.dumps(defs)
         return {name for name in FEISHU_TOOLS if name in blob}
 

@@ -134,6 +134,8 @@ class Task:
     note: str = ""
     #: Which start of an agent holds it. A new one every time, so an agent that was stopped cannot hand it in.
     run: str = ""
+    #: The last round of pieces it sent. Kept on the task, since canceled pieces drop out of Linear's lists.
+    last_round: int = 0
 
 
 def _action(method: Callable[..., None]) -> Callable[..., list[Task]]:
@@ -160,6 +162,8 @@ class Board:
     new_id: Callable[[], str]
     #: After this many rounds of follow-ups, not counting the plan, a human has to look.
     max_auto_rounds: int = 3
+    #: Issues taken off the board in Linear (moved to its backlog) that something on the board still waits on.
+    parked: dict[str, Task] = field(default_factory=dict)
     _changed: dict[str, Task] = field(default_factory=dict, init=False, repr=False)
 
     # -- reading ---------------------------------------------------------------------------------
@@ -185,7 +189,8 @@ class Board:
         return task.assignee is None and task.status not in CLOSED and task.status not in (Status.DRAFT, Status.REVIEW)
 
     def open_blockers(self, task: Task) -> list[Task]:
-        found = (self.tasks.get(b) for b in task.blocked_by)
+        # One that was moved out of the board in Linear (to its backlog) is not done, so it still holds this.
+        found = (self.tasks.get(b) or self.parked.get(b) for b in task.blocked_by)
         return [b for b in found if b is not None and b.status not in CLOSED]
 
     def waiting_on(self, task: Task, _seen: frozenset[str] = frozenset()) -> list[str]:
@@ -290,10 +295,14 @@ class Board:
         if missing:
             raise FlowError(f"Choose who gets “{missing[0]}” first.")
         for draft in drafts:
+            if draft.assignee not in self.org.people:
+                raise FlowError(f"Whoever was chosen for “{draft.title}” is no longer on the team. Choose again.")
+            self._check_hand(by, draft.assignee)  # the org chart may have changed since it was planned
             # A piece dropped from the plan was never handed out, so nothing can wait on it.
             waits = tuple(b for b in draft.blocked_by if self[b].status is not Status.CANCELED)
             self._put(replace(draft, status=Status.INBOX, blocked_by=waits))
-        self._put(replace(task, status=Status.DELEGATED, note=""))
+        sent = max(d.round for d in drafts)
+        self._put(replace(task, status=Status.DELEGATED, note="", last_round=max(task.last_round, sent)))
 
     @_action
     def decline(self, by: str, task_id: str, reason: str) -> None:
@@ -409,8 +418,8 @@ class Board:
         self._put(replace(parent, status=Status.WRAP_UP if any_done else Status.INBOX))
 
     def _last_sent_round(self, task_id: str) -> int:
-        return max((p.round for p in self.pieces(task_id)
-                    if p.status not in (Status.DRAFT, Status.CANCELED)), default=0)
+        return max([self[task_id].last_round, *(p.round for p in self.pieces(task_id)
+                                                 if p.status not in (Status.DRAFT, Status.CANCELED))])
 
     def mine(self, by: str, task_id: str, *allowed: Status) -> Task:
         task = self[task_id]

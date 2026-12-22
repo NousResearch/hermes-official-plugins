@@ -281,3 +281,41 @@ def test_a_piece_never_looks_free_before_what_it_waits_on_is_in_linear(office, s
     board = office.board("sam")
     seen = {t.title: t for t in board.tasks.values()}
     assert "Test" not in seen or board.open_blockers(seen["Test"]), "it would start before Build was done"
+
+
+def test_a_piece_moved_to_the_backlog_still_holds_what_waits_on_it(office):
+    [root] = office.act("alex", "launch", "Mobile app")
+    office.act("alex", "plan", root.id, [Draft("A", assignee="sam"), Draft("B", assignee="jordan", after=(0,))])
+    first, second, _ = office.act("alex", "send", root.id)
+    office.linear.issues[first.id]["stateId"] = "state-Backlog"
+    board = office.board("jordan")
+    assert first.id not in board.tasks and board.waiting_on(board[second.id]) == ["sam"]
+
+
+@pytest.mark.parametrize("answer", [
+    (400, b'{"errors": [{"message": "rate limited", "extensions": {"code": "RATELIMITED"}}]}'),
+    (429, b"slow down"),
+])
+def test_slowing_down_never_throws_away_a_saved_change(office, answer):
+    import io
+    import urllib.error
+
+    from team_board.linear_api import _refusal
+
+    [task] = office.act("alex", "launch", "X")
+    store = office.store("alex")
+    changed = store.load().start("alex", task.id)
+    post = store._linear._post
+
+    def busy(text, variables):
+        if text.startswith("mutation"):
+            raise _refusal(urllib.error.HTTPError("x", answer[0], "busy", {"Retry-After": "30"}, io.BytesIO(answer[1])))
+        return post(text, variables)
+
+    store._linear._post = busy
+    with pytest.raises(LinearError) as caught:
+        store.save(changed)
+    assert caught.value.retry_after == 30 and not caught.value.refused and store._outbox.exists()
+    store._linear._post = post
+    office.now += 30
+    assert office.board("alex")[task.id].status is Status.WORKING

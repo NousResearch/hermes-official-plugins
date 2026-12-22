@@ -58,8 +58,10 @@ A task you planned yourself, or stopped the agent on, never starts by itself aga
 - Your Hermes takes part while Desktop is open. While it is closed you show as offline and your tasks wait.
 - Changes by others arrive within about 15 seconds.
 - Use one Hermes per person. Two computers with the same Linear key would report over each other.
-- If Linear stops answering halfway through a change, the change is kept on your computer and finished later. If
-  someone else moved the task in the meantime, theirs stands.
+- A change is saved only if Linear still has the task as you last saw it. If someone else changed it first, theirs
+  stands and the board says so.
+- If Linear stops answering halfway through a change, the change is kept on your computer and finished later, by the
+  same rule. An agent's result waits on your computer until Linear confirms the task is still that agent's.
 - When someone leaves the Linear team, whoever was above them takes over what they handed out, and chooses who gets
   what they had.
 - A task that is canceled, reassigned or closed stops the agent that was on it, also when that happens in Linear.

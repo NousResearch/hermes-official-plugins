@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterable
@@ -30,6 +31,8 @@ from pathlib import Path
 
 from .flow import Board, Org, Person, Status, Task
 from .linear_api import Change, Linear, LinearError
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://hermes-agent.nousresearch.com/team-board"
 TASK_URL = f"{BASE_URL}/task"
@@ -73,6 +76,20 @@ _TEAM = """query($team: String!, $setup: String!, $members: String, $entries: St
   }
 }"""
 
+_THESE = """query($ids: [ID!], $url: String!) {
+  issues(first: 100, filter: {id: {in: $ids}}) {
+    nodes {
+      id title description
+      state { name type }
+      parent { id }
+      assignee { id }
+      creator { id }
+      inverseRelations(first: 10) { nodes { type issue { id } } }
+      attachments(first: 1, filter: {url: {eq: $url}}) { nodes { metadata } }
+    }
+  }
+}"""
+
 _ISSUES = """query($team: ID!, $url: String!, $after: String) {
   issues(first: 100, after: $after, filter: {team: {id: {eq: $team}}, canceledAt: {null: true}}) {
     pageInfo { hasNextPage endCursor }
@@ -102,8 +119,12 @@ class LinearStore:
         self.presence: dict[str, dict] = {}
         self._managers: dict[str, str] = {}
         self._remote: dict[str, Task] = {}
+        self._parked: dict[str, Task] = {}
         self._staged: dict[str, Task] = {}
         self._states: dict[str, str] = {}
+        self._known: set[str] = set()
+        #: (tasks, reason) of an earlier change Linear refused for good, for the page to say once.
+        self.rejected: tuple[str, str] | None = None
 
     # -- reading ---------------------------------------------------------------------------------
 
@@ -117,7 +138,9 @@ class LinearStore:
         tasks = {t.id: t for t in self._remote.values() if t.status is not Status.CANCELED}
         # A plan belongs to whoever has the task. If it moved to someone else, they make their own.
         tasks |= {d.id: d for d in drafts if d.parent in tasks and tasks[d.parent].assignee == self.me}
-        board = Board(org, tasks, lambda: str(uuid.uuid4()))
+        waited_on = {b for t in tasks.values() for b in t.blocked_by}
+        board = Board(org, tasks, lambda: str(uuid.uuid4()),
+                      parked={i: t for i, t in self._parked.items() if i in waited_on})
         # Everyone sees the caught-up board, and each person writes only what is theirs.
         self.save([t for t in board.settle() if t.assignee == self.me])
         return board
@@ -149,9 +172,10 @@ class LinearStore:
         self._managers = {url.removeprefix(role): e.get("manager", "") for url, e in entries.items()
                           if url.startswith(role)}
         here = [m for m in members.values() if m["active"] and not m["app"]]
-        known = {m["id"] for m in here}
+        known = self._known = {m["id"] for m in here}
         self.presence = {m["id"]: entries.get(self._entry("here", m["id"]), {}) for m in here}
-        return Org.mended(self._person(m, entries.get(role + m["id"], {}), known) for m in here)
+        self._org = Org.mended(self._person(m, entries.get(role + m["id"], {}), known) for m in here)
+        return self._org
 
     def _person(self, member: dict, role: dict, known: set[str]) -> Person:
         switches = self.presence[member["id"]]
@@ -170,7 +194,7 @@ class LinearStore:
         return person if person in known else None
 
     def _load_tasks(self, org: Org) -> None:
-        self._remote, self._staged, after = {}, {}, None
+        self._remote, self._staged, self._parked, after = {}, {}, {}, None
         while True:
             page = self._linear.query(_ISSUES, team=self._team, url=TASK_URL, after=after)["issues"]
             for issue in page["nodes"]:
@@ -180,6 +204,8 @@ class LinearStore:
                     self._staged[issue["id"]] = self._task(issue, org)
                 elif issue["state"]["type"] not in OFF_BOARD:
                     self._remote[issue["id"]] = self._task(issue, org)
+                else:
+                    self._parked[issue["id"]] = self._task(issue, org)
             if not page["pageInfo"]["hasNextPage"]:
                 return
             after = page["pageInfo"]["endCursor"]
@@ -202,7 +228,7 @@ class LinearStore:
             blocked_by=tuple(sorted(r["issue"]["id"] for r in issue["inverseRelations"]["nodes"]
                                     if r["type"] == "blocks")),
             round=int(extra.get("round", 1)), result=extra.get("result", ""), note=extra.get("note", ""),
-            run=extra.get("run", ""),
+            run=extra.get("run", ""), last_round=int(extra.get("last_round", 0)),
         )
 
     def _load_drafts(self) -> list[Task]:
@@ -233,7 +259,12 @@ class LinearStore:
         return folder / name
 
     def save(self, changed: Iterable[Task]) -> None:
-        """Save what one ``Board`` action returned."""
+        """Save what one ``Board`` action returned, only if Linear still has those tasks as the action saw them.
+
+        Linear has no transactions, so this is the rule that keeps two people from undoing each other: just before
+        writing, the tasks are read again, and when anyone else moved one of them the whole action is dropped. The
+        board then shows what they did. A save that was cut off is finished later by the same rule.
+        """
         changed = {t.id: t for t in changed}
         if not changed:
             return
@@ -243,44 +274,82 @@ class LinearStore:
         real = [t for t in changed.values() if t.status is not Status.DRAFT
                 and (t.status is not Status.CANCELED or t.id in self._remote)]
         sent = {t.id for t in real}
-        drafts = [d for d in _read(self._drafts) if d.id not in changed or d.id in sent]
         # A plan stays a draft until Linear has all of it, so a refusal leaves it on the page to try again.
-        _save(self._drafts, drafts + [t for t in changed.values() if t.status is Status.DRAFT])
+        _save(self._drafts, [d for d in _read(self._drafts) if d.id not in changed or d.id in sent]
+              + [t for t in changed.values() if t.status is Status.DRAFT])
         moves = [(self._remote.get(t.id), t) for t in real]
+        if not moves:
+            return
         _save(self._outbox, [t for move in moves for t in move])
         try:
-            self._write(moves)
+            self._send(moves, self._current(moves))
         except LinearError as exc:
             if exc.refused:
-                self._outbox.unlink()
+                self._outbox.unlink(missing_ok=True)
             raise
 
     def _finish_save(self, org: Org) -> None:
-        """An earlier save was cut off: finish it before anyone acts on half of it."""
+        """An earlier save was cut off: finish it, or drop it if someone has moved those tasks since."""
         rows = _read(self._outbox)
-        moves = [(before, after) for before, after in zip(rows[::2], rows[1::2], strict=True)
-                 if self._still_applies(before, after)]
+        if not rows:
+            return
+        moves = list(zip(rows[::2], rows[1::2], strict=True))
         try:
-            self._write(moves)
+            self._send(moves, {t.id: t for t in self._remote.values()} | self._staged)
         except LinearError as exc:
             if not exc.refused:
                 raise
             # Linear will never take it. Show what Linear does have; retrying would lock this person out for good.
-            self._outbox.unlink()
+            self._outbox.unlink(missing_ok=True)
             self._load_tasks(org)
+            self.rejected = (", ".join(f"“{after.title}”" for _, after in moves), str(exc))
 
-    def _still_applies(self, before: Task | None, after: Task) -> bool:
-        now = self._remote.get(after.id)
-        if now is None:
-            return before is None  # not published yet; anything else has left the board since
-        if _holder(now) == _holder(after):
-            return False  # the last step of a save, so all of it arrived
-        return after.status is Status.CANCELED or (before is not None and _holder(now) == _holder(before))
 
-    def _write(self, moves: list[tuple[Task | None, Task]]) -> None:
+    def _current(self, moves: list[tuple[Task | None, Task]]) -> dict[str, Task]:
+        ids = [after.id for _, after in moves]
+        if not ids:
+            return {}
+        org, now = self._org, {}
+        for issue in self._linear.query(_THESE, ids=ids, url=TASK_URL)["issues"]["nodes"]:
+            if issue["state"]["name"] == STAGED[1]:
+                now[issue["id"]] = self._staged[issue["id"]] = self._task(issue, org)
+            elif issue["state"]["type"] not in OFF_BOARD and issue["state"]["type"] != "canceled":
+                now[issue["id"]] = self._task(issue, org)
+        return now
+
+    def _send(self, moves: list[tuple[Task | None, Task]], now: dict[str, Task]) -> None:
+        """Write the moves that are still wanted. All of them are one action: if any was overtaken, none is sent."""
+        done = [after for before, after in moves if (seen := now.get(after.id)) and _same(seen, after)]
+        if len(done) == len(moves):
+            self._say(moves)  # all of it arrived before the connection dropped, perhaps not its comments
+            return self._settled(moves)
+        for before, after in moves:
+            seen = now.get(after.id)
+            if before is None:
+                continue  # new: only the person sending it has it, and the action as a whole decides
+            if seen is None or not (_same(seen, before) or _same(seen, after) or _partly(seen, before, after)):
+                # Overtaken. Pieces this action had already put in Linear are taken away again.
+                self._linear.change([Change("issueUpdate", "IssueUpdateInput", {"stateId": self._state(Status.CANCELED)},
+                                            after.id) for b, after in moves if b is None and after.id in now])
+                self._outbox.unlink(missing_ok=True)
+                raise LinearError("Someone else changed it first. The board shows what they did.", refused=True)
+        self._write([(before, after) for before, after in moves if not (now.get(after.id) and _same(now[after.id], after))],
+                    now)
+        self._settled(moves)
+
+    def _settled(self, moves: list[tuple[Task | None, Task]]) -> None:
+        for _, after in moves:
+            self._remote[after.id] = after
+            self._staged.pop(after.id, None)
+        self._outbox.unlink(missing_ok=True)
+        sent = {after.id for _, after in moves}
+        if drafts := _read(self._drafts):
+            _save(self._drafts, [d for d in drafts if d.id not in sent])
+
+    def _write(self, moves: list[tuple[Task | None, Task]], now: dict[str, Task]) -> None:
         creates, details, publish = [], [], []
         for before, after in _blockers_first(moves):
-            known = before or self._staged.get(after.id)
+            known = now.get(after.id) or before
             if known is None:
                 creates.append(Change("issueCreate", "IssueCreateInput", {
                     "id": after.id, "teamId": self._team, "parentId": after.parent, "title": after.title,
@@ -290,19 +359,33 @@ class LinearStore:
             details += [Change("issueRelationCreate", "IssueRelationCreateInput",
                                {"type": "blocks", "issueId": blocker, "relatedIssueId": after.id})
                         for blocker in after.blocked_by if known is None or blocker not in known.blocked_by]
-            # Said in the issue too, for whoever follows along in Linear.
-            said = {"Result": (after.result, before and before.result), "Sent back": (after.note, before and before.note)}
-            details += [Change("commentCreate", "CommentCreateInput",
-                               {"issueId": after.id, "body": f"**{label}:** {now}"})
-                        for label, (now, earlier) in said.items() if now and now != earlier]
-            if before is None or _holder(before) != _holder(after):
-                publish.append(Change("issueUpdate", "IssueUpdateInput",
-                                      {"assigneeId": after.assignee, "stateId": self._state(after.status)}, after.id))
+            # Only what this action changed: a field someone else just set is left alone.
+            fields = {"stateId": self._state(after.status)}
+            if before is None or before.assignee != after.assignee:
+                fields["assigneeId"] = after.assignee
+            if known is None or after.id in self._staged or (known.assignee, known.status) != (after.assignee, after.status):
+                publish.append(Change("issueUpdate", "IssueUpdateInput", fields, after.id))
         self._linear.change(creates + details + publish)
-        for _, after in moves:
-            self._remote[after.id] = after
-            self._staged.pop(after.id, None)
-        self._outbox.unlink(missing_ok=True)
+        self._say(moves)
+
+    def _say(self, moves: list[tuple[Task | None, Task]]) -> None:
+        """Results and notes as comments too, for whoever follows along in Linear.
+
+        Each comment's id comes from what it says, so a retry is refused as a duplicate instead of posting it twice.
+        """
+        for before, after in moves:
+            for label, text, earlier in (("Result", after.result, before and before.result),
+                                         ("Sent back", after.note, before and before.note)):
+                if not text or text == earlier:
+                    continue
+                said = uuid.UUID(bytes=hashlib.sha256(f"{after.id}/{label}/{text}".encode()).digest()[:16], version=4)
+                try:
+                    self._linear.change([Change("commentCreate", "CommentCreateInput",
+                                                {"id": str(said), "issueId": after.id, "body": f"**{label}:** {text}"})])
+                except LinearError as exc:
+                    if not exc.refused:
+                        raise
+                    # Already there from an earlier try, or refused; the result is on the task either way.
 
     def _state(self, status: Status) -> str:
         return self._state_named(STATES[status][1])
@@ -369,9 +452,18 @@ def create_team(linear: Linear, name: str) -> str:
     return team
 
 
-def _holder(task: Task) -> tuple[str | None, Status]:
-    """Who has it and where it stands. Always written together, so two people's writes cannot mix."""
-    return task.assignee, task.status
+def _key(task: Task) -> tuple:
+    """What an action is based on: who has it, where it stands, which agent holds it, and what was handed in."""
+    return task.assignee, task.status, task.run, task.result, task.note
+
+
+def _same(seen: Task, wanted: Task) -> bool:
+    return _key(seen) == _key(wanted)
+
+
+def _partly(seen: Task, before: Task, after: Task) -> bool:
+    """Our own save, cut off after its details and before its last step."""
+    return (seen.assignee, seen.status) == (before.assignee, before.status) and _extras(seen) == _extras(after)
 
 
 def _blockers_first(moves: list[tuple[Task | None, Task]]) -> list[tuple[Task | None, Task]]:
@@ -387,7 +479,8 @@ def _blockers_first(moves: list[tuple[Task | None, Task]]) -> list[tuple[Task | 
 
 def _extras(task: Task) -> dict:
     return {"handed_by": task.handed_by, "human_only": "yes" if task.human_only else "no", "round": task.round,
-            "result": task.result, "note": task.note, "run": task.run}
+            "result": task.result, "note": task.note, "run": task.run,
+            "last_round": task.last_round}
 
 
 def _attach(issue: str, url: str, title: str, metadata: dict) -> Change:

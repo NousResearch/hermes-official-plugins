@@ -105,7 +105,8 @@ export function Swarm({ run, width }: { run: Run; width: number }) {
               r={radius}
               stroke="var(--ui-green)"
               strokeOpacity={running ? 1 : 0.4}
-              strokeWidth={1.75}
+              // Thinner on small dots, so a wide swarm's dots never paint over each other.
+              strokeWidth={Math.min(1.75, radius / 2)}
             />
             {radius >= 7 && (
               <text

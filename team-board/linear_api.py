@@ -89,23 +89,31 @@ class Linear:
         except (OSError, ValueError) as exc:
             raise LinearError("Linear could not be reached.") from exc
         if errors := answer.get("errors"):
+            if any(e.get("extensions", {}).get("code") == "RATELIMITED" for e in errors):
+                raise LinearError(SLOW_DOWN, retry_after=60.0)
             raise LinearError(_message(errors), refused=True)
         return answer["data"]
 
 
 def _refusal(exc: urllib.error.HTTPError) -> LinearError:
-    if exc.code == 429:
+    try:
+        errors = json.load(exc)["errors"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        errors = []
+    # Linear says "slow down" with a 429, and sometimes with a 400 that carries the same code.
+    if exc.code == 429 or any(e.get("extensions", {}).get("code") == "RATELIMITED" for e in errors):
         try:
             wait = float(exc.headers.get("Retry-After") or 60)
-        except ValueError:
+        except (TypeError, ValueError):
             wait = 60.0
         return LinearError(SLOW_DOWN, retry_after=max(1.0, wait))
     if exc.code == 401:
         return LinearError("Linear no longer accepts this sign-in. Connect it again.")
-    try:
-        return LinearError(_message(json.load(exc)["errors"]), refused=exc.code < 500)
-    except (OSError, ValueError, KeyError, TypeError):
-        return LinearError(f"Linear answered with an error ({exc.code}).")
+    # Any other 4xx is about the request itself, so the same request can never work.
+    refused = 400 <= exc.code < 500 and exc.code != 408
+    if errors:
+        return LinearError(_message(errors), refused=refused)
+    return LinearError(f"Linear answered with an error ({exc.code}).", refused=refused)
 
 
 def _message(errors: list[dict]) -> str:

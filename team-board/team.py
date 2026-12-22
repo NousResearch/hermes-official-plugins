@@ -91,6 +91,9 @@ class LinearTeam:
         self._thinking: dict[str, str] = {}
         #: Chats still working on something that is no longer theirs; the page stops them.
         self._interrupt: list[str] = []
+        #: Results agents handed in while Linear could not confirm the task was still theirs: claim -> result.
+        self._hand_ins: dict[str, str] = dict(memory.get("hand_ins", {}))
+        self._board_of = ""
 
     # -- what the page calls ---------------------------------------------------------------------
 
@@ -122,6 +125,7 @@ class LinearTeam:
                 self._hold(task)
                 self._split(mine)
             elif action in ("agent", "swarm"):
+                self._hold(task)  # started by hand: what happens to it next is the person's call too
                 self._begin(board[task], swarm=action == "swarm")
                 self._read_soon()
             else:
@@ -152,11 +156,19 @@ class LinearTeam:
             return self._for_the_page()
 
     def attach(self, run: str, session: str) -> bool:
-        """Whether this chat may start on it."""
-        return self._runs.attach(run, session)
+        """Whether this chat may start on it. Only once Linear has just confirmed the task is still this start's."""
+        with self._lock:
+            try:
+                self._refresh(now=True)
+            except LinearError:
+                return False  # the start is kept and offered again later
+            if not any(t.run == run for t in self._mine_working()):
+                self._runs.end({run})
+                return False
+            return self._runs.attach(run, session)
 
     def finish_from(self, session: str, result: str) -> str:
-        """The agent hands its own task back."""
+        """The agent hands its own task back. Nothing is written until Linear confirms it is still this agent's."""
         run = self._runs.claim_of(session)
         if run is None:
             raise FlowError("This chat has no team board task: it was not started from the board, or its task was "
@@ -167,7 +179,10 @@ class LinearTeam:
             except LinearError:
                 if self._board is None:
                     raise
-                # Finished work is kept even now. The save checks again whose task it is before anything is sent.
+                self._hand_ins[run] = result
+                self._memory.set("hand_ins", self._hand_ins)
+                self._runs.end({run})
+                return "Saved on this computer. The board hands it in as soon as Linear answers. Do not call this again."
             task = next((t for t in self._mine_working() if t.run == run), None)
             if task is None:
                 raise FlowError("This task was taken back, so the result was not handed in.")
@@ -195,7 +210,6 @@ class LinearTeam:
         changed = self._board.start(self._store.me, task.id, agent=True)
         # Noted here first: if the answer from Linear is lost, the next read tells whether this start counts.
         self._runs.start(changed[0].run, task.id, self._store.me, swarm=swarm)
-        self._held.discard(task.id)
         self._save(changed)
 
     def _mine_working(self) -> list[Task]:
@@ -203,8 +217,21 @@ class LinearTeam:
                 if t.status is Status.WORKING and t.assignee == self._store.me and t.run]
 
     def _drop_lost_runs(self) -> None:
-        """Stop agents on work that was stopped, reassigned, canceled or closed, here or anywhere else."""
-        self._interrupt += self._runs.end(self._runs.claims() - {t.run for t in self._mine_working()})
+        """Stop agents on work that was stopped, reassigned, canceled or closed, here or anywhere else.
+
+        The other way round too: work shown as running with an agent this Hermes never started (two clicks crossed
+        in Linear) goes back to its person, rather than looking busy forever.
+        """
+        working = {t.run: t for t in self._mine_working()}
+        self._interrupt += self._runs.end(self._runs.claims() - working.keys())
+        for run, task in working.items():
+            if run in self._hand_ins:
+                self._save(self._board.finish(self._store.me, task.id, self._hand_ins[run]))
+            elif run not in self._runs.claims():
+                self._save(self._board.stop(self._store.me, task.id))
+        if self._hand_ins:
+            self._hand_ins = {}  # handed in, or the task was taken back meanwhile
+            self._memory.set("hand_ins", {})
 
     def _for_the_page(self) -> dict:
         """Chats to open and chats to stop. Nothing is opened before Linear has confirmed whose task it is."""
@@ -249,8 +276,15 @@ class LinearTeam:
     def _read(self, must: bool) -> None:
         try:
             self._board = self._store.load()
+            self._board_of = self._store.me
             self._problem = ""
+            if rejected := self._store.rejected:
+                self._store.rejected = None
+                self._problem = f"Your earlier change to {rejected[0]} was not saved. {rejected[1]}"
         except LinearError as exc:
+            if self._store.me != self._board_of:
+                self._board = None  # another Linear account: nothing from the last one may show
+
             self._next_read = self._clock() + (exc.retry_after or REFRESH_SECONDS)
             if must or self._board is None:
                 self._problem = self._problem or str(exc)
@@ -279,6 +313,9 @@ class LinearTeam:
     def _render(self) -> dict:
         me = self._store.me
         mine, sessions, idle = self._runs.snapshot()
+        # Chats are only ever offered to the person whose they are.
+        mine = [r for r in mine if r["person"] == me]
+        sessions = {task: chat for task, chat in sessions.items() if any(r["task"] == task for r in mine)}
         others = [r for r in self._store.runs() if r["person"] != me]
         online = {**self._store.online(), me: True}
         switches = self._switches()
@@ -340,11 +377,17 @@ class LinearTeam:
                 self._refresh(now=True)
                 if task.id not in self._board.tasks or self._key(task.id) != key:
                     return  # it moved on while we were reading
-                if check.follow_ups:
+                drafts = lambda: [p.id for p in self._board.pieces(task.id) if p.status is Status.DRAFT]  # noqa: E731
+                text = check.text
+                if check.follow_ups and drafts():
+                    # A plan is already waiting there, maybe the person's own: it is left as it is.
+                    text += " Your agent suggested more follow-ups, but there is already a plan here, so it left that alone."
+                elif check.follow_ups:
                     self._save(self._board.plan(me, task.id, check.follow_ups))
-                self._remember(key, {"ok": check.ok, "text": check.text})
-                if check.follow_ups and self._board.may_follow_up_alone(self._board[task.id]):
-                    self._save(self._board.send(me, task.id))
+                    proposed = drafts()
+                    if self._board.may_follow_up_alone(self._board[task.id]) and drafts() == proposed:
+                        self._save(self._board.send(me, task.id))
+                self._remember(key, {"ok": check.ok, "text": text})
 
         self._in_background(task.id, "checking", work)
 

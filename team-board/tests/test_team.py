@@ -86,7 +86,7 @@ class Desk:
             self.chats.pop(chat, None)
         for launch in answer["launch"]:
             chat = f"chat-{self.person}-{next(CHATS)}"
-            if self.team.attach(launch["run"], chat):
+            if self.now("attach", launch["run"], chat):
                 self.chats[chat] = launch["task"]
         return answer
 
@@ -117,7 +117,7 @@ def test_the_whole_loop_with_real_agent_events(office):
     [launch] = casey.do("tick")["launch"]
     assert "App / Jordan / Casey" in launch["prompt"] and "team_board_finish" in launch["prompt"]
     assert taylor.do("tick")["launch"] == []
-    assert casey.team.attach(launch["run"], "chat-1")
+    assert casey.now("attach", launch["run"], "chat-1")
     casey.runs.on_spawn("chat-1", "sub-1")
     casey.runs.on_spawn("sub-1", "sub-2")
     casey.runs.on_tool("sub-2")
@@ -141,7 +141,7 @@ def test_the_whole_loop_with_real_agent_events(office):
     other = taylor.task("App / Jordan / Taylor")
     [started] = taylor.act("swarm", other["id"])["launch"]
     assert "subagents" in started["prompt"]
-    taylor.team.attach(started["run"], "chat-2")
+    taylor.now("attach", started["run"], "chat-2")
     taylor.do("finish_from", "chat-2", "Screens done")
     jordan.act("approve", other["id"])
 
@@ -185,7 +185,7 @@ def test_an_agent_that_stops_to_ask_puts_the_task_in_front_of_its_person(office)
     sam = Desk(office, "sam")
     task = sam.act("launch", title="Pick a bank")["tasks"][0]["id"]
     [launch] = sam.act("agent", task)["launch"]
-    sam.team.attach(launch["run"], "chat")
+    sam.now("attach", launch["run"], "chat")
     assert sam.view()["needs"] == []
     sam.runs.on_spawn("chat", "sub")
     sam.runs.on_stop("chat")
@@ -214,6 +214,16 @@ def test_a_failing_model_is_not_called_again_and_again(office):
     assert len(attempts) == 2
 
 
+def test_a_models_plan_keeps_its_order_of_work_whatever_it_lists_first(office):
+    board = office.board("alex")
+    task = board.launch("alex", "App")[0]
+    answer = {"pieces": [{"title": "Build", "after": [2], "assignee": "p0"}, {"title": " "},
+                         {"title": "Requirements", "assignee": "p1", "after": [0]}]}
+    build, requirements = Mind(lambda *_: answer).split(board, "alex", task)
+    assert (build.after, requirements.after) == ((1,), ()), "the circle is cut, the order kept"
+    board.plan("alex", task.id, [build, requirements])
+
+
 def test_a_plan_survives_whatever_the_model_answers(office):
     org_people = office.board("alex")
     task = org_people.launch("alex", "App")[0]
@@ -223,8 +233,8 @@ def test_a_plan_survives_whatever_the_model_answers(office):
         {"title": "  "}, "junk",
     ]}
     first, second = Mind(lambda *_: answer).split(org_people, "alex", task)
-    assert first.assignee in {"jordan", "sam"} and first.after == ()
-    assert second.assignee is None and not second.human_only and second.after == (0,)
+    assert first.assignee in {"jordan", "sam"} and first.after == (1,)
+    assert second.assignee is None and not second.human_only and second.after == (), "that would close a circle"
     org_people.plan("alex", task.id, [first, second])
 
 
@@ -262,11 +272,11 @@ def test_a_stopped_agent_stays_stopped_and_cannot_hand_in_its_replacement(office
     Desk(office, "alex").act("launch", title="X", assignee="sam")
     [first] = sam.do("tick")["launch"]
     sam.act("stop", first["task"])
-    assert not sam.team.attach(first["run"], "late"), "it was stopped before its chat was open"
+    assert not sam.now("attach", first["run"], "late"), "it was stopped before its chat was open"
     sam.restart()
     assert sam.do("tick")["launch"] == [], "a stopped task waits for its person, also after a restart"
     [second] = sam.act("agent", first["task"])["launch"]
-    assert sam.team.attach(second["run"], "new") and not sam.team.attach(second["run"], "another window")
+    assert sam.now("attach", second["run"], "new") and not sam.now("attach", second["run"], "another window")
     with pytest.raises(FlowError):
         sam.do("finish_from", "late", "stale")
     assert "Alex" in sam.do("finish_from", "new", "fresh") and sam.task("X")["result"] == "fresh"
@@ -317,7 +327,7 @@ def test_a_result_is_never_lost_or_seen_half_written(office, steps):
     office.linear.fail_after = None
     sam.view()
     assert (alex.task("X")["status"], alex.task("X")["result"]) == ("review", "delivered")
-    assert (task, "**Result:** delivered") in office.linear.comments
+    assert office.linear.comments.count((task, "**Result:** delivered")) == 1
 
 
 def test_a_retry_never_undoes_what_someone_did_since(office):
@@ -521,3 +531,71 @@ def test_a_retry_never_takes_back_what_someone_else_did_meanwhile(office):
     alex.act("assign", task, to="jordan")
     sam.view()
     assert (alex.task("X")["status"], alex.task("X")["assignee"]) == ("inbox", "jordan")
+
+
+# -- the second review's cases -------------------------------------------------------------------
+
+
+def test_a_chat_cannot_take_on_work_that_was_canceled_after_it_was_offered(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    [launch] = sam.act("agent", task)["launch"]
+    alex.act("cancel", task)
+    assert not sam.now("attach", launch["run"], "late")
+    assert sam.view()["runs"] == [] and sam.do("tick")["launch"] == []
+
+
+def test_a_hand_in_is_written_only_once_linear_says_the_task_is_still_the_agents(office):
+    alex, sam = Desk(office, "alex"), Desk(office, "sam")
+    task = alex.act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    sam.page(sam.act("agent", task))
+    [chat] = sam.chats
+    alex.act("cancel", task)
+    post = sam.team._store._linear._post
+
+    def reads_fail(text, variables):
+        if not text.startswith("mutation"):
+            raise LinearError("Linear could not be reached.")
+        return post(text, variables)
+
+    sam.team._store._linear._post = reads_fail
+    assert "Saved" in sam.do("finish_from", chat, "late result")
+    sam.team._store._linear._post = post
+    sam.view()
+    assert alex.view()["tasks"] == [] and office.linear._state(task)["type"] == "canceled"
+
+
+def test_a_check_never_replaces_a_plan_that_is_already_there(office):
+    alex, sam = Desk(office, "alex", auto_follow_up=True), Desk(office, "sam")
+    root = alex.act("launch", title="App", plan=True)["tasks"][0]["id"]
+    alex.act("plan", root, drafts=[{"title": "Piece", "assignee": "sam"}])
+    alex.act("send", root)
+    piece = sam.task("Piece")["id"]
+    sam.act("self", piece)
+    sam.act("finish", piece, text="done")
+    alex.mind.check_whole = lambda *_: Check(False, "More is needed.", (Draft("Automatic", assignee="sam"),))
+    alex.act("plan", root, drafts=[{"title": "My own idea", "assignee": "sam"}])
+    alex.act("approve", piece)
+    seen = {t["title"]: t["status"] for t in alex.view()["tasks"]}
+    assert seen["My own idea"] == "draft" and "Automatic" not in seen
+
+
+def test_another_linear_account_on_this_computer_never_sees_the_last_ones_chats(office):
+    sam = Desk(office, "sam", auto_start=True)
+    Desk(office, "alex").act("launch", title="X", assignee="sam")
+    sam.page(sam.do("tick"))
+    office.linear.me = "jordan"
+    office.now += 20
+    post = sam.team._store._linear._post
+
+    def issues_fail(text, variables):
+        if "issues(" in text:
+            raise LinearError("Linear could not be reached.")
+        return post(text, variables)
+
+    sam.team._store._linear._post = issues_fail
+    with pytest.raises(LinearError):
+        sam.team.view()
+    sam.team._store._linear._post = post
+    office.now += 20
+    assert [t["session"] for t in sam.team.view()["tasks"]] == [None]

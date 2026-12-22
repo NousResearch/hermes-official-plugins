@@ -149,12 +149,27 @@ def _finding(answer: dict) -> str:
 def _drafts(raw: object, people: list[Person]) -> list[Draft]:
     """Keep what is usable. A person the model made up becomes "choose someone", not a wrong assignment."""
     keys = {f"p{n}": p.id for n, p in enumerate(people)}
-    pieces = [p for p in raw if isinstance(p, dict) and str(p.get("title", "")).strip()] if isinstance(raw, list) else []
-    out = []
-    for n, piece in enumerate(pieces):
-        after = piece.get("after")
-        # Only earlier pieces: that keeps a model's list free of circles without rejecting the whole plan.
-        waits = tuple(sorted({a for a in after if type(a) is int and 0 <= a < n})) if isinstance(after, list) else ()
-        out.append(Draft(str(piece["title"]), str(piece.get("brief", "")), keys.get(str(piece.get("assignee"))),
-                         piece.get("human_only") is True, waits))
-    return out
+    rows = raw if isinstance(raw, list) else []
+    # "after" counts in the model's own list, so pieces dropped as unusable must not shift it.
+    usable = [n for n, p in enumerate(rows) if isinstance(p, dict) and str(p.get("title", "")).strip()]
+    kept = {old: new for new, old in enumerate(usable)}
+    waits: dict[int, set[int]] = {new: set() for new in kept.values()}
+    for old, new in kept.items():
+        after = rows[old].get("after")
+        for a in after if isinstance(after, list) else ():
+            if type(a) is int and a in kept and kept[a] != new and not _reaches(waits, kept[a], new):
+                waits[new].add(kept[a])  # an edge that would close a circle is left out, not the whole plan
+    return [Draft(str(rows[old]["title"]), str(rows[old].get("brief", "")), keys.get(str(rows[old].get("assignee"))),
+                  rows[old].get("human_only") is True, tuple(sorted(waits[new]))) for old, new in kept.items()]
+
+
+def _reaches(waits: dict[int, set[int]], start: int, goal: int) -> bool:
+    todo, seen = [start], set()
+    while todo:
+        node = todo.pop()
+        if node == goal:
+            return True
+        if node not in seen:
+            seen.add(node)
+            todo += waits[node]
+    return False

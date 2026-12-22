@@ -38,14 +38,15 @@ export function follow({ interrupt = [], launch = [] }: Orders): void {
 /** Open a real chat for one task and send it its brief. The chat runs on without the page. */
 async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
   let chat: undefined | { session_id: string; stored_session_id: string }
+  let ours = false
 
   try {
     chat = await host.request<{ session_id: string; stored_session_id: string }>('session.create', { title })
     // Known to the board before it can use its first tool, so the live tree misses nothing.
-    const { yours } = await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })
+    ours = (await call<{ yours: boolean }>('attach', { run, session: chat.stored_session_id })).yours
 
-    if (!yours) {
-      // Stopped in the meantime, or another window was first.
+    if (!ours) {
+      // Stopped in the meantime, another window was first, or Linear could not confirm it yet (asked again later).
       return await discard(chat.stored_session_id)
     }
 
@@ -53,13 +54,16 @@ async function startChat({ prompt, run, task, title }: Launch): Promise<void> {
   } catch (error) {
     host.notify({ kind: 'error', message: `No agent could start on “${title}”. ${reason(error)}` })
 
-    // The brief may have arrived even though the answer did not, so stop the chat before giving the task back.
-    if (chat) {
-      await host.request('session.interrupt', { session_id: chat.stored_session_id }).catch(() => undefined)
+    if (chat && !ours) {
+      return await discard(chat.stored_session_id)
     }
 
-    // Only takes back this start: a newer one keeps going. If this fails too, the page shows the task as in progress.
-    await call('act', { action: 'stop', args: { run }, as: '', task }).catch(() => undefined)
+    // Only a chat that holds the task gives it back; one that never got it leaves the winner alone. The brief may
+    // have arrived even though the answer did not, so the chat is stopped first.
+    if (chat && ours) {
+      await stopChat(chat.stored_session_id)
+      follow(await call<Orders>('act', { action: 'stop', args: { run }, as: '', task }).catch(() => ({})))
+    }
   }
 }
 

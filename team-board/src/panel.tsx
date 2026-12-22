@@ -410,6 +410,14 @@ function Plan({ act, busy, task, view }: { act: Act; busy: boolean; task: Task; 
                   <Codicon name="close" size={12} />
                 </Button>
               </div>
+              <textarea
+                aria-label={`What piece ${index + 1} is about`}
+                onChange={e => change(index, { brief: e.target.value })}
+                placeholder="What it is about, so their agent knows (optional)"
+                rows={2}
+                style={{ ...field, resize: 'vertical' }}
+                value={draft.brief}
+              />
               <Pick
                 label="Who gets it"
                 onPick={assignee => change(index, { assignee })}

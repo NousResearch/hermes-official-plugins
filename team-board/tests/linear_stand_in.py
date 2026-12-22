@@ -28,7 +28,7 @@ class StandIn:
                        for n, t in (("Backlog", "backlog"), ("Todo", "unstarted"), ("Done", "completed"),
                                     ("Canceled", "canceled"))}
         self.issues, self.attachments, self.relations, self.comments = {}, {}, [], []
-        self.requests, self.made = 0, []
+        self.requests, self.made, self.comment_ids = 0, [], set()
         #: Stop after this many more mutations, like a connection lost halfway through a save.
         self.fail_after = None
 
@@ -54,7 +54,9 @@ class StandIn:
     def attachmentsForURL(self, info, url, **_):
         return {"nodes": [{"issue": self._issue(i)} for i, u in self.attachments if u == url]}
 
-    def issues_page(self, after):
+    def issues_page(self, after, ids=None):
+        if ids is not None:  # asked for these by id: whatever their state
+            return _page([self._issue(i) for i in self.issues if i in ids], 100, None)
         rows = [i for i in self.issues if self._state(i)["type"] != "canceled"]
         return _page([self._issue(i) for i in rows], 100, after)
 
@@ -111,6 +113,9 @@ class StandIn:
 
     def commentCreate(self, info, input):
         ok = self._step()
+        if input.get("id") in self.comment_ids:
+            raise LinearError("Linear refused: this id is taken", refused=True)
+        self.comment_ids.add(input.get("id"))
         self.comments.append((input["issueId"], input["body"]))
         return ok
 
@@ -127,4 +132,5 @@ class StandIn:
 
 
 # graphql-core calls an attribute of the root value with the field's arguments; ``issues`` is also our data.
-SCHEMA.query_type.fields["issues"].resolve = lambda root, info, after=None, **_: root.issues_page(after)
+SCHEMA.query_type.fields["issues"].resolve = \
+    lambda root, info, after=None, filter=None, **_: root.issues_page(after, (filter or {}).get("id", {}).get("in"))

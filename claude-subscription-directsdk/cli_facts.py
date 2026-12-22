@@ -13,13 +13,14 @@ import json
 import os
 import tempfile
 import threading
-from contextlib import suppress
+import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 try:
-    from .model_catalog import ACCESS_GATED, FAMILY_ALIASES
+    from .model_catalog import FAMILY_ALIASES, family_target
 except ImportError:
-    from model_catalog import ACCESS_GATED, FAMILY_ALIASES
+    from model_catalog import FAMILY_ALIASES, family_target
 
 FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
@@ -95,7 +96,7 @@ def from_picker(rows, version=None):
         value = str(row.get('value') or '').removesuffix('[1m]')
         if not resolved:
             continue
-        if value in FAMILY_ALIASES and resolved not in ACCESS_GATED:
+        if value in FAMILY_ALIASES and family_target(value, {'aliases': {value: resolved}}) is not None:
             aliases.setdefault(value, resolved)
         levels = row.get('supportedEffortLevels')
         if resolved in models and models[resolved]['efforts'] is None and isinstance(levels, list) and levels:
@@ -134,16 +135,21 @@ def load(resolved):
     key = identity(resolved) if resolved else None
     folder = state_dir() if key else None
     facts = _read(folder / FILE_NAME).get(key) if folder else None
-    return facts if _well_formed(facts) else None
+    if not _well_formed(facts):
+        return None
+    # Only the four family aliases, each onto a Claude model id that is not access-gated; any other alias (a hand
+    # edit, another version's shape) is dropped and that alias keeps its pinned target.
+    aliases = facts.get('aliases') if isinstance(facts.get('aliases'), dict) else {}
+    return {**facts, 'aliases': {alias: aliases[alias] for alias in FAMILY_ALIASES
+                                 if family_target(alias, {'aliases': aliases}) is not None}}
 
 
 def _well_formed(facts):
-    """A recorded entry this code can read; anything else (a hand edit, another version's shape) is a miss."""
+    """A recorded entry whose model rows this code can read; anything else is a miss (the pinned table)."""
     if not isinstance(facts, dict):
         return False
-    aliases, models = facts.get('aliases'), facts.get('models')
-    return (isinstance(aliases, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items())
-            and isinstance(models, dict) and all(
+    models = facts.get('models')
+    return (isinstance(models, dict) and all(
                 isinstance(row, dict) and isinstance(row.get('thinking_off'), bool) and isinstance(row.get('adaptive'), bool)
                 and (row.get('efforts') is None or (isinstance(row['efforts'], list)
                                                     and all(isinstance(level, str) for level in row['efforts'])))
@@ -151,6 +157,30 @@ def _well_formed(facts):
 
 
 _write_lock = threading.Lock()
+
+
+@contextmanager
+def _file_lock(path, wait=2.0, stale=30.0):
+    """An O_EXCL lock across Hermes processes for one read-merge-write; after ``wait`` (or on any error) the write
+    goes ahead unlocked, so at worst one process's entry is lost and re-recorded at its next discovery."""
+    held, deadline = False, time.monotonic() + wait
+    while not held and time.monotonic() < deadline:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            held = True
+        except FileExistsError:
+            with suppress(OSError):
+                if time.time() - os.stat(path).st_mtime > stale:
+                    os.unlink(path)  # left by a process that died mid-write
+            time.sleep(0.02)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if held:
+            with suppress(OSError):
+                os.unlink(path)
 
 
 def save(resolved, facts, asked=None):
@@ -163,8 +193,8 @@ def save(resolved, facts, asked=None):
     if folder is None:
         return False
     path = folder / FILE_NAME
-    with _write_lock:
-        entries = dict(_read(path))
+    with _write_lock, _file_lock(folder / (FILE_NAME + '.lock')):
+        entries = dict(_read(path))  # read under the lock: another process's entry is merged, not lost
         entries.pop(key, None)
         entries[key] = facts
         entries = dict(list(entries.items())[-_KEEP:])

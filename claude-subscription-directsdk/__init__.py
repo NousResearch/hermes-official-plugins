@@ -9,7 +9,7 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, native_model
     from .directsdk_setup import _resolve, missing_hint
     from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
@@ -19,7 +19,7 @@ try:
     from . import login_pool as _login_pool
     from . import cli_update as _cli_update
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, native_model
     from directsdk_setup import _resolve, missing_hint
     from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
@@ -33,10 +33,10 @@ logger = logging.getLogger(__name__)
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
-# The same per-process snapshot the requests and the context window read (installed_facts), so a /model alias picks
-# the model the requests send.
+# The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
+# The requests, the context window, the /model aliases and the capabilities below all read it.
 try:
-    _facts_at_start = _directsdk_setup.installed_facts(refresh=False) if _found else None
+    _facts_at_start = _directsdk_setup.installed_facts(refresh=False)
 except Exception:  # never fail the provider's registration over the facts file
     _facts_at_start = None
 
@@ -314,7 +314,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     supports_health_check=False,
     # Per-model only: the profile-wide supports_vision would also flip computer_use screenshots
     # for unpinned ids to native, where the executor still treats them as text-only.
-    model_capabilities=MODEL_CAPABILITIES,
+    model_capabilities=capabilities(_facts_at_start),
     native_reasoning_details_type='claude-subscription-directsdk-experimental.native_assistant',
     env_vars=(),
     base_url='process://claude-subscription-directsdk-experimental',

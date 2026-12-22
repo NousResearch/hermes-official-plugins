@@ -81,18 +81,18 @@ def _load_plugin(home, monkeypatch):
     return providers.get_provider_profile(PLUGIN_NAME)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the CLI the plugin finds at import is one executable path; a .cmd "
+                    "stand-in does not answer the picker handshake on Windows CI")
 def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_process(tmp_path, monkeypatch):
     capture = tmp_path / "turn.json"
     body = HEAD + FAKE.replace(
         "assert wire['tools']",
         "pathlib.Path(os.environ['CAPTURE']).write_text(json.dumps({'argv': sys.argv, 'wire': wire}))\nassert wire['tools']")
-    native = tmp_path / "claude.py"
-    native.write_text(body)
-    command = [sys.executable, str(native)]
+    native = _executable(tmp_path / "bin", "claude", body)  # the Claude Code the plugin finds when it loads
     home = tmp_path / "hermes-home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(tmp_path / "no-such-claude"))
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(native))
     monkeypatch.setenv("PICKER", json.dumps(PICKER))
     monkeypatch.setenv("CAPTURE", str(capture))
     import directsdk_setup
@@ -105,12 +105,13 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
         run = json.loads(capture.read_text())
         return run["argv"][run["argv"].index("--model") + 1], run["wire"]
 
-    # A process that starts after Claude Code answered: `opus` is the CLI's own model, and window and route agree.
-    assert directsdk_setup.discover_models(command=command)
+    # A process loaded after Claude Code answered: `opus` is the CLI's own model; route, window and capabilities agree.
+    assert directsdk_setup.discover_models()
     profile = _load_plugin(home, monkeypatch)
-    client = profile.create_client(command=command)
+    client = profile.create_client()
     assert route(client, "opus")[0] == "claude-opus-9"
     assert profile.get_model_context_length("opus") == 200_000
+    assert profile.model_capabilities["opus"]["context_window"] == 200_000 and "opus[1m]" not in profile.model_capabilities
     assert route(client, "fable")[0] == "claude-fable-5-2[1m]"  # never onto an access-gated model
     assert route(client, "lyric")[0] == "lyric"  # not a family alias
     assert route(client, "default")[0] == "default"  # a picker-only row
@@ -119,20 +120,30 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
     assert sent == "claude-lyric-1" and wire["thinking"] == {"type": "disabled"}
     wire = route(client, "claude-lyric-1", {"enabled": True, "effort": "xhigh"})[1]
     assert "thinking" not in wire and wire["output_config"] == {"effort": "high"}  # no adaptive, no xhigh
-    # Mid-process, a new answer for this binary and a client on another binary change nothing: route and window
+    # Mid-process, a new answer, a replaced binary and a client on another binary change nothing: route and window
     # stay paired on the process's first read.
     monkeypatch.setenv("PICKER", json.dumps([dict(PICKER[1], resolvedModel="claude-opus-5-5")]))
-    other = tmp_path / "other-claude.py"
-    other.write_text(body)
-    for binary in (command, [sys.executable, str(other)]):
+    native.write_text(native.read_text() + "\n# replaced by an update\n")
+    other = [sys.executable, str(tmp_path / "other-claude.py")]
+    (tmp_path / "other-claude.py").write_text(body)
+    for binary in (None, other):
         assert directsdk_setup.discover_models(command=binary)
-    for current in (client, profile.create_client(command=[sys.executable, str(other)])):
+    for current in (client, profile.create_client(), profile.create_client(command=other)):
         assert route(current, "opus")[0] == "claude-opus-9"
     assert profile.get_model_context_length("opus") == 200_000
-    # The next process reads the new answer.
+    # The next process reads the new binary's answer.
     profile = _load_plugin(home, monkeypatch)
-    assert route(profile.create_client(command=command), "opus")[0] == "claude-opus-5-5[1m]"
-    assert profile.get_model_context_length("opus") == 1_000_000
+    assert route(profile.create_client(), "opus")[0] == "claude-opus-5-5[1m]"
+    assert profile.get_model_context_length("opus") == profile.model_capabilities["opus[1m]"]["context_window"] == 1_000_000
+    # A malformed alias in the file is ignored (that alias keeps its pinned target) and never breaks the load.
+    facts = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-models.json"
+    recorded = json.loads(facts.read_text())
+    for entry in recorded["binaries"].values():
+        entry["aliases"] = {"opus": "claude-mythos-5-2", "sonnet": ["claude-sonnet-9"], "haiku": "../../etc/x"}
+    facts.write_text(json.dumps(recorded))
+    profile = _load_plugin(home, monkeypatch)
+    assert route(profile.create_client(), "opus")[0] == "claude-opus-5-6[1m]"
+    assert profile.get_model_context_length("haiku") == 1_000_000
 
 
 def _settle():

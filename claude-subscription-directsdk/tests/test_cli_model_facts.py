@@ -209,8 +209,8 @@ def test_npm_runs_only_for_npms_link_into_a_user_owned_global_prefix(tmp_path, m
     """`claude update` on an npm copy outside npm's global folder updates npm's GLOBAL folder instead (measured on
     2.1.346). npm updates such a copy only when the CLI is npm's link into a global prefix the user owns, with install
     scripts allowed (npm 12 blocks them: the binary stays a stub). A binary that does not answer after the update gets
-    the package's own postinstall once; still broken is `failed` and not stamped. npm never runs for the newest
-    version, and any other npm copy (a `--prefix` folder) is left alone: neither npm nor `claude update` runs."""
+    the package's own postinstall once. Only a verified outcome stamps the version done; a failed or offline attempt
+    is retried after a doubling backoff, not on every start. No install for the newest version, and any other npm copy (a `--prefix` folder) is left alone: neither npm nor `claude update` runs."""
     npm_log = tmp_path / "npm.log"
     # npm 12 by default: the package lands with its install script blocked, so bin/claude.exe is a stub.
     _executable(tmp_path / "npm-bin", "npm", f"""import pathlib, sys
@@ -227,7 +227,11 @@ if sys.argv[1] == 'install':
     binary.write_text('#!/bin/sh\\necho "Error: claude native binary not installed." >&2\\nexit 1\\n')
     binary.chmod(0o755)
     sys.exit(0)
-print('2.1.355' if sys.argv[1] == 'view' else {str(tmp_path / 'npm-global' / 'lib' / 'node_modules')!r})
+import os
+if sys.argv[1] == 'view':
+    print('' if os.environ.get('FAKE_OFFLINE') else '2.1.355')
+else:
+    print({str(tmp_path / 'npm-global' / 'lib' / 'node_modules')!r})
 """)
     # The node next to that npm: `node -e "require('./install.cjs')"` in the package puts the native binary in place.
     _executable(tmp_path / "npm-bin", "node", f"""import os, pathlib, sys
@@ -264,19 +268,42 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
                         "@anthropic-ai/claude-code@2.1.355"]
     assert (stamp["outcome"], stamp["after"]) == ("updated", "2.1.355") and stamp["plugin_version"]
     assert stamp["postinstall"] == "exit 0"
-    # Still broken after the postinstall: `failed` (never `unverified`), with the repair, not stamped as done.
+    def stamp_of(home):
+        return json.loads((home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json").read_text())
+
+    def start(home, hours_later=0):
+        """A later Hermes start: the last attempt is `hours_later` older."""
+        path = home / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json"
+        record = json.loads(path.read_text())
+        record["last_attempt"] -= hours_later * 3600
+        path.write_text(json.dumps(record))
+        _load_plugin(home, monkeypatch).create_client()
+        _settle()
+        return stamp_of(home)
+
+    # Still broken after the postinstall: `failed` (never `unverified`), with a pasteable repair, not stamped as done;
+    # a start right after is backed off (not retried on every start), one past the backoff retries.
     monkeypatch.setenv("FAKE_DOWNLOAD_FAILS", "1")
-    stamp, _ = update("home-b", tmp_path / "broken-prefix")
-    assert (stamp["outcome"], stamp["plugin_version"]) == ("failed", None)
-    assert stamp["repair"].startswith("node ") and stamp["repair"].endswith("install.cjs")
+    broken = tmp_path / "broken-prefix"
+    stamp, installs = update("home-b", broken)
+    assert (stamp["outcome"], stamp["plugin_version"], stamp["failures"]) == ("failed", None, 1) and len(installs) == 1
+    assert stamp["repair"] == f"node {broken / 'lib' / 'node_modules' / '@anthropic-ai' / 'claude-code' / 'install.cjs'}"
+    assert start(tmp_path / "home-b")["failures"] == 1  # within 6 h: no attempt
+    assert start(tmp_path / "home-b", hours_later=7)["failures"] == 2  # past 6 h: tried, failed again
+    assert start(tmp_path / "home-b", hours_later=7)["failures"] == 2  # the backoff doubled to 12 h
     monkeypatch.delenv("FAKE_DOWNLOAD_FAILS")
-    # The next start retries that copy (not stamped); the binary it repairs had no version before: `updated`.
-    _load_plugin(tmp_path / "home-b", monkeypatch).create_client()
-    _settle()
-    stamp = json.loads((tmp_path / "home-b" / "plugin-data" / "claude-subscription-directsdk" / "claude-code-update.json")
-                       .read_text())
-    assert (stamp["before"], stamp["after"], stamp["outcome"]) == (None, "2.1.355", "updated") and stamp["plugin_version"]
-    # Already the newest version: npm does not run at all.
+    stamp = start(tmp_path / "home-b", hours_later=13)  # healthy again, past 12 h: repaired
+    assert (stamp["before"], stamp["after"], stamp["outcome"], stamp["failures"]) == (None, "2.1.355", "updated", 0)
+    assert stamp["plugin_version"] and len([line for line in _calls(npm_log, "install") if f" {broken} " in line]) == 3
+    # Offline at the first start (npm names no newest version): no install, not stamped; a healthy later start updates.
+    monkeypatch.setenv("FAKE_OFFLINE", "1")
+    offline = tmp_path / "offline-prefix"
+    stamp, installs = update("home-e", offline)
+    assert (stamp["outcome"], stamp["plugin_version"], installs) == ("failed", None, [])
+    monkeypatch.delenv("FAKE_OFFLINE")
+    stamp = start(tmp_path / "home-e", hours_later=7)
+    assert (stamp["outcome"], stamp["after"]) == ("updated", "2.1.355") and stamp["plugin_version"]
+    # Already the newest version: no install.
     newest = tmp_path / "newest-prefix"
     (newest / "lib" / "node_modules").mkdir(parents=True)
     (newest / "lib" / "node_modules" / "version.txt").write_text("2.1.355")
@@ -288,5 +315,5 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
     monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(local / "node_modules" / ".bin" / "claude"))
     _load_plugin(tmp_path / "home-d", monkeypatch).create_client()
     _settle()
-    assert len(_calls(npm_log, "install")) == 3  # the updates above (one retried), nothing for this copy
+    assert len(_calls(npm_log, "install")) == 5  # the updates above (three for the broken copy), none for this one
     assert _calls(claude_log, "update") == []

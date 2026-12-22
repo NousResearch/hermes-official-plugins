@@ -19,7 +19,7 @@ FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
 # the model they resolve to, never as an alias a user could type.
 _PICKER_ONLY = frozenset({'default', 'best'})
-_KEEP = 8  # binaries remembered per Hermes home: an update leaves the old identity behind
+_KEEP = 16  # (binary, login) pairs remembered per Hermes home: an update leaves the old identity behind
 _cache = {}  # file path -> ((mtime_ns, size), entries)
 _cache_lock = threading.Lock()
 
@@ -46,38 +46,18 @@ PACKAGE_PARTS = ('@anthropic-ai', 'claude-code')
 
 
 def npm_modules(exe):
-    """The ``node_modules`` folder holding the npm copy of Claude Code that ``exe`` runs, or None.
-
-    A symlink into the package (npm on POSIX), or one of npm's own shim files for it: Windows npm writes
-    ``claude.cmd`` (and ``claude``/``claude.ps1``) into ``node_modules/.bin`` for a ``--prefix`` copy, or next to
-    ``node_modules`` for a global one. A shim counts only when it is named ``claude`` and names the package."""
+    """The ``node_modules`` folder of the npm package Claude Code's binary ``exe`` resolves into (a POSIX npm link
+    is a symlink into the package), or None. Shims (Windows ``claude.cmd``) are never guessed at."""
     real = Path(os.path.realpath(exe))
     for package in real.parents:
         if (package.name, package.parent.name, package.parent.parent.name) == (PACKAGE_PARTS[1], PACKAGE_PARTS[0], 'node_modules'):
             return package.parent.parent
-    if os.path.splitext(real.name)[0].lower() != 'claude':
-        return None
-    folder = real.parent
-    for modules in ((folder.parent,) if folder.name == '.bin' else ()) + (folder / 'node_modules',):
-        if modules.name == 'node_modules' and modules.joinpath(*PACKAGE_PARTS).is_dir() and _names_package(real):
-            return modules
     return None
-
-
-def _names_package(shim):
-    try:
-        if shim.stat().st_size > 65536:
-            return False
-        text = shim.read_text(encoding='utf-8', errors='replace').replace('\\', '/')
-    except OSError:
-        return False
-    return '/'.join(PACKAGE_PARTS) in text
 
 
 def identity(resolved):
     """The installed binary a resolved command runs: its real path, mtime and size, plus any fixed arguments, and
-    the npm package's manifest when an npm shim runs it (an update replaces the package, not the shim).
-    None when the binary cannot be read."""
+    the npm package's manifest when it lives in one. Stat-only. None when the binary cannot be read."""
     try:
         exe = os.path.realpath(resolved[0])
         stat = os.stat(exe)
@@ -141,9 +121,16 @@ def _read(path):
     return entries
 
 
-def load(resolved):
-    """The recorded facts for the binary ``resolved`` runs, or None (never recorded, unreadable, or no Hermes home)."""
-    key = identity(resolved) if resolved else None
+def _entry(resolved, login):
+    """The file key: the binary's identity and the login that asked (models are granted per account)."""
+    binary = identity(resolved) if resolved else None
+    return json.dumps([binary, login]) if binary and login else None
+
+
+def load(resolved, login):
+    """The facts ``login`` recorded for the binary ``resolved`` runs, or None (never recorded for that pair,
+    unreadable, or no Hermes home): another login's answer is never reused."""
+    key = _entry(resolved, login)
     folder = state_dir() if key else None
     facts = _read(folder / FILE_NAME).get(key) if folder else None
     return facts if _well_formed(facts) else None
@@ -165,12 +152,12 @@ def _well_formed(facts):
 _write_lock = threading.Lock()
 
 
-def save(resolved, facts, asked=None):
-    """Record ``facts`` for the binary ``resolved`` runs (atomic replace; the newest few binaries are kept).
-    ``asked``: the binary's identity when it was asked; an answer from a binary replaced meanwhile is dropped."""
-    key = identity(resolved)
-    if asked is not None and key != asked:
+def save(resolved, login, facts, asked=None):
+    """Record ``facts`` for the binary ``resolved`` runs, as ``login`` answered (atomic replace; the newest few
+    entries are kept). ``asked``: the binary's identity when it was asked; a binary replaced meanwhile drops it."""
+    if asked is not None and identity(resolved) != asked:
         return False
+    key = _entry(resolved, login)
     folder = state_dir(create=True) if key else None
     if folder is None:
         return False

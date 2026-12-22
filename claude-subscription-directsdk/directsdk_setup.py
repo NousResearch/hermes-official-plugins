@@ -189,6 +189,15 @@ _MIN_CLAUDE_VERSION = (2, 1, 280)
 _cli_versions = {}  # (path, mtime_ns, size) -> version tuple or None: `--version` runs once per installed binary
 
 
+def _cached_cli_version(exe, env=None):
+    """``_cli_version`` from the cache only (stat-only: nothing is spawned), None when not cached yet."""
+    try:
+        stat = os.stat(exe)
+    except OSError:
+        return None
+    return _cli_versions.get((os.path.realpath(exe), stat.st_mtime_ns, stat.st_size))
+
+
 def _cli_version(exe, env):
     """``(major, minor, patch)`` from ``<exe> --version``, or None when it cannot be read. Cached per binary
     (path, mtime, size), since every turn resolves the CLI and `claude update` replaces the file."""
@@ -208,25 +217,28 @@ def _cli_version(exe, env):
     return _cli_versions[key]
 
 
-def _resolve(command, env):
+def _resolve(command, env, probe=True):
+    """The command that runs Claude Code, or None. Without ``probe`` no ``--version`` is spawned: an outdated PATH
+    hit is passed over only when its version is already cached (the request path resolved it before)."""
     pinned = "" if command else (env.get(OVERRIDE_ENV) or "").strip()
     if pinned:
         # A pin that resolves is the user's choice; one that points nowhere (the CLI moved between installs)
         # falls back to `claude`, as core's launch does (#164760), so setup and the turn agree on the binary.
-        return _resolve([pinned], env) or _resolve(["claude"], env)
+        return _resolve([pinned], env, probe) or _resolve(["claude"], env, probe)
     command = list(command) if command else ["claude"]
     head = command[0]
     exe = head if os.path.isabs(head) and os.access(head, os.X_OK) else shutil.which(head, path=env.get("PATH") or os.defpath)
     # Only the default bare name is second-guessed: an explicit command or override is the user's
     # choice. When PATH finds an outdated CLI, prefer a supported version from the install prefixes.
     if head == "claude" and exe:
-        found = _cli_version(exe, env)
+        version_of = _cli_version if probe else _cached_cli_version
+        found = version_of(exe, env)
         if found is not None and found < _MIN_CLAUDE_VERSION:
             for prefix in _install_prefixes(env):
                 # which() per prefix, so Windows finds claude.exe / claude.cmd through PATHEXT.
                 candidate = shutil.which(head, path=prefix)
                 if candidate and os.path.normcase(candidate) != os.path.normcase(exe):
-                    version = _cli_version(candidate, env)
+                    version = version_of(candidate, env)
                     if version is not None and version >= _MIN_CLAUDE_VERSION:
                         exe = candidate
                         break
@@ -1082,7 +1094,8 @@ def discover_models(command=None, env=None, timeout=40):
     if upstream or not native:
         return None
     # The installed CLI's own answer for its aliases and thinking policy, read by every later request (cli_facts).
-    cli_facts.save(resolved, cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")), asked)
+    cli_facts.save(resolved, extra_usage.account_key(child),
+                   cli_facts.from_picker(native, response.get("response", {}).get("claude_code_version")), asked)
     # Fable 5, 5.1 and 5.2 are a standard part of Max and Ultra and of premium Team/Enterprise seats; Pro and
     # standard seats bill them to usage credits from the first request, and under -p Claude Code bills
     # without asking. The CLI says so only at request time, so apply the documented rule here
@@ -1152,16 +1165,49 @@ _refreshing = set()
 _refreshing_lock = threading.Lock()
 
 
-def installed_facts(command=None, env=None, refresh=True):
-    """The installed Claude Code's model facts (cli_facts), or None until it has answered the handshake once.
+_snapshots = {}  # (Hermes home, login, binary path) -> facts or None, frozen for the life of the process
+_snapshots_lock = threading.Lock()
 
-    A file read on the request path. With ``refresh``, the first miss for a binary in this process asks it in the
-    background (``discover_models``: zero inference, signed-in only), so a later request has them; nothing blocks."""
-    source = dict(os.environ if env is None else env)
-    resolved = _resolve(command, source)
-    if resolved is None:
+
+def effective_login(env, login=None, profile_login=True):
+    """The login a child built from ``env`` signs in with (``extra_usage.account_key``: its config dir and token
+    digest), after the pooled ``login`` or, with ``profile_login``, the profile's own one is applied exactly as the
+    request path applies it. None when there is no usable login (nothing to key facts by)."""
+    child = drop_api_credentials(dict(env))
+    try:
+        apply_config_dir(child)
+        if login:
+            apply_pool_login(child, login)
+        elif profile_login:
+            apply_login(child)
+    except (ClaudeCodeLoggedOut, UnscopedSecretError):
         return None
-    facts = cli_facts.load(resolved)
+    return extra_usage.account_key(child)
+
+
+def installed_facts(command=None, env=None, refresh=True, login=None, profile_login=True):
+    """The installed Claude Code's model facts for this login (cli_facts), or None for the pinned table.
+
+    A per-process snapshot: the first read for a (profile, login, binary) is kept for the life of the process, so
+    the window Hermes sized the conversation with (``get_model_context_length``) and the route each request sends
+    (``native_model``) always come from the same answer. The read is stat-only (no ``--version``, no handshake).
+    With ``refresh``, a miss asks Claude Code in the background (``discover_models``: zero inference, signed-in
+    only); what it records serves the NEXT process, so `claude update` takes effect after a Hermes restart."""
+    source = dict(os.environ if env is None else env)
+    resolved = _resolve(command, source, probe=False)
+    account = effective_login(source, login, profile_login) if resolved else None
+    if account is None:
+        return None
+    try:
+        from hermes_constants import get_hermes_home
+        home = str(get_hermes_home())
+    except ImportError:
+        home = ""
+    key = (home, account, os.path.normcase(os.path.realpath(resolved[0])), *resolved[1:])
+    with _snapshots_lock:
+        if key not in _snapshots:
+            _snapshots[key] = cli_facts.load(resolved, account)
+        facts = _snapshots[key]
     if facts is None and refresh and not os.environ.get(BACKGROUND_OFF_ENV):
         key = cli_facts.identity(resolved)
         with _refreshing_lock:

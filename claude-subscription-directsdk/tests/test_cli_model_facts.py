@@ -1,8 +1,8 @@
 """The installed Claude Code is the source of model facts, and a new plugin version updates it once.
 
-Updating Claude Code alone makes a new model usable: its family alias, thinking-off and adaptive-thinking support
-come from the CLI's own ``initialize`` answer (recorded by discovery, cli_facts), so an older CLI never receives a
-model id it predates. A new plugin version runs Claude Code's update once, in the background (cli_update).
+After `claude update` and a Hermes restart a new model is usable: its family alias, thinking-off and adaptive-thinking
+support come from the CLI's own ``initialize`` answer (recorded by discovery per binary and login, cli_facts, read
+once per process), so an older CLI never receives a model id it predates. A new plugin version runs Claude Code's update once, in the background (cli_update).
 """
 import json
 import os
@@ -13,12 +13,15 @@ import time
 from test_directsdk import FAKE
 
 PICKER = [
-    # The installed CLI predates the pinned table's `opus` (5.6): its `opus` is 5.5, which keeps thinking on.
-    {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)",
+    {"value": "default", "resolvedModel": "claude-opus-9", "displayName": "Default (recommended)",
      "supportsThinkingOff": False, "supportsAdaptiveThinking": True},
-    {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "supportsThinkingOff": False,
-     "supportsAdaptiveThinking": True, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
-    # A family the pinned table has never heard of: thinking can be turned off, no adaptive thinking, no xhigh.
+    # The installed CLI's `opus` is a model the pinned table has never heard of (so: 200K, sent bare).
+    {"value": "opus", "resolvedModel": "claude-opus-9", "displayName": "Opus 9", "supportsThinkingOff": False,
+     "supportsAdaptiveThinking": True},
+    # A row contradicting the pinned table: Opus 5.5 400s on `disabled`, so the table wins.
+    {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "supportsThinkingOff": True,
+     "supportsAdaptiveThinking": True},
+    # An unpinned family: thinking can be turned off, no adaptive thinking, no xhigh.
     {"value": "lyric", "resolvedModel": "claude-lyric-1", "displayName": "Lyric 1", "supportsThinkingOff": True,
      "supportedEffortLevels": ["low", "medium", "high", "max"]},
 ]
@@ -35,41 +38,59 @@ if "--max-turns" not in sys.argv and "--version" not in sys.argv:
 '''
 
 
-def _turn(client, model, reasoning):
-    client.create(model=model, messages=[{"role": "user", "content": "fixture"}], extra_body={"reasoning": reasoning},
-                  tools=[{"type": "function", "function": {"name": "probe", "description": "TAIL",
-                                                           "parameters": {"type": "object", "properties": {}}}}])
+def _executable(folder, name, body):
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        script = folder / (name + "_impl.py")
+        script.write_text(body)
+        binary = folder / (name + ".cmd")
+        binary.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        binary = folder / name
+        binary.write_text(f"#!{sys.executable}\n" + body)
+        binary.chmod(0o755)
+    return binary
 
 
-def test_aliases_and_thinking_policy_follow_the_installed_claude_code(profile, tmp_path):
+def test_model_facts_follow_the_installed_claude_code_per_login_and_per_process(profile, tmp_path, monkeypatch):
+    """Route and window come from ONE per-process snapshot of what the installed CLI said for this login; what
+    discovery records mid-process serves the next process. The pinned table wins on models it pins."""
     capture = tmp_path / "turn.json"
-    native = tmp_path / "claude.py"
-    native.write_text(HEAD + FAKE.replace(
+    native = _executable(tmp_path / "bin", "claude", HEAD + FAKE.replace(
         "assert wire['tools']",
         "pathlib.Path(os.environ['CAPTURE']).write_text(json.dumps({'argv': sys.argv, 'wire': wire}))\nassert wire['tools']"))
-    command = [sys.executable, str(native)]
-    env = {**os.environ, "PATH": os.defpath, "HOME": str(tmp_path), "PICKER": json.dumps(PICKER), "CAPTURE": str(capture)}
-    assert profile.discover_models(command=command, env=env)  # records what this CLI says about its models
-    client = profile.create_client(command=command, env=env)
-    sent = {}
-    for model, reasoning in (("opus", {"enabled": False}), ("opus", {"enabled": True, "effort": "high"}),
-                             ("lyric", {"enabled": False}), ("lyric", {"enabled": True, "effort": "xhigh"})):
-        _turn(client, model, reasoning)
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(native))
+    monkeypatch.setenv("PICKER", json.dumps(PICKER))
+    monkeypatch.setenv("CAPTURE", str(capture))
+    setup = sys.modules[type(profile).__module__]._directsdk_setup
+
+    def turn(client, model, reasoning):
+        client.create(model=model, messages=[{"role": "user", "content": "fixture"}], extra_body={"reasoning": reasoning},
+                      tools=[{"type": "function", "function": {"name": "probe", "description": "TAIL",
+                                                               "parameters": {"type": "object", "properties": {}}}}])
         run = json.loads(capture.read_text())
-        sent[model, reasoning["enabled"]] = (run["argv"][run["argv"].index("--model") + 1], run["wire"])
-    # `opus` is the model this CLI runs (pinned 1M route), not the pinned table's newer one it has never heard of.
-    assert sent["opus", False][0] == sent["opus", True][0] == "claude-opus-5-5[1m]"
-    assert "thinking" not in sent["opus", False][1]  # the CLI says thinking can't be turned off
-    assert sent["opus", True][1]["thinking"] == {"type": "adaptive", "display": "summarized"}
-    # An unpinned model the CLI's alias names is sent bare (its 200K default), with the CLI's thinking facts.
-    assert sent["lyric", False][0] == "claude-lyric-1"
-    assert sent["lyric", False][1]["thinking"] == {"type": "disabled"}
-    assert "thinking" not in sent["lyric", True][1]  # no adaptive thinking on this model
-    assert sent["lyric", True][1]["output_config"] == {"effort": "high"}  # no xhigh on this model
-    # A picker-only row (`default`) is never an alias a user can type.
-    _turn(client, "default", {"enabled": False})
-    run = json.loads(capture.read_text())
-    assert run["argv"][run["argv"].index("--model") + 1] == "default"
+        return run["argv"][run["argv"].index("--model") + 1], run["wire"]
+
+    # This process sized its window before Claude Code had answered: it keeps the pinned route for its lifetime.
+    assert profile.get_model_context_length("opus") == 1_000_000
+    assert profile.discover_models()
+    client = profile.create_client()
+    assert turn(client, "opus", {"enabled": False})[0] == "claude-opus-5-6[1m]"
+    assert profile.get_model_context_length("opus") == 1_000_000
+    # The next process reads what this one recorded: route and window agree on the CLI's own model (200K, bare).
+    setup._snapshots.clear()
+    assert profile.get_model_context_length("opus") == 200_000
+    client = profile.create_client()
+    assert turn(client, "opus", {"enabled": False})[0] == "claude-opus-9"
+    assert "thinking" not in turn(client, "claude-opus-5-5", {"enabled": False})[1]  # table wins over the row
+    route, wire = turn(client, "lyric", {"enabled": False})
+    assert route == "claude-lyric-1" and wire["thinking"] == {"type": "disabled"}
+    route, wire = turn(client, "lyric", {"enabled": True, "effort": "xhigh"})
+    assert "thinking" not in wire and wire["output_config"] == {"effort": "high"}  # no adaptive, no xhigh
+    assert turn(client, "default", {"enabled": False})[0] == "default"  # picker-only row: never an alias
+    # Another login never reuses this one's answer (models are granted per account): pinned table.
+    other = profile.create_client(api_key="claude-config-dir:" + str(tmp_path / "other-login"))
+    assert turn(other, "opus", {"enabled": False})[0] == "claude-opus-5-6[1m]"
 
 
 def _fake_claude(tmp_path):
@@ -140,45 +161,47 @@ def test_a_new_plugin_version_updates_claude_code_once(tmp_path, monkeypatch):
     assert log.read_text() == "update\nupdate\n"
 
 
-def _executable(folder, name, body):
-    folder.mkdir(parents=True, exist_ok=True)
-    script = folder / (name + "_impl.py")
-    script.write_text(body)
-    if os.name == "nt":
-        binary = folder / (name + ".cmd")
-        binary.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
-    else:
-        binary = folder / name
-        binary.write_text(f"#!{sys.executable}\n" + body)
-        binary.chmod(0o755)
-    return binary
-
-
-def test_an_npm_copy_outside_the_global_folder_is_updated_in_its_own_folder(tmp_path):
-    """`claude update` on a copy npm put in a `--prefix <dir>` folder updates npm's GLOBAL folder instead (measured on
-    2.1.346: "Updating the global installation…"), so npm updates that copy in its own folder, to an exact version."""
+def test_npm_runs_only_on_positive_evidence_of_a_user_owned_global_prefix(tmp_path):
+    """`claude update` on an npm copy outside npm's global folder updates npm's GLOBAL folder instead (measured on
+    2.1.346), so npm updates such a copy only when the CLI is npm's link to a global-layout copy under a prefix the user
+    owns; any other npm copy is left alone, and a shim or an install npm did not make gets Claude Code's own `claude update`."""
     import cli_update
 
     npm_bin = tmp_path / "npm-bin"
     _executable(npm_bin, "npm", "import sys\nprint('2.1.355' if sys.argv[1] == 'view' else "
-                f"{str(tmp_path / 'global' / 'lib' / 'node_modules')!r})\n")
+                f"{str(tmp_path / 'npm-global' / 'lib' / 'node_modules')!r})\n")
     env = {"PATH": str(npm_bin), "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
-    package = tmp_path / "scratch-cli" / "node_modules" / "@anthropic-ai" / "claude-code"
-    claude = _executable(package / "bin", "claude", "print('2.1.346 (Claude Code)')\n")
-    expected = ["install", "--prefix", str(tmp_path / "scratch-cli"), "@anthropic-ai/claude-code@2.1.355"]
-    assert cli_update.update_command([str(claude)], env)[1:] == expected
-    # npm's own shim (a plain file in node_modules/.bin on Windows) names the same copy.
-    shim = package.parent.parent / ".bin" / ("claude.cmd" if os.name == "nt" else "claude")
-    shim.parent.mkdir()
-    shim.write_text('@"%dp0%\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n')  # npm's cmd-shim shape
-    assert cli_update.update_command([str(shim)], env)[1:] == expected
-    # A project's own dependency is the project's to update: its package.json and lockfile stay untouched.
-    (tmp_path / "scratch-cli" / "package.json").write_text(json.dumps(
-        {"name": "app", "dependencies": {"@anthropic-ai/claude-code": "2.1.300", "left-pad": "1.3.0"}}))
-    assert cli_update.update_command([str(claude)], env) is None
-    (tmp_path / "scratch-cli" / "package.json").unlink()
-    # The copy npm's global folder holds, and any non-npm install, is Claude Code's own `claude update`.
-    env["PATH"] = str(_executable(tmp_path / "npm-global-bin", "npm", f"print({str(package.parent.parent)!r})\n").parent)
-    assert cli_update.update_command([str(claude)], env) == [str(claude), "update"]
+
+    def install(modules):
+        package = modules / "@anthropic-ai" / "claude-code"
+        return _executable(package / "bin", "claude.exe" if os.name != "nt" else "claude", "print('2.1.346 (Claude Code)')\n")
+
+    local = tmp_path / "scratch-cli"
+    payload = install(local / "node_modules")
+    if os.name == "nt":
+        # npm's Windows shim is a plain file: never taken for an npm copy, so Claude Code's own updater handles it.
+        shim = local / "node_modules" / ".bin" / "claude.cmd"
+        shim.parent.mkdir(parents=True)
+        shim.write_text('@"%dp0%\\..\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n')
+        assert cli_update.update_command([str(shim)], env) == [str(shim), "update"]
+        return
+    # Refused: a `--prefix <dir>` copy (local layout) and a project's own node_modules are never npm-installed into.
+    link = local / "node_modules" / ".bin" / "claude"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(payload)
+    assert cli_update.update_command([str(link)], env) is None
+    (local / "package.json").write_text(json.dumps({"name": "app", "dependencies": {"left-pad": "1.3.0"}}))
+    assert cli_update.update_command([str(link)], env) is None
+    # Positive evidence: <P>/bin/claude links into <P>/lib/node_modules/@anthropic-ai/claude-code, P is the user's own.
+    prefix = tmp_path / "user-prefix"
+    payload = install(prefix / "lib" / "node_modules")
+    (prefix / "bin").mkdir()
+    (prefix / "bin" / "claude").symlink_to(payload)
+    assert cli_update.update_command([str(prefix / "bin" / "claude")], env)[1:] == [
+        "install", "--global", "--prefix", str(prefix), "@anthropic-ai/claude-code@2.1.355"]
+    # The copy npm's own global folder holds, and any install npm did not make, is Claude Code's own `claude update`.
+    env["PATH"] = str(_executable(tmp_path / "npm-global-bin", "npm",
+                                  f"print({str(prefix / 'lib' / 'node_modules')!r})\n").parent)
+    assert cli_update.update_command([str(prefix / "bin" / "claude")], env) == [str(prefix / "bin" / "claude"), "update"]
     native = _executable(tmp_path / ".local" / "bin", "claude", "")
     assert cli_update.update_command([str(native)], env) == [str(native), "update"]

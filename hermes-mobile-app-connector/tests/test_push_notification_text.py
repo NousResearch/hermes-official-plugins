@@ -13,6 +13,11 @@ class NotificationTextTests(unittest.TestCase):
         self.adapter, _ = load_push_adapter(Path(directory.name))
         self.protected = []
         self.adapter.privacy.protect = lambda payload, key: self.protected.append(payload) or payload
+        # _build_payload persists unaddressed deliveries through _store_delivery; without this
+        # stub the suite writes push_delivery_* sessions into the running profile's session
+        # store every time the tests run inside a Hermes home.
+        self.adapter._store_delivery = lambda content, meta: \
+            {"session_id": "push_delivery_test", "source": "push"}
 
     def test_markup_goes_and_the_words_and_lines_stay(self):
         text = self.adapter._plain_notification_text(
@@ -42,6 +47,10 @@ class RoutineWrapperTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.adapter, _ = load_push_adapter(Path(directory.name))
+        # Same isolation as NotificationTextTests: keep test payloads out of the
+        # running profile's session store.
+        self.adapter._store_delivery = lambda content, meta: \
+            {"session_id": "push_delivery_test", "source": "push"}
 
     def wrapped(self, name, body, footer=True):
         text = f"Cronjob Response: {name}\n(job_id: d37d2cfcb38f)\n-------------\n\n{body}"

@@ -81,6 +81,7 @@ class LinearTeam:
                  spawn: Callable[[Callable[[], None]], None], clock: Callable[[], float] = time.time,
                  owner: Memory | None = None):
         self._store, self._mind, self._runs, self._switches = store, mind, runs, switches
+        self.number = 0  # which Connect made it
         #: Whose board this Hermes's is, and on which team: kept for the whole computer, not per team.
         self._owner = owner if owner is not None else memory
         self._elsewhere: LinearError | None = None
@@ -299,10 +300,14 @@ class LinearTeam:
         if not owner or (owner["team"], owner["name"]) != (self._store.team, name or owner["name"]):
             self._owner.set("owner", {"team": self._store.team, "viewer": me, "name": name or me})
 
-    def replace(self, check: Callable[[], None]) -> None:
+    def replace(self, check: Callable[[], None], *, moving: bool = False) -> None:
         """Hand over to a new connection: `check` runs while nothing of this one is in flight, and once it passes,
-        this connection reads and writes nothing more."""
+        this connection reads and writes nothing more. A move to another team also waits until nothing of this
+        team's is left to send: no change still on its way to Linear, no result still to hand in."""
         with self._lock:
+            if moving and (self._store.sending() or self._hand_ins):
+                raise LinearError("Some of your work on this team is still being sent to Linear. Wait until Linear "
+                                  "answers, then move the board.", refused=True)
             check()
             self._retired = True
 
@@ -444,6 +449,7 @@ class LinearTeam:
         view["switches"] = {"auto_start": switches.auto_start, "auto_follow_up": switches.auto_follow_up}
         view["problem"] = self._problem
         view["board"] = self._store.team  # sent back with every change, so none lands on another board
+        view["connection"] = self.number  # rises with every Connect: the page never shows an older board
         return view
 
     # -- thinking --------------------------------------------------------------------------------

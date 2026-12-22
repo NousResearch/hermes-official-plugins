@@ -1147,3 +1147,20 @@ def test_a_start_that_fails_is_handed_back_on_its_board(office, tmp_path, monkey
     # The chat could not be sent its brief: the page hands the start back, naming the board the start came with.
     stopped = rpcs["act"]({"action": "stop", "args": {"run": run["run"]}, "task": x, "board": run["board"]})
     assert "refused" not in stopped and Desk(office, "alex").task("X")["status"] != "working"
+
+
+def test_the_board_moves_only_once_nothing_of_this_team_is_left_to_send(office, tmp_path, monkeypatch):
+    reads_fail = [False]
+    rpcs, tools, state, _ = _registered(office, tmp_path, monkeypatch, {"key": "lin_api_sam"}, reads_fail, [None], [])
+    x = Desk(office, "alex").act("launch", title="X", assignee="sam")["tasks"][0]["id"]
+    [run] = rpcs["act"]({"action": "agent", "task": x})["launch"]
+    assert rpcs["attach"]({"run": run["run"], "session": "sams-chat"})["yours"]
+    reads_fail[0] = True  # Linear cannot be reached as the agent hands its work in
+    assert "Saved" in json.loads(tools["team_board_finish"]({"result": "DONE"}, session_id="sams-chat"))["message"]
+    reads_fail[0] = False
+    # Its agent is done, but its result is still to be handed in: the board stays until it is.
+    assert "still being sent" in rpcs["connect"]({"name": "Elsewhere"})["refused"]
+    assert state.get("owner")["team"] == "team-1"
+    assert rpcs["connect"]({"team": "team-1"})["me"] == "sam"  # Linear answers (connecting again reads at once)
+    assert Desk(office, "alex").task("X")["result"] == "DONE"
+    assert rpcs["connect"]({"name": "Elsewhere"})["board"] != "team-1"

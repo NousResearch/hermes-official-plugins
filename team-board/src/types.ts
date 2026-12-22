@@ -80,6 +80,8 @@ export interface BoardView {
   problem?: string
   /** Which board this is: its Linear team, or "sample". */
   board: string
+  /** Rises with every Connect: an answer with a lower one is from before, and is never shown over a newer board. */
+  connection: number
 }
 
 export interface Launch {

@@ -274,6 +274,10 @@ class LinearStore:
     def _outbox(self) -> Path:
         return self._own("outbox.json")
 
+    def sending(self) -> bool:
+        """Whether a change of this person's is still waiting to reach Linear."""
+        return self._outbox.exists()
+
     def _own(self, name: str) -> Path:
         """Per person: another Linear key on the same computer must not find someone else's unsent plan."""
         folder = self._folder / self.me

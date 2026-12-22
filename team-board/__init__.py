@@ -83,8 +83,10 @@ def register(ctx) -> None:
 
     def connection(team_id: str, secret: str) -> LinearTeam:
         # What it keeps is filed under the team and the person Linear says the key belongs to.
-        return LinearTeam(store(team_id, secret), Mind(ask), runs, memory=Scoped(ctx.state, team_id),
+        made = LinearTeam(store(team_id, secret), Mind(ask), runs, memory=Scoped(ctx.state, team_id),
                           switches=switches, spawn=spawn, owner=ctx.state)
+        made.number = int(ctx.state.get("connections", 0) or 0)
+        return made
 
     def team():
         """The connected Linear team, or the sample one until there is a connection.
@@ -192,8 +194,12 @@ def register(ctx) -> None:
                 # old connection carries on as it was; once it passes, the old one does nothing more.
                 check(chosen)
                 ctx.state.set("owner", {"team": chosen, "viewer": me, "name": name})
+                ctx.state.set("connections", int(ctx.state.get("connections", 0) or 0) + 1)
 
-            (old.replace if old else lambda step: step())(commit)
+            if old:
+                old.replace(commit, moving=old.team_id != chosen)
+            else:
+                commit()
             live[:] = [connection(chosen, secret)]
             try:
                 ctx.set_config("team", chosen)  # only the copy Settings shows

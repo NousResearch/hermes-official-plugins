@@ -83,7 +83,7 @@ class SampleTeam:
             self._advance()
             online = {p.id: p.id not in OFFLINE for p in TEAM}
             return {**render(self.board, me, [live.run.public() for live in self._live.values()], online, self._advice),
-                    "sample": True, "board": "sample"}
+                    "sample": True, "board": "sample", "connection": -1}
 
     def act(self, me: str, action: str, task: str | None, args: dict) -> dict:
         with self._lock:

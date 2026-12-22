@@ -17,7 +17,7 @@ import { field, solid, text } from './look'
 import { type Act, Panel } from './panel'
 import { PersonDetail } from './people'
 import { Card, OrgTree } from './tree'
-import type { BoardView, Task } from './types'
+import type { BoardView, Orders, Task } from './types'
 
 const PATH = '/team-board'
 /** Auto-start and "I'm online" run on this, whether or not the page is open. */
@@ -32,8 +32,23 @@ function Page() {
   const [busy, setBusy] = useState(false)
   const key = ['team-board', as]
 
+  /** The newer of an answer and what is on screen: an answer from an older connection never replaces a newer board. */
+  const newest = (next: BoardView): BoardView => {
+    const shown = queryClient.getQueryData<BoardView>(key)
+
+    return shown && shown.connection > next.connection ? shown : next
+  }
+
+  /** Show a board Connect answered with, unless a newer one is already on screen. Whether it was shown. */
+  const install = (next: BoardView): boolean => {
+    const shown = newest(next) // and an older answer still on its way is not shown over it: see the board query
+    queryClient.setQueryData(key, shown)
+
+    return shown === next
+  }
+
   const { data: last, error } = useQuery<BoardView>({
-    queryFn: () => api.board(as),
+    queryFn: async () => newest(await api.board(as)),
     queryKey: key,
     refetchInterval: 2000,
     // A refusal is an answer, not a failure: show it at once instead of retrying behind the last picture.
@@ -53,13 +68,14 @@ function Page() {
 
     try {
       const next = await request()
+      // Chats to open or stop are always followed; only the picture is skipped when the page has moved on.
+      follow(next as Partial<Orders>)
 
-      // An answer from the board this click was made on. Once the page shows another board, it is not shown.
       if (queryClient.getQueryData<BoardView>(key)?.board !== board) {
         return null
       }
 
-      queryClient.setQueryData(key, next)
+      queryClient.setQueryData(key, newest(next))
 
       return next
     } catch (e) {
@@ -75,7 +91,6 @@ function Page() {
     // What the person was looking at when they clicked, so a click on an older picture is not acted on.
     const seen = queryClient.getQueryData<BoardView>(key)?.tasks.find(t => t.id === task)?.version
     const next = await update(() => api.act(board, as, action, task, { ...args, seen }))
-    follow(next ?? {})
 
     return next
   }
@@ -99,7 +114,7 @@ function Page() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520, padding: 24 }}>
         {side?.kind === 'connect' ? (
-          <Connect board={null} onBack={() => setSide(null)} onDone={next => (queryClient.setQueryData(key, next), setSide(null))} />
+          <Connect board={null} onBack={() => setSide(null)} onDone={next => (install(next), setSide(null))} />
         ) : (
           <>
             <p style={{ color: text.quiet, fontSize: 13, margin: 0 }}>
@@ -129,8 +144,9 @@ function Page() {
         board={board}
         onBack={() => setSide(null)}
         onDone={next => {
-          queryClient.setQueryData(key, next)
-          setSide({ id: next.me, kind: 'person' })
+          if (install(next)) {
+            setSide({ id: next.me, kind: 'person' })
+          }
         }}
       />
     )

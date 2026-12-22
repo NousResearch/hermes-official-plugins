@@ -16,7 +16,7 @@ def tree(r):
 def test_a_subagent_that_ends_before_it_was_announced_does_not_run_forever():
     r = runs()
     r.start("claim", "task", "sam", swarm=True)
-    r.attach("claim", "chat", "sam")
+    r.attach("claim", "chat")
     r.on_stop("child")
     r.on_spawn("chat", "child")
     r.on_stop("chat")
@@ -27,7 +27,7 @@ def test_a_compressed_chat_is_still_the_same_agent_after_a_restart():
     kept = {}
     r = runs(kept)
     r.start("claim", "task", "sam", swarm=False)
-    r.attach("claim", "chat", "sam")
+    r.attach("claim", "chat")
     r.on_tool("chat-2", "chat")
     r.on_spawn("chat-2", "child")
     r = runs(kept)
@@ -43,6 +43,6 @@ def test_a_chat_is_asked_for_again_only_when_nobody_opened_it():
     r.start("claim", "task", "sam", swarm=True)
     assert r.offer("sam") == [("claim", "task", True)] and r.offer("sam") == []
     now[0] += 61
-    assert r.offer("sam") and r.attach("claim", "chat", "sam")
+    assert r.offer("sam") and r.attach("claim", "chat")
     now[0] += 61
-    assert r.offer("sam") == [] and r.attach("claim", "chat", "sam") and not r.attach("claim", "other", "sam")
+    assert r.offer("sam") == [] and r.attach("claim", "chat") and not r.attach("claim", "other")

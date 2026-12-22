@@ -132,19 +132,16 @@ class Runs:
                 start.offered_at = now
             return [(claim, s.task, s.swarm) for claim, s in due]
 
-    def attach(self, claim: str, session: str, person: str) -> bool:
-        """Give one of this person's starts to a chat. False when it was taken back, is someone else's, or another
-        chat already has it."""
+    def attach(self, claim: str, session: str) -> bool:
+        """Give a start to a chat. False when it was taken back or another chat already has it. (Only one person's
+        starts can exist on a Hermes at a time: see LinearTeam._belongs_here.)"""
         with self._lock:
-            start = self._starts.get(claim)
-            if start is not None and start.person == person:
-                del self._starts[claim]
+            if (start := self._starts.pop(claim, None)) is not None:
                 self._runs[claim] = Run.begin(start.task, start.person, session, self._clock())
                 self._now[session] = session
                 self._keep()
             run = self._runs.get(claim)
-            return (run is not None and run.person == person and session in run.agents
-                    and run.agents[session].parent is None)
+            return run is not None and session in run.agents and run.agents[session].parent is None
 
     def end(self, claims: set[str], *, stop: bool = True) -> None:
         """Forget these starts. Chats still on them wait here to be stopped by their person's page, unless the chat

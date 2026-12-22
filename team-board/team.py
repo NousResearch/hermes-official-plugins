@@ -182,7 +182,7 @@ class LinearTeam:
             except LinearError:
                 return False  # the start is kept and offered again later
             # Reading Linear just now already ended every start whose task is no longer this start's.
-            return self._runs.attach(run, session, self._store.me)
+            return self._runs.attach(run, session)
 
     def finish_from(self, session: str, result: str) -> str:
         """The agent hands its own task back. Nothing is written until Linear confirms it is still this agent's."""

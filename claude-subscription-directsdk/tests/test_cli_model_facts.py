@@ -81,8 +81,6 @@ def _load_plugin(home, monkeypatch):
     return providers.get_provider_profile(PLUGIN_NAME)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the CLI the plugin finds at import is one executable path; a .cmd "
-                    "stand-in does not answer the picker handshake on Windows CI")
 def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_process(tmp_path, monkeypatch):
     capture = tmp_path / "turn.json"
     body = HEAD + FAKE.replace(
@@ -123,7 +121,12 @@ def test_aliases_follow_the_installed_claude_code_and_stay_frozen_for_the_proces
     # Mid-process, a new answer, a replaced binary and a client on another binary change nothing: route and window
     # stay paired on the process's first read.
     monkeypatch.setenv("PICKER", json.dumps([dict(PICKER[1], resolvedModel="claude-opus-5-5")]))
-    native.write_text(native.read_text() + "\n# replaced by an update\n")
+    # A new file for the same path. The .cmd stand-in stays one line: with a second line (even a silent `@rem`) its
+    # turns failed on Windows CI (`error_max_turns`); the POSIX one takes a Python comment.
+    if os.name == "nt":
+        native.write_text(native.read_text().replace('" "', '"  "', 1))
+    else:
+        native.write_text(native.read_text() + "\n# replaced by an update\n")
     other = [sys.executable, str(tmp_path / "other-claude.py")]
     (tmp_path / "other-claude.py").write_text(body)
     for binary in (None, other):

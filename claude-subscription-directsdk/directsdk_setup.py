@@ -1293,7 +1293,7 @@ def _ask_usage(resolved, child, exported, upstream, timeout):
     if isinstance(limits, dict):
         return limits, None
     if not body.get("rate_limits_available"):
-        return None, NO_LOGIN_USAGE
+        return None, TOKEN_LOGIN_USAGE if child.get(OAUTH_TOKEN_ENV) else NO_LOGIN_USAGE
     if child.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         # Measured on 2.1.302: with nonessential traffic off the CLI answers rate_limits: null.
         return None, "Claude Code skips the usage fetch with nonessential traffic off (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is exported)"
@@ -1451,8 +1451,11 @@ def relay(upstream, timeout, **kwargs):
     return Admission(upstream.url, timeout, proxy=upstream.proxy, context=upstream.context, **kwargs)
 
 
-# What the usage probe says when Claude Code reports no plan limits for the login; a token login answers the same.
+# What the usage probe says when Claude Code reports no plan limits for the login. It answers the same for no login
+# and for a working token login (#1062), so the child's env tells the two apart.
 NO_LOGIN_USAGE = "no Claude subscription login found (run `claude` and log in)"
+TOKEN_LOGIN_USAGE = ("Claude Code reports no plan limits for a `claude setup-token` login (CLAUDE_CODE_OAUTH_TOKEN); "
+                     "see them at https://claude.ai/settings/usage")
 
 
 def check_extra_usage(resolved, env, upstream, timeout=8):

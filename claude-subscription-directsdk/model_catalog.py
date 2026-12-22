@@ -72,12 +72,19 @@ def _route_base(base):
     return base
 
 
+# The family aliases whose target the installed Claude Code decides (cli_facts); every other short name is pinned.
+FAMILY_ALIASES = ('opus', 'sonnet', 'haiku', 'fable')
+
+
 def _canonical(model, facts=None):
     """The model id ``model`` names: a family alias follows the installed Claude Code (``facts``, see cli_facts)
-    when it has answered for that alias, else the pinned ALIASES."""
+    when it has answered for that alias (never onto an access-gated model), else the pinned ALIASES."""
     base = _route_base(model.removesuffix('[1m]'))
     installed = (facts or {}).get('aliases') or {}
-    return installed.get(base) or ALIASES.get(base, base), base in installed
+    target = installed.get(base) if base in FAMILY_ALIASES else None
+    if not isinstance(target, str) or target in ACCESS_GATED:
+        target = None
+    return target or ALIASES.get(base, base), target is not None
 
 
 def native_model(model, facts=None):

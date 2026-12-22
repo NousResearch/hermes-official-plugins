@@ -132,28 +132,13 @@ def _take_lock(path):
 
 def _version(argv, env):
     try:
-        out = subprocess.run(argv + ['--version'], capture_output=True, text=True, encoding='utf-8', errors='replace',
-                             timeout=20, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs()).stdout
+        run = subprocess.run(argv + ['--version'], capture_output=True, text=True, encoding='utf-8', errors='replace',
+                             timeout=20, env=env, stdin=subprocess.DEVNULL, **no_window_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
+    out = run.stdout if run.returncode == 0 else ''
     match = re.search(r'\d+\.\d+\.\d+', out or '')
     return match.group(0) if match else None
-
-
-def _npm_modules(exe):
-    """The ``node_modules`` folder holding the npm copy of Claude Code that ``exe`` runs, or None.
-
-    A symlink into the package (npm on POSIX), or npm's shim files next to it: Windows npm writes ``claude.cmd``
-    into ``node_modules/.bin`` (a ``--prefix`` copy) or next to ``node_modules`` (a global copy)."""
-    real = Path(os.path.realpath(exe))
-    for package in real.parents:
-        if package.name == 'claude-code' and package.parent.name == '@anthropic-ai' and package.parent.parent.name == 'node_modules':
-            return package.parent.parent
-    folder = real.parent
-    for modules in ((folder.parent,) if folder.name == '.bin' else ()) + (folder / 'node_modules',):
-        if modules.name == 'node_modules' and (modules / '@anthropic-ai' / 'claude-code').is_dir():
-            return modules
-    return None
 
 
 def _dedicated_prefix(prefix):
@@ -166,8 +151,10 @@ def _dedicated_prefix(prefix):
         data = json.loads(manifest.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return False
-    return (isinstance(data, dict) and set(data) <= {'dependencies'}
-            and set(data.get('dependencies') or {}) <= {PACKAGE})
+    deps = data.get('dependencies') if isinstance(data, dict) else None
+    # What `npm install --prefix <dir>` writes: that one dependency at a caret range. An exact pin is someone's choice.
+    return (set(data) <= {'dependencies'} and isinstance(deps, dict) and set(deps) <= {PACKAGE}
+            and all(isinstance(spec, str) and spec.startswith(('^', '~')) for spec in deps.values()))
 
 
 def _same(a, b):
@@ -177,7 +164,7 @@ def _same(a, b):
 def update_command(resolved, env):
     """The command that updates the Claude Code ``resolved`` runs: its own ``claude update``, except for an npm copy
     outside npm's global folder, which npm updates in place. None when no npm (or no registry answer) can update it."""
-    modules = _npm_modules(resolved[0])
+    modules = cli_facts.npm_modules(resolved[0])
     if modules is None:
         return resolved + ['update']
     home = env.get('USERPROFILE' if os.name == 'nt' else 'HOME') or ''
@@ -193,9 +180,10 @@ def update_command(resolved, env):
     if not re.fullmatch(r'\d+\.\d+\.\d+', latest):
         return None
     prefix = modules.parent
-    if not (os.name != 'nt' and prefix.name == 'lib') and not _dedicated_prefix(prefix):
+    global_layout = os.name != 'nt' and prefix.name == 'lib' and not (prefix / 'package.json').exists()
+    if not global_layout and not _dedicated_prefix(prefix):
         return None  # a project's own dependency: its package.json pins it, not the plugin
-    if os.name != 'nt' and prefix.name == 'lib':
+    if global_layout:
         # A global-layout tree (<prefix>/lib/node_modules) under a prefix npm's config does not name.
         return [npm, 'install', '--global', '--prefix', str(prefix.parent), f'{PACKAGE}@{latest}']
     return [npm, 'install', '--prefix', str(prefix), f'{PACKAGE}@{latest}']
@@ -210,18 +198,21 @@ def _npm_answer(argv, env):
 
 
 def _update(command, env, version):
-    folder = cli_facts.state_dir(create=True)
-    if folder is None:
-        return
-    lock = _lock_path(folder)
-    with _in_process:
-        if not _take_lock(lock):
+    try:
+        folder = cli_facts.state_dir(create=True)
+        if folder is None:
             return
-        try:
-            _update_locked(folder, command, env, version)
-        finally:
-            with suppress(OSError):
-                lock.unlink()
+        lock = _lock_path(folder)
+        with _in_process:
+            if not _take_lock(lock):
+                return
+            try:
+                _update_locked(folder, command, env, version)
+            finally:
+                with suppress(OSError):
+                    lock.unlink()
+    except Exception:  # a background update never surfaces
+        _logger.debug('claude-subscription-directsdk: Claude Code update failed', exc_info=True)
 
 
 def _update_locked(folder, command, env, version):

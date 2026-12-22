@@ -17,7 +17,6 @@ try:
     from . import directsdk as _directsdk
     from . import directsdk_setup as _directsdk_setup
     from . import login_pool as _login_pool
-    from . import cli_facts as _cli_facts
     from . import cli_update as _cli_update
 except ImportError:
     from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
@@ -26,7 +25,6 @@ except ImportError:
     import directsdk as _directsdk
     import directsdk_setup as _directsdk_setup
     import login_pool as _login_pool
-    import cli_facts as _cli_facts
     import cli_update as _cli_update
 
 logger = logging.getLogger(__name__)
@@ -35,7 +33,12 @@ logger = logging.getLogger(__name__)
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
-_facts_at_start = _cli_facts.load(_found) if _found else None
+# The same per-process snapshot the requests and the context window read (installed_facts), so a /model alias picks
+# the model the requests send.
+try:
+    _facts_at_start = _directsdk_setup.installed_facts(refresh=False) if _found else None
+except Exception:  # never fail the provider's registration over the facts file
+    _facts_at_start = None
 
 
 # A `limits[]` kind maps to a fixed label; a model-scoped limit reads "<model> week" (Fable's own
@@ -157,7 +160,8 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     model_metadata = MODEL_METADATA
 
     def get_model_context_length(self, model):
-        # An alias answers for the model the installed Claude Code resolves it to (a file read, no spawn).
+        # An alias answers for the model the installed Claude Code resolves it to: the process's frozen snapshot, which
+        # the requests read too, so the window and the route always agree (a stat-only read, no spawn).
         route = native_model(model, _directsdk_setup.installed_facts(refresh=False))
         pinned = self.model_metadata.get(route, {}).get('context_window')
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
@@ -321,7 +325,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
     fallback_models=PICKER_ROUTES,
     # Core's /model resolves these before the request reaches the plugin, so they follow the installed Claude Code's
-    # own aliases as recorded when this process started (cli_facts), else the pinned table.
+    # own aliases from this process's snapshot (installed_facts), else the pinned table.
     model_aliases={alias: native_model(alias, _facts_at_start) for alias in
                    {**ALIASES, **((_facts_at_start or {}).get('aliases') or {})}},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.

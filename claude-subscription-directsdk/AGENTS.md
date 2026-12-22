@@ -24,11 +24,13 @@ as too large, but this conversation is only 128K" error that blames the server.
   1M one.
 - Discovery lists every model the CLI advertises; the pinned table adds metadata only. Never
   filter the picker down to the table.
-- The installed Claude Code's own `initialize` answer (recorded per binary by `cli_facts`) decides where a
-  family alias goes and the thinking policy of every model it answered for; the pinned tables below are the
-  fallback until it has answered, and the only source of `[1m]` windows. The request path only reads that
-  file (`installed_facts`); discovery and one background refresh per binary write it. Never send a model the
-  installed CLI's alias table predates when it has answered.
+- The installed Claude Code's own `initialize` answer (recorded per binary AND login by `cli_facts`) decides where
+  a family alias goes, its effort levels, and the thinking policy of models the pinned table does not pin (for pinned
+  models the table wins). The pinned tables below are the fallback, and the only source of `[1m]` windows. A process
+  reads it once per (profile, login, binary) and freezes it (`installed_facts`): `get_model_context_length` and the
+  Client's `native_model` must read the same snapshot, or the window and the route split. The read is stat-only
+  (no `--version`, no handshake); discovery and one background refresh per binary write the file for the next
+  process. Never reuse one login's answer for another.
 - Discovery reads the account's own picker, which Claude Code serves only first-party (behind any
   `ANTHROPIC_BASE_URL` it logs `[servedCatalog] off (not_first_party)`). The `initialize`
   handshake therefore runs without the relay unless the environment carries an auth/backend

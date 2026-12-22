@@ -8,9 +8,9 @@ fails a request, never runs at import, and an exported ``DISABLE_AUTOUPDATER`` (
 sets it only inside its children) skips it.
 
 ``claude update`` updates the install it was set up as. For a copy npm put somewhere other than npm's global folder
-(a ``--prefix <dir>`` install, or a global install under a prefix npm's current config does not name) it updates the
-npm global folder instead, or fails there (measured on 2.1.346), so npm updates that copy in its own folder, to the
-exact version the registry names as newest.
+it updates the npm global folder instead, or fails there (measured on 2.1.346). Only with positive evidence, npm's
+link to a user-owned global-layout copy (``npm_global_prefix``), does npm update that copy in its own prefix, to the
+exact version the registry names as newest; any other such copy is skipped and logged.
 """
 import json
 import logging
@@ -141,52 +141,62 @@ def _version(argv, env):
     return match.group(0) if match else None
 
 
-def _dedicated_prefix(prefix):
-    """Whether ``prefix`` is a folder that holds only Claude Code (``npm install --prefix <dir>`` writes a
-    package.json naming just it), not a project whose package.json and lockfile an install would rewrite."""
-    manifest = prefix / 'package.json'
-    if not manifest.exists():
-        return True
-    try:
-        data = json.loads(manifest.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return False
-    deps = data.get('dependencies') if isinstance(data, dict) else None
-    # What `npm install --prefix <dir>` writes: that one dependency at a caret range. An exact pin is someone's choice.
-    return (set(data) <= {'dependencies'} and isinstance(deps, dict) and set(deps) <= {PACKAGE}
-            and all(isinstance(spec, str) and spec.startswith(('^', '~')) for spec in deps.values()))
-
-
 def _same(a, b):
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
+SYSTEM_PREFIXES = ('/usr', '/usr/local', '/opt/homebrew')
+
+
+def npm_global_prefix(exe):
+    """``<P>`` when ``exe`` is npm's own link to a global-layout copy of Claude Code that the user owns:
+    ``<P>/bin/claude`` is a symlink into ``<P>/lib/node_modules/@anthropic-ai/claude-code``, and ``<P>`` is writable by
+    this user, owned by them and not a system prefix. Anything else (a Windows shim, a project's node_modules, a
+    managed or ambiguous layout) is None: npm is never run on a guess."""
+    if os.name == 'nt' or not os.path.islink(exe):
+        return None
+    link = Path(os.path.abspath(exe))
+    package = Path(os.path.realpath(exe)).parent.parent  # .../@anthropic-ai/claude-code/bin/<binary>
+    prefix = link.parent.parent
+    try:
+        if (link.parent.name != 'bin' or link.name != 'claude'
+                or package != prefix.joinpath('lib', 'node_modules', *cli_facts.PACKAGE_PARTS).resolve()):
+            return None
+        owner = prefix.stat().st_uid
+    except OSError:
+        return None
+    if owner == 0 or owner != os.getuid() or not os.access(prefix, os.W_OK):
+        return None
+    if str(prefix.resolve()) in SYSTEM_PREFIXES or str(prefix) in SYSTEM_PREFIXES:
+        return None
+    return prefix
+
+
 def update_command(resolved, env):
-    """The command that updates the Claude Code ``resolved`` runs: its own ``claude update``, except for an npm copy
-    outside npm's global folder, which npm updates in place. None when no npm (or no registry answer) can update it."""
-    modules = cli_facts.npm_modules(resolved[0])
+    """The command that updates the Claude Code ``resolved`` runs, or None to leave it alone.
+
+    Claude Code's own ``claude update``, except for npm copies outside npm's global folder, which it misses (it
+    updates npm's global folder instead; measured on 2.1.346). Of those, only npm's link to a user-owned
+    global-layout copy (``npm_global_prefix``) is updated, by npm, in that prefix, to the exact newest version;
+    any other (a ``--prefix`` folder, a project's node_modules) is skipped."""
+    exe = resolved[0]
+    modules = cli_facts.npm_modules(exe)
     if modules is None:
         return resolved + ['update']
     home = env.get('USERPROFILE' if os.name == 'nt' else 'HOME') or ''
     if home and _same(modules.parent, Path(home) / '.claude' / 'local'):
         return resolved + ['update']  # Claude Code's own local install, which `claude update` manages
     npm = shutil.which('npm', path=env.get('PATH') or os.defpath)
-    if npm is None:
-        return None
-    root = _npm_answer([npm, 'root', '-g'], env)
+    root = _npm_answer([npm, 'root', '-g'], env) if npm else ''
     if root and _same(root, modules):
         return resolved + ['update']
+    prefix = npm_global_prefix(exe) if npm else None
+    if prefix is None:
+        return None
     latest = _npm_answer([npm, 'view', PACKAGE, 'version'], env)
     if not re.fullmatch(r'\d+\.\d+\.\d+', latest):
         return None
-    prefix = modules.parent
-    global_layout = os.name != 'nt' and prefix.name == 'lib' and not (prefix / 'package.json').exists()
-    if not global_layout and not _dedicated_prefix(prefix):
-        return None  # a project's own dependency: its package.json pins it, not the plugin
-    if global_layout:
-        # A global-layout tree (<prefix>/lib/node_modules) under a prefix npm's config does not name.
-        return [npm, 'install', '--global', '--prefix', str(prefix.parent), f'{PACKAGE}@{latest}']
-    return [npm, 'install', '--prefix', str(prefix), f'{PACKAGE}@{latest}']
+    return [npm, 'install', '--global', '--prefix', str(prefix), f'{PACKAGE}@{latest}']
 
 
 def _npm_answer(argv, env):
@@ -233,7 +243,8 @@ def _update_locked(folder, command, env, version):
         # Stamped before it runs: an update that dies with this process is not retried by every later one.
         _write(folder / STAMP, record)
         if command is None:
-            record['outcome'] = 'skipped: npm could not be asked to update this npm copy of Claude Code'
+            record['outcome'] = ('skipped: an npm copy that `claude update` would miss and that is not npm\'s link '
+                                 'to a global prefix you own; update it yourself')
         else:
             record.update(_run(command, child, folder / OUTPUT))
             record['after'] = _version(resolved, child)
@@ -257,8 +268,8 @@ def _update_locked(folder, command, env, version):
             _logger.info('claude-subscription-directsdk: Claude Code %s is current for plugin %s (%s)', before, version,
                          record.get('last_line') or 'no output')
         else:
-            _logger.warning('claude-subscription-directsdk: Claude Code update for plugin %s did not complete (%s; %s); '
-                            'run `claude update` yourself', version, record['outcome'], record.get('last_line') or '')
+            _logger.warning('claude-subscription-directsdk: Claude Code update for plugin %s did not complete (%s%s)',
+                            version, record['outcome'], '; ' + record['last_line'] if record.get('last_line') else '')
     except Exception:
         _logger.debug('claude-subscription-directsdk: Claude Code update failed', exc_info=True)
 

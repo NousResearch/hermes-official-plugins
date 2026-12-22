@@ -1115,8 +1115,9 @@ class Client:
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
         try:
-            # What the installed Claude Code says about its models: a file read, never a spawn on this path.
-            facts = installed_facts(self.command, self.env)
+            # What the installed Claude Code says about its models, for this client's login: this process's frozen
+            # snapshot (the one the profile sized the context window from), a stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env, login=self._login, profile_login=self.env is None)
             body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:

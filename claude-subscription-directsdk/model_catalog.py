@@ -128,9 +128,18 @@ def names_foreign_model(model):
 
 
 def _installed_row(canonical, facts):
-    """The installed CLI's thinking facts for one model, or None when it never answered for it."""
+    """The installed CLI's thinking facts for a model the pinned table does not know, else None. For a pinned model
+    (or a family the table marks mandatory-thinking) the table wins: it never sends `disabled` to a model it knows
+    400s on it, whatever a picker row says."""
+    if canonical in CONTEXT_WINDOWS or canonical.startswith(MANDATORY_THINKING) or canonical in NO_ADAPTIVE_THINKING:
+        return None
     row = ((facts or {}).get('models') or {}).get(canonical)
     return row if isinstance(row, dict) else None
+
+
+def _effort_row(canonical, facts):
+    row = ((facts or {}).get('models') or {}).get(canonical)
+    return row if isinstance(row, dict) else {}
 
 
 def accepts_thinking_disable(model, facts=None):
@@ -159,7 +168,7 @@ def supported_effort(model, effort, facts=None):
     """``effort``, or the highest level the installed CLI lists for this model below it (Opus 4.6 has no
     `xhigh`). Unchanged when the CLI lists no levels for the model or the level is unknown."""
     canonical = _canonical(model, facts)[0] if isinstance(model, str) else ''
-    levels = (_installed_row(canonical, facts) or {}).get('efforts')
+    levels = _effort_row(canonical, facts).get('efforts')  # effort levels are the CLI's, pinned or not
     if not levels or effort in levels or effort not in EFFORT_ORDER:
         return effort
     lower = [level for level in EFFORT_ORDER[:EFFORT_ORDER.index(effort)] if level in levels]

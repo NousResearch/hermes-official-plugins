@@ -186,6 +186,27 @@ class HermesTurnHookTests(unittest.TestCase):
                 self.assertIn("push", [t["platform"] for t in _resolve_delivery_targets(create_job("x", "every 1h", deliver=deliver))])
                 self.assertEqual(self.cron_notifications(deliver), [])
 
+    def write_push_settings(self, **settings):
+        """``platforms.push`` settings in this test's config.yaml (the hooks reload it on change)."""
+        lines = "".join(f"    {key}: {value}\n" for key, value in settings.items())
+        (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text(
+            f"plugins:\n  enabled: [{PUSH.name}]\nplatforms:\n  push:\n{lines}")
+
+    @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
+    def test_quiet_native_deliveries_holds_back_the_push_only_when_every_target_notifies_natively(self):
+        telegram = {"platform": "telegram", "chat_id": "42"}
+        # Off by default: a cron run delivered to Telegram still pushes.
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
+        self.write_push_settings(quiet_native_deliveries="true")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
+        # Nothing else that notifies through the push changes.
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+        self.assertEqual(self.cron_notifications("push"), [])
+        # ``local`` only keeps the output; Telegram's own notification still reaches the user.
+        self.assertEqual(self.cron_notifications("local,origin", origin=telegram), [])
+        self.write_push_settings(quiet_native_deliveries="false")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
+
     def test_a_cron_run_whose_origin_falls_back_to_another_home_channel_notifies(self):
         with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_HOME_CHANNEL": "42"}):
             from cron.jobs import create_job

@@ -101,7 +101,21 @@ platforms:
     quiet_while_active: false  # true: hold back reply pushes while active at the computer
 ```
 
-Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back. Edits to `active_seconds` and `quiet_while_active` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
+Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back by `quiet_while_active`.
+
+### Cron jobs that already notify elsewhere
+
+A finished cron run also sends a `delivery` push by default, even when the job delivers to a platform whose own app notifies (Telegram, Discord, Slack and the others in `NATIVELY_NOTIFYING`), so the same result arrives twice on a phone with both apps. To skip the push for those runs:
+
+```yaml
+platforms:
+  push:
+    quiet_native_deliveries: true   # default false
+```
+
+A run is held back only when every platform it delivers to notifies natively (`local`, which only keeps the output, does not count). Jobs that deliver to `push`, to a Bot Chat, or only to `local` notify as before, and failure notices a job sends with `failure_deliver: push` are separate deliveries and are not affected. Each held-back run is logged at `INFO` with the job id and platforms.
+
+Edits to `active_seconds`, `quiet_while_active` and `quiet_native_deliveries` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
 
 ## Known gaps
 

@@ -2,6 +2,163 @@
 
 ## [Unreleased]
 
+### Added
+
+- `session_unlisted_versions` setting (`honor`, the default; `self-test`; `force`): what session mode does on a Claude
+  Code release `session_versions` does not name. `honor` runs it per-call, as before. `self-test` tests that binary
+  first, offline and in the background (a loopback upstream, a throwaway home, no login; one Hermes-shaped
+  conversation per-call and kept, every request compared byte for byte), keeps processes on it once it passes, and
+  keeps the verdict per binary, plugin version and platform; until then, and on a fail (twice), per-call with the
+  reason logged. On Linux the test runs in network and pid namespaces of its own where they are allowed. `force`
+  keeps processes on any release with one warning. On a release not on the list a kept process's first request is
+  held to per-call's own build too, and each kept step is still checked before upstream.
+- Session mode (`session_mode`, default on; `max_sessions`, default 4): one Claude Code process per Hermes agent, kept
+  alive between model calls. Hermes' tools are an SDK MCP server inside the plugin, so Claude Code never runs one, and
+  a tool round no longer pays a process start and a history replay (0.5 to 1.0 s offline, growing with history; 0.03 s
+  kept). Upstream requests are byte-identical to a fresh process's, so caching and cost do not change. Restarts and
+  replays on any divergence; auxiliary, tool-less, concurrent and over-the-cap calls run one-shot. The inert MCP helper
+  process and its manifest file are gone.
+- Tool calls stream as Claude writes them: the name at once (Hermes shows "Preparing <tool>"), then the arguments (#326).
+
+### Changed
+
+- Claude Code's "The user hasn't heard from you in a while" reminder is off (`CLAUDE_CODE_SILENT_TURN_REMINDER=0`). Native added it after five tool steps without text, on the next user turn when replayed and mid-turn when kept, so session mode sent different requests from per-call on every long turn. Requests from sessions with such turns change once; the cached prefix moves on the first request after the update.
+- `max_concurrent` does not count a kept session process between its steps; `max_sessions` bounds those.
+
+### Fixed
+
+- Session mode: a `/steer` handed to a kept process carries the same not-typed mark, as a kept process's new turn and every frame of a launch's replay already do, so an `@word` or a command name in it reaches Claude as per-call sends it (#852).
+- Session mode: a kept process's place against `max_sessions` is taken under the lock before the launch, so agents
+  starting together can no longer all pass the check and keep more processes than the cap (with `max_sessions: 1`,
+  three agents kept three). The place is given back however the launch ends, a relay that cannot start included. A
+  client dropped without `close()` no longer keeps its process for the idle hour: the idle timer holds no reference to
+  the client and a finalizer ends the process when the client is collected. A `close()` that lands while a step is
+  finishing cannot publish a kept process on the closed client, and resuming a kept process no longer reaps it behind
+  the reader thread's back.
+- Session mode: ending the process of a client dropped without `close()` no longer runs inside the garbage
+  collection that freed the client. The collection can land on any thread, one holding the `max_sessions` lock
+  included, so the end took that lock again and that thread hung. The finalizer now only queues the process, and one
+  reaper thread, started with the first client, ends it and gives its place back. At `max_sessions` an idle kept
+  process is ended only when that frees a place: with `max_sessions: 0`, or a lower cap that processes serving a step or
+  holding a parked call already meet, the step runs per-call and no other process is ended. A process kept before
+  `max_sessions` was set to 0 ends at its next step, as with `session_mode` off; it used to be resumed, since a resume
+  asks for no place.
+- Session mode: a kept process whose own history no longer lines up with Hermes' frames (a row more or fewer, a role
+  out of place) is refused before upstream and the step replays into a new process, as a request that does not extend
+  the previous one is. Before, that request went upstream with native's own tool-result shape in the replayed rows. A
+  fresh process's first request, the replay itself, still forwards as native built it.
+- Session mode: a `cancel()` or `close()` that lands while a finished step's process becomes the kept session ends that
+  process. A `cancel()` also fails the step with the cancellation error; a `close()` leaves the step's answer standing,
+  as it leaves every call in flight (#378). Ownership moves from the request to the client under both
+  locks, so a stop finds one owner or the other; before, it could find neither and the process stayed kept.
+- Session mode: writing a parked call's result to Claude Code is bounded by the request timeout, as sending a frame
+  is. A Claude Code that stops reading its input no longer holds a large tool result's write until someone cancels:
+  the process ends and the step raises `Claude request timed out`.
+- Session mode: a kept process that exits while idle gives its relay and its place against `max_sessions` back at
+  once. Before, it held both until its agent's next step, `close()` or the idle hour, so with the cap reached the
+  next agent ran per-call beside a dead process.
+- Session mode: a launch that fails after its relay is up and before Claude Code starts (the launch directory cannot
+  be made) closes that relay. Before, its listener and thread stayed for the life of the Hermes process.
+- Session mode: a `/steer` after a tool round continues the kept process instead of restarting it. The steer goes to
+  Claude Code's input before the tool results, so it reads both and sends one request; it holds the steer as a system
+  row of its own ("The user sent a new message while you were working: ..."), which the relay puts back as the text
+  block after the results where Hermes has it, in that request and in every later one. The bytes are per-call's
+  (checked on 2.1.292, 2.1.322 and 2.1.323 with one, two and three parked calls). A steer row the relay cannot match
+  to Hermes' steer is refused before upstream and the step replays into a new process; a steer of more than one text
+  block restarts at once. Before, every steer restarted the process and replayed the whole history: at round 200 the
+  steer step took 1.0 to 1.2 s locally, now 0.04 to 0.05 s (per-call: 0.9 to 1.1 s; offline bench, `--steer 50,200`).
+- Session mode: every restart of a kept process logs its reason at debug level (`launch`: the model, tools, effort,
+  system prompt or environment changed; `edited`: history before the new frame changed, as in a compaction; `results`:
+  the tool results do not match the parked calls; `steer`: a steer the process cannot carry; `exited`; `diverged`: the
+  relay refused the request before upstream), so a rising restart rate shows in `hermes logs`. The divergence line
+  moved from info to debug with the others.
+- Session mode keeps memory where it pays (maintainer review of #361). A conversation keeps a process only after
+  `session_min_rounds` tool rounds (default 8); before that it runs per-call, so short chats and most subagents hold
+  none. At `max_sessions`, the kept process that has waited longest for its user gives its place to the step asking
+  now; one serving a step or holding a parked tool call never does (before, the first four agents kept their places
+  until an idle hour passed, and later ones ran per-call). A parked tool call no longer counts as idle. A finished
+  subagent's process ends when Hermes closes the child agent, which closes its client.
+- Session mode runs only on the Claude Code versions its tests passed on (`session_versions` in `plugin.yaml`:
+  2.1.292, 2.1.322 to 2.1.337, 2.1.339 to 2.1.341 and 2.1.345 to 2.1.352; maintainer review of #361, item 5). Any
+  other version runs per-call, with one log line
+  that says why; a kept process ends at its next step when its binary changes or its version leaves the list, and one
+  that reports another version than the gate allowed is not kept (`version`). The version is the
+  one Claude Code reports in its own init event (`claude_code_version`), kept for the binary's files as they were when
+  that process started, until a file of it changes,
+  so the first step on a new or updated binary runs per-call; only a release's own number counts (a pre-release of
+  2.1.323 is not 2.1.323), and a version that cannot be read means per-call.
+- `session_idle_seconds` setting (default 3600, the prompt cache's lifetime): how long a kept process may idle. The
+  session settings and their memory cost are documented in the README.
+- Session mode, after a further review found histories where a kept process's request was not per-call's: a new
+  process's first request goes up as built, not rewritten, and an earlier user turn of text stays as the process
+  holds it (rewriting it made every later step refuse and relaunch); a steered result Claude Code reworded (a
+  whitespace-only or very large one) is rewritten to Hermes' bytes, and a newest frame the relay still cannot restore
+  is refused before upstream and replayed; Claude Code's record of each later reply must be Hermes' frame byte for
+  byte (less the `caller` the Messages API adds to each tool call, which Claude Code drops from its record and from a
+  replay alike); results are compared and rewritten as bytes, key order included. A kept process's relay waits for that
+  process's own init event and its version; a cancel ends that wait at once and refuses the request. A doubt or the end of output after a step returned ends the process at once; a tool call for
+  another MCP server, for a tool Hermes did not offer or without a JSON-RPC id is never parked. `max_sessions` bounds
+  the Hermes process across profiles (one registry for every copy of the plugin). Cancel reads a request's relay once,
+  under the hand-over's lock. An idle timer that fired as a step took its process over cannot end its next park. A
+  process that exits between the resume check and the next write is replayed; a write, or the per-call request a
+  first resumed step is checked against, that reaches the step's deadline raises the timeout and is not replayed.
+- Session mode fails closed (maintainer review of #361, items 1 to 4). A kept process's first resumed request goes
+  upstream only if it equals the request a per-call step builds for the same history (a one-shot builds it into a
+  relay that sends nothing upstream); before, only its opening turn was compared, so a tail native built differently
+  could go upstream. A request body the relay cannot read was already refused before upstream; it now has a relay
+  test. A tool call
+  without its id, with an id the step never received or one asked before, a control request other than the hermes
+  server's MCP traffic, or an output line that is not a JSON object restarts the process (`no_tool_id`, `tool_id`,
+  `control`, `event`), also while a new process replays the history; before, a call without an id or with an unknown one was parked and never answered, and an
+  unknown control request was answered with an error while the process carried on.
+- The session cancel test checked the process state regardless of the request's error (an `and`/`or` without
+  parentheses) and could fail on a pid that vanished between two checks.
+- A tool call cut at the output cap or streamed as invalid JSON reaches Hermes with its raw arguments and finish
+  `length`, so Hermes retries the request and never runs it. Before, the turn failed with `error_max_turns` (#164, #221),
+  and a reply with one valid and one invalid call silently lost the invalid one. After invalid JSON, that conversation
+  asks the API to validate tool arguments. Salvages P#171 (thanks @salch-cred); supersedes P#256 and P#338.
+- A refusal logs its model, request id and category, and `message.refusal` carries the request id (#341).
+- Schema-less `json_object` structured output is declared unsupported, so Hermes drops it before an auxiliary request
+  instead of failing every time (#327). A request refused before Claude Code starts is not retried (#328). Salvages
+  P#336 (thanks @kanederkson).
+- The relay folds native's `<system-reminder>`-wrapped date line back into the environment message (2.1.292 and later),
+  so message 1 reads the same on every request of a conversation (#38).
+- Tool ids from another provider (`terminal:42`) are mapped to valid, paired ids on the wire (P#21, thanks @efron).
+- A tool named `mcp__<tool>` (server segment dropped) maps to the offered tool (P#342).
+- On Windows every Claude Code of one user shares one working directory, as on POSIX. Each process used a fresh one, and
+  native writes it into message 1, so the cache prefix moved on every gateway restart.
+- A Hermes killed mid-request no longer leaves its system prompt and tool schemas in `%TEMP%`: launch files are removed
+  after the first step and swept on the next start.
+- Session mode keeps running after core's frozen import copy is deleted: the Claude Code versions it runs on
+  (`session_versions` in `plugin.yaml`) are read at import. Read per call, the list was gone with the copy, and every
+  kept conversation quietly ran per-call from then on.
+- Session mode: a kept process feeds `extra_usage` (and `extra_usage_reserve_percent`) on every step. Claude Code
+  writes `rate_limit_event` only when the plan window changes, and a kept process often writes it after its step has
+  ended, where the next step dropped it unread; a kept conversation fed the policy nothing. The event is now read as it
+  arrives (under the serving profile's settings, in a multi-profile gateway too), and a step it reports nothing on
+  feeds the window as the process last reported it.
+- Session mode: a later user turn that opens with one of Claude Code's command names (/help, /cost, /skills) reaches
+  Claude from a kept process too, as main's #550 made it do per-call: the turn's frame carries Claude Code's
+  `text_not_typed` mark. Before, the kept process ran the line as a local command and the step failed. Since per-call
+  marks every frame it replays (#996), the turn's later steps send it as Hermes wrote it, so the process is kept past it.
+- Session mode: a kept process serves a step only in the folder that step's per-call process runs in (main's #385:
+  the serving profile's own folder, which a multiplexed gateway binds per call). Claude Code names its folder in every
+  request, so a kept process launched in another profile's folder sent that one; the step now starts a new process.
+- Session mode: a tool call whose arguments hold a raw control character in a string (main's #538 hands it to Hermes
+  whole) no longer leaves a kept process waiting for a result it never asks for. Claude Code parses the arguments
+  strictly and answers the call itself, so that step's process is not kept and the next step replays into a new one.
+  Before, the next step waited until its timeout.
+- Session mode: a relay transport failure before the first body byte (main's #664) gets Claude Code's one retry on
+  every step of a kept process, as on a per-call one. Before, the first step that delivered its answer used that retry
+  up for the life of the process, and a reset on a later step failed it with `HERMES_MODEL_ADMISSION_CONSUMED`. Claude
+  Code retries with a non-streaming request, which is not per-call's request: a kept process's relay refuses it before
+  upstream and the step replays on a one-shot process, as per-call runs it, so an upstream that keeps resetting fails
+  the step once instead of being sent it again by one new process after another.
+- Session mode: main's fail-closed refusals that come before a kept process is resumed (no Claude Code where Hermes
+  runs it, a Console API key, an isolated profile on the shared login, or `extra_usage`'s usage check finding no
+  login) end the process kept between steps, as per-call keeps none. Before, one parked on a tool call (which runs
+  no idle timer) stayed on the signed-out login until its client went.
+
 ## [0.5.10] - 2026-12-22
 
 ### Added

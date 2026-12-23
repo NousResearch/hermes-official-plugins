@@ -1,4 +1,4 @@
-"""Tool-less requests skip the inert MCP helper entirely (#42)."""
+"""Tool-less requests mount no MCP server (#42); tool requests serve Hermes' tools in-process, with no helper."""
 import json
 import os
 import sys
@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import directsdk
+import directsdk_setup
 
 NATIVE = r'''
 import json, os, pathlib, sys
@@ -49,7 +50,10 @@ def test_a_request_without_tools_skips_the_helper(tmp_path):
     assert seen == {'mcp': {'mcpServers': {}}, 'tools_json': False}
 
 
-def test_a_request_with_tools_still_mounts_the_helper(tmp_path):
+def test_a_request_with_tools_serves_them_in_process(tmp_path, monkeypatch):
+    # As if a process of this binary had reported a version session mode runs on.
+    monkeypatch.setattr(directsdk, 'claude_version', lambda *_: (True, min(directsdk_setup.session_versions())))
+    monkeypatch.setattr(directsdk, 'session_min_rounds', lambda: 0)  # kept from its first step
     client, report = _client(tmp_path)
     tools = [{'type': 'function', 'function': {'name': 'probe', 'description': 'd',
               'parameters': {'type': 'object', 'properties': {}}}}]
@@ -58,5 +62,5 @@ def test_a_request_with_tools_still_mounts_the_helper(tmp_path):
     finally:
         client.close()
     seen = json.loads(report.read_text())
-    assert list(seen['mcp']['mcpServers']) == ['hermes']
-    assert seen['tools_json'] is True
+    # The SDK server runs inside the plugin over native's control protocol: no helper process, no manifest file.
+    assert seen == {'mcp': {'mcpServers': {'hermes': {'type': 'sdk', 'name': 'hermes'}}}, 'tools_json': False}

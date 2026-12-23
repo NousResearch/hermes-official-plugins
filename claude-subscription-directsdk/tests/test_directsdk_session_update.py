@@ -124,5 +124,8 @@ def test_a_binary_that_does_not_start_after_an_update_fails_the_kept_step_as_per
     per_call_bodies, upstream.bodies = list(upstream.bodies), []
     kept = run(True)
     assert kept[2], 'the first turn kept no process'
-    assert kept[0] == per_call[0] and kept[1], (kept, per_call)
+    # A binary that exits at once fails the step with a broken pipe or with an incomplete answer, whichever the first
+    # write meets; per-call races the same way. What matters: the kept step fails too, and its old process is gone.
+    gone_or_dead = ('BrokenPipeError', 'RuntimeError')
+    assert per_call[0] in gone_or_dead and kept[0] in gone_or_dead and kept[1], (kept, per_call)
     assert upstream.bodies == per_call_bodies

@@ -29,6 +29,58 @@ def _hermes_send_path():
         return None
 
 
+class MobileCronDefaultTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.adapter, constants = load_push_adapter(Path(directory.name))
+        self.adapter._gate = lambda name: "1" if name == "HERMES_MOBILE_PUSH_CRON_DEFAULT" else ""
+        self.adapter.pairing.pairing_status = lambda: {"notifications_ready": True}
+        self.adapter._host_supports_hook = lambda name: True
+        self.hooks = {}
+        self.ctx = types.SimpleNamespace(
+            register_platform=lambda **kwargs: None,
+            register_hook=self.hooks.__setitem__,
+            turn_client=lambda: {"kind": "mobile", "name": "hermes-mobile-ios"},
+        )
+        with patch.dict(sys.modules, {"hermes_constants": constants}):
+            self.adapter.register(self.ctx)
+
+    def route(self, session_id="local-abc", action="create", tool_name="cronjob_manage", **args):
+        return self.hooks["pre_tool_call"](
+            tool_name=tool_name, session_id=session_id, args={"action": action, **args})
+
+    def test_adds_push_once_and_keeps_the_creating_chat(self):
+        expected = {"action": "modify", "args": {"deliver": "local:local-abc,push"}}
+        self.assertEqual(self.route(), expected)
+        for target in ("origin", ["origin"], "local:local-abc"):
+            self.assertEqual(self.route(deliver=target, no_agent=True), expected)
+        self.assertIsNone(self.route(**expected["args"]))
+
+    def test_preserves_explicit_destinations_and_other_operations(self):
+        for target in ("local", "local:local-other", "push", "inbox", "telegram", ["origin", "push"]):
+            with self.subTest(target=target):
+                self.assertIsNone(self.route(deliver=target))
+        self.assertIsNone(self.route(action="update"))
+        self.assertIsNone(self.route(tool_name="another_tool"))
+        self.assertIsNone(self.route(session_id="local-abc,all"))
+        self.assertIsNone(self.route(session_id=""))
+
+    def test_requires_mobile_client_pairing_and_profile_opt_in(self):
+        for client in (None, {"kind": "desktop"}, {"kind": "webapp"}):
+            self.ctx.turn_client = lambda: client
+            self.assertIsNone(self.route())
+        self.ctx.turn_client = lambda: {"kind": "mobile"}
+        self.adapter.pairing.pairing_status = lambda: {"notifications_ready": False}
+        self.assertIsNone(self.route())
+        self.adapter.pairing.pairing_status = lambda: {"notifications_ready": True}
+        self.adapter._gate = lambda name: ""
+        self.assertIsNone(self.route())
+        del self.ctx.turn_client
+        self.adapter._gate = lambda name: "1"
+        self.assertIsNone(self.route())
+
+
 class RegistrationTests(unittest.TestCase):
     def registration(self):
         adapter = load_module("adapter.py", _gateway_stubs())

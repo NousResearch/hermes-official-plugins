@@ -2030,6 +2030,36 @@ def _host_supports_hook(hook_name):
     return False
 
 
+def _mobile_cron_default(*, tool_name="", args=None, session_id="", **kwargs):
+    """Opt in to a chat copy and a push for tasks created from a mobile turn."""
+    if tool_name != "cronjob_manage" or not isinstance(args, dict) or args.get("action") != "create":
+        return
+    if not isinstance(session_id, str) or not re.fullmatch(r"local-[A-Za-z0-9_-]+", session_id):
+        return
+    chat = f"local:{session_id}"
+    target = args.get("deliver")
+    if isinstance(target, (list, tuple)):
+        if len(target) > 1:
+            return
+        target = target[0] if target else None
+    if target not in (None, "", "origin", chat):
+        return
+    try:
+        # Recheck the submitting profile in a shared gateway. A missing client
+        # or pairing must leave the scheduler's original destination intact.
+        if _gate("HERMES_MOBILE_PUSH_CRON_DEFAULT") != "1":
+            return
+        client = _ctx.turn_client()
+        if not client or not _well_formed_client(client) or _normalized_kind(client.get("kind")) != "mobile":
+            return
+        if not pairing.pairing_status()["notifications_ready"]:
+            return
+    except Exception:
+        logger.debug("Could not resolve mobile cron defaults", exc_info=True)
+        return
+    return {"action": "modify", "args": {"deliver": f"{chat},push"}}
+
+
 def _tool_start_hook():
     """Observer hook for tool starts: prefer fail-open ``on_tool_start`` when
     Hermes core exposes it, falling back to ``pre_tool_call`` only on older
@@ -2109,7 +2139,10 @@ def register(ctx):
         # tool in use, a reply streaming, an approval answered.
         # Prefer fail-open ``on_tool_start`` whenever Hermes core exposes it so
         # Live Activity never rides on the fail-closed ``pre_tool_call`` gate.
-        ctx.register_hook(_tool_start_hook(), _on_tool_start)
+        start_hook = _tool_start_hook()
+        ctx.register_hook(start_hook, _on_tool_start)
+        if start_hook == "on_tool_start" and _gate("HERMES_MOBILE_PUSH_CRON_DEFAULT") == "1":
+            ctx.register_hook("pre_tool_call", _mobile_cron_default)
         ctx.register_hook("post_tool_call", _on_tool_end)
         ctx.register_hook("on_stream_start", _on_stream_start)
         ctx.register_hook("post_approval_response", _on_approval_response)

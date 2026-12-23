@@ -84,7 +84,14 @@ Every relay request (`/notify`, `/activity`, device wakes) carries the install k
 | `HERMES_MOBILE_PUSH_RELAY_URL` | Base URL of the push relay (`https://`, or `http://` to localhost only, since the install key travels with every request); overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_INSTALL_KEY` | Install key pairing this Hermes install with your devices; overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_HOME_CHANNEL` | Optional label so `deliver: push` resolves (default `device`) |
+| `HERMES_MOBILE_PUSH_CRON_DEFAULT` | Set to `1` and restart the gateway to save new mobile chat tasks with both chat and push delivery. Off by default. |
 | `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Optional comma-separated gateway platforms whose finished turns notify; unset notifies every gateway platform except natively notifying messaging apps |
+
+### Scheduled tasks from mobile chats
+
+With `HERMES_MOBILE_PUSH_CRON_DEFAULT=1` and push configured, asking the agent in a mobile chat to schedule a task saves `local:<session_id>,push` when the destination is omitted, `origin`, or the current chat. This includes script-only tasks that skip the agent turn. A silent run stays silent. Push can reach **all devices paired with the installation**.
+
+Explicit destinations such as save-only `local`, a different chat, and multi-target routes are preserved. The option only applies to `cronjob_manage` creation calls on hosts with `on_tool_start` and a mobile `turn_client()`. It leaves manual scheduler edits and existing tasks alone. Disabling the option does not remove previously saved push targets.
 
 ### While you are at the computer
 

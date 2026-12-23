@@ -29,11 +29,31 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-try:
-    from langfuse import Langfuse, propagate_attributes
-except Exception:  # pragma: no cover - fail-open when optional dep is missing
-    Langfuse = None
-    propagate_attributes = None
+# The optional SDK is imported on the first client build, not at module import: ``import langfuse``
+# pulls numpy and takes seconds on a cold start, which pushed this plugin past the loader's
+# per-plugin deadline before it could register its hooks. Plugins without credentials never build
+# a client, so the import-time import was pure waste. Kept as module globals so type hints and
+# ``is not None`` checks elsewhere in this module read the same.
+Langfuse = None
+propagate_attributes = None
+_SDK_IMPORT_LOCK = threading.Lock()
+
+
+def _import_sdk() -> bool:
+    """Import the langfuse SDK once. False when the optional dependency is not installed."""
+    global Langfuse, propagate_attributes
+    if Langfuse is not None:
+        return True
+    with _SDK_IMPORT_LOCK:
+        if Langfuse is None:
+            try:
+                from langfuse import Langfuse as _Langfuse
+                from langfuse import propagate_attributes as _propagate_attributes
+            except Exception:  # pragma: no cover - fail-open when optional dep is missing
+                return False
+            Langfuse = _Langfuse
+            propagate_attributes = _propagate_attributes
+    return True
 
 
 @dataclass
@@ -351,13 +371,6 @@ def _get_langfuse() -> Optional[Langfuse]:
 
 def _build_client() -> Optional[Langfuse]:
     """Construct the SDK client from env, or None (with one warning) when it can't be."""
-    if Langfuse is None:
-        logger.warning(
-            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
-            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
-        )
-        return None
-
     public_key, secret_key = (_secret(f"HERMES_LANGFUSE_{n}") or _secret(f"LANGFUSE_{n}") for n in ("PUBLIC_KEY", "SECRET_KEY"))
     if not (public_key and secret_key):
         # Enabled but half/un-configured used to return with zero log output, so a placeholder
@@ -399,6 +412,13 @@ def _build_client() -> Optional[Langfuse]:
             "rejected at flush: check for template values or swapped public/secret keys.",
             "; ".join(prefix_issues),
         )
+
+    if not _import_sdk():
+        logger.warning(
+            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
+            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
+        )
+        return None
 
     kwargs: dict[str, Any] = {"public_key": public_key, "secret_key": secret_key}
     # Any explicit environment, the SDK's own LANGFUSE_TRACING_ENVIRONMENT included, beats the profile default.

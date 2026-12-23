@@ -33,6 +33,8 @@ MAX_BREAKPOINTS = 4
 # (180 s, native 2.1.263-2.1.286). Behind this relay native widens its watchdog to 300 s, the same as Hermes'
 # compression floor and stall detector, so a silent upstream surfaced as a stall instead of this error.
 UPSTREAM_IDLE_SECONDS = 180
+# How long a kept native's relay waits for that native's own init event before it refuses its request.
+INIT_WAIT_SECONDS = 10.0
 # Probe a quiet upstream socket so a dead path fails in ~30 s instead of waiting on TCP retransmits.
 KEEPALIVE = (('TCP_KEEPIDLE', 15), ('TCP_KEEPALIVE', 15), ('TCP_KEEPINTVL', 5), ('TCP_KEEPCNT', 3))
 GZIP_HOSTS = ('api.anthropic.com',)
@@ -146,6 +148,10 @@ class QueriedTurnMismatch(ValueError):
     """The native request could not be reconciled with Hermes' tool results."""
 
 
+class HistoryMisaligned(ValueError):
+    """A kept-alive native's own history does not line up with Hermes' frames (``canonical_history``)."""
+
+
 # Winsock: shutdown() does not wake a recv blocked in another thread; closesocket() cancels pending calls.
 # Without it close() waits for a hung upstream (the single-threaded relay is stuck in getresponse()).
 # socket.close() is not enough: http.client holds makefile() refs, so it never reaches closesocket().
@@ -182,18 +188,22 @@ def _frame_first(messages, queried):
     first turn exactly as every later request replays it. A cache marker on a dropped block
     moves onto the frame with setdefault, never multiplying.
 
-    Only the conversation's first turn is touched (no assistant message yet), only when the
-    queried frame occurs exactly once, and only when everything before it is plain text.
-    Returns whether the turn changed."""
+    Only the conversation's first turn is touched (no assistant message yet); ``drop_prepended_context``
+    says which blocks go. Returns whether the turn changed."""
     if any(m.get('role') == 'assistant' for m in messages):
         return False
     first = next((m for m in messages if m.get('role') == 'user'), {})
-    content = first.get('content')
-    if not isinstance(content, list) or not queried or len(content) <= len(queried):
+    return drop_prepended_context(first.get('content'), queried)
+
+
+def drop_prepended_context(content, frame):
+    """Drop (in place) the plain text native put before Hermes' ``frame`` in one user turn's ``content``: only when
+    the frame occurs exactly once and everything before it is plain text. Returns whether anything was dropped."""
+    if not isinstance(content, list) or not frame or len(content) <= len(frame):
         return False
-    want = [_plain(b) for b in queried]
-    starts = [k for k in range(len(content) - len(queried) + 1)
-              if [_plain(b) for b in content[k:k + len(queried)]] == want]
+    want = [_plain(b) for b in frame]
+    starts = [k for k in range(len(content) - len(frame) + 1)
+              if [_plain(b) for b in content[k:k + len(frame)]] == want]
     if len(starts) != 1 or starts[0] == 0:
         return False
     k = starts[0]
@@ -590,6 +600,178 @@ def restore_queried_turn(payload, queried):
         return unmatched()
 
 
+def _fold_replayed_date(messages):
+    """A kept-alive native keeps its per-request date row in its own history and replays it mid-conversation, where
+    the per-call relay folds it into the environment message (``stable_request_context``). Fold it the same way."""
+    env = next((m for m in messages[:2] if m.get('role') == 'system'), None)
+    rows = [i for i, m in enumerate(messages[:-1]) if m is not env and m.get('role') == 'system'
+            and _DATE_LINE.fullmatch(m['content'] if isinstance(m.get('content'), str) else
+                                     m['content'][0].get('text', '') if isinstance(m.get('content'), list) and len(m['content']) == 1 else '')]
+    if env is None or len(rows) != 1 or not isinstance(env.get('content'), str):
+        return False
+    row = messages.pop(rows[0])
+    line = row['content'] if isinstance(row['content'], str) else row['content'][0]['text']
+    if not env['content'].endswith(line):
+        env['content'] += '\n\n' + line
+    return True
+
+
+# How Claude Code (2.1.292 to 2.1.323) puts a user message that reached a kept native mid-turn (a /steer) into its
+# requests: a system row of its own after the tool results. Per-call has the same text as a block after the results.
+STEER_ROW = ('The user sent a new message while you were working:\n', '\n\nThis is how Claude Code surfaces messages '
+             'the user sends mid-turn — within the running turn, often alongside the next tool result, rather than '
+             'as a separate conversation turn. Address the message above as you continue this turn.')
+
+
+def steer_tail(content):
+    """The one text block after a frame's tool results (Hermes' /steer), else None."""
+    tail = content[-1:] if len(content) > 1 and all(b.get('type') == 'tool_result' for b in content[:-1]) else []
+    return tail[0] if tail and set(tail[0]) == {'type', 'text'} and tail[0]['type'] == 'text' else None
+
+
+def _steer_row(message):
+    """The text of a system row of native's steer shape (one text block, or a string in its own history), else None."""
+    content = message.get('content') if message.get('role') == 'system' else None
+    block = content[0] if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) else {}
+    text = content if isinstance(content, str) else block.get('text') if set(block) <= {'type', 'text', 'cache_control'} else None
+    return text if isinstance(text, str) and text.startswith(STEER_ROW[0]) else None
+
+
+def _fold_steer(messages, i, steer):
+    """Remove native's steer row after row ``i`` when it wraps exactly ``steer``; returns its cache mark (or True)."""
+    row = messages[i + 1] if i + 1 < len(messages) else {}
+    if _steer_row(row) != steer['text'].join(STEER_ROW):
+        return None
+    del messages[i + 1]
+    return (row['content'][0].get('cache_control') if isinstance(row['content'], list) else None) or True
+
+
+def canonical_history(payload, frames):
+    """Send every replayed user frame of a kept-alive native exactly as a fresh native replays Hermes' frame.
+
+    Native holds tool results as it built them from MCP replies (text-block lists), and a fresh native replays
+    Hermes' frames verbatim, so the two would differ from the second request on. Mapping is positional over
+    non-system messages; native's cache mark stays. A steer native holds as its own row goes back into the frame.
+    Raises ``HistoryMisaligned`` when the rows do not line up (one more or fewer than Hermes holds, a role out of
+    place, a steer not where Hermes put it, a body this cannot read): the caller decides whether such a request
+    still forwards."""
+    try:
+        body = json.loads(payload)
+        messages = body['messages']
+        changed = _fold_replayed_date(messages)
+        convo = [(i, m) for i, m in enumerate(messages) if m.get('role') != 'system']
+        if len(convo) != len(frames):
+            raise HistoryMisaligned(f'{len(convo)} native rows against {len(frames)} Hermes frames')
+        for k, ((i, sent), frame) in reversed(list(enumerate(zip(convo, frames)))):  # a fold shifts later rows only
+            if sent.get('role') != frame['type']:
+                raise HistoryMisaligned(f'row {k}: native {sent.get("role")!r} against Hermes {frame["type"]!r}')
+            steer = frame['type'] == 'user' and steer_tail(frame['message']['content'])
+            folded = steer and _fold_steer(messages, i, steer)
+            changed = changed or bool(folded)
+            if steer and k == len(frames) - 1:
+                if folded:
+                    sent['content'].append(dict(steer, **({} if folded is True else {'cache_control': folded})))
+                elif _plain(sent['content'][-1]) != steer:
+                    raise HistoryMisaligned(f'row {k}: the steer is not where Hermes put it')
+                # The results before the steer go up as Hermes' bytes too, native's mark on the last block.
+                want = copy.deepcopy(frame['message']['content'])
+                marks = [b['cache_control'] for b in sent['content'] if isinstance(b, dict) and 'cache_control' in b]
+                if marks and not any(isinstance(b, dict) and 'cache_control' in b for b in want):
+                    want[-1]['cache_control'] = marks[-1]
+                if _bytes(sent['content']) != _bytes(want):
+                    messages[i] = {'role': 'user', 'content': want}
+                    changed = True
+                continue
+            opens_turn = any(b.get('type') != 'tool_result' for b in frame['message']['content'])
+            if frame['type'] != 'user':
+                # Native's record of a reply goes upstream as it is: it must be, mark aside, the reply a fresh
+                # replay sends from Hermes' frame, byte for byte, or the request is not per-call's.
+                if _bytes(_unmarked(sent.get('content'))) != _bytes(_as_replayed(frame['message']['content'])):
+                    raise HistoryMisaligned(f"row {k}: native's record of the reply is not Hermes' frame")
+                continue
+            # A new user turn keeps the per-call transforms that follow.
+            if k == len(frames) - 1 and opens_turn:
+                continue
+            if k == 0:
+                # A kept native replays its opening turn with the context per-call's _frame_first dropped from it.
+                changed = drop_prepended_context(sent.get('content'), frame['message']['content']) or changed
+                continue
+            if opens_turn and not steer:
+                # An earlier user turn of text: native holds it as it read it, as a replay builds it. Rewriting it to
+                # Hermes' frame put back what native drops (an empty block), so no later request extended the first.
+                continue
+            want = copy.deepcopy(frame['message']['content'])
+            got = sent.get('content')
+            mark = next((b['cache_control'] for b in got if isinstance(b, dict) and 'cache_control' in b), None) if isinstance(got, list) else None
+            if mark is None and isinstance(folded, dict):
+                mark = folded  # native's mark sat on the steer row folded in above
+            if mark is not None:
+                want[-1].setdefault('cache_control', mark)
+            if _bytes(got) != _bytes(want):  # key order too: the claim is bytes
+                messages[i] = {'role': 'user', 'content': want}
+                changed = True
+        if any(_steer_row(m) for m in messages):
+            raise HistoryMisaligned('a steer row where Hermes holds none')
+        return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8') if changed else payload
+    except HistoryMisaligned:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+        raise HistoryMisaligned(f'{type(error).__name__}: {error}') from error
+
+
+_DIRECT = {'type': 'direct'}
+
+
+def _as_replayed(content):
+    """Hermes' frame of a reply as a fresh native replays it: no cache mark, and no ``"caller": {"type": "direct"}``
+    on a tool call (the Messages API adds it to every one; Claude Code drops it from its record and from a replay).
+    Only Hermes' side is changed, and only that exact value: a native record that kept it, or any other caller, no
+    longer matches, and its request is refused."""
+    return [{k: v for k, v in block.items() if not (k == 'caller' and v == _DIRECT)}
+            if isinstance(block, dict) and block.get('type') == 'tool_use' else block
+            for block in _unmarked(content)] if isinstance(content, list) else _unmarked(content)
+
+
+def _bytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _unmarked(value):
+    if isinstance(value, dict):
+        return {k: _unmarked(v) for k, v in value.items() if k != 'cache_control'}
+    if isinstance(value, list):
+        return [_unmarked(v) for v in value]
+    return value
+
+
+def extends_previous(gate, payload):
+    """Whether a kept-alive native's request extends the one it sent before (cache marks aside), so the session wire
+    can never break the cache prefix per-call keeps. Records the request when it does."""
+    try:
+        body = _unmarked(json.loads(payload))
+    except ValueError:
+        return False
+    previous = gate.last_forwarded
+    if previous is not None:
+        stable = list(previous['messages'])
+        while stable and stable[-1].get('role') == 'system':
+            stable.pop()  # Native's per-request trailing row, which no later request replays.
+        if any(body.get(k) != previous.get(k) for k in set(body) | set(previous) if k != 'messages') \
+                or body.get('messages', [])[:len(stable)] != stable:
+            return False
+    gate.last_forwarded = body
+    return True
+
+
+def _strict_json(raw):
+    """Whether ``raw`` is JSON as Claude Code's JSON.parse reads it: no raw control character in a string, no NaN."""
+    try:
+        json.loads(raw, parse_constant=lambda name: float(name + ' is not JSON'))
+    except ValueError:
+        return False
+    return True
+
+
 class Capture:
     def __init__(self):
         self.message = None
@@ -600,6 +782,9 @@ class Capture:
         self.unparsed = []
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
+        # Ids of complete calls whose arguments parse only leniently (a raw control character in a string, #538):
+        # Claude Code parses strictly and answers such a call itself instead of asking Hermes' MCP server.
+        self.native_answers = []
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
@@ -648,6 +833,8 @@ class Capture:
                 # strict=False: a model can write a raw control character (a literal tab or newline) inside an
                 # argument string, which is still a complete call; native and Hermes accept it (#538).
                 self.message['content'][index]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
+                if raw.strip() and not _strict_json(raw):
+                    self.native_answers.append(self.message['content'][index].get('id'))
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the
@@ -764,6 +951,15 @@ class Admission:
         self.unrestored = None
         self.capture = Capture()
         self.error_body = b''
+        # A kept-alive native's step: Hermes' frames for canonical_history, and the request extends_previous checks.
+        self.frames = self.last_forwarded = None
+        self.diverged = False
+        # A probe relay keeps per-call's request for a step (``probed``) and sends nothing; a kept native's relay
+        # forwards its request only when it equals ``expected``, when that is set.
+        self.probe, self.probed, self.expected = False, None, None
+        # A kept native's relay: set once its native's init named the Claude Code version the gate allowed
+        # (``init_ok``), or named another or none (``unversioned``); None for a one-shot.
+        self.init_ok, self.unversioned = None, False
         self.prefix = '/admit/' + secrets.token_urlsafe(32)
         self.server = _Server(('127.0.0.1', 0), Handler)
         self.server.admission = self
@@ -798,6 +994,19 @@ class Admission:
                     return
                 self.server.handle_request()
 
+    def rearm(self, timeout, queried, frames, expected=None):
+        """Admit one more request: the next step of the kept-alive native this relay serves (only as ``expected``,
+        when given)."""
+        with self.lock:
+            self.timeout, self.queried, self.frames, self.expected = timeout, queried, frames, expected
+            self.cancelled, self.used, self.denied, self.auth_retry_used = False, False, 0, False
+            # The one retry of a transport failure before delivery is this step's, as a per-call relay's is: an
+            # earlier step that delivered its answer does not use it up.
+            self.transport_retry_used = self.forwarded = False
+            self.request_id = self.status = self.failure = self.failure_source = self.unrestored = None
+            self.reset_at = self.plan_window = None
+            self.capture, self.error_body, self.diverged = Capture(), b'', False
+
     def error_text(self):
         """The upstream's own message for a non-200 answer, '' when none was captured."""
         text = self.error_body.decode('utf-8', errors='replace')
@@ -823,6 +1032,10 @@ class Admission:
                             socket.close(fd)
                     except OSError:
                         pass
+        if self.init_ok is not None:
+            # Only now, with the cancel marked: a request waiting for its native's init wakes to find it, and is
+            # refused, at once. Woken before, it could find no cancel yet and go upstream with no init read.
+            self.init_ok.set()
 
     def close(self):
         self.abort()
@@ -930,6 +1143,13 @@ class Handler(BaseHTTPRequestHandler):
         gate.capture = Capture()
         return True
 
+    def _refuse(self, body):
+        self.send_response(400)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         global _gzip_latched
         gate = self.server.admission
@@ -940,12 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
         with gate.lock:
             if gate.cancelled or (gate.used and not self._allows_auth_retry() and not self._allows_transport_retry()):
                 gate.denied += 1
-                body = b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_MODEL_ADMISSION_CONSUMED"}}'
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_MODEL_ADMISSION_CONSUMED"}}')
                 return
             gate.used = True
         conn = None
@@ -956,9 +1171,29 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.rfile.read(int(self.headers['Content-Length']))
             if getattr(gate, 'one_shot', False):
                 payload = drop_message_breakpoints(payload)
+            # A fresh native's first request is the replay itself, built as per-call builds it: it is not rewritten.
+            resumed = gate.frames is not None and gate.last_forwarded is not None
+            if resumed:
+                try:
+                    payload = canonical_history(payload, gate.frames)
+                except HistoryMisaligned as misaligned:
+                    # Native's own history no longer lines up with Hermes' frames, so its replayed rows cannot be
+                    # rewritten to the bytes a fresh replay sends. Refuse before upstream, as a request that does
+                    # not extend the previous one is refused; the client replays the step into a new process.
+                    gate.diverged = True
+                    logging.getLogger(__name__).info('kept session history misaligned, replaying: %s', misaligned)
+                    self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_SESSION_DIVERGED"}}')
+                    return
             try:
                 payload = restore_queried_turn(payload, gate.queried)
             except QueriedTurnMismatch as exc:
+                if resumed:
+                    # A kept native's newest frame that cannot be shown to be Hermes' is not per-call's: refuse
+                    # before upstream; the client replays the step into a new process.
+                    gate.diverged = True
+                    logging.getLogger(__name__).info('kept session request not restorable, replaying: %s', exc)
+                    self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_SESSION_DIVERGED"}}')
+                    return
                 # Restoration is hygiene, not a gate: a frame it cannot prove lossless forwards
                 # exactly as native built it (the pre-restoration behaviour), so a CLI that
                 # reshapes its tool results degrades to an uncached tail, never a failed turn.
@@ -967,6 +1202,21 @@ class Handler(BaseHTTPRequestHandler):
             payload = pin_message_breakpoint(payload, gate.queried)
             if gate.eager:
                 payload = stream_tool_input(payload)
+            if gate.init_ok is not None and (not gate.init_ok.wait(min(gate.timeout, INIT_WAIT_SECONDS)) or gate.unversioned
+                                             or gate.cancelled):
+                # Kept mode runs only on a version this very process reported: nothing goes upstream before it has.
+                gate.diverged = gate.unversioned = True
+                self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_SESSION_DIVERGED"}}')
+                return
+            if gate.probe:
+                gate.probed = payload
+                self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_PER_CALL_PROBE"}}')
+                return
+            if gate.frames is not None and (gate.expected not in (None, payload) or not extends_previous(gate, payload)):
+                # Never worse than per-call: refuse before upstream, as a denial does; the client serves the step anew.
+                gate.diverged = True
+                self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_SESSION_DIVERGED"}}')
+                return
             target = gate.upstream
             stage = 'upstream_connect'
             conn, upstream_socket = self._connect_upstream()

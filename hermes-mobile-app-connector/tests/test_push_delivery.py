@@ -224,6 +224,14 @@ class NotifyOutcomeTests(unittest.TestCase):
         self.assertIn("delivery failed", sent["error"])
         self.assertIn("delivery failed", standalone["error"])
 
+    def test_only_confirmed_sends_carry_delivery_evidence(self):
+        for answer in ({"status": "sent", "sent": 0}, {"status": "sent", "sent": True},
+                       {"status": "sent"}, {"status": "unknown", "sent": 1}, None):
+            with self.subTest(answer=answer):
+                for result in self.deliver(answer):
+                    self.assertTrue(result["success"])
+                    self.assertIsNone(result.get("raw_response"))
+
     def test_a_muted_filtered_or_duplicate_send_succeeds(self):
         for status in ["sent", "muted", "filtered", "skipped"]:
             with self.subTest(status=status):
@@ -233,6 +241,9 @@ class NotifyOutcomeTests(unittest.TestCase):
                                                      "pruned": 1, "filtered": 2, "preview": "private"})
                 self.assertTrue(sent["success"])
                 self.assertTrue(standalone["success"])
+                evidence = {"status": "sent", "sent": 1} if count else None
+                self.assertEqual(sent.get("raw_response"), evidence)
+                self.assertEqual(standalone.get("raw_response"), evidence)
                 expected = f"Push relay: status={status} sent={count} failed=0 pruned=1 filtered=2"
                 self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("INFO", expected)] * 2)
 

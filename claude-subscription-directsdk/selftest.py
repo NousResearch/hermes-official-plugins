@@ -619,6 +619,9 @@ def child(spec):
         # No Hermes setting reaches the test (not the profile's, not a managed /etc/hermes one): every one is its
         # default, so nothing can point it at a real Claude config directory or login.
         directsdk_setup._setting = lambda key, default=None: default
+        # No background model-facts refresh: it would start the binary under test once more, outside the conversation
+        # the verdict judges, and its process would race the test's own (this child's environment only).
+        os.environ[directsdk_setup.BACKGROUND_OFF_ENV] = "1"
         reasons = []
 
         class Restarts(logging.Handler):

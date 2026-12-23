@@ -703,6 +703,28 @@ def test_no_hermes_setting_reaches_the_test(tmp_path, monkeypatch):
     assert seen.read_text().strip() not in ('', str(login)), seen.read_text()
 
 
+@posix
+def test_the_test_starts_no_background_model_facts_refresh(tmp_path, monkeypatch):
+    """The plugin's background facts refresh would start the binary under test outside the judged conversation."""
+    script = stand_in(tmp_path, f'touch {tmp_path}/started\nexit 1\n')
+    refreshes = []
+    monkeypatch.setattr(directsdk_setup, '_refresh_facts', lambda *a: refreshes.append(a))
+    monkeypatch.delenv(directsdk_setup.BACKGROUND_OFF_ENV, raising=False)  # as in the real child: the suite's flag is off
+    for name in ('session_min_rounds', 'max_concurrent', 'check_extra_usage', 'session_tested', 'session_settings'):
+        monkeypatch.setattr(directsdk, name, getattr(directsdk, name))
+    monkeypatch.setattr(directsdk_setup, '_setting', directsdk_setup._setting)
+    for name in ('HOME', 'USERPROFILE', 'HERMES_HOME'):
+        monkeypatch.setenv(name, os.environ.get(name, ''))
+    monkeypatch.setattr(directsdk.logger, 'level', directsdk.logger.level)
+    monkeypatch.setattr(directsdk.logger, 'handlers', list(directsdk.logger.handlers))
+    monkeypatch.setattr(selftest, '_guard', lambda *a: None)
+    result = selftest.child({'command': [script], 'version': UNLISTED, 'sys_path': [], 'time_limit': 30, 'work': str(tmp_path)})
+    assert not result['passed']
+    assert (tmp_path / 'started').exists(), 'the stand-in never ran: the test proves nothing'
+    time.sleep(.5)  # a refresh thread, had one started
+    assert refreshes == []
+
+
 @needs_cli
 @posix
 def test_an_unlisted_release_whose_kept_launch_differs_runs_per_call_after_the_first_refusal(mode, monkeypatch, tmp_path, caplog):

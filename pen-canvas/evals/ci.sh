@@ -14,12 +14,12 @@ for test in tests/*.test.mjs; do
 done
 node --test "$out"/*.test.mjs
 
-# desktop/plugin.js and capture/pen-capture.js are what users run: they must be built from this src/.
+# desktop/plugin.js and capture/pen-capture*.{js,mjs} are what users run: they must be built from this src/.
 # (Skipped on Windows, where a checkout may rewrite line endings in the bundles.)
 if [ "${OS:-}" != "Windows_NT" ]; then
   npm run --silent build >/dev/null 2>&1
-  if ! git diff --quiet -- desktop/plugin.js capture/pen-capture.js; then
-    echo "desktop/plugin.js or capture/pen-capture.js is stale: run 'npm run build' in pen-canvas and commit." >&2
+  if ! git diff --quiet -- desktop/plugin.js capture/pen-capture.js capture/pen-capture-node.mjs; then
+    echo "desktop/plugin.js or capture bundle is stale: run 'npm run build' in pen-canvas and commit." >&2
     exit 1
   fi
 fi

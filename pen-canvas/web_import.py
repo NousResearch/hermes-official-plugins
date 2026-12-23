@@ -1,9 +1,11 @@
 """Browser import: turn the page the agent's browser shows into an editable pen.dev design.
 
-The capture is pen.dev's own (``PenCapturer`` from ``@pen.dev/sdk``, bundled into
-``capture/pen-capture.js``). It expects an Electron ``WebContents``; here it runs inside the page
-itself and gets one built from a request queue this module services over the task's CDP connection
-(``SUPERVISOR_REGISTRY.capture``, the published handle onto the browser ``browser_exec`` drives):
+The capture is pen.dev's own (``PenCapturer`` from ``@pen.dev/sdk``). When ``node`` is available,
+``capture/pen-capture-node.mjs`` runs ``PenCapturer`` out-of-process in Node over NDJSON stdin/stdout
+so page scripts (e.g. Angular Zone.js) cannot interfere and the finished payload never sits in the
+browser tab's memory; otherwise ``capture/pen-capture.js`` runs in-page as a fallback. Both paths
+drive the page over the task's CDP connection (``SUPERVISOR_REGISTRY.capture``, the published handle
+onto the browser ``browser_exec`` drives) and download assets concurrently in a Python thread pool:
 
 - ``eval``: a script the capture could not run in the page itself (a CSP without ``'unsafe-eval'``),
   sent with ``Runtime.evaluate``, which CSP does not apply to; its value is handed back in the page.
@@ -23,15 +25,22 @@ import base64
 import ipaddress
 import json
 import os
+import queue
+import shutil
 import socket
+import subprocess
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 BUNDLE = Path(__file__).resolve().parent / "capture" / "pen-capture.js"
+NODE_BUNDLE = Path(__file__).resolve().parent / "capture" / "pen-capture-node.mjs"
 GLOBAL = "window.__hermesPenCapture"
 _CAPTURE_TIMEOUT_S = 180.0
 _CALL_TIMEOUT_S = 30.0
@@ -39,6 +48,7 @@ _POLL_IDLE_S = 0.03
 _READ_CHUNK = 4 * 1024 * 1024
 _MAX_ASSET_BYTES = 32 * 1024 * 1024
 _MAX_PAYLOAD_CHARS = 200 * 1024 * 1024
+_FETCH_WORKERS = 8
 _SCREENSHOT = "Page.captureScreenshot"
 # A desktop layout, like the width a designer would mock the page at.
 DESKTOP_WIDTH = 1440
@@ -149,20 +159,18 @@ def capture(task_id: str, *, selector: Optional[str] = None, width: int = DESKTO
                                                          "mobile": False})
         time.sleep(_RELAYOUT_S)  # the page's own resize handlers and responsive images settle
     warnings: list[str] = []
+    node = shutil.which("node")
+    use_node = bool(node and NODE_BUNDLE.is_file())
     try:
-        page.value(BUNDLE.read_text(encoding="utf-8") + ";true", timeout=60.0)
-        page.value(f"{GLOBAL}.start({json.dumps({'selector': selector or '', 'screenshots': screenshots})})")
-        state = _drive(page, warnings, time.monotonic() + timeout)
-        if state.get("error"):
-            raise CaptureError(f"The capture failed: {state['error']}")
-        size = int(state.get("size") or 0)
-        if not 0 < size <= _MAX_PAYLOAD_CHARS:
-            raise CaptureError("The capture came back empty." if size <= 0 else "The page is too large to import.")
-        payload = "".join(page.value(f"{GLOBAL}.read({offset}, {_READ_CHUNK})", timeout=60.0) or ""
-                          for offset in range(0, size, _READ_CHUNK))
+        if use_node:
+            payload = _capture_with_node(page, str(node), warnings, selector=selector, screenshots=screenshots,
+                                         timeout=timeout)
+        else:
+            payload = _capture_in_page(page, warnings, selector=selector, screenshots=screenshots, timeout=timeout)
     finally:
         try:
-            page.value(f"{GLOBAL} && {GLOBAL}.dispose()")
+            if not use_node:
+                page.value(f"{GLOBAL} && {GLOBAL}.dispose()")
             if resized:
                 page.call("Emulation.clearDeviceMetricsOverride", {})
         except Exception:  # health: allow BLE001 -- the page may have navigated; nothing left to restore
@@ -171,20 +179,172 @@ def capture(task_id: str, *, selector: Optional[str] = None, width: int = DESKTO
     return {"payload": payload, "url": url, "title": str(info.get("title") or ""), "warnings": warnings}
 
 
+def _capture_in_page(page: _Page, warnings: list[str], *, selector: Optional[str], screenshots: bool,
+                     timeout: float) -> str:
+    """Fallback when Node is unavailable: run PenCapturer inside the page over the poll queue."""
+    page.value(BUNDLE.read_text(encoding="utf-8") + ";true", timeout=60.0)
+    page.value(f"{GLOBAL}.start({json.dumps({'selector': selector or '', 'screenshots': screenshots})})")
+    state = _drive(page, warnings, time.monotonic() + timeout)
+    if state.get("error"):
+        raise CaptureError(f"The capture failed: {state['error']}")
+    size = int(state.get("size") or 0)
+    if not 0 < size <= _MAX_PAYLOAD_CHARS:
+        raise CaptureError("The capture came back empty." if size <= 0 else "The page is too large to import.")
+    return "".join(page.value(f"{GLOBAL}.read({offset}, {_READ_CHUNK})", timeout=60.0) or ""
+                   for offset in range(0, size, _READ_CHUNK))
+
+
+def _capture_with_node(page: _Page, node: str, warnings: list[str], *, selector: Optional[str],
+                       screenshots: bool, timeout: float) -> str:
+    """Run PenCapturer out-of-process in Node so page scripts cannot interfere and the payload stays
+    out of the browser tab's memory. Asset downloads run concurrently in a thread pool."""
+    fd, out_name = tempfile.mkstemp(prefix="pen-capture-", suffix=".json")
+    os.close(fd)
+    out_path = Path(out_name)
+    options = {"outputPath": str(out_path), "screenshots": screenshots, "selector": selector or ""}
+    proc = subprocess.Popen(
+        [node, str(NODE_BUNDLE), json.dumps(options)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    stdin_lock = threading.Lock()
+    lines: queue.Queue[Optional[str]] = queue.Queue()
+
+    def _reply(rid: int, *, ok: bool, value: Any = None, error: str = "") -> None:
+        msg = {"id": rid, "ok": True, "value": value} if ok else {"id": rid, "ok": False, "error": error[:300]}
+        line = json.dumps(msg, ensure_ascii=False) + "\n"
+        with stdin_lock:
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError:
+                pass
+
+    def _reader() -> None:
+        try:
+            for raw in proc.stdout:
+                lines.put(raw)
+        finally:
+            lines.put(None)
+
+    def _fetch_worker(rid: int, url: str, method: str) -> None:
+        try:
+            _reply(rid, ok=True, value=_fetch(url, method))
+        except Exception as exc:  # health: allow BLE001 -- one failed asset becomes an import warning
+            _reply(rid, ok=False, error=str(exc))
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    pool = ThreadPoolExecutor(max_workers=_FETCH_WORKERS)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CaptureError("The capture took too long. Try a smaller part of the page (selector).")
+            try:
+                raw = lines.get(timeout=min(0.05, remaining))
+            except queue.Empty:
+                continue
+            if raw is None:
+                stderr = proc.stderr.read().strip()[:300]
+                raise CaptureError(f"The capture process ended unexpectedly{f': {stderr}' if stderr else '.'}")
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            mtype = msg.get("type")
+            if mtype == "request":
+                rid = int(msg.get("id") or 0)
+                kind = msg.get("kind")
+                if kind == "fetch":
+                    pool.submit(_fetch_worker, rid, str(msg.get("url") or ""), str(msg.get("method") or "GET"))
+                elif kind == "eval":
+                    try:
+                        res = page.call(
+                            "Runtime.evaluate",
+                            {"expression": str(msg.get("code") or ""), "awaitPromise": True,
+                             "returnByValue": True, "userGesture": True},
+                            timeout=60.0,
+                        )
+                        if res.get("exceptionDetails"):
+                            _reply(rid, ok=False, error=_exception_text(res))
+                        else:
+                            _reply(rid, ok=True, value=(res.get("result") or {}).get("value"))
+                    except Exception as exc:  # health: allow BLE001
+                        _reply(rid, ok=False, error=str(exc))
+                elif kind == "cdp" and msg.get("method") == _SCREENSHOT:
+                    try:
+                        _reply(rid, ok=True, value=page.call(_SCREENSHOT, dict(msg.get("params") or {}), timeout=60.0))
+                    except Exception as exc:  # health: allow BLE001
+                        _reply(rid, ok=False, error=str(exc))
+                else:
+                    _reply(rid, ok=False, error=f"unsupported capture request {kind!r} {msg.get('method') or ''}".strip())
+            elif mtype == "done":
+                warnings.extend(str(w) for w in msg.get("warnings") or ())
+                size = int(msg.get("size") or 0)
+                if not 0 < size <= _MAX_PAYLOAD_CHARS:
+                    raise CaptureError("The capture came back empty." if size <= 0 else "The page is too large to import.")
+                return out_path.read_text(encoding="utf-8")
+            elif mtype == "error":
+                warnings.extend(str(w) for w in msg.get("warnings") or ())
+                raise CaptureError(f"The capture failed: {msg.get('message') or 'error'}")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        out_path.unlink(missing_ok=True)
+
+
 def _drive(page: _Page, warnings: list[str], deadline: float) -> dict:
-    """Service the capture's requests until it reports done; the final poll state."""
-    while True:
-        if time.monotonic() > deadline:
-            raise CaptureError("The capture took too long. Try a smaller part of the page (selector).")
-        state = page.value(f"{GLOBAL}.poll()") or {}
-        warnings.extend(str(w) for w in state.get("warnings") or ())
-        requests = state.get("requests") or []
-        for request in requests:
-            _serve(page, request)
-        if state.get("done") and not requests:
-            return state
-        if not requests:
-            time.sleep(_POLL_IDLE_S)
+    """Service the in-page capture's requests until it reports done; asset fetches run concurrently."""
+    inflight: dict[Future[dict], int] = {}
+    pool = ThreadPoolExecutor(max_workers=_FETCH_WORKERS)
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                raise CaptureError("The capture took too long. Try a smaller part of the page (selector).")
+            settled_any = False
+            for fut in [f for f in inflight if f.done()]:
+                rid = inflight.pop(fut)
+                settled_any = True
+                try:
+                    page.call_in_page(f"function (v) {{ {GLOBAL}.settle({rid}, v) }}",
+                                      {"value": fut.result()}, timeout=60.0)
+                except Exception as exc:  # health: allow BLE001 -- one failed asset becomes an import warning
+                    page.call_in_page(f"function (m) {{ {GLOBAL}.fail({rid}, m) }}", {"value": str(exc)[:300]})
+            state = page.value(f"{GLOBAL}.poll()") or {}
+            warnings.extend(str(w) for w in state.get("warnings") or ())
+            requests = state.get("requests") or []
+            for request in requests:
+                if request.get("kind") == "fetch":
+                    rid = int(request.get("id") or 0)
+                    fut = pool.submit(_fetch, str(request.get("url") or ""), str(request.get("method") or "GET"))
+                    inflight[fut] = rid
+                else:
+                    _serve(page, request)
+            if state.get("done") and not requests and not inflight:
+                return state
+            if not requests and not settled_any:
+                time.sleep(_POLL_IDLE_S)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _serve(page: _Page, request: dict) -> None:

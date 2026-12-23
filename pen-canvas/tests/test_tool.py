@@ -76,3 +76,119 @@ def test_page_assets_from_private_addresses_are_never_downloaded():
                 "http://[::1]/a.png", "http://localhost:8080/a.png", "http://printer.local/a.png"):
         assert web_import._private_url(url), url
     assert not web_import._private_url("https://93.184.215.14/logo.png")
+
+
+def test_import_timeout_covers_pen_editors_ten_minute_budget():
+    assert pen_canvas._IMPORT_TIMEOUT_S >= 600.0
+
+
+def test_in_page_drive_downloads_assets_concurrently(monkeypatch):
+    import threading
+    import time
+
+    active, peak = 0, 0
+    lock = threading.Lock()
+
+    def slow_fetch(url, method):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.12)
+        with lock:
+            active -= 1
+        return {"status": 200, "headers": {}, "base64": ""}
+
+    monkeypatch.setattr(web_import, "_fetch", slow_fetch)
+
+    class _FakePage:
+        def __init__(self):
+            self.settled = []
+            self.polled = 0
+
+        def value(self, expr, timeout=30.0):
+            self.polled += 1
+            if self.polled == 1:
+                reqs = [{"id": i, "kind": "fetch", "url": f"https://example.com/{i}.png", "method": "GET"}
+                        for i in range(1, 7)]
+                return {"done": False, "requests": reqs, "warnings": []}
+            return {"done": len(self.settled) >= 6, "requests": [], "warnings": [], "size": 4}
+
+        def call_in_page(self, fn, *args, timeout=30.0):
+            self.settled.append(fn)
+
+    page = _FakePage()
+    t0 = time.monotonic()
+    state = web_import._drive(page, [], t0 + 10.0)
+    elapsed = time.monotonic() - t0
+    assert state["done"] is True
+    assert len(page.settled) == 6
+    assert peak >= 3, f"expected concurrent fetches, peak was {peak}"
+    assert elapsed < 0.6, f"fetches ran serially ({elapsed:.2f}s)"
+
+
+def test_node_capture_runs_out_of_process_with_concurrent_fetches(monkeypatch, tmp_path):
+    import shutil
+    import threading
+    import time
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    fake_bundle = tmp_path / "fake-capture-node.mjs"
+    fake_bundle.write_text(
+        """
+import fs from 'node:fs'
+import readline from 'node:readline'
+const opts = JSON.parse(process.argv[2])
+const waiters = new Map()
+let next = 1
+const ask = req => new Promise((resolve, reject) => {
+  const id = next++
+  waiters.set(id, { resolve, reject })
+  process.stdout.write(JSON.stringify({ type: 'request', id, ...req }) + '\\n')
+})
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line)
+  const w = waiters.get(m.id)
+  if (!w) return
+  waiters.delete(m.id)
+  m.ok ? w.resolve(m.value) : w.reject(new Error(m.error))
+})
+const title = await ask({ kind: 'eval', code: 'document.title' })
+const assets = await Promise.all([1, 2, 3, 4].map(i => ask({ kind: 'fetch', method: 'GET', url: `https://example.com/${i}.png` })))
+const payload = JSON.stringify({ title, count: assets.length })
+fs.writeFileSync(opts.outputPath, payload, 'utf8')
+process.stdout.write(JSON.stringify({ type: 'done', size: payload.length, warnings: ['w1'] }) + '\\n')
+process.exit(0)
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web_import, "NODE_BUNDLE", fake_bundle)
+
+    active, peak = 0, 0
+    lock = threading.Lock()
+
+    def slow_fetch(url, method):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.1)
+        with lock:
+            active -= 1
+        return {"status": 200, "headers": {}, "base64": ""}
+
+    monkeypatch.setattr(web_import, "_fetch", slow_fetch)
+
+    class _FakePage:
+        def call(self, method, params, timeout=30.0):
+            assert method == "Runtime.evaluate"
+            return {"result": {"value": "Example"}}
+
+    warnings = []
+    payload = web_import._capture_with_node(_FakePage(), node, warnings, selector=None, screenshots=True, timeout=15.0)
+    assert json.loads(payload) == {"title": "Example", "count": 4}
+    assert warnings == ["w1"]
+    assert peak >= 2, f"expected concurrent fetches in node driver, peak was {peak}"

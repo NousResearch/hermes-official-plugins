@@ -32,15 +32,16 @@ Install asks for your project keys and saves them to the profile's `.env`. For a
 also set the server URL:
 
 ```bash
-HERMES_LANGFUSE_PUBLIC_KEY=pk-lf-...
+HERMES_LANGFUSE_PUBLIC_KEY=pk-lf-...                  # or your Langfuse project ID
 HERMES_LANGFUSE_SECRET_KEY=sk-lf-...
 HERMES_LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted URL
 ```
 
-Keys pasted straight from a template (`pk-lf-...`, `your-key`, ...) are refused with a warning. The
-`pk-lf-` / `sk-lf-` prefix is enforced only for Langfuse Cloud (`*.langfuse.com`); on any other
-host a key without it logs a one-time warning and is still used, since a custom
-Langfuse-compatible endpoint may issue its own keys and authenticates them itself.
+Keys pasted straight from a template (`pk-lf-...`, `<your-project-id>`, `your-key`, ...) are refused
+with a warning. On Langfuse Cloud (`*.langfuse.com`), the public key must be a `pk-lf-` key or a
+project ID and the secret key must start with `sk-lf-`; on any other host a key without those
+formats logs a one-time warning and is still used, since a custom Langfuse-compatible endpoint may
+issue its own keys and authenticates them itself.
 
 Restart Hermes and the next turn ships a trace. Plugins are installed per profile: use
 `hermes -p <profile> plugins install langfuse` for another profile. The only Python dependency is the
@@ -61,6 +62,28 @@ Root traces carry `platform:<name>` and `trigger:cron|interactive` tags (cron ru
 `cron-job:<job-id>`), and their metadata names the Hermes `profile` the turn ran for, so scheduled
 runs and profiles sharing one project can be filtered apart. Kanban worker turns also carry
 `kanban_task_id` / `kanban_run_id`, so a trace joins back to its board card.
+
+Each profile traces into its own Langfuse **environment**, named after the profile (`default` for the
+default profile), so a multiplexed gateway's profiles no longer share one bucket. `HERMES_LANGFUSE_ENV`
+(or the SDK's `LANGFUSE_ENV` / `LANGFUSE_TRACING_ENVIRONMENT`) still overrides it. A profile whose name
+Langfuse would reject (one starting with `langfuse`, or over 40 characters) keeps Langfuse's `default`.
+
+Every observation, root and child, also carries a flat `service` metadata key (`hermes-agent`, or
+`OTEL_SERVICE_NAME` when you set it). The OTel `service.name` only lands in `resourceAttributes`, which
+the Langfuse UI and Metrics API cannot filter on.
+
+### Host label (opt-in)
+
+To tell several machines apart in one Langfuse project, a profile can also add this machine's hostname
+as a `host` metadata key on every observation. That sends the hostname to Langfuse, so it is off until
+you turn it on:
+
+```bash
+hermes config set plugins.entries.langfuse.settings.host_label true
+```
+
+In the Desktop app it is a switch on the plugin's page under **Settings → Plugins**. It is read every
+turn for the profile the turn runs for, so no restart is needed.
 
 ### End-user attribution (opt-in)
 
@@ -105,7 +128,7 @@ conversations.
 ## Optional tuning
 
 ```bash
-HERMES_LANGFUSE_ENV=production       # environment tag
+HERMES_LANGFUSE_ENV=production       # environment (default: the profile's name)
 HERMES_LANGFUSE_RELEASE=v1.0.0       # release tag
 HERMES_LANGFUSE_SAMPLE_RATE=0.5      # sample 50% of traces
 HERMES_LANGFUSE_MAX_CHARS=12000      # max chars per field (default: 12000)

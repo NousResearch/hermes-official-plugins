@@ -142,10 +142,33 @@ The allowlist and the hidden set are fixed when the backend starts, so a command
 changing `PATH`. The listing of the home directory is read at every command, so a directory you create
 on the host shows up in the next command.
 
+#### Mount precedence for the HOME policy
+
+When the `HOME` policy, explicit `binds`, the working directory (`terminal.cwd`) and hidden paths overlap, `bwrap` receives them in a fixed order:
+
+1. **Empty `HOME` tmpfs (`--tmpfs $HOME`)**: starts with an empty home directory so nothing under `$HOME` is exposed by default.
+2. **Allowlisted top-level entries**: non-dot entries (under `home_default_deny: dot`) and allowlisted dot entries not covered by `hidden_paths` are bound in. Dot entries are always read-only (`--ro-bind-try`); non-dot entries are writable only when `$HOME` falls inside a writable root.
+3. **Default-deny subdirectories (`~/.config`, `~/.local`, `~/.local/share`)**: each directory is sealed with its own `--tmpfs`, and only allowlisted children (not covered by `hidden_paths`) are mounted read-only inside it.
+4. **Explicit `binds` and the working directory, strictly below `$HOME`**: applied **after** steps 1-3, so one at or above a default-deny directory (`~/.config`, say) covers that tmpfs and grants the requested access. A bind or `terminal.cwd` at `$HOME` itself or a parent is mounted **before** step 1 and is covered by the `$HOME` tmpfs: if writable, it makes the visible non-dot entries writable, but it does not reveal hidden dot entries or unseal the default-deny directories. A bind that puts a different directory over `$HOME` or a parent replaces the HOME layout: only the hidden-path masks still apply.
+5. **Hidden paths (`hide` and built-in credential stores)**: applied **after** explicit binds. Any hidden directory inside a visible mount is masked with `--tmpfs` and any hidden file with an empty `--ro-bind`, so credentials and `hide` paths stay hidden even when a broader bind or working directory encloses them.
+6. **Backend mounts**: the sandbox's own state and scratch directories, staged chat inputs, hidden CA bundles and, under a profile `terminal.home_mode`, the profile home are bound on top of the masks.
+7. **Read-only remounts (`--remount-ro`)**: `$HOME` and every default-deny tmpfs **not** covered by a mount from step 4 are remounted read-only so commands cannot create new top-level entries. Default-deny directories covered by an operator bind are skipped so `bwrap` preserves the operator's bind and does not fail on a non-mountpoint path.
+
+Some combinations that cannot preserve the policy stop the backend with a `ValueError` naming the setting to fix. Others only log a warning: under the default `home_default_deny: dot`, a `HOME` that is not a usable directory gets no HOME layout, so its dot entries are not hidden by default (known credential stores are still masked), and a read-write bind that fails validation is skipped. Errors include:
+
+- `home_default_deny: all` when `HOME` is not a usable directory (`HOME ... is not a usable directory, so nothing under it could be hidden`).
+- A read-only operator bind that cannot be bound safely (`<bind> is read-only, but the bubblewrap backend cannot bind it safely`).
+- `terminal.cwd` set to `/` (`terminal.cwd must not be / with the bubblewrap backend`).
+- A `terminal.home_mode` profile home that cannot be bound safely (`terminal.home_mode=... cannot be bound safely`).
+
 ### The Hermes home
 
-The Hermes home (`HERMES_HOME`, normally `.hermes` in your home directory) is hidden as well. Two
-directories under it stay reachable: the backend's own state directory
+The Hermes home (`HERMES_HOME`, normally `.hermes` in your home directory) is hidden as well. A few
+directories under it stay reachable: the directories where Hermes stages what you hand the agent in a
+chat (`HERMES_HOME/attachments`, `HERMES_HOME/images`, `HERMES_HOME/composer-pastes`), read-only at
+their own paths so the agent can open the file its prompt names; the skills directory
+(`HERMES_HOME/skills`), read-only so the agent can run a skill's bundled scripts but not edit them
+(`skills.external_dirs` entries elsewhere under the Hermes home stay hidden); the backend's own state directory
 (`HERMES_HOME/sandboxes/bwrap-*`) and the Hermes scratch directory (`HERMES_HOME/cache/scratch`, the
 path Hermes names in its system prompt and points `TMPDIR`, `TMP` and `TEMP` at). On the host the
 scratch directory is shared by every Hermes process and session, so the sandbox mounts its own
@@ -158,8 +181,9 @@ shared directory are not visible. "Session" is the terminal session Hermes keys 
 CLI, cron jobs and subagents share their parent's, so they share one scratch directory as they share
 one sandbox. Unused for a day, the directory is removed by Hermes' scratch pruning. With
 `terminal.home_mode: profile`, `HERMES_HOME/home` is the subprocess `HOME` and stays readable and
-writable; the rest of `HERMES_HOME` stays hidden, the files other sessions staged there (attachments,
-cached documents, images, pastes) included. When `HERMES_HOME` points elsewhere (a profile under
+writable. The rest of `HERMES_HOME` stays hidden, the documents cached from messaging platforms
+included. A staging directory that is a symlink into the rest of the Hermes home or into a directory a
+sandbox can write to is not bound (one warning in the log). When `HERMES_HOME` points elsewhere (a profile under
 `.hermes/profiles/<name>`), the default `.hermes` is hidden too, so a profile's sandbox cannot read the
 default home's `.env` or `auth.json`.
 
@@ -198,8 +222,11 @@ mount uses the resolved path, so a symlink changed later cannot redirect it. A p
   environment Hermes runs from (credentials, transcripts and the other profiles live there).
 
 A refused read-only `binds` entry or profile home stops the backend with an error naming it: skipping
-a read-only bind would leave the path as writable as the directory around it. Any other refused path
-is skipped with one warning in the log, and the sandbox runs without it.
+a read-only bind would leave the path as writable as the directory around it. The same check runs
+when the backend is set up: `hermes doctor` and `hermes status` show it on a `bubblewrap settings`
+row, and the dashboard lists the backend as needing setup with that error, so a refused entry is
+fixed before a session, not found as every command's failure. Any other refused path is skipped with
+one warning in the log, and the sandbox runs without it.
 
 A CA bundle you keep in the Hermes home therefore needs to move elsewhere (for example
 `/usr/local/share/ca-certificates`), and one in a dot directory needs that directory in `home_allow`.
@@ -298,6 +325,20 @@ writable mount.
 A source may be a directory, a file, a Unix socket (a service or agent socket you choose to share), a
 FIFO or a device node.
 
+Sharing a socket is not enough on its own. `/run/user/<uid>` inside the sandbox is an empty tmpfs, and
+the command prefix unsets `SSH_AUTH_SOCK`, `GPG_AGENT_INFO` and `DBUS_SESSION_BUS_ADDRESS` after the
+shell snapshot is built, so `env_passthrough` cannot put the bus address back. A compositor socket works
+when the bind and the variable that names it are both present (`HYPRLAND_INSTANCE_SIGNATURE` is not
+unset). The session bus needs the address set in the command itself:
+
+```bash
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+systemctl --user status
+```
+
+`hyprctl dispatch exec` and `systemctl --user start` run outside the sandbox. A command that knows the
+socket path can use it. Binding a socket does not widen what the prefix unsets.
+
 A read-write bind (or a writable working directory) that contains a credential path which does not
 exist on the host is refused when the backend starts: the backend hides a credential path by mounting
 over it, a path that is not there cannot be mounted over, and a command could then create it. A
@@ -346,8 +387,8 @@ no core changes:
 
 - Settings moved from `terminal.bubblewrap_*` to `plugins.entries.bubblewrap.settings.*`.
 - The sandbox notice reaches the model as a plugin system prompt section instead of a core prompt edit.
-- Background jobs are not refused up front (core has no plugin flag for that yet); they die with their
-  sandbox, as described above.
+- Background jobs are refused up front (`BACKGROUND_LAUNCH_REFUSAL`); the model is told background
+  processes are unavailable on this backend, as described above.
 - `execute_code` reaches the per-call path by falling back from the session kernel, instead of a core
   branch that skips it.
 - The gateway starts in the process directory, or your home directory when that is hidden, instead of

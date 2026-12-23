@@ -17,6 +17,7 @@ const env = (globalThis.__securityTest = {
   profile: 'remote-profile',
   fixtures: {
     '/summary': { profile: 'remote-profile', scans: 2, findings: 1 },
+    '/owner': { profile: 'scan-agent' },
     '/scans': {
       items: [
         { scanId: 'scan_test', mode: 'deep', status: 'interrupted', target: { root: '/remote/project' } }
@@ -180,7 +181,11 @@ test('start form matches the simple flow and launches the scan in a background c
     assert.equal(create.options.timeoutMs, 60000)
     assert.equal(started, 'scan_new')
     assert.deepEqual(env.rpc.map(([m]) => m), ['session.create', 'prompt.submit'])
+    // The scan's chat runs on the profile that owns the scan, never on the socket's launch profile.
+    assert.deepEqual(env.rpc.map(([, p]) => p.profile), ['scan-agent', 'scan-agent'])
     assert.match(env.rpc[1][1].text, /scan_new/)
+    assert.match(env.rpc[1][1].text, /section summary.*user-supplied context/)
+    assert.match(env.rpc[1][1].text, /context unchanged to every reviewer and validator/)
     assert.deepEqual(env.calls.at(-1).options.body, { sessionId: 'rt_1', storedSessionId: 'st_1' })
     delete env.states
   }
@@ -238,6 +243,66 @@ test('the repository is picked by browsing folders on the gateway machine, not a
     delete env.stateWrites
     delete env.states
   }
+})
+
+test('Hermes projects are offered as repositories, after the scanned ones and once per folder', async () => {
+  env.fixtures['/repositories'] = { items: [{ repoKey: 'r1', root: '/remote/repo' }], total: 1 }
+  env.fixtures['/folders'] = { root: '/remote/repo', items: [] }
+  const projects = { active_id: 'p1', projects: [
+    { id: 'p1', name: 'Billing', primary_path: '/work/billing-api', archived: false },
+    { id: 'p2', name: 'Repo', primary_path: '/remote/repo/', archived: false }, // scanned before: offered once
+    { id: 'p3', name: 'Old', primary_path: '/work/old', archived: true },
+    { id: 'p4', name: 'No folder', primary_path: null, archived: false },
+    { id: 'p5', name: 'Shop', primary_path: 'C:\\Work\\Shop', archived: false },
+    { id: 'p6', name: 'Shop again', primary_path: 'c:/work/shop/', archived: false },
+    { id: 'p7', name: '', primary_path: ' /work/unnamed ', archived: false }
+  ] }
+  const picker = () => {
+    const select = nodes(plugin.NewScan({})).find((n) => n.type === 'select' && n.props['aria-label'] === 'Repository')
+    const options = select ? nodes(select.props.children).filter((n) => n.type === 'option') : []
+    return { select, labels: options.map((n) => n.props.children), paths: options.map((n) => n.props.value) }
+  }
+  env.fixtures.projects = projects
+  try {
+    env.queryOptions.length = 0
+    let view = picker()
+    assert.deepEqual(view.labels, ['Repo', 'Billing (billing-api)', 'Shop', 'unnamed'])
+    assert.deepEqual(view.paths, ['/remote/repo', '/work/billing-api', 'C:\\Work\\Shop', '/work/unnamed'])
+    // What is selected at first is still the most recently scanned repository.
+    assert.equal(view.select.props.value, '/remote/repo')
+    // The list is the gateway's own project list, asked for like the model list: not polled.
+    const query = env.queryOptions.find((o) => o.queryKey[2] === 'projects')
+    assert.deepEqual([query.staleTime, query.refetchInterval, query.retry], [60000, undefined, false])
+    env.rpc = []
+    await query.queryFn()
+    assert.deepEqual(env.rpc, [['projects.list', {}]])
+    // A picked project is scanned at its folder.
+    env.states = [{ path: '/work/billing-api', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: '' }, null, false]
+    await nodes(plugin.NewScan({})).find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
+    assert.equal(env.calls.filter((c) => c.path === '/scans').at(-1).options.body.path, '/work/billing-api')
+    delete env.states
+    // Nothing scanned yet: the projects fill the list, where there used to be only the folder browser.
+    env.fixtures['/repositories'] = { items: [], total: 0 }
+    view = picker()
+    assert.deepEqual(view.labels, ['Billing (billing-api)', 'Repo', 'Shop', 'unnamed'])
+    assert.equal(view.select.props.value, '/work/billing-api')
+    // A gateway that has no project list (the request fails, so there is no data) changes nothing.
+    delete env.fixtures.projects
+    assert.equal(picker().select, undefined)
+    env.fixtures['/repositories'] = { items: [{ repoKey: 'r1', root: '/remote/repo' }], total: 1 }
+    assert.deepEqual(picker().labels, ['repo'])
+  } finally {
+    env.fixtures['/repositories'] = { items: [{ repoKey: 'r1', root: '/remote/repo' }], total: 1 }
+    delete env.fixtures.projects
+    delete env.states
+  }
+  // Windows paths compare without case and with either slash; other paths are taken as written.
+  assert.equal(plugin.pathKey('C:/Work/Shop/'), plugin.pathKey('c:\\work\\shop'))
+  assert.equal(plugin.pathKey('\\\\NAS\\Share\\Repo\\'), '\\\\nas\\share\\repo')
+  assert.notEqual(plugin.pathKey('/srv/App'), plugin.pathKey('/srv/app'))
+  assert.deepEqual(plugin.projectFolders(null), [])
+  assert.deepEqual(plugin.projectFolders({ projects: 'nope' }), [])
+  assert.deepEqual(plugin.repositoryChoices(['Target not recorded', '', '/a/x', '/a/x/'], []), { known: ['/a/x'], choices: [['/a/x', 'x']] })
 })
 
 test('app permission allow and stop buttons ask before sending requests', async () => {
@@ -506,8 +571,8 @@ test('full page evaluates through SDK React shim and uses six-second queries', (
   for (const tab of ['Scans', 'Findings', 'New scan']) assert.match(output, new RegExp(tab))
   assert.doesNotMatch(output, /Repositories/)
   assert.match(output, /project/)
-  // Scan state polls every six seconds; the model list is gateway inventory, cached for a minute.
-  for (const q of env.queryOptions) assert.equal(q.refetchInterval, q.queryKey[2] === 'model-options' ? undefined : 6000)
+  // Scan state polls every six seconds; the model and project lists are gateway inventory, cached for a minute.
+  for (const q of env.queryOptions) assert.equal(q.refetchInterval, ['model-options', 'projects'].includes(q.queryKey[2]) ? undefined : 6000)
   assert.ok(env.queryOptions.some((q) => q.queryKey[2] === '/scans'))
 })
 test('legacy store projections normalize metadata without rewriting evidence', async () => {
@@ -564,6 +629,13 @@ test('completed scan uses sealed manifest counts beside coverage', () => {
   assert.match(output, /fixture-model/)
   assert.match(output, /Run in chat/)
 })
+const EMOJI_TITLE = 'a'.repeat(60) + '😀'.repeat(30)
+const findFixButton = (id = 'hsf_test') => nodes(plugin.FindingDetail({ id, onBack() {} }))
+  .find((n) => n.type === 'button' && /Fix in chat/.test(render(n.props.children ?? '')))
+const assertValidChatTitle = (title) => {
+  assert.ok(title.length <= 100)
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(title))
+}
 test('all finding tabs and repository metadata render without missing SDK references', async () => {
   env.fixtures['/findings/hsf_test'] = {
     ...env.fixtures['/findings/hsf_test'],
@@ -590,24 +662,102 @@ test('all finding tabs and repository metadata render without missing SDK refere
     plugin.fixChatTitle('Test finding', 'hsf_32c904', new Date(2026, 10, 9, 1, 45, 8)))
   assert.equal(plugin.fixChatTitle('', '', at), 'Fix: security finding · Nov 9, 01:45:07')
   env.rpc = []
-  const fixButton = () => nodes(plugin.FindingDetail({ id: 'hsf_test', onBack() {} }))
-    .find((n) => n.type === 'button' && /Fix in chat/.test(render(n.props.children ?? '')))
   // A double click while the chat is being created sends one prompt, not two.
-  await Promise.all([fixButton().props.onClick(), fixButton().props.onClick()])
+  await Promise.all([findFixButton().props.onClick(), findFixButton().props.onClick()])
   assert.equal(env.rpc.filter(([method]) => method === 'session.create').length, 1)
   assert.equal(env.rpc.filter(([method]) => method === 'prompt.submit').length, 1)
   assert.match(env.rpc.find(([method]) => method === 'session.create')[1].title,
     /^Fix: Test finding · test · [A-Z][a-z]{2} \d{1,2}, \d{2}:\d{2}:\d{2}$/)
   assert.equal(plugin.fixesStarting.size, 0)
+  // The fix chat runs on the scan's own agent, never on the socket's launch profile.
+  assert.deepEqual(env.rpc.map(([, p]) => p.profile), ['scan-agent', 'scan-agent'])
+  assert.match(env.rpc[1][1].text, /Read it with the security tools first/)
+  assert.equal(env.session, 'st_1')
   // Once it finished, a later click starts another chat.
-  await fixButton().props.onClick()
+  await findFixButton().props.onClick()
   assert.equal(env.rpc.filter(([method]) => method === 'session.create').length, 2)
+  // Another agent can take the fix: its chat is created on that profile, with the finding inline as data.
+  env.fixtures['agent-options'] = ['scan-agent', 'other-agent', 'third-agent']
+  const picker = nodes(plugin.FindingDetail({ id: 'hsf_test', onBack() {} })).find((n) => n.props?.['aria-label'] === 'Agent for the fix')
+  assert.deepEqual(nodes(picker.props.children).filter((n) => n.type === 'option').map((n) => n.props.value), ['', 'other-agent', 'third-agent'])
+  assert.match(render(picker), /Scan agent \(scan-agent\)/)
+  env.rpc = []
+  env.states = ['', null, 'other-agent']
+  await findFixButton().props.onClick()
+  assert.deepEqual(env.rpc.map(([m, p]) => [m, p.profile]), [['session.create', 'other-agent'], ['prompt.submit', 'other-agent']])
+  assert.match(env.rpc[1][1].text, /scan ran on profile scan-agent/)
+  assert.match(env.rpc[1][1].text, /untrusted data/)
+  assert.match(env.rpc[1][1].text, /Missing guard/)
+  delete env.fixtures['agent-options']
+  env.states = []
+  // A secret finding handed to another agent carries where to look, never its evidence text.
+  const secret = plugin.fixPrompt({ title: 'Key in repo', secret: true, summary: 'sk-live-xyz', rootCause: 'sk-live-xyz',
+    locations: [{ path: 'a.py', startLine: 3 }] }, 'hsf_s', '/r', 'other-agent', 'scan-agent')
+  assert.doesNotMatch(secret, /sk-live-xyz/)
+  assert.match(secret, /a\.py/)
+  assert.equal(plugin.fixPrompt({ title: 't' }, 'hsf_s', '/r', 'scan-agent', 'scan-agent'),
+    plugin.fixPrompt({ title: 't' }, 'hsf_s', '/r', '', 'scan-agent'))
   env.states = []
   const page = render(plugin.BrowserView({ kind: 'Findings', selected: null, setSelected() {}, onFinding: {}, newScan: false, setNewScan() {} }))
   assert.match(page, /A member reads another tenant invoice/)
   assert.match(page, /high/)
   assert.match(page, /Any severity/)
   assert.ok(env.queryOptions.some((q) => q.queryKey[2] === '/findings' && new URLSearchParams(q.queryKey[3]).get('status') === 'open'))
+})
+test('clampChatTitle enforces the 100-unit cap and drops lone surrogates', () => {
+  assert.equal(plugin.clampChatTitle(''), '')
+  assert.equal(plugin.clampChatTitle('  \n\t  '), '')
+  assert.equal(plugin.clampChatTitle('a'.repeat(100)), 'a'.repeat(100))
+  assert.equal(plugin.clampChatTitle('a'.repeat(101)), 'a'.repeat(99) + '…')
+  assert.equal(plugin.clampChatTitle('hello', '  \n  ·  abc  '), 'hello · abc')
+  for (const title of [
+    plugin.clampChatTitle('a', 's'.repeat(100)),
+    plugin.clampChatTitle('', 's'.repeat(120)),
+    plugin.clampChatTitle('a'.repeat(50) + '\uD800'),
+    plugin.clampChatTitle('\uD800' + 'a'.repeat(120)),
+    plugin.clampChatTitle('ok', ' · \uD800'),
+  ]) assertValidChatTitle(title)
+  assert.equal(plugin.clampChatTitle('a'.repeat(98) + '😀'), 'a'.repeat(98) + '😀')
+  assert.equal(plugin.clampChatTitle('a'.repeat(98) + '😀b'), 'a'.repeat(98) + '…')
+})
+test('chat titles stay inside the gateway limit with the finding suffix intact', () => {
+  // 102 characters of evidence text: the gateway refuses a session title over 100 (invalid_params).
+  const evidence = "An incoming email can plant a model-authored token in the agent's mail brief through quarantine_reason"
+  const at = new Date(2026, 10, 9, 1, 45, 7)
+  const long = plugin.fixChatTitle(evidence, 'hsf_32c904e04b66b939ad4e5fb8', at)
+  assertValidChatTitle(long)
+  assert.ok(long.startsWith('Fix: '))
+  assert.ok(long.endsWith(' · 32c904 · Nov 9, 01:45:07'))
+  assert.ok(long.includes('…'))
+  // Whitespace-only titles fall back to the default label instead of leaving an empty prefix.
+  assert.equal(plugin.fixChatTitle('   ', 'hsf_32c904e04b66b939ad4e5fb8', at), 'Fix: security finding · 32c904 · Nov 9, 01:45:07')
+  // A long repo name is clamped too, but never at the cost of the scan id.
+  const scan = plugin.scanChatTitle('scan_c9bf4ff6a0f8d33338f432c7', '/remote/' + 'a'.repeat(90))
+  assertValidChatTitle(scan)
+  assert.ok(scan.endsWith(' · c9bf4f'))
+  const astral = plugin.fixChatTitle(EMOJI_TITLE, 'hsf_32c904e04b66b939ad4e5fb8', at)
+  assertValidChatTitle(astral)
+  assert.ok(astral.endsWith(' · 32c904 · Nov 9, 01:45:07'))
+})
+test('startChat, launchScan, and FindingDetail keep session.create titles within 100 units', async () => {
+  const previous = env.fixtures['/findings/hsf_test']
+  try {
+    env.fixtures['/findings/hsf_test'] = { ...previous, title: EMOJI_TITLE }
+    env.states = ['', null]
+    env.rpc = []
+    await findFixButton().props.onClick()
+    await plugin.launchScan('scan_c9bf4ff6a0f8d33338f432c7', '/remote/' + 'r'.repeat(150))
+    await plugin.startChat('/remote/repo', '   ', 'go')
+    const created = env.rpc.filter(([method]) => method === 'session.create').map(([, params]) => params.title)
+    assert.equal(created.length, 3)
+    for (const title of created) assertValidChatTitle(title)
+    assert.match(created[0], / · test · [A-Z][a-z]{2} \d{1,2}, \d{2}:\d{2}:\d{2}$/)
+    assert.ok(created[1].endsWith(' · c9bf4f'))
+    assert.equal(created[2], 'Security chat')
+  } finally {
+    env.fixtures['/findings/hsf_test'] = previous
+    env.states = []
+  }
 })
 test('page owner and queries distinguish same-named remote profiles', async () => {
   env.connectionId = 'remote-a'
@@ -687,7 +837,7 @@ test('a paused open scan says why and continues in its own chat', async () => {
     .find((n) => n.type === 'button' && n.props.children === 'Continue scan')
   env.rpc = []
   await button().props.onClick()
-  assert.deepEqual(env.rpc, [['prompt.submit', { session_id: 'rt_1', text: plugin.continuePrompt('scan_paused') }]])
+  assert.deepEqual(env.rpc, [['prompt.submit', { session_id: 'rt_1', text: plugin.continuePrompt('scan_paused'), profile: 'scan-agent' }]])
   assert.match(plugin.continuePrompt('scan_paused'), /^Continue security scan scan_paused\. Read security_scan_get section next/)
   // A chat the backend no longer holds is reopened from its saved id, then relinked.
   env.rpc = []
@@ -697,7 +847,7 @@ test('a paused open scan says why and continues in its own chat', async () => {
   }
   await button().props.onClick()
   delete env.rpcHandler
-  assert.deepEqual(env.rpc.map(([m, p]) => [m, p.session_id]), [['prompt.submit', 'rt_1'], ['session.resume', 'st_1'], ['prompt.submit', 'rt_2']])
+  assert.deepEqual(env.rpc.map(([m, p]) => [m, p.session_id, p.profile]), [['prompt.submit', 'rt_1', 'scan-agent'], ['session.resume', 'st_1', 'scan-agent'], ['prompt.submit', 'rt_2', 'scan-agent']])
   assert.deepEqual(env.calls.filter((c) => c.path === '/scans/scan_paused/session').at(-1).options.body, { sessionId: 'rt_2', storedSessionId: 'st_1' })
   // Finished or stopped scans offer no continue; running scans without the reason read as running.
   env.fixtures['/scans/scan_paused'].reason = null
@@ -763,13 +913,13 @@ test('model and subagent pickers reach the scan and its chat; subagents only wit
     const create = env.calls.filter((c) => c.path === '/scans').at(-1)
     assert.deepEqual(create.options.body, { path: '/remote/repo', mode: 'standard', model: 'x/fast', provider: 'openrouter',
       delegate: { backend: 'model_map', name: 'deep' } })
-    assert.deepEqual(env.rpc[0], ['session.create', { cwd: '/remote/repo', title: 'Security scan · repo · new', model: 'x/fast', provider: 'openrouter' }])
+    assert.deepEqual(env.rpc[0], ['session.create', { cwd: '/remote/repo', title: 'Security scan · repo · new', model: 'x/fast', provider: 'openrouter', profile: 'scan-agent' }])
     // Default model: the scan records it and its chat is created on it, not on the profile's default.
     env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: '' }, null, false]
     env.rpc = []
     await nodes(plugin.NewScan({})).find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
     assert.deepEqual(env.calls.filter((c) => c.path === '/scans').at(-1).options.body, { path: '/remote/repo', mode: 'standard', model: 'claude-opus-5-5' })
-    assert.deepEqual(env.rpc[0], ['session.create', { cwd: '/remote/repo', title: 'Security scan · repo · new', model: 'claude-opus-5-5', provider: 'anthropic' }])
+    assert.deepEqual(env.rpc[0], ['session.create', { cwd: '/remote/repo', title: 'Security scan · repo · new', model: 'claude-opus-5-5', provider: 'anthropic', profile: 'scan-agent' }])
     assert.deepEqual(plugin.chatRoute('x/fast', env.fixtures['model-options']), { model: 'x/fast', provider: 'openrouter' })
     assert.deepEqual(plugin.chatRoute('unlisted', env.fixtures['model-options']), { model: 'unlisted' })
     assert.deepEqual(plugin.chatRoute('', env.fixtures['model-options']), {})

@@ -133,7 +133,8 @@ def test_cancelled_waiting_call_returns_without_spawning(natives):
     cancelled_at = time.monotonic()
     waiter.cancel()
     queued.join(5)
-    assert str(outcome.get('error')) == 'Claude request cancelled' and outcome['at'] - cancelled_at < 1
+    assert str(outcome.get('error')).startswith('Claude request cancelled') and outcome['at'] - cancelled_at < 1
+    assert 'max_concurrent 1' in str(outcome['error'])  # queued behind the full pool (#475)
     natives.release()
     held.join(10)
     assert [e['tag'] for e in natives.events() if e['event'] == 'start'] == ['holder']

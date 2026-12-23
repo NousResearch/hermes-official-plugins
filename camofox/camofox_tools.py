@@ -11,7 +11,9 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -21,6 +23,7 @@ from hermes_cli.config import cfg_get, read_raw_config
 from tools.registry import tool_error
 
 from . import camofox_client as client
+from .camofox_vault import secret_transport_ok
 from . import camofox_policy as policy
 
 logger = logging.getLogger(__name__)
@@ -32,11 +35,11 @@ _EVAL_UNSUPPORTED = ("JavaScript evaluation is not supported by this Camofox ser
 
 
 def _dumps(payload: Any, **kw: Any) -> str:
-    return json.dumps(payload, ensure_ascii=False, **kw)
+    return json.dumps(policy.scrub_vault_values(payload), ensure_ascii=False, **kw)
 
 
 def _fail(message: str) -> str:
-    return tool_error(message, success=False)
+    return tool_error(policy.scrub_vault_values(message), success=False)
 
 
 # ---- Session plumbing ----
@@ -61,20 +64,25 @@ def _navigate_tab(task_id: Optional[str], browser_url: str) -> tuple[dict[str, A
     """Open ``browser_url`` in the task's tab (creating it if missing) → ``(session, response)``.
     A 404 (the server garbage-collected the tab) or 410 (Camofox >= 1.17 after a browser restart)
     means the cached tab id is dead: recreate instead of failing every call from now on."""
-    session = client.get_session(task_id)
-    if session["tab_id"]:
+    retried = False
+    while True:
+        session, created = client.ensure_tab(task_id, browser_url)
+        if created:
+            return session, {**created, "tab_created": True}
+        # Another navigation may have created the tab while we waited.
+        tab_id = session["tab_id"]
         try:
             data = client.post(client.tab_path(session, "navigate"),
                                {"userId": session["user_id"], "url": browser_url}, timeout=60)
             return session, data
         except requests.HTTPError as e:
-            if e.response is None or e.response.status_code not in (404, 410):
+            if retried or e.response is None or e.response.status_code not in (404, 410):
                 raise
             logger.warning("Camofox tab %s returned %s — tab is gone. Creating a fresh tab.",
-                           session["tab_id"], e.response.status_code)
-            session["tab_id"] = None
-    session, created = client.ensure_tab(task_id, browser_url)
-    return session, {**created, "tab_created": True}
+                           tab_id, e.response.status_code)
+            retried = True
+            if session["tab_id"] == tab_id:
+                session["tab_id"] = None
 
 
 def _blank_after_navigation(requested_url: str, final_url: str) -> bool:
@@ -327,19 +335,48 @@ def browser_console(expression: Optional[str] = None, task_id: Optional[str] = N
 
 
 def _vision_settings() -> tuple[float, float]:
-    """``auxiliary.vision`` ``(timeout, temperature)``; 120 s / 0.1 on any config error."""
+    """``(timeout, temperature)`` for the ``camofox_vision`` task; 120 s / 0.1 on any config error.
+
+    The task is registered with ``inherit_from: vision``, so ``auxiliary.camofox_vision`` keys win
+    over ``auxiliary.vision`` ones, field by field.
+    """
     try:
-        cfg = cfg_get(read_raw_config(), "auxiliary", "vision", default={}) or {}
-        return float(cfg.get("timeout", 120)), float(cfg.get("temperature", 0.1))
+        cfg = read_raw_config()
+        vision = cfg_get(cfg, "auxiliary", "vision", default={}) or {}
+        task = cfg_get(cfg, "auxiliary", VISION_TASK, default={}) or {}
+        merged = {**vision, **task}
+        return float(merged.get("timeout", 120)), float(merged.get("temperature", 0.1))
     except Exception:
         return 120.0, 0.1
 
 
+_SCREENSHOT_TTL_SECONDS = 86400
+_SCREENSHOT_PRUNE_INTERVAL = 3600
+_last_screenshot_prune_at: dict[str, float] = {}
+
+
+def _cleanup_old_screenshots(screenshots_dir) -> None:
+    """Throttled per-directory 24h prune of old browser screenshots."""
+    now = time.time()
+    key = str(screenshots_dir)
+    if now - _last_screenshot_prune_at.get(key, 0.0) < _SCREENSHOT_PRUNE_INTERVAL:
+        return
+    _last_screenshot_prune_at[key] = now
+    cutoff = now - _SCREENSHOT_TTL_SECONDS
+    try:
+        for entry in screenshots_dir.iterdir():
+            if entry.is_file() and entry.name.startswith("browser_screenshot_") and entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Failed pruning old Camofox screenshots in %s", screenshots_dir, exc_info=True)
+
+
 def _save_screenshot(content: bytes) -> str:
-    """Write PNG bytes under ``$HERMES_HOME/browser_screenshots`` and return the path."""
-    from hermes_constants import get_hermes_home
-    screenshots_dir = get_hermes_home() / "browser_screenshots"
+    """Write PNG bytes under ``cache/screenshots`` (or legacy ``browser_screenshots``) and prune >24h files."""
+    from hermes_constants import get_hermes_dir
+    screenshots_dir = get_hermes_dir("cache/screenshots", "browser_screenshots")
     screenshots_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_old_screenshots(screenshots_dir)
     path = screenshots_dir / f"browser_screenshot_{uuid.uuid4().hex[:8]}.png"
     path.write_bytes(content)
     return str(path)
@@ -432,6 +469,9 @@ def browser_import_cookies(cookies_path: str, domain_suffix: Optional[str] = Non
     if not client._env("CAMOFOX_API_KEY"):
         return _fail("CAMOFOX_API_KEY is not set. Cookie import is disabled unless you set "
                      "CAMOFOX_API_KEY on both the Camofox server and Hermes.")
+    if not secret_transport_ok(client.get_camofox_url() or ""):
+        return _fail("Cookie import refuses a plain-HTTP Camofox URL on a remote host; use HTTPS "
+                     "or set browser.camofox.allow_insecure_transport: true.")
     try:
         cookies = _read_cookie_file(cookies_path, domain_suffix)
     except (ValueError, OSError) as exc:
@@ -461,7 +501,8 @@ def browser_import_cookies(cookies_path: str, domain_suffix: Optional[str] = Non
 
 def check_cookie_import_available() -> bool:
     """Cookie import needs the server URL and the bearer token the server's cookie route checks."""
-    return bool(client.get_camofox_url()) and bool(client._env("CAMOFOX_API_KEY"))
+    url = client.get_camofox_url()
+    return bool(url) and bool(client._env("CAMOFOX_API_KEY")) and secret_transport_ok(url)
 
 
 def check_camofox_configured() -> bool:
@@ -481,6 +522,123 @@ def cleanup_task(task_id: Optional[str]) -> None:
         warning = client.close_session(task_id)
         if warning:
             logger.debug("Camofox close for task %s: %s", task_id, warning)
+
+
+# ---- Signed-in status (read-only, `hermes camofox signed-in`) ----
+
+def _cookie_host_match(cookie_domain: str, host: str) -> bool:
+    """RFC 6265 domain-match: the host equals the cookie's domain or is a subdomain of it."""
+    domain = cookie_domain.strip().strip(".").lower()
+    return bool(domain) and (host == domain or host.endswith("." + domain))
+
+
+def _origin_host(origin: str) -> str:
+    """A URL or bare host → the hostname cookies are matched against."""
+    text = (origin or "").strip()
+    if not text:
+        raise ValueError("origin is required (e.g., 'https://github.com' or 'github.com')")
+    if "://" not in text:
+        text = f"https://{text}"
+    parts = urlsplit(text)
+    host = (parts.hostname or "").strip().strip("[]").lower()
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError(f"Could not read an http(s) host from origin {origin!r}")
+    return host
+
+
+def _summarise_cookies(cookies: list, host: str, now: float) -> dict[str, Any]:
+    """Names, counts and earliest expiry for the origin's cookies — values never leave here."""
+    matching = [c for c in cookies if isinstance(c, dict) and isinstance(c.get("domain"), str)
+                and _cookie_host_match(c["domain"], host)]
+    live, expired = [], 0
+    for cookie in matching:
+        try:
+            expires = float(cookie.get("expires", -1))
+        except (TypeError, ValueError):
+            expires = -1
+        if expires > 0 and expires <= now:
+            expired += 1
+        else:
+            live.append(cookie)
+    earliest = None
+    for cookie in live:
+        try:
+            expires = float(cookie.get("expires", -1))
+        except (TypeError, ValueError):
+            continue
+        if expires > 0 and (earliest is None or expires < earliest[0]):
+            earliest = (expires, str(cookie.get("name", "")))
+    summary: dict[str, Any] = {
+        "cookie_count": len(matching),
+        "active_cookie_count": len(live),
+        "cookie_names": sorted(str(c.get("name", "")) for c in matching),
+        "expired_count": expired,
+        "session_cookie_count": sum(1 for c in live
+                                    if not (isinstance(c.get("expires"), (int, float)) and c["expires"] > 0)),
+    }
+    if earliest is not None:
+        summary["earliest_expiry"] = datetime.fromtimestamp(
+            earliest[0], tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        summary["earliest_expiry_cookie"] = earliest[1]
+    return summary
+
+
+def signed_in_status(origin: str, user_id: Optional[str] = None, open_session: bool = False) -> str:
+    """Whether the Camofox profile still holds cookies for ``origin``, for ``hermes camofox signed-in``:
+    names and expiries only, never cookie values (``GET /sessions/<user>/storage_state``, the route
+    ``CAMOFOX_API_KEY`` gates)."""
+    url = client.get_camofox_url()
+    if not url:
+        return _fail("CAMOFOX_URL is not set. Run `hermes camofox setup` first.")
+    if not client._env("CAMOFOX_API_KEY"):
+        return _fail("CAMOFOX_API_KEY is not set. Signed-in status reads the server's storage-state "
+                     "route, which requires CAMOFOX_API_KEY on both the Camofox server and Hermes.")
+    # The storage-state export carries every cookie value of the profile, and the request the bearer.
+    if not secret_transport_ok(url):
+        return _fail("Signed-in status refuses a plain-HTTP Camofox URL on a remote host; use HTTPS "
+                     "or set browser.camofox.allow_insecure_transport: true.")
+    try:
+        host = _origin_host(origin)
+    except ValueError as exc:
+        return _fail(str(exc))
+    checked, source = (str(user_id).strip(), "user_id") if str(user_id or "").strip() else (None, None)
+    if checked is None:
+        identity = client.status_identity()
+        if identity is None:
+            return _fail("No durable Camofox identity to check: turn on browser.camofox.managed_persistence, "
+                         "or pass --user-id.")
+        checked, source = identity["user_id"], identity["source"]
+    state_path = f"/sessions/{checked}/storage_state"
+    try:
+        data = client.get(state_path)
+    except requests.HTTPError as exc:
+        if getattr(exc.response, "status_code", None) != 404:
+            return _fail(f"Camofox storage-state read failed ({exc}).")
+        if not open_session:
+            return _dumps({
+                "success": True, "origin": host, "user_id": checked, "identity_source": source,
+                "signed_in": None, "reason": "no_active_session",
+                "note": "No active Camofox session for this profile: its persisted logins are not "
+                        "loaded right now, so they may still be valid. Run again with --open-session "
+                        "to load the profile (opens one about:blank tab).",
+            })
+        # Opt-in: building the session restores the persisted cookies (camofox-browser persistence).
+        try:
+            client.create_tab({"userId": checked, "sessionKey": f"status_{uuid.uuid4().hex[:12]}",
+                               "url": "about:blank"})
+            data = client.get(state_path)
+        except requests.HTTPError as exc2:
+            return _fail(f"Camofox could not load the profile ({exc2}).")
+        except requests.ConnectionError:
+            return _fail(client.connection_error_message())
+    except requests.ConnectionError:
+        return _fail(client.connection_error_message())
+    cookies = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(cookies, list):
+        return _fail("Camofox storage-state response had no cookie list.")
+    summary = _summarise_cookies(cookies, host, time.time())
+    return _dumps({"success": True, "origin": host, "user_id": checked, "identity_source": source,
+                   "signed_in": summary["active_cookie_count"] > 0, **summary})
 
 
 # ---- Registry adapters ----

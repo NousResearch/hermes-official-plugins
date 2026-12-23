@@ -191,7 +191,8 @@ class SecurityService:
         if scan['mode'] == 'deep':
             packets = deep.build_packets(scan['scan_id'], inventory, profiles, scan['options']['deep_passes'])
         elif scan['mode'] == 'diff':
-            packets, _ = diff.build_packets(scan['scan_id'], scan['target'], profiles, manifest=scan['options']['diff'])
+            # A scan saved before its inventory ran has no recorded manifest yet; build_packets recomputes it from the target.
+            packets, _ = diff.build_packets(scan['scan_id'], scan['target'], profiles, manifest=scan['options'].get('diff'))
         else:
             # Scans keep the planner they started with, so packet identities never shift mid-scan.
             planner = scan['options'].get('planner', 1)
@@ -237,6 +238,7 @@ class SecurityService:
         excluded = scan['options']['excluded']
         return {'scanId': scan['scan_id'], 'root': scan['root'], 'snapshotDigest': scan['snapshot_digest'],
                 'methodologyVersion': METHODOLOGY_VERSION, 'surfaces': scan['options']['surfaces'],
+                'context': scan['options'].get('notes') or '',
                 'specialistProfiles': [{'name': name, 'path': str(refs / 'specialist-profiles' / (name + '.md'))} for name in profiles],
                 'lanes': standard.lanes(), 'applicableControls': ledger.applicable_controls(scan['options']['surfaces']),
                 'packets': self._packets(scan) if packets is None else packets,
@@ -262,6 +264,15 @@ class SecurityService:
             reasons[item['reason']] = reasons.get(item['reason'], 0) + 1
         listed = [item for item in excluded if item['reason'] != 'out_of_scope']
         return {'total': len(excluded), 'byReason': reasons, 'items': listed[:limit], 'itemsTruncated': len(listed) > limit}
+
+    @classmethod
+    def _summarized(cls, scan, excluded_limit=500):
+        """A scan row for reads: the stored exclusion list can exceed the dashboard response cap."""
+        options = scan.get('options')
+        excluded = options.get('excluded') if isinstance(options, dict) else None
+        if not isinstance(excluded, list):
+            return scan
+        return {**scan, 'options': {**options, 'excluded': cls._excluded_summary(excluded, limit=excluded_limit)}}
 
     def start_scan(self, *, user_authorized=False, authorization_source=None, background_dependencies=False,
                    background=False, **opts):
@@ -317,6 +328,9 @@ class SecurityService:
             # and next_step holds review until both are saved.
             options = {**opts, 'deep_passes': passes, 'surfaces': [], 'excluded': [], 'truncated': False,
                        'preparing': True, 'dependenciesPending': True,
+                       # The inventory runs later; the diff manifest needs none, so a diff scan can be
+                       # planned and answered now, like standard and deep.
+                       **({'diff': target.diff_manifest(resolved)} if mode == 'diff' else {}),
                        # The inventory runs later, so the planner it builds for is chosen now.
                        **({'planner': planner} if mode == 'standard' else {})}
             scan = self.store.create_scan(mode=mode, safety_level=safety, target=resolved, inventory=[], options=options)
@@ -450,14 +464,14 @@ class SecurityService:
         if section is not None and not isinstance(section, str):
             raise ValidationError('section must be text')
         if section is None:
-            return {**scan, 'scanId': scan_id, 'plan': self._plan(scan), 'progress': self.progress(scan_id),
+            return {**self._summarized(scan), 'scanId': scan_id, 'plan': self._plan(scan), 'progress': self.progress(scan_id),
                     'stall': self.stall(scan), 'timing': timing.scan_timing(scan, self._now())}
         if section == 'summary':
             # Small header an agent can always read, even when the full plan exceeds the tool result cap.
             plan = self._plan(scan, packets=[])
             packets = self._packets(scan)
             keep = ('scanId', 'root', 'snapshotDigest', 'methodologyVersion', 'surfaces', 'specialistProfiles',
-                    'workerBriefPath', 'workDir', 'submit', 'inventory', 'status')
+                    'workerBriefPath', 'workDir', 'submit', 'inventory', 'status', 'context')
             return {**{k: plan[k] for k in keep}, 'mode': scan['mode'], 'safetyLevel': scan['safety_level'],
                     'packetCount': len(packets), 'packetIds': [p['packetId'] for p in packets],
                     'laneCount': len(plan['lanes']), 'excludedTotal': plan['excluded']['total'],
@@ -876,21 +890,28 @@ class SecurityService:
             return json.loads(read_artifact(scan_dir(self.data_dir, scan_id), 'coverage.json'))
         return build_coverage(scan, self.store.inventory(scan_id), self.store.coverage_units(scan_id), self._attempts(scan_id), self._packets(scan), self._candidates(scan_id))
 
-    def coverage_view(self, scan_id):
+    def coverage_view(self, scan_id, limit=500):
         """Coverage for the workbench and agent reads: files a focused standard scan skipped by design
-        are counted by reason, not listed one by one (tens of thousands of paths on a large
-        repository). coverage.json in the sealed report keeps the full list."""
+        and files outside a scoped scan are counted by reason, not listed one by one (tens of
+        thousands of paths on a large repository); the remaining listed paths are capped.
+        coverage.json in the sealed report keeps the full list."""
         result = self.coverage(scan_id)
         files = result.get('files', {})
-        kept, by_design = [], {}
-        for item in files.get('excluded', []):
+        raw = files.get('excluded', [])
+        kept, by_design, by_reason = [], {}, {}
+        for item in raw:
             reason = str(item.get('reason', ''))
+            by_reason[reason] = by_reason.get(reason, 0) + 1
             if reason.startswith('standard_'):
                 by_design[reason] = by_design.get(reason, 0) + 1
-            else:
+            elif reason != 'out_of_scope':
                 kept.append(item)
-        if by_design:
-            result['files'] = {**files, 'excluded': kept, 'excludedByDesign': dict(sorted(by_design.items()))}
+        if raw:
+            updated = {**files, 'excluded': kept[:limit], 'excludedTotal': len(raw),
+                       'excludedByReason': dict(sorted(by_reason.items())), 'excludedTruncated': len(kept) > limit}
+            if by_design:
+                updated['excludedByDesign'] = dict(sorted(by_design.items()))
+            result['files'] = updated
         return result
 
     def finalize(self, scan_id):
@@ -986,6 +1007,18 @@ class SecurityService:
 
     def resume(self, scan_id):
         with self._mutation(scan_id, canceled=True) as scan:
+            if not scan['snapshot_digest']:
+                # An initial inventory failure has no pinned evidence to resume.
+                # Retry preparation, never dispatch empty packets or replace a snapshot.
+                if self.store.inventory(scan_id) or self._attempts(scan_id):
+                    raise Conflict('missing snapshot with saved review data; start a new scan')
+                self.store.update_scan_options(scan_id, {'preparing': True, 'dependenciesPending': True})
+                self.store.update_scan_option(scan_id, 'autoResume',
+                                              lambda old: {**(old or {}), 'count': 0, 'stoppedAt': None, 'offAt': None})
+                scan = self.store.set_scan_status(scan_id, 'created')
+                self.store.add_event(scan_id, 'scan.preparing', 'Retrying the initial target inventory.')
+                self._start_dependency_check(scan_id)
+                return {**self._plan(scan, packets=[]), 'status': 'created', 'stopReason': None}
             self._current(scan)
             attempts = self._attempts(scan_id)
             accepted = {a['packet_id'] for a in attempts if a['status'] == 'accepted'}
@@ -1052,7 +1085,8 @@ class SecurityService:
 
     def list_scans(self, **filters):
         self._filters(filters, {'q', 'status', 'repo_key', 'limit', 'offset'})
-        return self.store.list_scans(**filters)
+        result = self.store.list_scans(**filters)
+        return {**result, 'items': [self._summarized(item, excluded_limit=0) for item in result['items']]}
 
     def workbench_scans(self, *, q=None, status=None, mode=None, repo_key=None, limit=50, offset=0):
         """Read-only SQL pagination including the desktop's scan-mode and repository filters."""
@@ -1079,7 +1113,7 @@ class SecurityService:
         for item in items:
             item['stall'] = self.stall(item)
             item['timing'] = timing.scan_timing(item, now)
-        return {'items': items, 'total': total}
+        return {'items': [self._summarized(item, excluded_limit=0) for item in items], 'total': total}
 
     def workbench_findings(self, *, q=None, triage=None, severity=None, evidence_state=None,
                            validation_level=None, repo_key=None, folder=None, owasp=None,
@@ -1146,7 +1180,10 @@ class SecurityService:
     def get_finding(self, finding_id):
         if not isinstance(finding_id, str):
             raise ValidationError('findingId must be text')
-        return self.store.get_finding(finding_id)
+        result = self.store.get_finding(finding_id)
+        if result.get('scan'):
+            result['scan'] = self._summarized(result['scan'])
+        return result
 
     def triage(self, finding_id, state, note=None):
         if not isinstance(finding_id, str) or not isinstance(state, str) or (note is not None and not isinstance(note, str)):

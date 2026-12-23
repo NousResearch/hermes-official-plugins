@@ -38,6 +38,7 @@ def test_probe_disconnect_does_not_print_a_traceback():
             pass
 
         def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
             body = json.dumps({'ok': True}).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -64,8 +65,15 @@ def test_probe_disconnect_does_not_print_a_traceback():
             import http.client
             conn = http.client.HTTPConnection(host, port, timeout=5)
             conn.request('POST', gate.prefix + '/v1/messages', b'{}', {'Content-Length': '2'})
-            response = conn.getresponse()
-            assert response.status == 200
+            try:
+                response = conn.getresponse()
+            except http.client.RemoteDisconnected:
+                # Windows can discard the fake upstream's answer with a reset before the relay reads it; the relay
+                # then has nothing to forward and closes. It still took the POST, which is what this step proves.
+                assert gate.used and gate.failure_source and gate.failure_source.startswith('upstream_'), (
+                    gate.used, gate.failure_source, gate.failure)
+            else:
+                assert response.status == 200
             conn.close()
         finally:
             gate.close()

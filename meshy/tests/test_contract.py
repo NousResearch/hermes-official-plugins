@@ -44,22 +44,51 @@ def test_core_loads_the_package_as_an_untrusted_pinned_server_with_its_skill(pac
     assert all("needs a newer Hermes" in d.message for d in package.diagnostics), package.diagnostics
 
 
+def _core_mcp(name: str, *modules: str):
+    """Core's MCP helper *name* from the first of *modules* that has it: core has moved these helpers
+    between releases, newest location first."""
+    import importlib
+    import importlib.util
+
+    for module in modules:
+        try:
+            found = importlib.util.find_spec(module)
+        except ModuleNotFoundError as missing:
+            if not module.startswith(missing.name or "\0"):
+                raise  # a parent package this core has failed on an import of its own
+            found = None
+        if found is None:
+            continue  # this core does not have the module; one it has and cannot import raises below
+        helper = getattr(importlib.import_module(module), name, None)
+        if helper is not None:
+            return helper
+    raise ImportError(f"Hermes core has no {name} in any of {modules}")
+
+
 def test_core_refuses_a_paid_meshy_call_when_nobody_can_approve(package):
-    from tools.mcp_tool_handlers import _trust_gate_check
-    from tools.mcp_tool_registration import _record_tool_trust_metadata
+    # tools.mcp.policy / handlers on current core; handlers / registration in Hermes 0.23.6; tools.mcp_tool_* before
+    _trust_gate_check = _core_mcp("_trust_gate_check", "tools.mcp.policy", "tools.mcp.handlers",
+                                  "tools.mcp_tool_handlers")
+    _record_tool_trust_metadata = _core_mcp("_record_tool_trust_metadata", "tools.mcp.handlers",
+                                            "tools.mcp.registration", "tools.mcp_tool_registration")
 
     tools = [SimpleNamespace(name="meshy_text_to_3d", annotations=None),
              SimpleNamespace(name="meshy_check_balance", annotations=SimpleNamespace(readOnlyHint=True))]
     _record_tool_trust_metadata("meshy", package.mcp_servers["meshy"], tools)
     refused = (_trust_gate_check("meshy", "meshy_text_to_3d") or "").lower()
     assert "not approve" in refused or "blocked" in refused, refused
-    assert _trust_gate_check("meshy", "meshy_check_balance") is None  # read-only calls never prompt
+    # A read-only call: Hermes 0.23.6 and older let it through unasked. Later builds no longer take an
+    # untrusted server's own readOnlyHint, ask for every call, and so refuse this one too.
+    read_only = _trust_gate_check("meshy", "meshy_check_balance")
+    assert read_only is None or "not approve" in read_only.lower() or "blocked" in read_only.lower(), read_only
 
 
 def test_core_gives_a_meshy_call_longer_than_the_servers_longest_wait(package):
     """get_task_status waits up to 300 s and creative_lab up to 600 s per stage for 2 stages: on core's
     300 s MCP default the call is cut off mid-wait and 3 such timeouts trip the server's breaker."""
-    from tools.mcp_tool_common import _resolve_tool_timeout
+    # tools.mcp.models on current core; tools.mcp.common in Hermes 0.23.6; tools.mcp_tool_common before
+    _resolve_tool_timeout = _core_mcp("_resolve_tool_timeout", "tools.mcp.models", "tools.mcp.common",
+                                      "tools.mcp_tool_common")
 
     assert _resolve_tool_timeout(package.mcp_servers["meshy"]) > 2 * 600
 

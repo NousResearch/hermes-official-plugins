@@ -10,6 +10,7 @@ nothing touches the real home.
 """
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -347,6 +348,30 @@ class TestCodexImport:
         assert (hermes_home / "skills" / "codex-imports" / "db-migrate" / "SKILL.md").exists()
 
 
+def test_a_skill_already_imported_under_another_category_is_not_copied_again(codex_tree, hermes_home):
+    """A byte-identical copy under another category (left by a dedupe that removed the
+    codex-imports twin) is skipped; a same-named skill with different content is a conflict and
+    writes nothing until --overwrite."""
+    source = codex_tree / "skills" / "db-migrate"
+    other = hermes_home / "skills" / "claude-code-imports" / "db-migrate"
+    shutil.copytree(source, other)
+    own = hermes_home / "skills" / "codex-imports" / "db-migrate"
+
+    items = {i["source"]: i for i in run_import("codex", codex_tree, hermes_home, execute=True)["items"]}
+    assert (items[str(source)]["status"], items[str(source)]["reason"]) == (
+        "skipped", "Already imported under claude-code-imports")
+    assert not own.exists()
+
+    (other / "SKILL.md").write_text("---\nname: db-migrate\n---\n\nEdited since import.\n", encoding="utf-8")
+    items = [i for i in run_import("codex", codex_tree, hermes_home, execute=True)["items"]
+             if i["source"] == str(source)]
+    assert [i["status"] for i in items] == ["conflict"]
+    assert "claude-code-imports" in items[0]["reason"] and not own.exists()
+
+    run_import("codex", codex_tree, hermes_home, execute=True, overwrite=True)
+    assert (own / "SKILL.md").read_text(encoding="utf-8") == (source / "SKILL.md").read_text(encoding="utf-8")
+
+
 class TestCursorImport:
     @pytest.fixture()
     def report(self, cursor_tree, hermes_home):
@@ -584,6 +609,48 @@ class TestExistingMemoryStorePreserved:
         backups = sorted(memories.glob("MEMORY.md.bak.*"))
         assert len(backups) == 1
         assert backups[0].read_text(encoding="utf-8") == EXISTING_MEMORY
+
+
+# ---------------------------------------------------------------------------
+# The merged store must stay within the LIVE memory budget (issue #148472)
+# ---------------------------------------------------------------------------
+
+class TestLiveMemoryCharLimit:
+    """Regression for issue #148472: the merge budget is the one the memory tool enforces in the
+    TARGET profile (``memory.memory_char_limit`` default 2200, ``memory.user_char_limit`` default
+    1375), not a hardcoded 20_000. A store imported against a larger budget is oversized on
+    arrival and the memory tool then refuses every write to it."""
+
+    def test_entries_past_the_target_profiles_limit_overflow_and_are_reported(
+            self, claude_tree, hermes_home):
+        entries = extract_markdown_entries(CLAUDE_MD)
+        assert len(entries) >= 3
+        # Room for exactly the first two entries (delimiters included); the rest overflows.
+        limit = len(entries[0]) + len(ENTRY_DELIMITER) + len(entries[1])
+        (hermes_home / "config.yaml").write_text(
+            f"memory:\n  memory_char_limit: {limit}\n", encoding="utf-8")
+
+        report = run_import("claude-code", claude_tree, hermes_home, execute=True)
+
+        item = next(i for i in report["items"] if i["kind"] == "claude-md" and i["status"] == "imported")
+        assert item["added_entries"] == 2
+        assert item["overflowed_entries"] == len(entries) - 2
+        assert any(i["kind"] == "claude-md" and i["status"] == "skipped" and "did not fit" in i["reason"]
+                   for i in report["items"])
+        memory = (hermes_home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+        assert len(memory.rstrip("\n")) <= limit
+        assert entries[0] in memory and entries[1] in memory
+        for overflowed in entries[2:]:
+            assert overflowed not in memory
+
+    def test_each_store_defaults_to_the_memory_tools_own_budget(self, tmp_path):
+        from agent_importers_plugin.importer import memory_char_limit
+        assert memory_char_limit(tmp_path, "MEMORY.md") == 2200
+        assert memory_char_limit(tmp_path, "USER.md") == 1375
+        (tmp_path / "config.yaml").write_text("memory:\n  user_char_limit: 900\n", encoding="utf-8")
+        assert memory_char_limit(tmp_path, "USER.md") == 900
+        (tmp_path / "config.yaml").write_text("memory: [unclosed\n", encoding="utf-8")
+        assert memory_char_limit(tmp_path, "MEMORY.md") == 2200
 
 
 # ---------------------------------------------------------------------------
@@ -833,6 +900,134 @@ class TestCliWiring:
 # ---------------------------------------------------------------------------
 
 class TestSyncManifest:
+    def test_retry_manual_preview_error(self, tmp_path, hermes_home, capsys):
+        from agent_importers_plugin.sync import load_sync_manifest
+
+        source = tmp_path / "codex"
+        source.mkdir()
+        (source / "config.toml").write_text('[mcp_servers.demo]\ncommand = "demo"\n', encoding="utf-8")
+        self._run_command("codex", source)
+        clean = load_sync_manifest(hermes_home)["agents"]["codex"]
+        assert clean["digest"]
+        config = hermes_home / "config.yaml"
+        config.write_text("broken: [", encoding="utf-8")
+        capsys.readouterr()
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("codex", source, dry_run=True)
+        assert load_sync_manifest(hermes_home)["agents"]["codex"] == clean
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("codex", source)
+        assert "Nothing to import" in capsys.readouterr().out
+        config.write_text("{}", encoding="utf-8")
+        self._run_command(None, None, sync=True)
+        assert yaml.safe_load(config.read_text(encoding="utf-8"))["mcp_servers"]["demo"]["command"] == "demo"
+
+    def test_retry_manual_execute_exception(self, claude_tree, hermes_home, monkeypatch):
+        import shutil
+
+        self._run_command("claude-code", claude_tree)
+        skill = hermes_home / "skills" / "claude-code-imports" / "deploy-helper"
+        shutil.rmtree(skill)
+        run = AgentImporter.run
+
+        def fail_execute(importer):
+            if importer.execute:
+                raise OSError("disk full")
+            return run(importer)
+
+        with monkeypatch.context() as m:
+            m.setattr(AgentImporter, "run", fail_execute)
+            with pytest.raises(SystemExit, match="1"):
+                self._run_command("claude-code", claude_tree)
+        self._run_command(None, None, sync=True)
+        assert (skill / "SKILL.md").is_file()
+
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_retry_manual_copy_error(self, claude_tree, hermes_home, monkeypatch, existing):
+        import shutil
+
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper"
+        if existing:
+            self._run_command("claude-code", claude_tree)
+            shutil.rmtree(installed)
+
+        def fail_copy(*args, **kwargs):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as m:
+            m.setattr(shutil, "copytree", fail_copy)
+            with pytest.raises(SystemExit, match="1"):
+                self._run_command("claude-code", claude_tree)
+        assert not installed.exists()
+        self._run_command(None, None, sync=True)
+        assert (installed / "SKILL.md").is_file()
+
+    def test_retry_directory_failure(self, claude_tree, hermes_home):
+        skills = hermes_home / "skills"
+        (hermes_home / "config.yaml").write_text("{}", encoding="utf-8")
+        skills.touch()
+        with pytest.raises(SystemExit, match="1"):
+            self._run_command("claude-code", claude_tree)
+        skills.unlink()
+        self._run_command(None, None, sync=True)
+        assert (skills / "claude-code-imports" / "deploy-helper" / "SKILL.md").is_file()
+
+    def test_mcp_write_failure(self, codex_tree, hermes_home, monkeypatch):
+        from agent_importers_plugin import importer
+
+        def denied(path, config):
+            raise PermissionError("profile read-only")
+
+        monkeypatch.setattr(importer, "write_config_file", denied)
+        report = AgentImporter("codex", codex_tree, hermes_home, execute=True).run()
+        assert (hermes_home / "memories" / "MEMORY.md").is_file()
+        servers = [item for item in report["items"] if item["kind"] == "mcp-servers"]
+        assert [item["status"] for item in servers] == ["error"]
+        assert report["summary"]["error"] == 1
+
+    def test_digest_permission_error(self, claude_tree, hermes_home, monkeypatch, caplog):
+        from agent_importers_plugin import sync
+
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        attempts = []
+
+        def denied(agent, source):
+            attempts.append(installed.exists())
+            raise PermissionError("locked directory")
+
+        monkeypatch.setattr(sync, "compute_source_digest", denied)
+        self._run_command("claude-code", claude_tree)
+        assert installed.is_file()
+        assert "Could not update import sync manifest" in caplog.text
+        assert "claude-code" not in sync.load_sync_manifest(hermes_home)["agents"]
+        assert attempts == [False]  # Once before copying, never after.
+
+    @pytest.mark.parametrize("sync", [False, True])
+    def test_edit_during_import(self, claude_tree, hermes_home, monkeypatch, sync):
+        skill = claude_tree / "skills" / "deploy-helper" / "SKILL.md"
+        installed = hermes_home / "skills" / "claude-code-imports" / "deploy-helper" / "SKILL.md"
+        if sync:
+            self._run_command("claude-code", claude_tree)
+            skill.write_text(skill.read_text(encoding="utf-8") + " v2", encoding="utf-8")
+        before = skill.read_text(encoding="utf-8")
+        run = AgentImporter.run
+
+        def edit_after_copy(importer):
+            report = run(importer)
+            if importer.execute:
+                skill.write_text(before + " edited", encoding="utf-8")
+            return report
+
+        with monkeypatch.context() as m:
+            m.setattr(AgentImporter, "run", edit_after_copy)
+            if sync:
+                self._run_command(None, None, sync=True)
+            else:
+                self._run_command("claude-code", claude_tree)
+        assert installed.read_text(encoding="utf-8") == before
+        self._run_command(None, None, sync=True)
+        assert installed.read_text(encoding="utf-8") == before + " edited"
+
     def _run_command(self, agent, source, dry_run=False, sync=False):
         import types
         from agent_importers_plugin.cli import import_agent_command

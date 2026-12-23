@@ -157,6 +157,17 @@ CA_BUNDLE_VARS: tuple[str, ...] = (
     "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "PIP_CERT",
 )
 
+# Directories of HERMES_HOME where Hermes stages what the user hands the
+# agent in a chat: file.attach uploads, pasted or dropped images, large
+# Desktop pastes. The prompt names the staged file by its host path (an
+# @file: reference), so each is bound back read-only at its own path; core
+# lists the same directories for its container backends
+# (tools/credential_files.py _CACHE_DIRS). Read-only, so a command cannot
+# plant a file there that a later turn would take for an upload. The
+# skills dir rides along so a skill's bundled scripts run at the path
+# skill_view names (#837); skill_manage writes it in-process, not here.
+STAGED_INPUT_DIRS: tuple[str, ...] = ("attachments", "images", "composer-pastes", "skills")
+
 DEFAULT_PROFILE = "network"
 DEFAULT_HOME_MODE = "auto"
 DEFAULT_MEMORY_MB = 256
@@ -597,6 +608,37 @@ def ca_bundle_binds(
     )
 
 
+def staged_input_binds(hermes_home: str, guard: bubblewrap_binds.BindGuard) -> tuple[tuple[str, str], ...]:
+    """(source, destination) pairs that show the STAGED_INPUT_DIRS of *hermes_home* read-only.
+
+    A missing directory is made first, as core does for its container
+    backends: the environment outlives many turns, and a directory that
+    only appeared with the first upload would have no bind. Each one is
+    resolved once and must lie in itself (a plain directory) or outside
+    every hidden path: a link into another part of a Hermes home, or into
+    a directory a sandbox can write to, is refused with one warning. A link
+    out of the hidden set needs no bind, since the staged path Hermes hands
+    over is the resolved one.
+    """
+    binds: list[tuple[str, str]] = []
+    for name in STAGED_INPUT_DIRS:
+        spelled = os.path.join(hermes_home, name)
+        try:
+            os.makedirs(spelled, mode=0o700, exist_ok=True)
+        except OSError:
+            continue
+        resolved = os.path.realpath(spelled)
+        if not any(_is_within(resolved, mask) for mask in guard.masks):
+            continue
+        real = bubblewrap_binds.validated_bind_source(
+            f"the Hermes {name} dir", spelled, guard, kind=bubblewrap_binds.DIRECTORY,
+            public=() if os.path.islink(spelled) else (spelled,),
+        )
+        if real is not None:
+            binds.append((real, spelled))
+    return tuple(binds)
+
+
 def resolve_scratch_dir(hermes_home: str) -> str:
     """Real path of the Hermes scratch dir for *hermes_home* (``<home>/cache/scratch``), created if missing."""
     from hermes_constants import get_scratch_dir
@@ -808,8 +850,10 @@ def _late_mounts(
     profile_home: tuple[str, str] | None,
     sandbox_root: str | None,
     sandbox_views: Sequence[str] = (),
+    staged_inputs: Sequence[tuple[str, str]] = (),
+    hidden_paths: Sequence[str] = (),
 ) -> list[tuple[str, ...]]:
-    """The mounts that go on top of every overlay, in order: the sandbox dir, trust anchors, scratch, the profile home, the state dir."""
+    """The mounts that go on top of every overlay, in order: the sandbox dir, trust anchors, scratch, staged inputs, the profile home, the state dir."""
     late: list[tuple[str, ...]] = []
     # The sandbox dir holds the state dir, the empty file and the scratch
     # name of every environment. Outside the hidden set it gets an empty
@@ -832,6 +876,20 @@ def _late_mounts(
     # read-only under the restricted profile so a write fails loudly.
     if scratch_dir and scratch_private:
         late.append(("--bind-try" if profile.writable_cwd else "--ro-bind-try", scratch_private, scratch_dir))
+    # What the user attached in a chat, staged under the hidden HERMES_HOME
+    # (STAGED_INPUT_DIRS): read-only at the path the prompt names.
+    late += [("--ro-bind-try", src, dest) for src, dest in staged_inputs]
+    # Those binds cover the overlays, so a hidden path inside one (an
+    # operator hide of a skill) is hidden again on top of it.
+    for src, dest in staged_inputs:
+        for path in hidden_paths:
+            if not _is_within(path, src) or os.path.islink(path):
+                continue
+            target = os.path.normpath(os.path.join(dest, os.path.relpath(path, src)))
+            if os.path.isdir(path):
+                late.append(("--tmpfs", target))
+            elif os.path.exists(path):
+                late.append(("--ro-bind", empty_file_path(state_dir), target))
     # Under home_mode=profile the subprocess HOME is HERMES_HOME/home
     # (hermes_constants.get_subprocess_home), so bind it back read-write on
     # top of the overlay, from the directory it resolved to at construction
@@ -867,6 +925,7 @@ def build_bwrap_args(
     scratch_private: str | None = None,
     profile_home: tuple[str, str] | None | object = _UNRESOLVED,
     sandbox_root: str | None = None,
+    staged_inputs: Sequence[tuple[str, str]] = (),
 ) -> list[str]:
     """Build the bwrap argv prefix; the caller appends the shell argv after the trailing ``--``.
 
@@ -883,7 +942,9 @@ def build_bwrap_args(
     (private_scratch_path), mounted at *scratch_dir*; without it nothing of
     the scratch dir is bound. *sandbox_root*, when given, is hidden but for
     the state dir (the environment passes it when no hidden path covers
-    it), and so is each second view of it through an operator bind. The listing of the top of HOME is the one input read from the host
+    it), and so is each second view of it through an operator bind.
+    *staged_inputs* are the (source, destination) pairs of
+    staged_input_binds, bound read-only; none when omitted. The listing of the top of HOME is the one input read from the host
     at each call, so a directory made on the host later shows in the next
     spawn.
     """
@@ -967,6 +1028,8 @@ def build_bwrap_args(
         profile_home=profile_home,  # type: ignore[arg-type]
         sandbox_root=sandbox_root,
         sandbox_views=sandbox_dir_views(sandbox_root, binds) if sandbox_root else (),
+        staged_inputs=staged_inputs,
+        hidden_paths=hidden_paths,
     )
 
     if home_root is None:
@@ -1385,6 +1448,22 @@ _WRITABLE_ROOTS: dict[str, set[str]] = {}
 _WRITABLE_ROOTS_LOCK = threading.Lock()
 
 
+def config_refusal(config: BubblewrapConfig, root: str) -> str | None:
+    """Why the backend would refuse to build a sandbox from *config* at *root*, else None.
+
+    The construction checks (a refused read-only bind, a read-write bind a
+    command could swap, the profile home, the HOME layout), run without the
+    state dir, the shell or the record of writable roots: probe() and
+    doctor_checks() report a refusal when the backend is set up, not as the
+    failure of every command once a session starts.
+    """
+    try:
+        BubblewrapEnvironment.__new__(BubblewrapEnvironment)._resolve_and_check(config, root, record=False)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 class BubblewrapEnvironment(LocalEnvironment):
     """LocalEnvironment whose every spawn runs inside a bwrap sandbox.
 
@@ -1410,9 +1489,6 @@ class BubblewrapEnvironment(LocalEnvironment):
         root: str | None = None,
         session_key: str | None = None,
     ):
-        # Without a config (direct construction), the defaults plus terminal.home_mode as core
-        # exports it: that is what decides the subprocess HOME the overlays must leave reachable.
-        self._config = load_bubblewrap_config({}, os.environ.get(ENV_HOME_MODE, "")) if config is None else config
         # The cwd Hermes asked for when it was not a host directory (Hermes
         # before 0.22.3 hands plugin backends /root); execute() maps it to the
         # tracked cwd, since commands keep arriving with it.
@@ -1420,6 +1496,47 @@ class BubblewrapEnvironment(LocalEnvironment):
         # The terminal task id the environment serves; it names the scratch dir
         # (private_scratch_path), which then outlives the environment.
         self._session_key = session_key
+        sandbox_root = self._resolve_and_check(config, root or cwd, record=True)
+        # Hidden but for this environment's state dir, unless a hidden path
+        # covers it already (the default HERMES_HOME/sandboxes).
+        self._sandbox_root: str | None = (
+            None if any(_is_within(sandbox_root, hidden) for hidden in self._hidden_paths) else sandbox_root
+        )
+        # BaseEnvironment.__init__ derives the snapshot and cwd file paths
+        # from get_temp_dir() and LocalEnvironment.__init__ runs the login
+        # bootstrap straight away, so the state dir must exist first.
+        self._state_dir = os.path.join(sandbox_root, f"bwrap-{uuid.uuid4().hex[:12]}")
+        os.makedirs(self._state_dir, mode=0o700)
+        # Read-only and outside the state dir: nothing in a sandbox can
+        # write to what shows at the hidden file paths.
+        self._empty_file = empty_file_path(self._state_dir)
+        os.close(os.open(self._empty_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400))
+        try:
+            self._make_private_scratch()
+        except BaseException:
+            self._remove_state()
+            raise
+        start = self._initial_cwd
+        if root and cwd:
+            candidate = os.path.realpath(_resolve_local_initial_cwd(cwd))
+            if os.path.isdir(candidate) and not masked_inside(self._bwrap_prefix(candidate), candidate):
+                start = candidate
+        try:
+            super().__init__(cwd=start, timeout=timeout, env=env)
+        except BaseException:
+            self._remove_state()
+            raise
+
+    def _resolve_and_check(self, config: BubblewrapConfig | None, start: str, *, record: bool) -> str:
+        """Resolve the paths an environment fixes for its life and run every construction check.
+
+        Raises ValueError naming the setting to fix. Nothing is created but the
+        sandbox dir itself; with *record* the writable roots are recorded for
+        the environments built after this one. Returns the real sandbox dir.
+        """
+        # Without a config (direct construction), the defaults plus terminal.home_mode as core
+        # exports it: that is what decides the subprocess HOME the overlays must leave reachable.
+        self._config = load_bubblewrap_config({}, os.environ.get(ENV_HOME_MODE, "")) if config is None else config
         # Reject an unknown profile and an unusable bwrap before anything is
         # created on disk; the probe raises EnvironmentConnectionError, which
         # the terminal tool turns into its degraded or error result.
@@ -1469,9 +1586,8 @@ class BubblewrapEnvironment(LocalEnvironment):
         )
         self._check_profile_home()
         # The mount paths are fixed here; only --chdir follows the tracked cwd.
-        # *root* is the writable root (the bound cwd) and *cwd* only where the
-        # tracked cwd starts; without a root they are the same directory.
-        self._initial_cwd = os.path.realpath(_resolve_local_initial_cwd(root or cwd))
+        # *start* is the writable root (the bound cwd).
+        self._initial_cwd = os.path.realpath(_resolve_local_initial_cwd(start))
         self._check_initial_cwd()
         self._check_writable_dot_links()
         # Checked and recorded under one lock, so two environments built at
@@ -1488,36 +1604,9 @@ class BubblewrapEnvironment(LocalEnvironment):
             sandbox_root = os.path.realpath(get_sandbox_dir())
             self._check_sandbox_root(sandbox_root)
             self._validate_host_binds(sandbox_root)
-            _WRITABLE_ROOTS.setdefault(self._hermes_home, set()).update(own)
-        # Hidden but for this environment's state dir, unless a hidden path
-        # covers it already (the default HERMES_HOME/sandboxes).
-        self._sandbox_root: str | None = (
-            None if any(_is_within(sandbox_root, hidden) for hidden in self._hidden_paths) else sandbox_root
-        )
-        # BaseEnvironment.__init__ derives the snapshot and cwd file paths
-        # from get_temp_dir() and LocalEnvironment.__init__ runs the login
-        # bootstrap straight away, so the state dir must exist first.
-        self._state_dir = os.path.join(sandbox_root, f"bwrap-{uuid.uuid4().hex[:12]}")
-        os.makedirs(self._state_dir, mode=0o700)
-        # Read-only and outside the state dir: nothing in a sandbox can
-        # write to what shows at the hidden file paths.
-        self._empty_file = empty_file_path(self._state_dir)
-        os.close(os.open(self._empty_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400))
-        try:
-            self._make_private_scratch()
-        except BaseException:
-            self._remove_state()
-            raise
-        start = self._initial_cwd
-        if root and cwd:
-            candidate = os.path.realpath(_resolve_local_initial_cwd(cwd))
-            if os.path.isdir(candidate) and not masked_inside(self._bwrap_prefix(candidate), candidate):
-                start = candidate
-        try:
-            super().__init__(cwd=start, timeout=timeout, env=env)
-        except BaseException:
-            self._remove_state()
-            raise
+            if record:
+                _WRITABLE_ROOTS.setdefault(self._hermes_home, set()).update(own)
+        return sandbox_root
 
     def _own_writable_roots(self) -> dict[str, str]:
         """Real paths this environment's sandboxes can write to, each with what makes it writable.
@@ -1585,6 +1674,7 @@ class BubblewrapEnvironment(LocalEnvironment):
         self._config = replace(self._config, binds=tuple(kept))
         self._profile_home_bind = self._validated_profile_home(guard)
         self._ca_bundles = ca_bundle_binds(guard)
+        self._staged_inputs = staged_input_binds(self._hermes_home, guard)
         if self._scratch_dir:
             self._scratch_dir = bubblewrap_binds.validated_bind_source(
                 "the Hermes scratch dir", self._scratch_dir, guard, kind=bubblewrap_binds.DIRECTORY,
@@ -2054,6 +2144,7 @@ class BubblewrapEnvironment(LocalEnvironment):
             scratch_private=self._scratch_private,
             profile_home=self._profile_home_bind,
             sandbox_root=self._sandbox_root,
+            staged_inputs=self._staged_inputs,
         )
 
     def _reset_masked_cwd(self) -> str | None:
@@ -2134,8 +2225,12 @@ class BubblewrapEnvironment(LocalEnvironment):
         handoff = getattr(self, "_secret_handoff", None)
         if handoff is None:
             return cmd_string, (), None
-        from tools.environments.base_session_env import (
-            _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
+        try:  # terminal_backends.environment_session_env since Hermes 0.23.6
+            from terminal_backends.environment_session_env import (
+                _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
+        except ImportError:
+            from tools.environments.base_session_env import (
+                _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 
         session_id = self._session_id
         token = _secret_fd_token(session_id)

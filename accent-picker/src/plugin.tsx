@@ -14,28 +14,107 @@
  */
 
 import type { HermesPlugin, PaletteContribution } from '@hermes/plugin-sdk'
-import { $accentOverride, PALETTE_AREA, setAccentOverride, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
+import { $accentOverride, normalizeHex, PALETTE_AREA, setAccentOverride, STATUSBAR_AREAS } from '@hermes/plugin-sdk'
 
 import { AccentPickerTrigger } from './picker.tsx'
+
+const STORAGE_KEY = 'accent'
+const FILE_NAME = 'accent.txt'
 
 const plugin: HermesPlugin = {
   id: 'accent',
   name: 'Accent Picker',
   description:
-    'Pick the theme accent from an OKLCH color picker in the status bar; the palette re-derives live. Authoring tool — the color is not persisted.',
+    'Pick the theme accent from an OKLCH color picker in the status bar; the palette re-derives live. The pick is saved and restored on the next launch.',
   defaultEnabled: false,
   register(ctx) {
-    // The override is a scratch value, not a setting. Dropping it on unregister
-    // means disabling the plugin (or reloading) returns every surface to the
-    // authored theme instead of stranding a color with no control to clear it.
-    ctx.onDispose(() => setAccentOverride(null))
+    // The pick is the plugin's own saved setting, applied as the live override.
+    // Disabling the plugin clears the override (the saved pick stays), so no
+    // colour is stranded without a control; re-enabling restores it.
+    let disposed = false
+    let persisted = false
+    let fileTimer: ReturnType<typeof setTimeout> | undefined
+    let pendingDiskValue: string | undefined
+
+    const restore = (value: unknown) => {
+      const hex = typeof value === 'string' ? normalizeHex(value) : null
+
+      if (hex) {
+        setAccentOverride(hex)
+      }
+    }
+
+    const stored = ctx.storage.get<null | string | undefined>(STORAGE_KEY, undefined)
+    restore(stored)
+    // ctx.files is the disk copy, for shells whose localStorage did not survive.
+    // Only fall back to it when the storage key is absent: a stored `null` means
+    // the user explicitly reset the accent and takes priority over a stale file.
+    if (stored === undefined) {
+      void ctx.files.readText(ctx.files.dataFolder, FILE_NAME).then(result => {
+        if (!disposed && !persisted && result.ok && !$accentOverride.get()) {
+          restore(result.text.trim())
+        }
+      })
+    }
+
+    // A drag commits on every pointer move: write storage at once, the file
+    // once the pointer settles. A reset writes the file immediately so a quick
+    // disable or quit cannot leave a stale colour on disk.
+    const persist = (value: null | string) => {
+      if (disposed) {
+        return
+      }
+
+      const hex = value === null ? null : normalizeHex(value)
+
+      if (value !== null && !hex) {
+        return
+      }
+
+      persisted = true
+      setAccentOverride(hex)
+      ctx.storage.set(STORAGE_KEY, hex)
+      clearTimeout(fileTimer)
+      fileTimer = undefined
+
+      if (hex === null) {
+        pendingDiskValue = undefined
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, '')
+        return
+      }
+
+      pendingDiskValue = hex
+      fileTimer = setTimeout(() => {
+        fileTimer = undefined
+        const next = pendingDiskValue
+        pendingDiskValue = undefined
+
+        if (next !== undefined) {
+          void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+        }
+      }, 400)
+    }
+
+    ctx.onDispose(() => {
+      disposed = true
+      clearTimeout(fileTimer)
+      fileTimer = undefined
+
+      if (pendingDiskValue !== undefined) {
+        const next = pendingDiskValue
+        pendingDiskValue = undefined
+        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+      }
+
+      setAccentOverride(null)
+    })
 
     ctx.registerMany([
       {
         id: 'picker',
         area: STATUSBAR_AREAS.right,
         order: 90,
-        render: () => <AccentPickerTrigger />
+        render: () => <AccentPickerTrigger persist={persist} />
       },
       {
         id: 'reset',
@@ -44,7 +123,7 @@ const plugin: HermesPlugin = {
           id: 'accent.reset',
           label: 'Accent: reset to the theme default',
           keywords: ['accent', 'color', 'theme', 'reset', 'default'],
-          run: () => setAccentOverride(null)
+          run: () => persist(null)
         } satisfies PaletteContribution
       },
       {

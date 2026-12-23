@@ -19,12 +19,32 @@ from typing import Any, Mapping, Optional, Sequence
 
 # Entry delimiter of the Hermes memory store (memories/MEMORY.md, as MemoryStore writes it).
 ENTRY_DELIMITER = "\n§\n"
-# Character budget for merged memory files.
-MEMORY_CHAR_LIMIT = 20_000
+# Memory store budgets: (config key, MemoryStore's own default) per store file. The merge must
+# honor the budget the memory tool enforces: against a larger one the imported store arrives
+# over its limit and the memory tool refuses every write to it, consolidation included.
+_STORE_BUDGETS = {"MEMORY.md": ("memory_char_limit", 2200), "USER.md": ("user_char_limit", 1375)}
+
+
+def memory_char_limit(target_root: Path, store: str) -> int:
+    """The char budget of memory store ``store`` in the profile at ``target_root``: that
+    profile's ``memory.<key>`` (the target's config, not the running profile's), else the
+    store's default. An unreadable config falls back to the default too: never a larger budget."""
+    key, default = _STORE_BUDGETS.get(store, _STORE_BUDGETS["MEMORY.md"])
+    try:
+        section = load_config_file(target_root / "config.yaml").get("memory")
+    except ConfigReadError:
+        return default
+    value = section.get(key) if isinstance(section, dict) else None
+    try:
+        return int(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
 SUPPORTED_AGENTS = ("claude-code", "codex", "cursor")
 AGENT_DEFAULT_DIRS = {"claude-code": ".claude", "codex": ".codex", "cursor": ".cursor"}
 _SKILL_CATEGORY = {"claude-code": "claude-code-imports", "codex": "codex-imports",
-                   "cursor": "cursor-imports"}
+                   "cursor": "cursor-imports", "antigravity": "antigravity-imports"}
 # Leading YAML frontmatter block (Cursor .mdc rules carry one).
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
@@ -279,7 +299,7 @@ class AgentImporter:
     def __init__(self, agent: str, source_root: Path, target_root: Path,
                  execute: bool = False, overwrite: bool = False,
                  sync_skills: Mapping[str, Optional[str]] | Sequence[str] = ()) -> None:
-        if agent not in SUPPORTED_AGENTS:
+        if agent not in _SKILL_CATEGORY:  # SUPPORTED_AGENTS plus subclassed sources (antigravity)
             raise ValueError(f"Unsupported agent: {agent!r}")
         self.agent = agent
         self.source_root = Path(source_root)
@@ -444,20 +464,26 @@ class AgentImporter:
         """Merge ``incoming`` entries into the memory store file ``destination`` (deduplicated,
         within the char budget), backing the old file up first."""
         existing = parse_existing_memory_entries(destination)
-        merged, stats = merge_entries(existing, incoming, MEMORY_CHAR_LIMIT)
+        limit = memory_char_limit(self.target_root, destination.name)
+        merged, stats = merge_entries(existing, incoming, limit)
         details = {"existing_entries": stats["existing"], "added_entries": stats["added"],
                    "duplicate_entries": stats["duplicates"],
                    "overflowed_entries": stats["overflowed"]}
+        if stats["overflowed"]:  # left out, never dropped silently
+            self.record(kind, source, destination, "skipped",
+                        f"{stats['overflowed']} entry(ies) did not fit {destination.name}'s "
+                        f"{limit:,}-char budget; raise it in config.yaml memory: or trim the store")
         if stats["added"] == 0:
             self.record(kind, source, destination, "skipped", "No new entries to import", **details)
             return
 
         def write() -> Optional[str]:
-            destination.parent.mkdir(parents=True, exist_ok=True)
             # Snapshot first (``<name>.bak.<unix_ts>``, as MemoryStore does); never rewrite the
             # store when the safety net failed.
-            step = "back up existing"
+            step = "create directory for"
             try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                step = "back up existing"
                 if destination.exists():
                     backup = destination.with_suffix(f"{destination.suffix}.bak.{int(time.time())}")
                     shutil.copy2(destination, backup)
@@ -511,9 +537,13 @@ class AgentImporter:
             self.record(kind, label, destination, "skipped", "All patterns already present")
             return
 
-        def write() -> None:
+        def write() -> Optional[str]:
             parent[config_path[-1]] = merged
-            write_config_file(destination, config)
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                return f"Could not write {destination}: {exc}"
+            return None
 
         self.apply(kind, label, destination, "Would merge patterns", write,
                    {"added_patterns": added, **unmapped})
@@ -529,7 +559,7 @@ class AgentImporter:
             return
         existing = config.get("mcp_servers")
         existing = existing if isinstance(existing, dict) else {}
-        added = 0
+        pending = []
         for name, srv in servers.items():
             if not isinstance(srv, dict):
                 self.record(kind, name, None, "skipped", "Server entry is not a mapping")
@@ -544,11 +574,17 @@ class AgentImporter:
                 self.record(kind, name, None, "skipped", "Server has neither a command nor a url")
                 continue
             existing[name] = hermes_srv
-            added += 1
-            self.record(kind, name, f"config.yaml mcp_servers.{name}", "imported")
-        if added > 0 and self.execute:
+            pending.append(name)
+        error = ""
+        if pending and self.execute:
             config["mcp_servers"] = existing
-            write_config_file(destination, config)
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                error = f"Could not write {destination}: {exc}"
+        for name in pending:
+            self.record(kind, name, f"config.yaml mcp_servers.{name}",
+                        "error" if error else "imported", error)
 
     def import_skills(self, source_root: Path, recursive: bool = False) -> None:
         """skills/<name>/SKILL.md dirs → HERMES_HOME/skills/<category>/<name>.
@@ -585,10 +621,44 @@ class AgentImporter:
                                 "Imported skill was modified locally — not refreshed")
                     continue
 
-            def copy(skill_dir=skill_dir, destination=destination) -> None:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if destination.exists():
-                    shutil.rmtree(destination)
-                shutil.copytree(skill_dir, destination)
+            if not destination.exists():
+                # A re-import must not recreate a name the tree already holds under another
+                # category; only a byte-identical twin is the same skill, so only that one skips.
+                twins = [t for t in sorted(destination_root.parent.glob(f"*/{skill_dir.name}"))
+                         if (t / "SKILL.md").is_file()]
+                digest = skill_tree_digest(skill_dir) if twins else None
+                same = next((t for t in twins if skill_tree_digest(t) == digest), None)
+                if same:
+                    self.record("skill", skill_dir, destination, "skipped",
+                                f"Already imported under {same.parent.name}")
+                    continue
+                # Skills are looked up by name, so a second same-named copy makes the name ambiguous:
+                # report it like any other conflict, and only --overwrite writes it.
+                if twins and not self.overwrite:
+                    self.record("skill", skill_dir, destination, "conflict",
+                                f"Name already exists under {twins[0].parent.name} with different content")
+                    continue
+
+            def copy(skill_dir=skill_dir, destination=destination) -> str | None:
+                # Stage beside the destination and swap only after a complete copy: the old code
+                # deleted the installed skill first, so a failed copytree (disk full, unreadable
+                # source) destroyed a working skill and aborted the whole import.
+                staging = destination.with_name(f".{destination.name}.importing")
+                previous = destination.with_name(f".{destination.name}.previous")
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.rmtree(staging, ignore_errors=True)
+                    shutil.copytree(skill_dir, staging)
+                    if destination.exists():
+                        shutil.rmtree(previous, ignore_errors=True)
+                        destination.replace(previous)
+                    staging.replace(destination)
+                except OSError as exc:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    if previous.exists() and not destination.exists():
+                        previous.replace(destination)
+                    return f"Could not copy skill directory: {exc}"
+                shutil.rmtree(previous, ignore_errors=True)
+                return None
 
             self.apply("skill", skill_dir, destination, "Would copy skill directory", copy)

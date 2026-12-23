@@ -65,7 +65,7 @@ def loaded(tmp_path, monkeypatch, plugin_root):
 @pytest.fixture
 def children(monkeypatch):
     """Record every child core builds (kwargs + the child object); children complete at once."""
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     built = []
 
     def build(**kwargs):
@@ -88,13 +88,13 @@ def _parent():
 def _definition():
     from tools.registry import registry
 
-    importlib.import_module("tools.delegate_tool")  # importing it registers delegate_task
+    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
     return registry.get_definitions({"delegate_task"})[0]["function"]
 
 
 def test_discovered_plugin_is_the_active_backend_and_extends_the_schema(loaded):
     from agent.delegation_registry import get_active_provider
-    from tools.delegate_tool_config import _load_config
+    from agent.subagents.config import _load_config
 
     assert get_active_provider(_load_config()).name == "model_map"
     definition = _definition()
@@ -107,7 +107,7 @@ def test_discovered_plugin_is_the_active_backend_and_extends_the_schema(loaded):
 
 
 def test_each_option_reaches_child_construction_on_its_route(loaded, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     out = json.loads(delegate_task(tasks=[
         {"goal": "grep the local repository", "option": "local"},
@@ -129,7 +129,7 @@ def test_each_option_reaches_child_construction_on_its_route(loaded, children):
 
 
 def test_unknown_option_is_refused_before_any_child_is_built(loaded, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     out = json.loads(delegate_task(tasks=[{"goal": "a task naming an unknown option", "option": "huge"}],
                                    parent_agent=_parent()))
@@ -137,7 +137,7 @@ def test_unknown_option_is_refused_before_any_child_is_built(loaded, children):
 
 
 def _delegate_with(tmp_path, monkeypatch, plugin_root, delegation, tasks):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     manager = _load(tmp_path, monkeypatch, plugin_root, delegation)
     try:
@@ -178,7 +178,7 @@ def test_settings_at_the_old_location_are_not_read(tmp_path, monkeypatch, plugin
                     {"backend": "model_map", "model_map": OPTIONS, "model_map_default": "local"})
     try:
         task_props = _definition()["parameters"]["properties"]["tasks"]["items"]["properties"]
-        from tools.delegate_tool import delegate_task
+        from agent.subagents.spawn import delegate_task
         delegate_task(tasks=[{"goal": "a task with no option set"}], parent_agent=_parent())
     finally:
         manager.unload()

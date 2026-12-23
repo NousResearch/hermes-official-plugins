@@ -236,19 +236,19 @@ class TestCallServiceVerification:
         assert result["success"] is False
         assert "already" not in result["error"]
         assert "still 'off'" in result["error"] and "ha_get_state" in result["error"]
-        assert reads == 1 + len(ha_tool._STATE_CONFIRM_DELAYS)
+        assert reads == 2 + len(ha_tool._STATE_CONFIRM_DELAYS)
         assert sum(sleeps) <= 2.0  # the wait for a confirmation stays short
 
     def test_a_true_noop_answers_from_one_read_without_waiting(self):
         result, reads, sleeps = self._call_with_states(["on"], "switch", "turn_on", "switch.plug")
         assert result["success"] is True and "already in state 'on'" in result["note"]
-        assert reads == 1 and sleeps == []
+        assert reads == 2 and sleeps == []
 
     def test_turn_on_is_reached_by_any_on_like_state(self):
         # media_player / climate report playing, idle, heat ... once on, never the literal "on".
         result, reads, _ = self._call_with_states(["idle"], "media_player", "turn_on", "media_player.tv")
         assert result["success"] is True and "already in state 'idle'" in result["note"]
-        assert reads == 1
+        assert reads == 2
 
     def test_toggle_is_never_already_satisfied(self):
         result, _, _ = self._call_with_states(["on", "off"], "light", "toggle", "light.bulb")
@@ -256,7 +256,7 @@ class TestCallServiceVerification:
         assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
 
     def test_a_lock_moving_through_locking_counts_as_confirmed(self):
-        result, _, _ = self._call_with_states(["unlocked", "locking"], "lock", "lock", "lock.door")
+        result, _, _ = self._call_with_states(["unlocked", "unlocked", "locking"], "lock", "lock", "lock.door")
         assert result["success"] is True and "now 'locking'" in result["note"]
 
     def test_a_service_without_a_target_state_does_not_claim_it_was_already_satisfied(self):
@@ -264,12 +264,32 @@ class TestCallServiceVerification:
         result, reads, sleeps = self._call_with_states(["open"], "cover", "set_cover_position", "cover.blind")
         assert result["success"] is True and "error" not in result
         assert "already" not in result["note"] and "'open'" in result["note"]
-        assert reads == 1 and sleeps == []
+        assert reads == 2 and sleeps == []
 
     def test_a_device_dropping_to_unavailable_is_not_reported_as_confirmed(self):
         result, _, _ = self._call_with_states(["on", "unavailable"], "switch", "turn_off", "switch.plug")
         assert result["success"] is False
         assert "'unavailable'" in result["error"] and "still" not in result["error"]
+
+    def test_a_synchronous_change_is_reported_as_a_change(self):
+        # The state flips synchronously, so the verification read sees the POST-change state.
+        # With no baseline to compare, an empty result would be reported as "already satisfied"
+        # even though this call changed the entity (#213's late-confirm sibling case).
+        reads = []
+
+        async def fake_api_json(method, path, timeout, payload=None):
+            if method == "POST":
+                return []
+            reads.append(path)
+            return {"entity_id": "light.bulb", "state": "on" if len(reads) == 1 else "off"}
+
+        with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
+            result = asyncio.run(_async_call_service("light", "turn_off", "light.bulb", None))
+
+        assert result["success"] is True
+        assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
+        assert "changed from 'on' to 'off'" in result["note"]
+        assert "already in state" not in result["note"]
 
     def test_a_failed_recheck_while_waiting_is_reported_not_raised(self):
         reads = []
@@ -278,7 +298,7 @@ class TestCallServiceVerification:
             if method == "POST":
                 return []
             reads.append(path)
-            if len(reads) == 1:
+            if len(reads) <= 2:
                 return {"entity_id": "switch.plug", "state": "on"}
             raise asyncio.TimeoutError()
 
@@ -1229,6 +1249,34 @@ class TestRegistryHardening:
         assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})
         assert _FakeSession.connect_calls == 2
 
+    def test_cache_invalidated_when_token_changes_on_same_url(self, monkeypatch):
+        clock = [1000.0]
+        _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES), clock)
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Kitchen"}
+        assert "tok-123" not in ha_tool._REGISTRY_CACHE.values()
+        # Same HA URL with a different token must not reuse the prior credential's cached registry.
+        monkeypatch.setattr(ha_tool, "_get_config", lambda: ("http://ha.local:8123", "tok-rotated"))
+        assert ha_tool._warm_registry_maps() == ({}, {})
+        new_areas = [{"area_id": "study", "name": "Study"}]
+        new_entities = [{"entity_id": "light.ceiling", "area_id": "study", "device_id": None}]
+        _FakeSession.ws = _FakeWS(_registry_frames(new_areas, [], new_entities))
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Study"}
+        assert _FakeSession.connect_calls == 2
+        assert _FakeSession.ws.sent[0] == {"type": "auth", "access_token": "tok-rotated"}
+        assert ha_tool._warm_registry_maps()[0] == {"light.ceiling": "Study"}
+
+    def test_failure_backoff_invalidated_when_token_changes_on_same_url(self, monkeypatch):
+        clock = [1000.0]
+        _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES, auth="auth_invalid"), clock)
+        assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})
+        assert _FakeSession.connect_calls == 1
+        # Updating the token on the same URL within the failure-backoff window must retry immediately.
+        monkeypatch.setattr(ha_tool, "_get_config", lambda: ("http://ha.local:8123", "tok-fixed"))
+        _FakeSession.ws = _FakeWS(_registry_frames(self.AREAS, [], self.ENTITIES))
+        assert asyncio.run(ha_tool._registry_area_map())[0] == {"light.ceiling": "Kitchen"}
+        assert _FakeSession.connect_calls == 2
+        assert _FakeSession.ws.sent[0] == {"type": "auth", "access_token": "tok-fixed"}
+
     def test_failure_is_not_retried_on_every_call(self, monkeypatch):
         _install_fake_ws(monkeypatch, _registry_frames(self.AREAS, [], self.ENTITIES, auth="auth_invalid"))
         assert asyncio.run(ha_tool._registry_area_map()) == ({}, {})
@@ -1442,3 +1490,22 @@ class TestLocalTimestampTwins:
         result = asyncio.run(ha_tool._async_get_state("sensor.front_door"))
         assert result["entity_id"] == "sensor.front_door"
         assert result["last_changed"] == UTC_STAMP
+
+    def test_a_failing_config_read_is_not_retried_on_every_call(self, monkeypatch):
+        """Like the registry cache: one failed /api/config must not cost a timeout per state read."""
+        calls = []
+
+        async def fake_api_json(method, path, timeout, payload=None):
+            calls.append(path)
+            if path == "/api/config":
+                raise RuntimeError("boom")
+            if path.startswith("/api/states/"):
+                return _state_payload()
+            raise AssertionError(f"unexpected request {method} {path}")
+
+        monkeypatch.setattr(ha_tool, "_api_json", fake_api_json)
+        monkeypatch.setattr(ha_tool, "_HASS_TIMEZONE", "")
+        monkeypatch.setattr(ha_tool, "_TZ_CACHE", {"ts": 0.0, "name": "", "url": ""})
+        asyncio.run(ha_tool._async_get_state("sensor.front_door"))
+        asyncio.run(ha_tool._async_get_state("sensor.front_door"))
+        assert calls.count("/api/config") == 1

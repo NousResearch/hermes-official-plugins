@@ -2,6 +2,7 @@
 import base64
 import codecs
 import copy
+import errno
 import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -100,8 +101,34 @@ def rejected_window_reset(response):
     return round(reset) if math.isfinite(reset) and reset > 0 else None
 
 
+PLAN_WINDOW_HEADERS = ('anthropic-ratelimit-unified-status', 'anthropic-ratelimit-unified-representative-claim',
+                       'anthropic-ratelimit-unified-reset')
+
+
+def rejected_window_headers(response):
+    """The plan-window headers of a 429 that rejected a used-up window, else None: what Hermes reads (its
+    ``record_plan_window``) to move a pooled login on the first limit answer instead of retrying the spent one."""
+    if rejected_window_reset(response) is None:
+        return None
+    return {name: response.getheader(name) for name in PLAN_WINDOW_HEADERS if response.getheader(name)}
+
+
 class UpstreamIdle(OSError):
     """The upstream sent headers, then nothing for UPSTREAM_IDLE_SECONDS."""
+
+
+# A plain OSError names no failure by its class: an unreachable network raises one with only an errno
+# (#549). Winsock reports its own codes, so both spellings count.
+_NETWORK_ERRNOS = {code: name for name in ('ENETUNREACH', 'ENETDOWN', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETRESET')
+                   for code in (getattr(errno, name, None), getattr(errno, 'WSA' + name, None)) if code is not None}
+
+
+def failure_label(exc):
+    """The relay's failure label: the exception class, plus the errno name for a plain network OSError."""
+    name = type(exc).__name__
+    if type(exc) is OSError and exc.errno in _NETWORK_ERRNOS:
+        return f'{name}.{_NETWORK_ERRNOS[exc.errno]}'
+    return name
 
 
 def keepalive(sock):
@@ -736,6 +763,15 @@ def extends_previous(gate, payload):
     return True
 
 
+def _strict_json(raw):
+    """Whether ``raw`` is JSON as Claude Code's JSON.parse reads it: no raw control character in a string, no NaN."""
+    try:
+        json.loads(raw, parse_constant=lambda name: float(name + ' is not JSON'))
+    except ValueError:
+        return False
+    return True
+
+
 class Capture:
     def __init__(self):
         self.message = None
@@ -746,6 +782,9 @@ class Capture:
         self.unparsed = []
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
+        # Ids of complete calls whose arguments parse only leniently (a raw control character in a string, #538):
+        # Claude Code parses strictly and answers such a call itself instead of asking Hermes' MCP server.
+        self.native_answers = []
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
@@ -791,7 +830,11 @@ class Capture:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:
-                self.message['content'][index]['input'] = json.loads(raw) if raw.strip() else {}
+                # strict=False: a model can write a raw control character (a literal tab or newline) inside an
+                # argument string, which is still a complete call; native and Hermes accept it (#538).
+                self.message['content'][index]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
+                if raw.strip() and not _strict_json(raw):
+                    self.native_answers.append(self.message['content'][index].get('id'))
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the
@@ -897,10 +940,14 @@ class Admission:
         # Ask the API to stream tool arguments; off for a conversation whose streamed arguments came back invalid.
         self.eager = True
         self.auth_retry_used = False
+        self.transport_retry_used = False
+        self.forwarded = False
         self.request_id = None
         self.status = None
         self.reset_at = None
+        self.plan_window = None
         self.failure = None
+        self.failure_source = None
         self.unrestored = None
         self.capture = Capture()
         self.error_body = b''
@@ -953,7 +1000,11 @@ class Admission:
         with self.lock:
             self.timeout, self.queried, self.frames, self.expected = timeout, queried, frames, expected
             self.cancelled, self.used, self.denied, self.auth_retry_used = False, False, 0, False
-            self.request_id = self.status = self.failure = self.unrestored = None
+            # The one retry of a transport failure before delivery is this step's, as a per-call relay's is: an
+            # earlier step that delivered its answer does not use it up.
+            self.transport_retry_used = self.forwarded = False
+            self.request_id = self.status = self.failure = self.failure_source = self.unrestored = None
+            self.reset_at = self.plan_window = None
             self.capture, self.error_body, self.diverged = Capture(), b'', False
 
     def error_text(self):
@@ -1059,7 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
         (rate limit, 5xx, stall) and any other body shape stay denied as before.
         """
         gate = self.server.admission
-        if gate.auth_retry_used or gate.status != 401:
+        if gate.auth_retry_used or gate.transport_retry_used or gate.status != 401:
             return False
         try:
             answer = json.loads(gate.error_body.decode('utf-8', errors='replace').strip())
@@ -1070,6 +1121,26 @@ class Handler(BaseHTTPRequestHandler):
             return False
         gate.auth_retry_used = True
         gate.error_body = b''  # The retry's own answer is the one Hermes reports.
+        gate.failure_source = None
+        return True
+
+    def _allows_transport_retry(self):
+        """One extra upstream round for native to retry a transport failure before delivery.
+
+        Upstream-side only, and only before the first body byte reached the client.
+        """
+        gate = self.server.admission
+        if (gate.transport_retry_used or gate.auth_retry_used or gate.cancelled or gate.forwarded
+                or gate.failure_source not in ('upstream_connect', 'upstream_send', 'upstream_read')):
+            return False
+        gate.transport_retry_used = True
+        gate.failure = None
+        gate.failure_source = None
+        gate.status = None
+        gate.request_id = None
+        gate.reset_at = gate.plan_window = None
+        gate.error_body = b''
+        gate.capture = Capture()
         return True
 
     def _refuse(self, body):
@@ -1087,13 +1158,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         with gate.lock:
-            if gate.cancelled or (gate.used and not self._allows_auth_retry()):
+            if gate.cancelled or (gate.used and not self._allows_auth_retry() and not self._allows_transport_retry()):
                 gate.denied += 1
                 self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_MODEL_ADMISSION_CONSUMED"}}')
                 return
             gate.used = True
         conn = None
         upstream_socket = None
+        stage = 'request'
         try:
             self.connection.settimeout(gate.timeout)
             payload = self.rfile.read(int(self.headers['Content-Length']))
@@ -1146,6 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._refuse(b'{"type":"error","error":{"type":"invalid_request_error","message":"HERMES_SESSION_DIVERGED"}}')
                 return
             target = gate.upstream
+            stage = 'upstream_connect'
             conn, upstream_socket = self._connect_upstream()
             if conn is None:
                 return
@@ -1158,7 +1231,9 @@ class Handler(BaseHTTPRequestHandler):
             if compressed:
                 pad = b'\n' + bytes(secrets.choice(b' \t') for _ in range(secrets.randbelow(257)))
                 wire = gzip.compress(payload + pad, compresslevel=3, mtime=0)
+            stage = 'upstream_send'
             conn.request('POST', route, wire, {**headers, 'Content-Encoding': 'gzip'} if compressed else headers)
+            stage = 'upstream_read'
             response = conn.getresponse()
             prefix = b''
             if compressed and response.status in (400, 403, 415):
@@ -1182,13 +1257,17 @@ class Handler(BaseHTTPRequestHandler):
                     conn, upstream_socket = self._connect_upstream()
                     if conn is None:
                         return
+                    stage = 'upstream_send'
                     conn.request('POST', route, payload, headers)
+                    stage = 'upstream_read'
                     response = conn.getresponse()
                     prefix = b''
             del headers, payload, wire
             gate.request_id = response.getheader('request-id') or response.getheader('x-request-id')
             gate.status = response.status
             gate.reset_at = rejected_window_reset(response)
+            gate.plan_window = rejected_window_headers(response)
+            stage = 'client_write'
             self.send_response(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in ('connection','transfer-encoding','server','date'):
@@ -1199,6 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
             if not response.isclosed():
                 upstream_socket.settimeout(idle)
             while True:
+                stage = 'upstream_read'
                 try:
                     chunk = prefix or response.read1(65536)
                     prefix = b''
@@ -1206,14 +1286,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise UpstreamIdle(f'no upstream bytes for {idle:g} s') from exc
                 if not chunk:
                     break
+                stage = 'response'
                 if response.status == 200:
                     gate.capture.feed(chunk)
                 elif len(gate.error_body) < 65536:
                     gate.error_body += chunk  # The rejection reason ("prompt is too long", "adaptive thinking is not supported"), bounded.
+                stage = 'client_write'
+                gate.forwarded = True
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
-            gate.failure = type(exc).__name__
+        except (OSError, http.client.HTTPException) as exc:
+            gate.failure = failure_label(exc)
+            gate.failure_source = stage
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            gate.failure = failure_label(exc)
+            gate.failure_source = 'request'
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)

@@ -27,8 +27,12 @@ class TestClassificationFlags:
 
     def test_core_sites_classify_it_as_host_path(self):
         from agent.prompt_builder import _plugin_backend_is_remote
-        from tools.env_probe import _plugin_backend_is_remote as probe_is_remote
-        from tools.terminal_tool_config import _is_container_backend
+        try:  # agent.environment_probe and terminal_backends.config since Hermes 0.23.6
+            from agent.environment_probe import _plugin_backend_is_remote as probe_is_remote
+            from terminal_backends.config import _is_container_backend
+        except ImportError:
+            from tools.env_probe import _plugin_backend_is_remote as probe_is_remote
+            from tools.terminal_tool_config import _is_container_backend
 
         assert _is_container_backend("bubblewrap") is False
         assert _plugin_backend_is_remote("bubblewrap") is False
@@ -49,16 +53,25 @@ class TestApprovalGate:
         assert bubblewrap == local
         assert local["approved"] is False
 
-    def test_dangerous_command_reaches_the_approval_gate_as_for_local(self, monkeypatch):
+    def test_dangerous_command_reaches_the_approval_gate_as_for_local(self, monkeypatch, tmp_path):
         command = "rm -rf ./build"
         assert approval.detect_dangerous_command(command)[0] is True
         reached = []
 
-        def fake_gate(**kwargs):
+        def fake_gate(*_args, **kwargs):
             reached.append(kwargs["pattern_key"])
             return {"approved": False, "message": "gate"}
 
-        monkeypatch.setattr(approval, "_run_approval_gate", fake_gate)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+        for var in ("HERMES_YOLO_MODE", "HERMES_CRON_JOB", "HERMES_SINGLE_QUERY", "HERMES_GATEWAY_SESSION"):
+            monkeypatch.delenv(var, raising=False)
+        try:  # check_dangerous_command routes through approval.gate._human_decision since Hermes 0.23.6
+            from approval import gate as approval_gate
+        except ImportError:
+            approval_gate = approval
+        target = "_human_decision" if hasattr(approval_gate, "_human_decision") else "_run_approval_gate"
+        monkeypatch.setattr(approval_gate, target, fake_gate)
         local = approval.check_dangerous_command(command, "local")
         bubblewrap = approval.check_dangerous_command(command, "bubblewrap")
         assert bubblewrap == local == {"approved": False, "message": "gate"}

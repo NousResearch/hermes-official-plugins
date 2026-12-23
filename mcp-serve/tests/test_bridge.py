@@ -762,6 +762,55 @@ class TestMCPToolParameterCoercion:
         assert result["event"]["content"] == "waiting for this"
 
 class TestE2EMessagesSend:
+    def test_send_dispatches_to_current_sender(self, fake_mcp_server, _event_loop, monkeypatch):
+        outbound_send = pytest.importorskip("gateway.outbound.send", reason="requires the current Hermes sender layout")
+
+        sender = MagicMock(return_value='{"success": true}')
+        monkeypatch.setattr(outbound_send, "send_message_tool", sender)
+        server, _ = fake_mcp_server
+
+        result = _run_tool(server, "messages_send", {"target": "telegram:123", "message": "hello"})
+
+        assert result == {"success": True}
+        sender.assert_called_once_with({"action": "send", "target": "telegram:123", "message": "hello"})
+
+    def test_send_uses_legacy_sender_when_new_module_absent(self, fake_mcp_server, _event_loop, monkeypatch):
+        import builtins
+        from types import SimpleNamespace
+
+        original_import = builtins.__import__
+        sender = MagicMock(return_value='{"success": true}')
+
+        def import_legacy(name, *args, **kwargs):
+            if name == "gateway.outbound.send":
+                raise ModuleNotFoundError("No module named 'gateway.outbound'", name="gateway.outbound")
+            if name == "tools.send_message_tool":
+                return SimpleNamespace(send_message_tool=sender)
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", import_legacy)
+        server, _ = fake_mcp_server
+        result = _run_tool(server, "messages_send", {"target": "telegram:123", "message": "hello"})
+
+        assert result == {"success": True}
+        sender.assert_called_once_with({"action": "send", "target": "telegram:123", "message": "hello"})
+
+    def test_send_reports_missing_sender_dependency(self, fake_mcp_server, _event_loop, monkeypatch):
+        import builtins
+
+        original_import = builtins.__import__
+
+        def import_with_missing_dependency(name, *args, **kwargs):
+            if name == "gateway.outbound.send":
+                raise ModuleNotFoundError("No module named 'missing_dependency'", name="missing_dependency")
+            return original_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", import_with_missing_dependency)
+        server, _ = fake_mcp_server
+        result = _run_tool(server, "messages_send", {"target": "telegram:123", "message": "hello"})
+
+        assert "missing_dependency" in result["error"]
+
     def test_send_missing_args(self, mcp_server_e2e, _event_loop):
         server, _ = mcp_server_e2e
         result = _run_tool(server, "messages_send", {"target": "", "message": "hi"})
@@ -916,10 +965,13 @@ class TestCliIntegration:
         parser = argparse.ArgumentParser()
         cli.setup_cli(parser)
         cli.handle_cli(parser.parse_args(["--verbose"]))
-        mock_run.assert_called_once_with(verbose=True, include_tools=False, accept_hooks=False)
+        mock_run.assert_called_once_with(verbose=True, include_tools=False, accept_hooks=False, tools_only=False)
         mock_run.reset_mock()
         cli.handle_cli(parser.parse_args(["--tools", "--accept-hooks"]))
-        mock_run.assert_called_once_with(verbose=False, include_tools=True, accept_hooks=True)
+        mock_run.assert_called_once_with(verbose=False, include_tools=True, accept_hooks=True, tools_only=False)
+        mock_run.reset_mock()
+        cli.handle_cli(parser.parse_args(["--tools-only"]))
+        mock_run.assert_called_once_with(verbose=False, include_tools=False, accept_hooks=False, tools_only=True)
 
 # ---------------------------------------------------------------------------
 # 6. EDGE CASES
@@ -1278,7 +1330,8 @@ class TestEventBridgePollE2E:
         """A WAL-mode commit lands in state.db-wal; state.db's own mtime moves only at a
         checkpoint, so a gate keyed on the main file alone kept new messages undelivered."""
         from mcp_serve_plugin import bridge as mcp_serve
-        from hermes_state import SessionDB
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
 
         def commit_message(role, content, ts):
             # Another process's connection: its commit lands in the WAL like a gateway turn's.
@@ -1288,11 +1341,12 @@ class TestEventBridgePollE2E:
                              ("s1", role, content, ts))
             conn.close()
 
-        monkeypatch.setattr(mcp_serve, "_get_session_db", lambda: SessionDB(tmp_path / "state.db"))
-        db = SessionDB(tmp_path / "state.db")
+        # HERMES_HOME is tmp_path, so the bridge's own reader opens this same state.db.
+        store = open_persistence(profile_scope(), eager=True)
+        db = mcp_serve._get_session_db()
         try:
-            db.create_session("s1", "telegram", session_key="agent:main:telegram:dm:wal",
-                              chat_id="wal", chat_type="dm")
+            store.sessions.create(NewSession(session_id="s1", source="telegram",
+                                             session_key="agent:main:telegram:dm:wal", chat_id="wal", chat_type="dm"))
             commit_message("user", "before baseline", 100.0)
             bridge = mcp_serve.EventBridge()
             bridge._establish_baseline()
@@ -1305,6 +1359,7 @@ class TestEventBridgePollE2E:
             bridge._poll_once(db)
         finally:
             db.close()
+            store.close()
 
         events = bridge.poll_events(after_cursor=0)["events"]
         assert [e["content"] for e in events] == [f"reply {i} after baseline" for i in range(5)]
@@ -1313,26 +1368,29 @@ class TestEventBridgePollE2E:
         """A commit in the same coarse mtime tick as the baseline leaves every stat field the
         same; the gate must still see it."""
         from mcp_serve_plugin import bridge as mcp_serve
-        from hermes_state import SessionDB
+        from persistence.conversation.messages import NewMessage
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB(tmp_path / "state.db")
+        store = open_persistence(profile_scope(), eager=True)
+        db = mcp_serve._get_session_db()
         try:
-            db.create_session("s1", "telegram", session_key="agent:main:telegram:dm:tick",
-                              chat_id="tick", chat_type="dm")
-            db.append_message("s1", role="user", content="before baseline")
-            monkeypatch.setattr(mcp_serve, "_get_session_db", lambda: db)
+            store.sessions.create(NewSession(session_id="s1", source="telegram",
+                                             session_key="agent:main:telegram:dm:tick", chat_id="tick", chat_type="dm"))
+            store.messages.append("s1", NewMessage(role="user", content="before baseline"))
             bridge = mcp_serve.EventBridge()
             bridge._establish_baseline()
             # The baseline's close can checkpoint the WAL away (SQLite-version dependent); pin what exists.
             pinned = {name: (tmp_path / name).stat().st_mtime_ns
                       for name in ("state.db", "state.db-wal") if (tmp_path / name).exists()}
 
-            db.append_message("s1", role="assistant", content="same tick")
+            store.messages.append("s1", NewMessage(role="assistant", content="same tick"))
             for name, mtime_ns in pinned.items():
                 os.utime(tmp_path / name, ns=(mtime_ns, mtime_ns))
             bridge._poll_once(db)
         finally:
             db.close()
+            store.close()
 
         events = bridge.poll_events(after_cursor=0)["events"]
         assert [e["content"] for e in events] == ["same tick"]
@@ -1342,24 +1400,27 @@ class TestEventBridgePollE2E:
         the gate exactly once: a gate that distrusts recent mtimes re-polls for seconds after every
         write, and a gateway writing that often keeps the bridge in permanent full-poll mode."""
         from mcp_serve_plugin import bridge as mcp_serve
-        from hermes_state import SessionDB
+        from persistence.conversation.messages import NewMessage
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB(tmp_path / "state.db")
+        store = open_persistence(profile_scope(), eager=True)
+        db = mcp_serve._get_session_db()
         try:
-            db.create_session("s1", "telegram", session_key="agent:main:telegram:dm:cost",
-                              chat_id="cost", chat_type="dm")
-            monkeypatch.setattr(mcp_serve, "_get_session_db", lambda: db)
+            store.sessions.create(NewSession(session_id="s1", source="telegram",
+                                             session_key="agent:main:telegram:dm:cost", chat_id="cost", chat_type="dm"))
             bridge = mcp_serve.EventBridge()
             bridge._establish_baseline()
             full_polls = []
             real_load = mcp_serve._load_sessions_index
             monkeypatch.setattr(mcp_serve, "_load_sessions_index", lambda: full_polls.append(1) or real_load())
 
-            db.append_message("s1", role="user", content="one write")
+            store.messages.append("s1", NewMessage(role="user", content="one write"))
             for _ in range(10):
                 bridge._poll_once(db)
         finally:
             db.close()
+            store.close()
 
         assert len(full_polls) == 1
         assert [e["content"] for e in bridge.poll_events(after_cursor=0)["events"]] == ["one write"]
@@ -1377,20 +1438,21 @@ class TestEventBridgePollE2E:
         """``#``/``?``/``%xx`` in HERMES_HOME must not truncate or re-decode the read-only URI: the
         gate would then watch some other (empty) database whose version never follows state.db."""
         from mcp_serve_plugin import bridge as mcp_serve
-        from hermes_state import SessionDB
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
 
         home = tmp_path / home_name
         home.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(home))
-        db = SessionDB(home / "state.db")
+        store = open_persistence(profile_scope(), eager=True)
         try:
             gate = mcp_serve._StateDbVersion()
             before = gate.read()
-            db.create_session("s1", "telegram", session_key="agent:main:telegram:dm:uri",
-                              chat_id="uri", chat_type="dm")
+            store.sessions.create(NewSession(session_id="s1", source="telegram",
+                                             session_key="agent:main:telegram:dm:uri", chat_id="uri", chat_type="dm"))
             after = gate.read()
             gate.close()
         finally:
-            db.close()
+            store.close()
 
         assert before is not None and after != before

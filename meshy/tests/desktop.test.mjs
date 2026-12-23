@@ -601,3 +601,79 @@ test("an event's scope comes from its tags; untagged events belong to the scope 
   assert.equal(eventScopeKey({ profile: ' ' }, at('', null)), scopeKey(at(undefined, null)), "a blank profile is 'default'")
   assert.equal(eventScopeKey({ connectionId: 'homelab' }, at('work', null)), scopeKey(at('work', 'homelab')))
 })
+
+async function desktopProvenance(t) {
+  // Exercise the shipped entry point without loading a renderer.
+  const { fileURLToPath } = await import('node:url')
+  const { build } = await import('esbuild')
+  const { outputFiles } = await build({
+    entryPoints: [fileURLToPath(new URL('../desktop/plugin.js', import.meta.url))],
+    format: 'cjs', write: false
+  })
+  const module = {}
+  const profile = atom('A')
+  const sdk = { host: { state: { profile, connectionId: atom('local') } }, STATUSBAR_AREAS: {} }
+  new Function('module', 'require', outputFiles[0].text)(module, name => name === '@hermes/plugin-sdk' ? sdk : {})
+  const listeners = new Map()
+  const posts = []
+  const saved = []
+  const stored = '20261216_140838_db660e'
+  module.exports.default.register({
+    registerMany() {},
+    onDispose: fn => t.after(fn),
+    onEvent(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      const handlers = listeners.get(type)
+      handlers.add(fn)
+      return () => handlers.delete(fn)
+    },
+    async rest(path, options) {
+      if (path === 'provenance') {
+        posts.push({ profile: profile.get(), ...options.body })
+        if (profile.get() !== 'A' || options.body.session_id !== stored) throw new Error('409')
+        if (options.body.args) saved.push(options.body)
+      }
+      return {}
+    }
+  })
+  const emit = (type, payload, tag = profile.get()) => {
+    for (const fn of listeners.get(type) ?? []) fn({ type, payload, profile: tag, session_id: '171bc18d' })
+  }
+  const task_id = '0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000'
+  const args = { prompt: 'a vase' }
+  const tool = 'meshy_text_to_3d'
+  const complete = () => emit('tool.complete', { name: `mcp_meshy_${tool}`, args, result: { task_id } })
+  const probe = { task_id, tool, session_id: stored }
+  return { profile, emit, complete, posts, saved, stored, probe, args }
+}
+
+test('Desktop provenance waits for the creating session’s stored id and checks ownership before sending arguments', async t => {
+  const { emit, complete, posts, stored, probe, args } = await desktopProvenance(t)
+  complete()
+  emit('session.info', {})
+  assert.deepEqual(posts, [])
+  // The foreground tag can change while the completion waits for its stored id.
+  emit('session.info', { stored_session_id: stored }, 'other')
+  await Promise.resolve()
+  assert.deepEqual(posts, [{ profile: 'A', ...probe }, { profile: 'A', ...probe, args }])
+  emit('session.info', { stored_session_id: 'another-chat' })
+  complete()
+  await Promise.resolve()
+  assert.deepEqual(posts.slice(2), [{ profile: 'A', ...probe, session_id: 'another-chat' }])
+})
+
+test('Desktop provenance survives switching profiles mid-turn', async t => {
+  const { profile, emit, complete, posts, saved, stored, probe, args } = await desktopProvenance(t)
+  emit('session.info', { stored_session_id: stored })
+  profile.set('B')
+  complete()
+  profile.set('A')
+  emit('session.info', { stored_session_id: stored }) // turn end
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(posts, [
+    { profile: 'B', ...probe },
+    { profile: 'A', ...probe },
+    { profile: 'A', ...probe, args }
+  ])
+  assert.deepEqual(saved, [{ ...probe, args }])
+})

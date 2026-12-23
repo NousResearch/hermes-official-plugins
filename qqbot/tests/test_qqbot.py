@@ -1,0 +1,1835 @@
+"""Tests for the QQ Bot platform adapter."""
+
+import asyncio
+import os
+from types import SimpleNamespace
+from unittest import mock
+
+import httpx
+import pytest
+
+from gateway.config import PlatformConfig
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_config(**extra):
+    """Build a PlatformConfig(enabled=True, extra=extra) for testing."""
+    return PlatformConfig(enabled=True, extra=extra)
+
+
+# ---------------------------------------------------------------------------
+# check_qq_requirements
+# ---------------------------------------------------------------------------
+
+
+
+# ---------------------------------------------------------------------------
+# QQAdapter.__init__
+# ---------------------------------------------------------------------------
+
+class TestQQAdapterInit:
+    def _make(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+
+    def test_env_fallback(self):
+        with mock.patch.dict(os.environ, {"QQ_APP_ID": "env_id", "QQ_CLIENT_SECRET": "env_sec"}, clear=False):
+            adapter = self._make()
+            assert adapter._app_id == "env_id"
+            assert adapter._client_secret == "env_sec"
+
+
+    def test_dm_policy_default(self):
+        adapter = self._make(app_id="a", client_secret="b")
+        assert adapter._dm_policy == "pairing"
+
+
+
+    def test_allow_from_parsing_string(self):
+        adapter = self._make(app_id="a", client_secret="b", allow_from="x, y , z")
+        assert adapter._allow_from == ["x", "y", "z"]
+
+
+
+
+# ---------------------------------------------------------------------------
+# _coerce_list
+# ---------------------------------------------------------------------------
+
+class TestCoerceList:
+    def _fn(self, value):
+        from qqbot_plugin.utils import coerce_list as _coerce_list
+        return _coerce_list(value)
+
+    def test_none(self):
+        assert self._fn(None) == []
+
+    def test_string(self):
+        assert self._fn("a, b ,c") == ["a", "b", "c"]
+
+
+# ---------------------------------------------------------------------------
+# _is_voice_content_type
+# ---------------------------------------------------------------------------
+
+class TestIsVoiceContentType:
+    def _fn(self, content_type, filename):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter._is_voice_content_type(content_type, filename)
+
+
+    def test_voice_extension_fallback_when_content_type_empty(self):
+        """content_type='' with audio extension → True (extension fallback)."""
+        assert self._fn("", "file.silk") is True
+
+
+
+
+# ---------------------------------------------------------------------------
+# Voice attachment SSRF protection
+# ---------------------------------------------------------------------------
+
+class TestVoiceAttachmentSSRFProtection:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+
+    def test_connect_uses_redirect_guard_hook(self):
+        from gateway.platforms.base import ssrf_redirect_guard
+        from qqbot_plugin.adapter import QQAdapter
+
+        client = mock.AsyncMock()
+        with mock.patch("qqbot_plugin.adapter.httpx.AsyncClient", return_value=client) as async_client_cls:
+            adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+            adapter._ensure_token = mock.AsyncMock(side_effect=RuntimeError("stop after client creation"))
+
+            connected = asyncio.run(adapter.connect())
+
+        assert connected is False
+        assert async_client_cls.call_count == 1
+        kwargs = async_client_cls.call_args.kwargs
+        assert kwargs.get("follow_redirects") is True
+        assert kwargs.get("event_hooks", {}).get("response") == [ssrf_redirect_guard]
+
+
+# ---------------------------------------------------------------------------
+# Voice attachment temp-file cleanup
+# ---------------------------------------------------------------------------
+
+class TestVoiceAttachmentTempCleanup:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+    def _setup_download_mocks(self, adapter, content=b"RIFFmock-wav-audio-data"):
+        adapter._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, content=content, headers={"content-type": "audio/wav"}, request=request
+                )
+            )
+        )
+
+    def test_temp_wav_cleaned_up_on_stt_failure(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        self._setup_download_mocks(adapter)
+        seen = {}
+
+        async def _raise_transport_error(path):
+            seen["wav_path"] = path
+            raise httpx.TransportError("boom")
+
+        with mock.patch("tools.url_safety.is_safe_url", return_value=True):
+            adapter._call_stt = mock.AsyncMock(side_effect=_raise_transport_error)
+            transcript = asyncio.run(
+                adapter._stt_voice_attachment(
+                    "https://cdn.qq.com/voice.silk",
+                    "audio/silk",
+                    "voice.silk",
+                    voice_wav_url="https://cdn.qq.com/voice.wav",
+                )
+            )
+
+        assert transcript is None
+        assert "wav_path" in seen
+        assert not os.path.exists(seen["wav_path"])
+
+
+# ---------------------------------------------------------------------------
+# WebSocket proxy handling
+# ---------------------------------------------------------------------------
+
+class TestQQWebSocketProxy:
+    @pytest.fixture(autouse=True)
+    def clean_proxy_env(self, monkeypatch):
+        for key in (
+            "WSS_PROXY", "wss_proxy", "WS_PROXY", "ws_proxy",
+            "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NETRC",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+    @staticmethod
+    def _set_gateway_trust_env(value: bool) -> None:
+        from pathlib import Path
+
+        cfg_path = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        cfg_path.write_text(f"gateway:\n  trust_env: {'true' if value else 'false'}\n", encoding="utf-8")
+
+    @staticmethod
+    async def _capture_open_ws(url):
+        import aiohttp
+        from qqbot_plugin.adapter import QQAdapter
+
+        adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        seen = []
+
+        class StopBeforeDial(Exception):
+            pass
+
+        async def capture(req, **kwargs):
+            seen.append((req.session.trust_env, str(req.proxy) if req.proxy else None))
+            raise StopBeforeDial
+
+        try:
+            with mock.patch.object(aiohttp.TCPConnector, "connect", side_effect=capture):
+                with pytest.raises(StopBeforeDial):
+                    await adapter._open_ws(url)
+        finally:
+            await adapter._close_ws()
+        return seen[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_honors_proxy_env(self, monkeypatch, proxy_env):
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "example.com")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is True
+        assert proxy == "http://proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("higher", "lower"), [
+        ("WSS_PROXY", "HTTPS_PROXY"),
+        ("wss_proxy", "HTTPS_PROXY"),
+        ("HTTPS_PROXY", "ALL_PROXY"),
+        ("https_proxy", "all_proxy"),
+    ])
+    async def test_open_ws_proxy_precedence(self, monkeypatch, higher, lower):
+        monkeypatch.setenv(higher, "http://preferred-proxy.example:8080")
+        monkeypatch.setenv(lower, "http://fallback-proxy.example:8080")
+
+        _, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert proxy == "http://preferred-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("proxy_env", "no_proxy_env", "entry", "url"), [
+        ("HTTPS_PROXY", "NO_PROXY", "api.sgroup.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("HTTPS_PROXY", "NO_PROXY", ".qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "no_proxy", "*.qq.com", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:8443", "wss://api.sgroup.qq.com:8443/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "api.sgroup.qq.com:443", "wss://api.sgroup.qq.com/websocket"),
+        ("WSS_PROXY", "NO_PROXY", "192.0.2.0/24", "wss://192.0.2.42/websocket"),
+    ])
+    async def test_open_ws_does_not_proxy_excluded_host(self, monkeypatch, proxy_env, no_proxy_env, entry, url):
+        """Regression for #142866: don't reapply a proxy after NO_PROXY matches."""
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+        monkeypatch.setenv(no_proxy_env, entry)
+
+        trust_env, proxy = await self._capture_open_ws(url)
+
+        assert proxy is None
+        assert trust_env is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    async def test_open_ws_ignores_generic_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("proxy_env", ["WSS_PROXY", "wss_proxy"])
+    async def test_open_ws_honors_explicit_wss_proxy_when_trust_env_false(self, monkeypatch, proxy_env):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv(proxy_env, "http://ws-proxy.example:8080")
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy == "http://ws-proxy.example:8080"
+
+    @pytest.mark.asyncio
+    async def test_open_ws_honors_no_proxy_for_explicit_wss_proxy_when_trust_env_false(self, monkeypatch):
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "api.sgroup.qq.com:443")
+
+        trust_env, proxy = await self._capture_open_ws("wss://api.sgroup.qq.com/websocket")
+
+        assert trust_env is False
+        assert proxy is None
+
+    def test_describe_connect_proxy_error_redacts_wss_proxy_when_trust_env_false(self, monkeypatch):
+        from qqbot_plugin.adapter import _ws_proxy
+        from qqbot_plugin.utils import describe_connect_proxy_error
+
+        self._set_gateway_trust_env(False)
+        monkeypatch.setenv("WSS_PROXY", "http://user:test-only@ws-proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "bots.qq.com,api.sgroup.qq.com")
+
+        shown = describe_connect_proxy_error(
+            RuntimeError("proxy failed http://user:test-only@ws-proxy.example:8080"),
+            _ws_proxy(),
+        )
+
+        assert shown is not None
+        assert "test-only" not in shown
+        assert "ws-proxy.example:8080" in shown
+
+    @pytest.mark.asyncio
+    async def test_open_ws_rechecks_no_proxy_after_redirect(self, monkeypatch, tmp_path):
+        """Use real aiohttp redirect/auth logic; stop before dialing the second hop."""
+        import aiohttp
+        from aiohttp import web
+        from qqbot_plugin.adapter import QQAdapter
+
+        netrc_file = tmp_path / "netrc"
+        netrc_file.write_text("machine 127.0.0.1 login fixture password test-only\n", encoding="utf-8")
+        monkeypatch.setenv("NETRC", str(netrc_file))
+        monkeypatch.setenv("WSS_PROXY", "http://proxy.example:8080")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.0/24")
+        seen = []
+
+        async def redirect(_request):
+            raise web.HTTPFound("http://not-excluded.example/next")
+
+        runner = web.ServerRunner(web.Server(redirect))
+        await runner.setup()
+        adapter = QQAdapter(_make_config(app_id="a", client_secret="b"))
+        connect = aiohttp.TCPConnector.connect
+
+        class StopBeforeRedirectDial(Exception):
+            pass
+
+        async def capture(connector, req, **kwargs):
+            seen.append((req.url.host, str(req.proxy) if req.proxy else None, req.headers.get("Authorization")))
+            if len(seen) == 2:
+                raise StopBeforeRedirectDial
+            return await connect(connector, req, **kwargs)
+
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            port = runner.addresses[0][1]
+            with mock.patch.object(aiohttp.TCPConnector, "connect", capture):
+                with pytest.raises(StopBeforeRedirectDial):
+                    await adapter._open_ws(f"ws://127.0.0.1:{port}/")
+        finally:
+            await adapter._close_ws()
+            await runner.cleanup()
+        assert seen == [
+            ("127.0.0.1", None, aiohttp.encode_basic_auth("fixture", "test-only")),
+            ("not-excluded.example", "http://proxy.example:8080", None),
+        ]
+
+
+# ---------------------------------------------------------------------------
+# _strip_at_mention
+# ---------------------------------------------------------------------------
+
+class TestStripAtMention:
+    def _fn(self, content):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter._strip_at_mention(content)
+
+    def test_removes_mention(self):
+        result = self._fn("@BotUser hello there")
+        assert result == "hello there"
+
+
+# ---------------------------------------------------------------------------
+# _is_dm_allowed
+# ---------------------------------------------------------------------------
+
+class TestDmAllowed:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+
+    def test_open_policy_with_opt_in(self, monkeypatch):
+        monkeypatch.setenv("GATEWAY_ALLOW_ALL_USERS", "true")
+        adapter = self._make_adapter(app_id="a", client_secret="b", dm_policy="open")
+        assert adapter._is_dm_allowed("any_user") is True
+        assert adapter._is_dm_intake_allowed("any_user") is True
+
+
+    def test_allowlist_match(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b", dm_policy="allowlist", allow_from="user1,user2")
+        assert adapter._is_dm_allowed("user1") is True
+
+
+# ---------------------------------------------------------------------------
+# _is_group_allowed
+# ---------------------------------------------------------------------------
+
+class TestGroupAllowed:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+
+    def test_allowlist_match(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b", group_policy="allowlist", group_allow_from="grp1")
+        assert adapter._is_group_allowed("grp1", "user1") is True
+
+
+    def test_pairing_default_blocks_groups(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        assert adapter._group_policy == "pairing"
+        assert adapter._is_group_allowed("grp1", "user1") is False
+
+
+# ---------------------------------------------------------------------------
+# _resolve_stt_config
+# ---------------------------------------------------------------------------
+
+class TestResolveSTTConfig:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+    def test_no_config(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            assert adapter._resolve_stt_config() is None
+
+    def test_openai_provider_defaults_to_gpt_transcribe(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "openai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://api.openai.com/v1"
+        assert resolved["model"] == "gpt-transcribe"
+
+    def test_openai_provider_keeps_explicit_model(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"apiKey": "k", "provider": "openai", "model": "whisper-1"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "whisper-1"
+
+    def test_zai_provider_still_defaults_to_glm_asr(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b", stt={"apiKey": "k", "provider": "zai"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["model"] == "glm-asr"
+
+    def test_custom_base_url_still_defaults_to_whisper_1(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            adapter = self._make_adapter(
+                app_id="a", client_secret="b",
+                stt={"baseUrl": "https://stt.example/v1", "apiKey": "k"})
+            resolved = adapter._resolve_stt_config()
+
+        assert resolved["base_url"] == "https://stt.example/v1"
+        assert resolved["model"] == "whisper-1"
+
+    def test_call_stt_posts_with_configured_timeout(self, tmp_path):
+        """The configured ``stt.timeout`` reaches the STT HTTP request; default 60s, not the
+        old fixed 30s (#112939). Drives ``_call_stt`` so a regression at the call-site is caught."""
+        wav = tmp_path / "v.wav"
+        wav.write_bytes(b"RIFF")
+        posted = []
+
+        class _FakeClient:
+            async def post(self, url, **kwargs):
+                posted.append(kwargs)
+                return httpx.Response(200, json={"text": "hi"}, request=httpx.Request("POST", url))
+
+        # Keep the fixture's HERMES_HOME: the adapter resolves its dedup state path at construction, and on
+        # Windows an environment with neither HERMES_HOME nor USERPROFILE has no home to fall back to.
+        with mock.patch.dict(os.environ, {"HERMES_HOME": os.environ["HERMES_HOME"]}, clear=True):
+            for stt, expected in (({"apiKey": "k", "provider": "zai"}, 60.0),
+                                  ({"apiKey": "k", "provider": "zai", "timeout": "95"}, 95.0)):
+                adapter = self._make_adapter(app_id="a", client_secret="b", stt=stt)
+                adapter._http_client = _FakeClient()
+                assert asyncio.run(adapter._call_stt(str(wav))) == "hi"
+                assert posted[-1]["timeout"] == expected
+
+
+# ---------------------------------------------------------------------------
+# _detect_message_type
+# ---------------------------------------------------------------------------
+
+
+
+# ---------------------------------------------------------------------------
+# QQCloseError
+# ---------------------------------------------------------------------------
+
+
+
+# ---------------------------------------------------------------------------
+# _dispatch_payload
+# ---------------------------------------------------------------------------
+
+class TestDispatchPayload:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        adapter = QQAdapter(_make_config(**extra))
+        return adapter
+
+    def test_unknown_op(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        # Should not raise
+        adapter._dispatch_payload({"op": 99, "d": {}})
+        # last_seq should remain None
+        assert adapter._last_seq is None
+
+
+    def test_seq_increments(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        adapter._dispatch_payload({"op": 0, "t": "READY", "s": 5, "d": {}})
+        adapter._dispatch_payload({"op": 0, "t": "SOME_EVENT", "s": 10, "d": {}})
+        assert adapter._last_seq == 10
+
+
+# ---------------------------------------------------------------------------
+# READY / RESUMED handling
+# ---------------------------------------------------------------------------
+
+class TestReadyHandling:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+    def test_ready_stores_session(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        adapter._dispatch_payload({
+            "op": 0, "t": "READY",
+            "s": 1,
+            "d": {"session_id": "sess_abc123"},
+        })
+        assert adapter._session_id == "sess_abc123"
+
+
+# ---------------------------------------------------------------------------
+# _parse_json
+# ---------------------------------------------------------------------------
+
+class TestParseJson:
+    def _fn(self, raw):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter._parse_json(raw)
+
+
+    def test_invalid_json(self):
+        result = self._fn("not json")
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# _build_text_body
+# ---------------------------------------------------------------------------
+
+class TestBuildTextBody:
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+    def test_plain_text(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b", markdown_support=False)
+        body = adapter._build_text_body("hello world")
+        assert body["msg_type"] == 0  # MSG_TYPE_TEXT
+        assert body["content"] == "hello world"
+
+    def test_markdown_text(self):
+        adapter = self._make_adapter(app_id="a", client_secret="b", markdown_support=True)
+        body = adapter._build_text_body("**bold** text")
+        assert body["msg_type"] == 2  # MSG_TYPE_MARKDOWN
+        assert body["markdown"]["content"] == "**bold** text"
+
+
+# ---------------------------------------------------------------------------
+# _wait_for_reconnection / send reconnection wait
+# ---------------------------------------------------------------------------
+
+class TestWaitForReconnection:
+    """Test that send() waits for reconnection instead of silently dropping."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(**extra))
+
+    @pytest.mark.asyncio
+    async def test_send_waits_and_succeeds_on_reconnect(self):
+        """send() should wait for reconnection and then deliver the message."""
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        # Initially disconnected
+        adapter._running = False
+        adapter._http_client = mock.MagicMock()
+
+        # Simulate reconnection after 0.3s (faster than real interval)
+        async def fake_api_request(*args, **kwargs):
+            return {"id": "msg_123"}
+
+        adapter._api_request = fake_api_request
+        adapter._ensure_token = mock.AsyncMock()
+        adapter._RECONNECT_POLL_INTERVAL = 0.1
+        adapter._RECONNECT_WAIT_SECONDS = 5.0
+
+        # Schedule reconnection after a short delay
+        async def reconnect_after_delay():
+            await asyncio.sleep(0.2)
+            adapter._running = True
+            adapter._ws = SimpleNamespace(closed=False)
+
+        asyncio.get_event_loop().create_task(reconnect_after_delay())
+
+        result = await adapter.send("test_openid", "Hello, world!")
+        assert result.success
+        assert result.message_id == "msg_123"
+
+
+# ---------------------------------------------------------------------------
+# Regression for #78183: httpx timeout empty-string defeats _is_timeout_error
+# ---------------------------------------------------------------------------
+
+class TestQQTimeoutErrorNormalization:
+    """When an httpx timeout has an empty string representation, qqbot's send
+    paths must preserve the exception type name so the base-layer timeout guard
+    (_is_timeout_error) can still recognise it and suppress the duplicate-
+    delivery plain-text fallback."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b", **extra))
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_preserves_read_timeout_type(self, monkeypatch):
+        from gateway.platforms.base import BasePlatformAdapter
+        import qqbot_plugin.adapter as qq_adapter_mod
+
+        # Skip the real 1s+2s retry backoff.
+        monkeypatch.setattr(qq_adapter_mod.asyncio, "sleep", mock.AsyncMock())
+        adapter = self._make_adapter()
+
+        async def _boom(*args, **kwargs):
+            raise httpx.ReadTimeout("")
+
+        adapter._send_c2c_text = _boom
+
+        result = await adapter._send_chunk("test_openid", "hello world")
+
+        assert not result.success
+        assert result.error, "error must not be empty"
+        assert BasePlatformAdapter._is_timeout_error(result.error), (
+            f"_is_timeout_error must recognise {result.error!r}"
+        )
+
+
+
+# ---------------------------------------------------------------------------
+# ChunkedUploader
+# ---------------------------------------------------------------------------
+
+
+
+
+
+class TestChunkedUploadHelpers:
+
+    def test_read_chunk_short_read_raises(self, tmp_path):
+        from qqbot_plugin.chunked_upload import _read_file_chunk
+        f = tmp_path / "x.bin"
+        f.write_bytes(b"hi")
+        with pytest.raises(IOError):
+            _read_file_chunk(str(f), 0, 100)
+
+
+    def test_parse_prepare_response_wrapped_in_data(self):
+        from qqbot_plugin.chunked_upload import _parse_prepare_response
+        raw = {
+            "data": {
+                "upload_id": "uid-42",
+                "block_size": 4096,
+                "parts": [
+                    {"part_index": 1, "presigned_url": "https://cos/1", "block_size": 4096},
+                    {"index": 2, "url": "https://cos/2"},
+                ],
+                "concurrency": 3,
+                "retry_timeout": 90,
+            }
+        }
+        r = _parse_prepare_response(raw)
+        assert r.upload_id == "uid-42"
+        assert r.block_size == 4096
+        assert len(r.parts) == 2
+        assert r.parts[0].presigned_url == "https://cos/1"
+        assert r.parts[1].index == 2
+        assert r.concurrency == 3
+        assert r.retry_timeout == 90.0
+
+
+class TestChunkedUploaderFlow:
+    """End-to-end prepare / PUT / part_finish / complete flow with mocked HTTP.
+
+    Verifies the state machine matches the QQ v2 contract without hitting the network.
+    """
+
+    @pytest.mark.asyncio
+    async def test_full_upload_two_parts_success(self, tmp_path):
+        from qqbot_plugin.chunked_upload import ChunkedUploader
+
+        # Two-part file.
+        f = tmp_path / "vid.mp4"
+        f.write_bytes(b"A" * 5_000_000 + b"B" * 3_000_000)
+
+        # Mock api_request — handles prepare, part_finish, complete based on URL.
+        api_calls = []
+
+        async def fake_api_request(method, path, *, body=None, timeout=None):
+            api_calls.append((method, path, body))
+            if path.endswith("/upload_prepare"):
+                return {
+                    "upload_id": "uid-xyz",
+                    "block_size": 5_000_000,
+                    "parts": [
+                        {"part_index": 1, "presigned_url": "https://cos.example/p1"},
+                        {"part_index": 2, "presigned_url": "https://cos.example/p2"},
+                    ],
+                    "concurrency": 1,
+                }
+            if path.endswith("/upload_part_finish"):
+                return {}
+            # complete
+            return {"file_info": "FILEINFO_TOKEN", "file_uuid": "u-1"}
+
+        # Mock http_put — always returns 200.
+        put_calls = []
+
+        class _FakeResp:
+            status_code = 200
+            text = ""
+
+        async def fake_put(url, data=None, headers=None):
+            put_calls.append((url, len(data), headers))
+            return _FakeResp()
+
+        uploader = ChunkedUploader(
+            api_request=fake_api_request,
+            http_put=fake_put,
+            log_tag="QQBot:TEST",
+        )
+        result = await uploader.upload(
+            chat_type="c2c",
+            target_id="user-openid-1",
+            file_path=str(f),
+            file_type=2,  # MEDIA_TYPE_VIDEO
+            file_name="vid.mp4",
+        )
+
+        assert result["file_info"] == "FILEINFO_TOKEN"
+        # Two PUTs, one per part.
+        assert len(put_calls) == 2
+        assert put_calls[0][0] == "https://cos.example/p1"
+        assert put_calls[1][0] == "https://cos.example/p2"
+        # Prepare + 2 part_finish + complete = 4 api calls.
+        assert len(api_calls) == 4
+        assert api_calls[0][1].endswith("/upload_prepare")
+        assert api_calls[1][1].endswith("/upload_part_finish")
+        assert api_calls[2][1].endswith("/upload_part_finish")
+        # complete path reuses /files.
+        assert api_calls[3][1].endswith("/files")
+        assert api_calls[3][2] == {"upload_id": "uid-xyz"}
+
+    @pytest.mark.asyncio
+    async def test_group_paths(self, tmp_path):
+        """Group uploads hit /v2/groups/... instead of /v2/users/..."""
+        from qqbot_plugin.chunked_upload import ChunkedUploader
+
+        f = tmp_path / "a.bin"
+        f.write_bytes(b"x" * 100)
+
+        seen_paths = []
+
+        async def fake_api_request(method, path, *, body=None, timeout=None):
+            seen_paths.append(path)
+            if path.endswith("/upload_prepare"):
+                return {
+                    "upload_id": "gid-1",
+                    "block_size": 100,
+                    "parts": [{"part_index": 1, "presigned_url": "https://cos/g1"}],
+                }
+            if path.endswith("/upload_part_finish"):
+                return {}
+            return {"file_info": "GFILE"}
+
+        class _R:
+            status_code = 200
+            text = ""
+
+        async def fake_put(url, data=None, headers=None):
+            return _R()
+
+        u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
+        await u.upload(
+            chat_type="group",
+            target_id="grp-openid-1",
+            file_path=str(f),
+            file_type=4,
+            file_name="a.bin",
+        )
+        assert all("/v2/groups/" in p for p in seen_paths)
+        assert any(p.endswith("/upload_prepare") for p in seen_paths)
+        assert any(p.endswith("/files") for p in seen_paths)
+
+    @pytest.mark.asyncio
+    async def test_prepare_size_limit_maps_to_typed_error(self, tmp_path):
+        """biz_code 850031 (file exceeds the platform size limit) surfaces as
+        UploadFileTooLargeError carrying the official 200 MB hard limit, so the
+        adapter's catch reports an actionable message instead of a generic one."""
+        from qqbot_plugin.chunked_upload import ChunkedUploader, UploadFileTooLargeError
+
+        f = tmp_path / "big.mp4"
+        f.write_bytes(b"x" * 1024)
+
+        async def fake_api_request(method, path, *, body=None, timeout=None):
+            if path.endswith("/upload_prepare"):
+                raise RuntimeError("QQ Bot API error [400] biz_code=850031 file exceeds size limit")
+            return {}
+
+        async def fake_put(url, data=None, headers=None):
+            raise AssertionError("no PUT should happen after prepare rejects")
+
+        u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
+        with pytest.raises(UploadFileTooLargeError) as ei:
+            await u.upload(
+                chat_type="group",
+                target_id="grp-openid-1",
+                file_path=str(f),
+                file_type=2,
+                file_name="big.mp4",
+            )
+        assert ei.value.limit_bytes == 200 * 1024 * 1024
+        assert "850031" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# Inline keyboards — approval + update-prompt flows
+# ---------------------------------------------------------------------------
+
+class TestApprovalButtonData:
+    def test_parse_allow_once(self):
+        from qqbot_plugin.keyboards import parse_approval_button_data
+        result = parse_approval_button_data("approve:agent:main:qqbot:c2c:UID:allow-once")
+        assert result == ("agent:main:qqbot:c2c:UID", "allow-once")
+
+
+    def test_parse_empty_returns_none(self):
+        from qqbot_plugin.keyboards import parse_approval_button_data
+        assert parse_approval_button_data("") is None
+        assert parse_approval_button_data(None) is None  # type: ignore[arg-type]
+
+
+class TestUpdatePromptButtonData:
+    def test_parse_yes(self):
+        from qqbot_plugin.keyboards import parse_update_prompt_button_data
+        assert parse_update_prompt_button_data("update_prompt:y") == "y"
+
+
+class TestBuildApprovalKeyboard:
+
+    def test_button_data_embeds_session_key(self):
+        from qqbot_plugin.keyboards import build_approval_keyboard
+        kb = build_approval_keyboard("agent:main:qqbot:c2c:UID")
+        datas = [b.action.data for b in kb.content.rows[0].buttons]
+        assert datas[0] == "approve:agent:main:qqbot:c2c:UID:allow-once"
+        assert datas[1] == "approve:agent:main:qqbot:c2c:UID:allow-always"
+        assert datas[2] == "approve:agent:main:qqbot:c2c:UID:deny"
+
+
+
+
+class TestBuildApprovalText:
+
+
+    def test_truncates_long_commands(self):
+        from qqbot_plugin.keyboards import (
+            ApprovalRequest, build_approval_text,
+        )
+        long = "x" * 1000
+        req = ApprovalRequest(
+            session_key="s", title="t", command_preview=long, cwd="/x",
+        )
+        text = build_approval_text(req)
+        # Preview is truncated to 300 chars; 1000 "x"s would still push the
+        # body past 300, but the inline preview specifically must be capped.
+        # 2 backtick fences; the content line in between is separate.
+        xs_in_preview = sum(line.count("x") for line in text.split("\n") if line and "```" not in line)
+        assert xs_in_preview <= 301  # 300 xs + one-off tolerance
+
+
+class TestInteractionEventParsing:
+    def test_parse_c2c_interaction(self):
+        from qqbot_plugin.keyboards import parse_interaction_event
+        raw = {
+            "id": "interaction-42",
+            "chat_type": 2,
+            "user_openid": "user-1",
+            "data": {
+                "type": 11,
+                "resolved": {
+                    "button_data": "approve:sess:allow-once",
+                    "button_id": "allow",
+                },
+            },
+        }
+        ev = parse_interaction_event(raw)
+        assert ev.id == "interaction-42"
+        assert ev.scene == "c2c"
+        assert ev.chat_type == 2
+        assert ev.user_openid == "user-1"
+        assert ev.button_data == "approve:sess:allow-once"
+        assert ev.button_id == "allow"
+        assert ev.operator_openid == "user-1"
+
+
+class TestAdapterInteractionDispatch:
+    """End-to-end verification of _on_interaction including ACK + callback."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @pytest.mark.asyncio
+    async def test_callback_invoked_with_parsed_event(self):
+        adapter = self._make_adapter()
+
+        # Stub ACK so we don't require a live http_client.
+        ack_calls = []
+
+        async def fake_ack(interaction_id, code=0):
+            ack_calls.append((interaction_id, code))
+
+        adapter._acknowledge_interaction = fake_ack  # type: ignore[assignment]
+
+        received = []
+
+        async def cb(event):
+            received.append(event)
+
+        adapter.set_interaction_callback(cb)
+        await adapter._on_interaction({
+            "id": "i-1",
+            "chat_type": 2,
+            "user_openid": "user-1",
+            "data": {
+                "type": 11,
+                "resolved": {"button_data": "approve:agent:main:qqbot:c2c:u:deny", "button_id": "deny"},
+            },
+        })
+
+        assert len(ack_calls) == 1
+        assert ack_calls[0][0] == "i-1"
+        assert len(received) == 1
+        assert received[0].button_data == "approve:agent:main:qqbot:c2c:u:deny"
+        assert received[0].scene == "c2c"
+
+
+# ---------------------------------------------------------------------------
+# Quoted-message handling (message_type=103 → msg_elements)
+# ---------------------------------------------------------------------------
+
+class TestProcessQuotedContext:
+    """Verify the quoted-message pipeline: text + voice STT + images + files."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @pytest.mark.asyncio
+    async def test_non_quote_message_returns_empty(self):
+        adapter = self._make_adapter()
+        d = {"message_type": 0, "content": "hi"}
+        out = await adapter._process_quoted_context(d)
+        assert out == {"quote_block": "", "image_urls": [], "image_media_types": []}
+
+
+    @pytest.mark.asyncio
+    async def test_quote_with_voice_attachment_runs_stt(self):
+        adapter = self._make_adapter()
+
+        # Capture what attachments are passed into _process_attachments.
+        captured = []
+
+        async def fake_process(atts):
+            captured.append(atts)
+            return {
+                "image_urls": [],
+                "image_media_types": [],
+                "voice_transcripts": ["[Voice] hello from the quoted audio"],
+                "attachment_info": "",
+            }
+
+        adapter._process_attachments = fake_process  # type: ignore[assignment]
+
+        d = {
+            "message_type": 103,
+            "msg_elements": [{
+                "content": "",
+                "attachments": [
+                    {"content_type": "audio/silk",
+                     "url": "https://qq-cdn/x.silk",
+                     "filename": "rec.silk"}
+                ],
+            }],
+        }
+        out = await adapter._process_quoted_context(d)
+
+        # The quoted voice attachment must actually flow through STT.
+        assert captured and len(captured[0]) == 1
+        assert captured[0][0]["content_type"] == "audio/silk"
+        assert "[Quoted message]:" in out["quote_block"]
+        assert "hello from the quoted audio" in out["quote_block"]
+
+
+    @pytest.mark.asyncio
+    async def test_multiple_elements_concatenated(self):
+        adapter = self._make_adapter()
+
+        async def fake_process(atts):
+            assert len(atts) == 2
+            return {
+                "image_urls": [], "image_media_types": [],
+                "voice_transcripts": [], "attachment_info": "",
+            }
+
+        adapter._process_attachments = fake_process  # type: ignore[assignment]
+
+        d = {
+            "message_type": 103,
+            "msg_elements": [
+                {"content": "first", "attachments": [{"content_type": "image/png", "url": "a"}]},
+                {"content": "second", "attachments": [{"content_type": "image/png", "url": "b"}]},
+            ],
+        }
+        out = await adapter._process_quoted_context(d)
+        assert "first" in out["quote_block"]
+        assert "second" in out["quote_block"]
+
+
+
+
+# ---------------------------------------------------------------------------
+# Gateway-contract approval UX — send_exec_approval + default dispatcher
+# ---------------------------------------------------------------------------
+
+class TestDefaultInteractionDispatch:
+    """Verify the adapter's default INTERACTION_CREATE router."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    def test_default_callback_installed_on_init(self):
+        """Fresh adapter has a working default interaction callback."""
+        adapter = self._make_adapter()
+        assert adapter._interaction_callback is not None
+        assert adapter._interaction_callback == adapter._default_interaction_dispatch
+
+
+    @pytest.mark.asyncio
+    async def test_approval_click_once_maps_to_once(self):
+        """'allow-once' button → resolve_gateway_approval(session, 'once')."""
+        adapter = self._make_adapter()
+
+        resolve_calls = []
+
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+            resolve_calls.append((session_key, choice, resolve_all))
+            return 1
+
+        # Patch the *module-level* function that _default_interaction_dispatch
+        # imports lazily.
+        import tools.approval
+        orig = tools.approval.resolve_gateway_approval
+        tools.approval.resolve_gateway_approval = fake_resolve
+        try:
+            from qqbot_plugin.keyboards import parse_interaction_event
+            event = parse_interaction_event({
+                "id": "i",
+                "chat_type": 2,
+                "user_openid": "u-42",
+                "data": {"resolved": {"button_data": "approve:agent:main:qqbot:dm:u-42:allow-once:req-1"}},
+            })
+            await adapter._default_interaction_dispatch(event)
+        finally:
+            tools.approval.resolve_gateway_approval = orig
+
+        assert resolve_calls == [("agent:main:qqbot:dm:u-42", "once", False)]
+
+
+    @pytest.mark.asyncio
+    async def test_approval_click_rejects_unauthorized_operator(self):
+        adapter = self._make_adapter()
+        resolve_calls = []
+
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+            resolve_calls.append((session_key, choice, resolve_all))
+            return 1
+
+        import tools.approval
+        orig = tools.approval.resolve_gateway_approval
+        tools.approval.resolve_gateway_approval = fake_resolve
+        try:
+            from qqbot_plugin.keyboards import parse_interaction_event
+            event = parse_interaction_event({
+                "id": "i", "chat_type": 1,
+                "group_openid": "g-1",
+                "group_member_openid": "attacker",
+                "data": {"resolved": {"button_data": "approve:agent:main:qqbot:group:g-1:owner:allow-once"}},
+            })
+            await adapter._default_interaction_dispatch(event)
+        finally:
+            tools.approval.resolve_gateway_approval = orig
+
+        assert resolve_calls == []
+
+    @pytest.mark.asyncio
+    async def test_update_prompt_click_writes_response_file(self, tmp_path, monkeypatch):
+        """update_prompt:y click writes 'y' to ~/.hermes/.update_response."""
+        adapter = self._make_adapter()
+        hermes_home = tmp_path / "hermes_home"
+        hermes_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        from qqbot_plugin.keyboards import parse_interaction_event
+        event = parse_interaction_event({
+            "id": "i", "chat_type": 2, "user_openid": "u-1",
+            "data": {"resolved": {"button_data": "update_prompt:y"}},
+        })
+        await adapter._default_interaction_dispatch(event)
+
+        response = hermes_home / ".update_response"
+        assert response.exists()
+        assert response.read_text() == "y"
+
+
+class TestProfileNamespaceApprovalAuthz:
+    """Named-profile (multiplex) session keys must authorize like ``main``.
+
+    ``build_session_key`` namespaces named-profile keys as ``agent:<profile>:...``
+    while the default profile keeps the legacy ``agent:main`` prefix
+    (``gateway/session.py::_session_key_namespace``). The interaction authz
+    parser used to require the literal ``main`` in the namespace slot, so
+    every approval button click in a named profile was rejected as
+    unauthorized and the pending approval timed out (fail-closed block).
+    """
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @staticmethod
+    def _parse(key):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter._parse_gateway_session_key(key)
+
+    def test_parse_accepts_named_profile_namespace(self):
+        parsed = self._parse("agent:coder:qqbot:dm:u-1")
+        assert parsed is not None
+        assert parsed["platform"] == "qqbot"
+        assert parsed["chat_type"] == "dm"
+        assert parsed["chat_id"] == "u-1"
+
+    def test_parse_accepts_main_namespace_with_user_id(self):
+        parsed = self._parse("agent:main:qqbot:group:g-1:owner")
+        assert parsed is not None
+        assert parsed["platform"] == "qqbot"
+        assert parsed["chat_type"] == "group"
+        assert parsed["chat_id"] == "g-1"
+        assert parsed["user_id"] == "owner"
+
+    def test_parse_still_rejects_non_agent_and_malformed_keys(self):
+        assert self._parse("session:main:qqbot:c2c:u-1") is None
+        assert self._parse("agent::qqbot:c2c:u-1") is None
+        assert self._parse("agent:main") is None
+        assert self._parse("") is None
+
+    @pytest.mark.asyncio
+    async def test_c2c_click_on_named_profile_key_resolves(self):
+        """Approval click carrying a named-profile c2c key resolves (was rejected)."""
+        adapter = self._make_adapter()
+
+        resolve_calls = []
+
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+            resolve_calls.append((session_key, choice, resolve_all))
+            return 1
+
+        import tools.approval
+        orig = tools.approval.resolve_gateway_approval
+        tools.approval.resolve_gateway_approval = fake_resolve
+        try:
+            from qqbot_plugin.keyboards import parse_interaction_event
+            event = parse_interaction_event({
+                "id": "i",
+                "chat_type": 2,
+                "user_openid": "u-42",
+                "data": {"resolved": {"button_data": "approve:agent:coder:qqbot:c2c:u-42:allow-once:req-1"}},
+            })
+            await adapter._default_interaction_dispatch(event)
+        finally:
+            tools.approval.resolve_gateway_approval = orig
+
+        assert resolve_calls == [("agent:coder:qqbot:c2c:u-42", "once", False)]
+
+    @pytest.mark.asyncio
+    async def test_group_click_on_named_profile_key_authorizes_session_owner(self):
+        """Group approval click under a named profile authorizes the session owner."""
+        adapter = self._make_adapter()
+
+        resolve_calls = []
+
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+            resolve_calls.append((session_key, choice, resolve_all))
+            return 1
+
+        import tools.approval
+        orig = tools.approval.resolve_gateway_approval
+        tools.approval.resolve_gateway_approval = fake_resolve
+        try:
+            from qqbot_plugin.keyboards import parse_interaction_event
+            event = parse_interaction_event({
+                "id": "i", "chat_type": 1,
+                "group_openid": "g-1",
+                "group_member_openid": "owner",
+                "data": {"resolved": {"button_data": "approve:agent:coder:qqbot:group:g-1:owner:allow-once:req-1"}},
+            })
+            await adapter._default_interaction_dispatch(event)
+        finally:
+            tools.approval.resolve_gateway_approval = orig
+
+        assert resolve_calls == [("agent:coder:qqbot:group:g-1:owner", "once", False)]
+
+    @pytest.mark.asyncio
+    async def test_named_profile_key_still_rejects_wrong_operator(self):
+        """The namespace relaxation must not weaken the operator check."""
+        adapter = self._make_adapter()
+
+        resolve_calls = []
+
+        def fake_resolve(session_key, choice, resolve_all=False, request_id=None):
+            resolve_calls.append((session_key, choice, resolve_all))
+            return 1
+
+        import tools.approval
+        orig = tools.approval.resolve_gateway_approval
+        tools.approval.resolve_gateway_approval = fake_resolve
+        try:
+            from qqbot_plugin.keyboards import parse_interaction_event
+            event = parse_interaction_event({
+                "id": "i", "chat_type": 1,
+                "group_openid": "g-1",
+                "group_member_openid": "attacker",
+                "data": {"resolved": {"button_data": "approve:agent:coder:qqbot:group:g-1:owner:allow-once:req-1"}},
+            })
+            await adapter._default_interaction_dispatch(event)
+        finally:
+            tools.approval.resolve_gateway_approval = orig
+
+        assert resolve_calls == []
+
+
+
+
+class TestSendUpdatePrompt:
+    """Verify the cross-adapter send_update_prompt signature + behaviour."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @pytest.mark.asyncio
+    async def test_delegates_to_send_with_keyboard(self):
+        adapter = self._make_adapter()
+
+        captured = {}
+
+        async def fake_swk(chat_id, content, keyboard, reply_to=None):
+            from gateway.platforms.base import SendResult
+            captured["chat_id"] = chat_id
+            captured["content"] = content
+            captured["keyboard"] = keyboard
+            captured["reply_to"] = reply_to
+            return SendResult(success=True, message_id="mid")
+
+        adapter.send_with_keyboard = fake_swk  # type: ignore[assignment]
+        adapter._last_msg_id["u1"] = "prev-msg"
+
+        result = await adapter.send_update_prompt(
+            chat_id="u1", prompt="Continue with update?",
+            default="y", session_key="ignored", metadata={"x": 1},
+        )
+        assert result.success
+        assert "Continue with update?" in captured["content"]
+        assert captured["reply_to"] == "prev-msg"
+        # Keyboard has the Yes/No buttons.
+        dd = captured["keyboard"].to_dict()
+        datas = [b["action"]["data"] for b in dd["content"]["rows"][0]["buttons"]]
+        assert datas == ["update_prompt:y", "update_prompt:n"]
+
+
+# ---------------------------------------------------------------------------
+# _send_identify includes INTERACTION intent
+# ---------------------------------------------------------------------------
+
+class TestIdentifyIntents:
+    """Verify the WebSocket identify payload includes the INTERACTION intent bit."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @pytest.mark.asyncio
+    async def test_intents_include_interaction_bit(self):
+        adapter = self._make_adapter()
+
+        # Mock token retrieval and WebSocket
+        adapter._access_token = "fake_token"
+        adapter._token_expires_at = 9999999999.0
+
+        sent_payloads = []
+
+        class FakeWS:
+            closed = False
+
+            async def send_json(self, payload):
+                sent_payloads.append(payload)
+
+        adapter._ws = FakeWS()
+        await adapter._send_identify()
+
+        assert len(sent_payloads) == 1
+        intents = sent_payloads[0]["d"]["intents"]
+
+        # Verify all expected intent bits are present
+        assert intents & (1 << 25), "GROUP_MESSAGES (1<<25) missing"
+        assert intents & (1 << 30), "GUILD_AT_MESSAGE (1<<30) missing"
+        assert intents & (1 << 12), "DIRECT_MESSAGES (1<<12) missing"
+        assert intents & (1 << 26), "INTERACTION (1<<26) missing"
+
+
+# ---------------------------------------------------------------------------
+# _process_attachments: video/file path exposure
+# ---------------------------------------------------------------------------
+
+class TestProcessAttachmentsPathExposure:
+    """Verify that video and file attachments include the cached local path."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    @pytest.mark.asyncio
+    async def test_video_attachment_includes_path(self):
+        adapter = self._make_adapter()
+
+        # Mock _download_and_cache to return a known path
+        async def fake_download(url, ct, original_name=""):
+            return "/tmp/cache/video_abc123.mp4"
+
+        adapter._download_and_cache = fake_download  # type: ignore[assignment]
+
+        attachments = [
+            {
+                "content_type": "video/mp4",
+                "url": "https://multimedia.nt.qq.com.cn/download/video123",
+                "filename": "my_video.mp4",
+            }
+        ]
+        result = await adapter._process_attachments(attachments)
+
+        assert result["image_urls"] == []
+        assert result["voice_transcripts"] == []
+        info = result["attachment_info"]
+        assert "my_video.mp4" in info
+        assert "/tmp/cache/video_abc123.mp4" in info
+
+
+
+
+# ---------------------------------------------------------------------------
+# WebSocket op 7 (Server Reconnect) and op 9 (Invalid Session)
+# ---------------------------------------------------------------------------
+
+class TestOp7ServerReconnect:
+    """Verify op 7 triggers WS close (which triggers reconnect in outer loop)."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+    def test_op7_closes_websocket(self):
+        adapter = self._make_adapter()
+        adapter._session_id = "sess_keep"
+        adapter._last_seq = 42
+
+        close_called = []
+
+        class FakeWS:
+            closed = False
+
+            async def close(self):
+                close_called.append(True)
+
+        adapter._ws = FakeWS()
+        adapter._dispatch_payload({"op": 7, "d": None})
+
+        # Session should be preserved for Resume
+        assert adapter._session_id == "sess_keep"
+        assert adapter._last_seq == 42
+
+
+class TestOp9InvalidSession:
+    """Verify op 9 handles resumable vs non-resumable sessions."""
+
+    def _make_adapter(self):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b"))
+
+
+    @pytest.mark.asyncio
+    async def test_op9_non_resumable_triggers_ws_close(self):
+        adapter = self._make_adapter()
+        adapter._session_id = "s"
+        adapter._last_seq = 1
+        close_called = []
+
+        class FakeWS:
+            closed = False
+
+            async def close(self):
+                close_called.append(True)
+                self.closed = True
+
+        adapter._ws = FakeWS()
+        adapter._dispatch_payload({"op": 9, "d": False})
+        await asyncio.sleep(0)
+
+        assert close_called == [True]
+
+
+# ---------------------------------------------------------------------------
+# Close code classification
+# ---------------------------------------------------------------------------
+
+
+
+class TestReadEventsClosedWsGuard:
+    """Regression: a closed-but-non-None ws must raise on entry, not return
+    normally, so _listen_loop goes through reconnect/backoff instead of
+    busy-looping at 100% CPU (issues #31193 / #31771)."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        return QQAdapter(_make_config(app_id="a", client_secret="b", **extra))
+
+    def test_read_events_raises_when_ws_closed_on_entry(self):
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=True)
+        with pytest.raises(RuntimeError):
+            asyncio.run(adapter._read_events())
+
+
+# ---------------------------------------------------------------------------
+# Metadata reply_to_message_id fallback for media and text sends
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotReplyToMetadataFallback:
+    """Verify explicit metadata['reply_to_message_id'] fallback without fabricating proactive anchors."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_send_media_respects_metadata_reply_to_and_omits_for_proactive(self):
+        """_send_media uses metadata reply_to_message_id when provided, and omits msg_id for proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="media_sent")
+
+        adapter._post_message = fake_post_message
+        adapter._upload_media = mock.AsyncMock(return_value={"file_info": "fake_file_info"})
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "MSG_STALE_123"
+
+        # 1. Proactive send without reply_to or metadata -> msg_id must NOT be sent
+        result = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Proactive Caption",
+            reply_to=None,
+            metadata=None,
+        )
+        assert result.success
+        assert len(sent_payloads) == 1
+        _, body = sent_payloads[0]
+        assert "msg_id" not in body
+        assert body.get("content") == "Proactive Caption"
+
+        # 2. Reply send with metadata carrying reply_to_message_id -> msg_id MUST be sent
+        result2 = await adapter._send_media(
+            chat_id=group_id,
+            media_source="https://example.com/test.png",
+            file_type=1,
+            kind="image",
+            caption="Reply Caption",
+            reply_to=None,
+            metadata={"reply_to_message_id": "MSG_ANCHOR_456"},
+        )
+        assert result2.success
+        assert len(sent_payloads) == 2
+        _, body2 = sent_payloads[1]
+        assert body2.get("msg_id") == "MSG_ANCHOR_456"
+        assert body2.get("content") == "Reply Caption"
+
+    @pytest.mark.asyncio
+    async def test_media_wrappers_forward_metadata_reply_to(self):
+        """send_image_file / send_voice / send_video / send_document forward metadata reply_to_message_id."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=True, message_id="m1"))
+        meta = {"reply_to_message_id": "MSG_WRAPPER_1"}
+
+        await adapter.send_image_file("GROUP_100", "a.png", caption="img", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["metadata"] == meta
+
+        await adapter.send_voice("GROUP_100", "a.ogg", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_video("GROUP_100", "a.mp4", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+
+        await adapter.send_document("GROUP_100", "a.pdf", file_name="a.pdf", metadata=meta)
+        assert adapter._send_media.await_args.args[5] == "MSG_WRAPPER_1"
+        assert adapter._send_media.await_args.kwargs["file_name"] == "a.pdf"
+
+    @pytest.mark.asyncio
+    async def test_send_image_link_fallback_forwards_metadata_and_flags_link_fallback(self):
+        """Refused image upload falls back to text with reply_to/metadata and sets link_fallback."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        adapter._send_media = mock.AsyncMock(return_value=SendResult(success=False, error="upload refused"))
+        adapter.send = mock.AsyncMock(return_value=SendResult(success=True, message_id="text_fallback"))
+
+        meta = {"reply_to_message_id": "MSG_IMG_1", "user_id": "USER_IMG_1"}
+        sent = await adapter.send_image("GROUP_100", "https://example.com/cat.png", "cat", metadata=meta)
+
+        assert sent.success is True
+        assert sent.link_fallback is True
+        adapter.send.assert_awaited_with(
+            chat_id="GROUP_100",
+            content="cat\nhttps://example.com/cat.png",
+            reply_to="MSG_IMG_1",
+            metadata=meta,
+        )
+
+    @pytest.mark.asyncio
+    async def test_send_uses_metadata_reply_to_and_leaves_proactive_anchorless(self):
+        """send() uses explicit metadata['reply_to_message_id'] and omits msg_id on proactive sends."""
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+
+        sent_payloads = []
+
+        async def fake_post_message(path, body):
+            sent_payloads.append((path, body))
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+
+        group_id = "GROUP_100"
+        adapter._chat_type_map[group_id] = "group"
+        adapter._last_msg_id[group_id] = "EXPIRED_STALE_MSG"
+
+        # 1. Proactive send omits msg_id even when _last_msg_id is populated
+        res1 = await adapter.send(chat_id=group_id, content="Proactive announcement")
+        assert res1.success
+        assert "msg_id" not in sent_payloads[0][1]
+
+        # 2. Metadata reply anchor is attached as msg_id
+        res2 = await adapter.send(
+            chat_id=group_id, content="Anchored reply", metadata={"reply_to_message_id": "MSG_META_9"}
+        )
+        assert res2.success
+        assert sent_payloads[1][1].get("msg_id") == "MSG_META_9"
+
+        # 3. Blank/whitespace metadata reply_to_message_id stays anchorless
+        res3 = await adapter.send(
+            chat_id=group_id, content="Blank anchor", metadata={"reply_to_message_id": "   "}
+        )
+        assert res3.success
+        assert "msg_id" not in sent_payloads[2][1]
+
+
+# ---------------------------------------------------------------------------
+# Structured QQ error-code classification
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotErrorCodeClassification:
+    """Verify send error classification keys on structured QQ code / err_code fields, not error text."""
+
+    def _make_adapter(self, **extra):
+        from qqbot_plugin.adapter import QQAdapter
+        cfg = {"app_id": "a", "client_secret": "b", "group_policy": "open"}
+        cfg.update(extra)
+        return QQAdapter(_make_config(**cfg))
+
+    @pytest.mark.asyncio
+    async def test_api_request_captures_qq_code_and_err_code(self):
+        """_api_request raises QQBotAPIError (a RuntimeError subclass) carrying code and err_code."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._auth_headers = mock.AsyncMock(return_value={"Authorization": "QQBot tok"})
+        fake_resp = mock.MagicMock(status_code=400, content=b"{}")
+        fake_resp.json.return_value = {
+            "message": "回复消息msg_id已过期",
+            "code": 22009,
+            "err_code": 40034005,
+        }
+        fake_client = mock.MagicMock()
+        fake_client.request = mock.AsyncMock(return_value=fake_resp)
+        adapter._http_client = fake_client
+
+        with pytest.raises(QQBotAPIError) as exc_info:
+            await adapter._api_request("POST", "/v2/groups/g1/messages", {"content": "hi"})
+
+        exc = exc_info.value
+        assert isinstance(exc, RuntimeError)
+        assert exc.status_code == 400
+        assert exc.qq_code == 22009
+        assert exc.err_code == 40034005
+        assert "(QQ code 22009, err_code 40034005)" in str(exc)
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_stops_immediately_on_terminal_qq_err_code(self):
+        """Terminal QQ error code (e.g. 40034005 expired msg_id) does not retry and returns retryable=False."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (err_code 40034005): expired",
+                status_code=400,
+                err_code=40034005,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert len(attempts) == 1
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert adapter._send_retry_is_final(result) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [40034024, 40034128, 304103])
+    async def test_send_chunk_stops_on_documented_msg_id_codes(self, code, caplog):
+        """#821: QQ's msg_id-invalid / reply-limit / expired codes are final, and the failing
+        chat and msg_id are logged so a permanent rejection is diagnosable."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        attempts = []
+
+        async def fake_c2c_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(reply_to)
+            raise QQBotAPIError(
+                f"QQ Bot API error [400] /v2/users/U1/messages (QQ code {code}): 请求参数msg_id无效或越权",
+                status_code=400,
+                qq_code=code,
+            )
+
+        adapter._send_c2c_text = fake_c2c_text
+        with caplog.at_level("WARNING"):
+            result = await adapter._send_chunk("U1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 1
+        assert result.retryable is False
+        assert adapter._send_retry_is_final(result) is True
+        assert any("permanent send failure" in r.getMessage() and "MSG_1" in r.getMessage()
+                   for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_still_retries_non_final_http_400_errors(self, monkeypatch):
+        """HTTP 400 with a retryable/non-final QQ code (e.g. 22009 rate limit) must still retry."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        monkeypatch.setattr(asyncio, "sleep", mock.AsyncMock())
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(len(attempts) + 1)
+            raise QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (QQ code 22009): msg limit exceed",
+                status_code=400,
+                qq_code=22009,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 3
+        assert result.success is False
+        assert result.retryable is True
+        assert adapter._send_retry_is_final(result) is False
+
+    def test_send_retry_is_final_ignores_error_text_without_structured_code(self):
+        """Error text containing '400', 'msgid', or '过期' without a terminal QQ code must NOT be treated as final."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="QQ Bot API error [400]: msgid已经过期")
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="transient", raw_response={"qq_code": 22009})
+        ) is False
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="expired", raw_response={"err_code": 40034005})
+        ) is True
+        assert adapter._send_retry_is_final(
+            SendResult(success=False, error="denied", raw_response={"code": 40034102})
+        ) is True
+
+    @pytest.mark.asyncio
+    async def test_send_with_retry_bypasses_fallback_on_terminal_qq_error_code(self):
+        """_send_with_retry must not trigger plain-text fallback when SendResult carries a terminal QQ code."""
+        from gateway.platforms.base import SendResult
+
+        adapter = self._make_adapter()
+        send_calls = []
+
+        async def fake_send(chat_id, content, reply_to=None, metadata=None):
+            send_calls.append((content, reply_to))
+            return SendResult(
+                success=False,
+                error="QQ Bot API error [400] (err_code 40034005): expired",
+                retryable=False,
+                raw_response={"status_code": 400, "qq_code": None, "err_code": 40034005},
+            )
+
+        adapter.send = fake_send
+        result = await adapter._send_with_retry("GROUP_1", "Hello", reply_to="EXPIRED_1")
+
+        assert result.success is False
+        assert len(send_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_send_chunk_stops_immediately_on_permanent_http_status_without_qq_code(self):
+        """HTTP 401/403/404 QQBotAPIError stops immediately without retrying (while generic HTTP 400 still retries)."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._chat_type_map["GROUP_1"] = "group"
+        attempts = []
+
+        async def fake_group_text(chat_id, content, reply_to=None, keyboard=None):
+            attempts.append(len(attempts) + 1)
+            raise QQBotAPIError(
+                "QQ Bot API error [403] /v2/groups/GROUP_1/messages: Forbidden",
+                status_code=403,
+            )
+
+        adapter._send_group_text = fake_group_text
+        result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="MSG_1")
+
+        assert len(attempts) == 1
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 403, "qq_code": None, "err_code": None}
+        assert adapter._send_retry_is_final(result) is True
+
+    @pytest.mark.asyncio
+    async def test_send_media_classifies_terminal_qq_api_error_as_non_retryable(self):
+        """_send_media surfaces retryable=False and structured raw_response on terminal QQBotAPIError."""
+        from qqbot_plugin.adapter import QQBotAPIError
+
+        adapter = self._make_adapter()
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=False)
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+        adapter._chat_type_map["GROUP_1"] = "group"
+        adapter._upload_media = mock.AsyncMock(return_value={"file_info": "FI_1"})
+        adapter._post_message = mock.AsyncMock(
+            side_effect=QQBotAPIError(
+                "QQ Bot API error [400] /v2/groups/GROUP_1/messages (err_code 40034005): expired",
+                status_code=400,
+                err_code=40034005,
+            )
+        )
+
+        result = await adapter._send_media(
+            chat_id="GROUP_1",
+            media_source="https://example.com/pic.png",
+            file_type=1,
+            kind="image",
+            reply_to="EXPIRED_1",
+        )
+
+        assert result.success is False
+        assert result.retryable is False
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert adapter._send_retry_is_final(result) is True
+

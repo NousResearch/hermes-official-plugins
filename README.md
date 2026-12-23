@@ -78,11 +78,26 @@ Catalog entries come in two tiers:
 </tr>
 <tr>
 <td width="50%" valign="top">
+<a href="weixin/"><img src="assets/weixin.jpg" alt="Weixin plugin"></a>
+<h3><a href="weixin/">Weixin (personal WeChat)</a></h3>
+<code>hermes plugins install weixin</code>
+<p>A gateway platform for personal WeChat over Tencent's iLink Bot API: QR login in <code>hermes gateway setup</code>, DMs with pairing or allowlists, native images, video, voice and documents through the encrypted CDN, and cron delivery with <code>deliver=weixin</code>. Installed by default on every Hermes home; it stays idle until you log in.</p>
+</td>
+<td width="50%" valign="top">
+<a href="google/"><img src="assets/google.jpg" alt="Google Gemini plugin"></a>
+<h3><a href="google/">Google Gemini</a></h3>
+<code>hermes plugins install google</code>
+<p>A model provider for Gemini models from Google: sign in with your <b>Google AI Ultra plan</b> (<code>Sign in with Google (AI Ultra)</code> in CLI or Hermes Desktop) or use a <b>Gemini API key</b> (<code>GOOGLE_API_KEY</code> / <code>GEMINI_API_KEY</code> or Vertex Express). Installed by default on every Hermes home with zero extra Python packages.</p>
+<p>Pick it in <code>hermes model</code> → <b>Google AI Ultra plan</b> or <b>Gemini API key</b></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
 <a href="claude-subscription-directsdk/"><img src="assets/claude-subscription-directsdk.jpg" alt="Claude Subscription DirectSDK plugin"></a>
 <h3><a href="claude-subscription-directsdk/">Claude Subscription DirectSDK</a> <sup>experimental</sup></h3>
 <code>hermes plugins install claude-subscription-directsdk</code>
 <p>A model provider that runs Hermes turns on your Claude Pro or Max subscription through the official Claude Code CLI, with no separate API key or per-token bill. Hermes keeps its own agent loop, tools, approvals and compaction; the plugin drives the logged-in <code>claude</code> binary as a request-scoped model client, and refuses cleanly with an install hint when Claude Code is missing.</p>
-<p>Pick it in <code>hermes model</code> → <b>Claude Subscription DirectSDK (Experimental)</b></p>
+<p>Pick it in <code>hermes model</code> → <b>Claude Code (subscription)</b></p>
 </td>
 <td width="50%" valign="top">
 <a href="memory-wiki/"><img src="assets/memory-wiki.jpg" alt="Memory Wiki plugin"></a>
@@ -120,9 +135,18 @@ Catalog entries come in two tiers:
 <a href="accent-picker/"><img src="assets/accent-picker.jpg" alt="Accent Picker plugin"></a>
 <h3><a href="accent-picker/">Accent Picker</a> <sup>desktop</sup></h3>
 <code>hermes plugins install accent-picker</code>
-<p>An OKLCH colour wheel in the Hermes Desktop status bar. Drag it and the whole theme retints live, so theme authors can try accents in place. The colour is scratch state and never persisted.</p>
+<p>An OKLCH colour wheel in the Hermes Desktop status bar. Drag it and the whole theme retints live, and the pick is restored on the next launch.</p>
 <p>Desktop plugin · status bar + palette commands</p>
 </td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="qqbot/"><img src="assets/qqbot.jpg" alt="QQ Bot plugin"></a>
+<h3><a href="qqbot/">QQ Bot</a></h3>
+<code>hermes plugins install qqbot</code>
+<p>A gateway platform for QQ over the official QQ Bot API v2: private chats, group @-mentions and guild channels over the bot WebSocket, text, markdown and native media replies, voice transcription, scan-to-configure setup and cron delivery with <code>deliver=qqbot</code>. Installed by default on every Hermes home; it stays idle until you add a QQ App ID and secret.</p>
+</td>
+<td width="50%" valign="top"></td>
 </tr>
 <tr>
 <td width="50%" valign="top">
@@ -161,8 +185,8 @@ Catalog entries come in two tiers:
 <a href="agent-importers/"><img src="assets/agent-importers.jpg" alt="Agent Importers plugin"></a>
 <h3><a href="agent-importers/">Agent Importers</a></h3>
 <code>hermes plugins install agent-importers</code>
-<p><code>hermes import-agent</code> brings an OpenClaw, Claude Code, Codex CLI, Cursor, Grok Bot or OpenBot setup into Hermes in one command (Grok Bot and OpenBot routines become Hermes cron jobs): instructions, Cursor rules and memories become memory entries, Bash permission rules become allow/deny lists, MCP servers land in <code>config.yaml</code> and skills are copied. Always previews first and never imports API keys (OpenClaw's allowlisted secrets only with <code>--migrate-secrets</code>); <code>--sync</code> re-imports sources that changed. The old <code>hermes claw migrate</code> / <code>hermes claw cleanup</code> spelling and the openclaw-migration skill come along. Formerly built into Hermes core.</p>
-<p>CLI command · <code>hermes import-agent [openclaw|claude-code|codex|cursor|grok-bot|openbot]</code></p>
+<p><code>hermes import-agent</code> brings an OpenClaw, Claude Code, Codex CLI, Cursor, Antigravity, Grok Bot or OpenBot setup into Hermes in one command (Grok Bot and OpenBot routines become Hermes cron jobs; each Antigravity project folder gets its own profile): instructions, Cursor rules and memories become memory entries, Bash permission rules become allow/deny lists, MCP servers land in <code>config.yaml</code> and skills are copied. Always previews first and never imports API keys (OpenClaw's allowlisted secrets only with <code>--migrate-secrets</code>); <code>--sync</code> re-imports sources that changed. The old <code>hermes claw migrate</code> / <code>hermes claw cleanup</code> spelling and the openclaw-migration skill come along. Formerly built into Hermes core.</p>
+<p>CLI command · <code>hermes import-agent [openclaw|claude-code|codex|cursor|antigravity|grok-bot|openbot]</code></p>
 </td>
 <td width="50%" valign="top">
 <a href="mcp-serve/"><img src="assets/mcp-serve.jpg" alt="MCP Serve plugin"></a>
@@ -229,6 +253,38 @@ Catalog entries come in two tiers:
 <p><code>security_scan_start</code> and 8 more · <code>/security</code> · <code>hermes security-review</code></p>
 </td>
 <td width="50%" valign="top">
+<a href="google-meet/"><img src="assets/google-meet.jpg" alt="Google Meet plugin"></a>
+<h3><a href="google-meet/">Google Meet</a></h3>
+<code>hermes plugins install google-meet</code>
+<p>Hermes joins a Google Meet call you give it, scrapes the live captions into a transcript and does the follow-up work afterwards. Realtime mode lets it speak in the call (its text goes to OpenAI Realtime and the returned speech is played into the call; meeting audio is never sent), and a remote node host runs a listen-only bot on another machine. Only joins meet.google.com URLs you pass in: no calendar scanning, no auto-dial. Known limitation: the agent's bot is stopped when the turn that joined ends (<a href="https://github.com/NousResearch/hermes-official-plugins/issues/518">#518</a>).</p>
+<p><code>meet_join</code> and 4 more · <code>hermes meet</code> · Linux and macOS</p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="teams-pipeline/"><img src="assets/teams-pipeline.jpg" alt="Teams Meeting Pipeline plugin"></a>
+<h3><a href="teams-pipeline/">Teams Meeting Pipeline</a></h3>
+<code>hermes plugins install teams-pipeline</code>
+<p>Turns Microsoft Teams meetings into summaries. Graph change notifications on the <code>msgraph_webhook</code> gateway platform become durable jobs that fetch the transcript (or transcribe the recording), summarize it and deliver it to Teams (and to Notion and Linear when those sinks are enabled). An operator CLI lists and re-runs jobs, checks Graph setup and maintains subscriptions. Tested with stand-ins only, not against a real tenant.</p>
+<p><code>hermes teams-pipeline</code> · Microsoft Graph app credentials</p>
+</td>
+<td width="50%" valign="top">
+<a href="feishu/"><img src="assets/feishu.jpg" alt="Feishu / Lark plugin"></a>
+<h3><a href="feishu/">Feishu / Lark</a></h3>
+<code>hermes plugins install feishu</code>
+<p>Feishu (飞书) and Lark as a Hermes messaging platform: DMs and group chats over the official lark-oapi SDK (WebSocket or webhook), media, threads, interactive approval cards, document-comment replies and meeting invites, and cron delivery to a home chat. Your <code>FEISHU_*</code> env vars and <code>platforms.feishu</code> settings carry over. Installed by default on every Hermes home; it stays idle (no adapter, no tools) until you add a Feishu App ID and secret. Formerly built into Hermes core.</p>
+<p><code>feishu_doc_read</code> and 4 more · toolsets <code>feishu_doc</code> · <code>feishu_drive</code></p>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="hermes-mobile-app-connector/"><img src="assets/hermes-mobile-app-connector.jpg" alt="Hermes Mobile plugin"></a>
+<h3><a href="hermes-mobile-app-connector/">Hermes Mobile</a></h3>
+<code>hermes plugins install hermes-mobile-app-connector</code>
+<p>Push notifications and paired device capabilities for the Hermes Agent mobile apps. Delivers encrypted turn replies, approval and input prompts, cron/webhook deliveries (<code>deliver: push</code>) and Live Activity snapshots through a push relay, and exposes permitted Calendar, Reminders, Health, Contacts, location, alarms and timers from a paired phone. Loads quietly with no phone or relay configured.</p>
+<p>Platform <code>push</code> · 12 hooks · 16 <code>mobile_*</code> tools</p>
+</td>
+<td width="50%" valign="top">
 <h3>More on the way</h3>
 <p>Official plugins move in here as they leave Hermes core or join from their own repos. Browse everything else, from Nous, vendors and the community, in the <a href="https://hermes-agent.nousresearch.com/docs/plugins">plugin catalog</a>. Experimental plugins we built but don't support live in <a href="https://github.com/NousResearch/hermes-labs-plugins">hermes-labs-plugins</a>.</p>
 </td>
@@ -238,9 +294,9 @@ Catalog entries come in two tiers:
 
 ### Already used one of these?
 
-Most plugins here used to live somewhere else: Home Assistant and Spotify were built into Hermes core and then briefly had their own repos, Langfuse shipped bundled with core as `observability/langfuse`, the Singularity/Apptainer terminal backend and the Camofox browser backend were built into core, MCP Serve was core's `hermes mcp serve`, and the rest each had a standalone `NousResearch/hermes-*` repo. **Except for MCP Serve, you don't need to do anything.**
+Most plugins here used to live somewhere else: Home Assistant and Spotify were built into Hermes core and then briefly had their own repos, Langfuse shipped bundled with core as `observability/langfuse`, the Singularity/Apptainer terminal backend, the Camofox browser backend, Google Meet (`google_meet`), the Teams meeting pipeline (`teams_pipeline`), the QQ Bot platform and the Feishu / Lark platform were built into core, MCP Serve was core's `hermes mcp serve`, and the rest each had a standalone `NousResearch/hermes-*` repo. **Except for MCP Serve, you don't need to do anything.**
 
-- **You used the built-in Home Assistant, Spotify, Langfuse, Singularity or Camofox backend:** `hermes update`, or the first start after updating, installs the plugin from the catalog with your existing config, env vars and login.
+- **You used the built-in Home Assistant, Spotify, Langfuse, Singularity, Camofox backend, Google Meet, Teams meeting pipeline, QQ Bot or Feishu / Lark:** `hermes update`, or the first start after updating, installs the plugin from the catalog with your existing config, env vars and login.
 - **You installed it from the catalog:** the catalog now points here, so `hermes plugins update <name>` moves your install to this repo and keeps your files.
 - **You used the built-in `hermes import-agent`:** profiles that registered an import for `--sync` get the `agent-importers` plugin on update; anywhere else, running `hermes import-agent` prints the one-line install (`hermes plugins install agent-importers`).
 - **You used `hermes claw migrate` (OpenClaw):** it now comes with the same plugin. After `hermes plugins install agent-importers`, both `hermes import-agent openclaw` and the old `hermes claw migrate` / `hermes claw cleanup` work with the same flags.

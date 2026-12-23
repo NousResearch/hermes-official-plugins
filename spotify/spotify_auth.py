@@ -39,6 +39,8 @@ DEFAULT_SCOPE = " ".join((
     "user-modify-playback-state", "user-read-playback-state", "user-read-currently-playing",
     "user-read-recently-played", "playlist-read-private", "playlist-read-collaborative",
     "playlist-modify-public", "playlist-modify-private", "user-library-read", "user-library-modify",
+    # Playlist cover uploads need it on top of the playlist-modify scopes.
+    "ugc-image-upload",
 ))
 
 
@@ -110,17 +112,23 @@ def _build_authorize_url(
 def _validate_redirect_uri(redirect_uri: str) -> tuple[str, int, str]:
     parsed = urlparse(redirect_uri)
     host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError:
+        # urllib raises for a non-numeric or out-of-range port; shape it like every other
+        # redirect problem instead of letting a raw ValueError escape the login flow.
+        port = None
     problem = (
         # Both schemes are valid on a loopback IP literal: http is what Spotify documents and
         # what the default uses, https is honoured when the app was registered that way.
         "must use http:// or https:// on 127.0.0.1/localhost." if parsed.scheme not in {"http", "https"}
         else "must point to localhost or 127.0.0.1." if host not in {"127.0.0.1", "localhost"}
-        else "must include an explicit localhost port." if not parsed.port
+        else "must include a valid localhost port." if not port
         else None
     )
     if problem:
         raise _err(f"Spotify PKCE redirect_uri {problem}", "spotify_redirect_invalid")
-    return host, parsed.port, parsed.path or "/"
+    return host, port, parsed.path or "/"
 
 
 def _server_ssl_context_class():
@@ -234,11 +242,39 @@ def _loopback_tls_context() -> ssl.SSLContext:
         return _load_loopback_context(cert_path, key_path)
 
 
-def _wait_for_callback(redirect_uri: str, *, timeout_seconds: float = 180.0) -> dict[str, Any]:
+def _wait_for_callback(
+    redirect_uri: str,
+    *,
+    timeout_seconds: float = 180.0,
+    expected_state: Optional[str] = None,
+) -> dict[str, Any]:
+    from urllib.parse import parse_qs
+
     from hermes_cli.auth_device_flow import (
         _bind_loopback_callback_server, _make_loopback_callback_handler, _serve_loopback_callback)
     host, port, path = _validate_redirect_uri(redirect_uri)
     handler_cls, result = _make_loopback_callback_handler(path, display_name="Spotify")
+    if expected_state is not None:
+        base_handler_cls = handler_cls
+
+        class _StateValidatingHandler(base_handler_cls):
+            """Ignore unrelated/invalid callbacks while keeping the OAuth login pending (#730)."""
+
+            def do_GET(self):  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path == path:
+                    params = parse_qs(parsed.query)
+                    cb_state = (params.get("state") or [None])[0]
+                    has_payload = bool(params.get("code") or params.get("error"))
+                    if cb_state != expected_state or not has_payload:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "text/plain; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b"Ignored unrelated or invalid Spotify OAuth callback.")
+                        return
+                super().do_GET()
+
+        handler_cls = _StateValidatingHandler
     server = _bind_loopback_callback_server(
         host, port, handler_cls, err=_err, bind_failed_code="spotify_callback_bind_failed")
     if urlparse(redirect_uri).scheme == "https":
@@ -291,9 +327,20 @@ def _token_post(
 
     if response.status_code >= 400:
         detail = response.text.strip()
-        raise _err(f"Spotify {what} failed.{failed_suffix}" + (f" Response: {detail}" if detail else ""),
-                   failed_code, relogin=relogin_required)
-    payload = response.json()
+        # A 5xx, timeout (408) or rate limit (429) is a temporary endpoint failure, not Spotify
+        # rejecting the grant: no relogin, so the refresh token is not quarantined.
+        temporary = response.status_code >= 500 or response.status_code in (408, 429)
+        relogin = relogin_required and not temporary
+        suffix = "" if temporary else failed_suffix
+        raise _err(f"Spotify {what} failed.{suffix}" + (f" Response: {detail}" if detail else ""),
+                   failed_code, relogin=relogin)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        # A captive portal or proxy page, not Spotify rejecting the grant: no relogin, so the
+        # refresh token is not quarantined over a transient network problem.
+        raise _err(f"Spotify {what} returned a non-JSON response (a proxy or captive portal?).",
+                   failed_code) from exc
     if not isinstance(payload, dict) or not _clean(payload.get("access_token")):
         raise _err(invalid_message, invalid_code, relogin=relogin_required)
     return payload
@@ -456,7 +503,9 @@ def login(args) -> None:
         client_id = _interactive_setup(redirect_uri_hint=getattr(args, "redirect_uri", None) or DEFAULT_REDIRECT_URI)
 
     redirect_uri = _redirect_uri(getattr(args, "redirect_uri", None), existing_state)
-    scope = _scope_string(getattr(args, "scope", None) or existing_state.get("scope"))
+    # A re-login keeps any scope the stored login asked for and adds the current defaults, so a
+    # scope added in a plugin update (ugc-image-upload) is requested; an explicit --scope wins.
+    scope = _scope_string(getattr(args, "scope", None) or f"{existing_state.get('scope') or ''} {DEFAULT_SCOPE}")
     accounts_base_url = _accounts_base_url(existing_state)
     api_base_url = _api_base_url(existing_state)
     open_browser = not getattr(args, "no_browser", False)
@@ -481,7 +530,11 @@ def login(args) -> None:
         print("Browser opened for Spotify authorization." if opened
               else "Could not open the browser automatically; use the URL above.")
 
-    callback = _wait_for_callback(redirect_uri, timeout_seconds=float(getattr(args, "timeout", None) or 180.0))
+    callback = _wait_for_callback(
+        redirect_uri,
+        timeout_seconds=float(getattr(args, "timeout", None) or 180.0),
+        expected_state=state_nonce,
+    )
     if callback.get("error"):
         raise SystemExit(f"Spotify authorization failed: {callback.get('error_description') or callback['error']}")
     if callback.get("state") != state_nonce:

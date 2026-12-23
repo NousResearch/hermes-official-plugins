@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from hermes_cli import auth as auth_mod
@@ -73,6 +74,51 @@ def test_terminal_refresh_failure_quarantines_dead_tokens(monkeypatch):
     assert auth_mod.get_active_provider() == "nous"
 
 
+@pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
+def test_transient_refresh_http_error_preserves_refresh_token(monkeypatch, status_code):
+    """Temporary HTTP errors (408, 429, 5xx) must not trigger relogin or quarantine stored tokens."""
+    _seed(dict(_STATE))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_args, **_kwargs: httpx.Response(status_code, text="temporary error"),
+    )
+
+    with pytest.raises(AuthError) as exc_info:
+        spotify_auth.resolve_runtime_credentials()
+
+    assert exc_info.value.code == "spotify_refresh_failed"
+    assert exc_info.value.relogin_required is False
+    assert "hermes spotify login" not in str(exc_info.value)
+
+    persisted = auth_mod.get_provider_auth_state("spotify")
+    assert persisted["refresh_token"] == _STATE["refresh_token"]
+    assert persisted["access_token"] == _STATE["access_token"]
+    assert "last_auth_error" not in persisted
+
+
+def test_invalid_grant_refresh_http_400_quarantines_tokens(monkeypatch):
+    """A real OAuth grant rejection (HTTP 400 invalid_grant) still triggers relogin and quarantines tokens."""
+    _seed(dict(_STATE))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_args, **_kwargs: httpx.Response(400, json={"error": "invalid_grant"}),
+    )
+
+    with pytest.raises(AuthError) as exc_info:
+        spotify_auth.resolve_runtime_credentials()
+
+    assert exc_info.value.code == "spotify_refresh_failed"
+    assert exc_info.value.relogin_required is True
+    assert "hermes spotify login" in str(exc_info.value)
+
+    persisted = auth_mod.get_provider_auth_state("spotify")
+    assert "refresh_token" not in persisted
+    assert "access_token" not in persisted
+    assert persisted["last_auth_error"]["code"] == "spotify_refresh_failed"
+
+
 def test_status_and_logout_commands_read_and_clear_the_stored_login(capsys):
     _seed({**_STATE, "expires_at": "2099-01-01T00:00:00+00:00"})
 
@@ -87,3 +133,21 @@ def test_status_and_logout_commands_read_and_clear_the_stored_login(capsys):
 
     spotify_cli.handle_cli(SimpleNamespace(action="status"))
     assert "spotify: logged out" in capsys.readouterr().out
+
+
+def test_relogin_requests_default_scopes_added_after_the_stored_login(monkeypatch):
+    """A login saved before ugc-image-upload joined DEFAULT_SCOPE must request it on re-login."""
+    old_scope = spotify_auth.DEFAULT_SCOPE.replace("ugc-image-upload", "").strip()
+    _seed({**_STATE, "scope": f"{old_scope} custom-extra", "granted_scope": old_scope})
+    seen = {}
+
+    def capture(**kwargs):
+        seen["scope"] = kwargs["scope"]
+        raise SystemExit("stop before the browser")
+
+    monkeypatch.setattr(spotify_auth, "_build_authorize_url", capture)
+    with pytest.raises(SystemExit):
+        spotify_auth.login(SimpleNamespace(scope=None, client_id=None, redirect_uri=None, no_browser=True))
+    requested = seen["scope"].split()
+    assert "ugc-image-upload" in requested and "custom-extra" in requested
+    assert len(requested) == len(set(requested))

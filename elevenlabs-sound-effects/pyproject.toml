@@ -1,6 +1,6 @@
 [project]
 name = "hermes-elevenlabs-sound-effects"
-version = "1.2.0"
+version = "1.2.1"
 description = "ElevenLabs sound effect generation tool for Hermes Agent (official plugin)"
 readme = "README.md"
 license = { text = "MIT" }

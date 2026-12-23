@@ -93,6 +93,63 @@ hermes delegation config --show   # print the current mode and routes (no termin
 Everything is written to the profile's `config.yaml` with Hermes's own config writer (comments and
 other settings are kept). Changes apply to new sessions.
 
+## Named model-route presets
+
+A preset saves the **whole set of model routes and its default**. Route names stay the same while
+providers, models, reasoning effort and service tiers can change together. Presets are per profile;
+they do not include Profile routes, concurrency limits or the parent model.
+
+```bash
+hermes delegation preset save claude
+hermes delegation preset list
+hermes delegation preset show claude
+hermes delegation preset use codex
+hermes delegation preset rename codex openai
+hermes delegation preset delete openai
+hermes delegation preset save claude --force  # explicitly replace an existing snapshot
+```
+
+Set up each set with the route editor, then save it under a name. Names use letters, digits,
+periods, underscores or hyphens (up to 64 characters, starting with a letter or digit).
+Using a preset restores every route field and the default together and selects **Model routes**.
+Deleting a preset only removes the saved snapshot, not the currently configured routes. Editing a
+route does not overwrite its preset; the active marker disappears when the current set no longer
+matches. Save again with `--force` to deliberately replace a snapshot.
+
+From a chat:
+
+```text
+/delegation preset                  # list saved presets, or pick one where supported
+/delegation preset codex            # save for the next session
+/delegation preset codex --now      # also apply to this chat at its next turn
+```
+
+In **Settings → Model → Subagents → Model routes**, the **Saved presets** dropdown restores a
+whole route set immediately for new chats. **Save current as…**, **Rename preset** and **Delete preset**
+manage the server-side library. **Apply to current chat** is a separate, confirmed action and is only
+available for a running chat on the same profile and connection. It uses the same `/delegation preset
+NAME --now` command as the CLI/chat surface; draft or unrelated chats cannot be retargeted.
+
+The Desktop selector and strict next-session isolation require the companion Hermes core update.
+Older cores keep the previous tool schema but can read newly saved models for existing route names;
+start a new session after switching on those versions. With the core update, existing chats retain
+their route snapshots unless `--now` is requested.
+
+Presets retain complete route entries, including custom fields and any explicitly configured
+credentials. Keep credentials in the provider's normal credential store rather than inline route
+`api_key` fields. Presets are stored in `delegation.backends.model_map.presets` as a list of
+`{name, options, default}` snapshots; `active_preset` identifies the last saved or applied set only
+while the current routes still match.
+
+The plugin also mounts an authenticated, profile-scoped preset API at
+`/api/plugins/advanced-delegation/presets` for the Desktop settings page. It accepts named
+save/use/rename/delete actions and returns only names and the active marker, never route credentials.
+A hidden dashboard placeholder supplies the required frontend registration; it adds no navigation tab.
+Writes affect only the active profile's delegation settings. Newer cores perform the guarded raw
+read/mutate/write through the public `update_user_config` operation; older cores retain the plugin's
+original public config-writer path. Neither path promises cross-process compare-and-swap for the
+file backend, so avoid simultaneous CLI and UI configuration edits.
+
 ## Switch modes in a chat: `/delegation`
 
 ```
@@ -157,6 +214,13 @@ delegation:
           provider: openai-codex
           model: gpt-6-sol               # the real base model
           daybreak: true                 # OpenAI Daybreak trusted access for this route only
+        - name: scout
+          description: "Read-only recon: give it one question about the repo."
+          provider: openrouter
+          model: google/gemini-3-flash-preview
+          instructions: |                # optional: standing instructions for every task on this route
+            Never create, edit or delete files. Answer with path:line anchors.
+          toolsets: [file, web]          # optional: narrows the subagent's tools, never adds one
       default: fast                      # optional: route for tasks that pick none
 ```
 
@@ -165,6 +229,18 @@ Route keys: `name` and `description` (required), `model` (required), `provider` 
 and `api_mode`, the last five each meaning the same as the matching `delegation.*` key. Prefer `provider:` over `api_key:`: provider
 credentials stay in `.env` / `auth.json`, while an `api_key` here is stored in `config.yaml` in plain
 text. Malformed routes and repeated names are skipped with a warning in `hermes logs`.
+
+`instructions` and `toolsets` turn a route into a named specialist. `instructions` goes into the system
+prompt of every subagent on the route, so its brief is written once instead of in every task.
+`toolsets` is intersected with the delegating agent's toolsets: a route can take tools away, never add
+one, and a list that leaves the subagent no tool refuses the task. A cap works per toolset, not per tool:
+`file` includes `write_file` and `patch`, so "read-only" in the example above comes from its
+instructions. The route editor keeps both keys when you change a route's endpoint, and
+`hermes delegation config --show` lists them (`tools file, web · brief`); set or change them in
+`config.yaml`. Both need a Hermes core whose
+delegation routes carry them. On an older core, `instructions` is ignored (one warning in
+`hermes logs`), and a task on a route with `toolsets` is refused with one warning rather than run with
+every tool; every other route keeps working.
 
 `daybreak: true` runs the route with OpenAI's Daybreak trusted-access program
 (`access_programs.cyber: daybreak_blue`), the request field Hermes sends when the Daybreak switch is
@@ -218,12 +294,36 @@ hermes config set delegation.backends.model_map.default fast
 hermes config set delegation.backends.profile_routes.profiles '[{name: coder, description: "Writes and refactors code."}]'
 ```
 
+## Model routing skill
+
+The plugin bundles one skill, `model-routing`: a procedure for splitting big work into subagent
+tasks and sending each to the cheapest of your model routes that reliably passes it, escalating
+only on model-caused failures. Load it with `skill_view('advanced-delegation:model-routing')` or
+`/skill advanced-delegation:model-routing`. It is registered only where the delegation modes are
+(a core with pluggable delegation providers); if registering it fails, the plugin logs a
+warning and the delegation modes still load.
+
+- **Your routes are the ladder.** List your `model_map` routes cheapest first; the skill's helper
+  (`skills/model-routing/scripts/route_ledger.py`, stdlib Python) reads them in config order with
+  `sync-routes` and maps task difficulty 1-5 onto however many routes you have.
+- **A local ledger learns from results.** Each recorded outcome (with its test evidence) goes to
+  `<HERMES_HOME>/plugin-data/advanced-delegation/routing-ledger.jsonl`, next to
+  `routes.json`, the synced route names, descriptions and
+  `provider:model@effort`, never keys or URL credentials. Nothing else is written and nothing
+  leaves the machine.
+- **No tools, hooks or dependencies.** The skill adds none; it drives `delegate_task`.
+
 ## Development
 
 ```bash
 cd advanced-delegation
 HERMES_AGENT_REPO=~/src/hermes-agent PYTHONPATH=~/src/hermes-agent python -m pytest -q
+node --test tests/test_dashboard_packaging.cjs
 ```
+
+The JavaScript check needs Node.js 18 or newer (test-only, not a plugin runtime dependency).
+The repository's existing `evals/ci.sh` workflow hook runs it on Linux and macOS. It executes the
+manifest-selected bundle and verifies hidden-page registration, including rejection of a missing asset.
 
 Tests that need the core seam skip themselves on a core without `agent.delegation_provider`; the
 old-core test always runs.

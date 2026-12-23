@@ -6,6 +6,7 @@ endpoint paths live with their tool handlers in ``spotify_tools.py``.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
@@ -47,16 +48,27 @@ class SpotifyClient:
     def request(
         self, method: str, path: str, *, params: Optional[dict[str, Any]] = None, json_body: Optional[dict[str, Any]] = None,
         allow_retry_on_401: bool = True, empty_response: Optional[dict[str, Any]] = None,
+        content: Optional[str] = None, content_type: str = "application/json",
     ) -> Any:
+        """Call the Spotify Web API.
+
+        ``content`` sends a raw body with ``content_type`` instead of a JSON
+        body (the playlist-cover endpoint takes base64 JPEG data, not JSON).
+        The 401 retry repeats the same body, so a raw upload survives the
+        token refresh.
+        """
+        body = {"content": content} if content is not None else {
+            "json": _strip_none(json_body) if json_body is not None else None}
         response = httpx.request(
             method, f"{self.base_url}{path}",
-            headers={"Authorization": f"Bearer {self._runtime['access_token']}", "Content-Type": "application/json"},
-            params=_strip_none(params), json=_strip_none(json_body) if json_body is not None else None, timeout=30.0,
+            headers={"Authorization": f"Bearer {self._runtime['access_token']}", "Content-Type": content_type},
+            params=_strip_none(params), timeout=30.0, **body,
         )
         if response.status_code == 401 and allow_retry_on_401:
             # One forced token refresh, then retry exactly once.
             self._runtime = self._resolve_runtime(force_refresh=True, refresh_if_expiring=True)
-            return self.request(method, path, params=params, json_body=json_body, allow_retry_on_401=False)
+            return self.request(method, path, params=params, json_body=json_body, allow_retry_on_401=False,
+                                empty_response=empty_response, content=content, content_type=content_type)
         if response.status_code >= 400:
             detail = response.text.strip()
             message = _friendly_spotify_error_message(
@@ -120,9 +132,37 @@ def _friendly_spotify_error_message(*, status_code: int, detail: str, path: str,
 _strip_none = lambda payload: {key: value for key, value in (payload or {}).items() if value is not None}
 
 
+_SPOTIFY_URL_HOSTS = frozenset({"open.spotify.com", "play.spotify.com"})
+_SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _check_type(item_type: str, expected_type: Optional[str]) -> None:
     if expected_type and item_type != expected_type:
         raise SpotifyError(f"Expected a Spotify {expected_type}, got {item_type}.")
+
+
+def _spotify_url_parts(cleaned: str) -> list[str]:
+    """Extract path segments from an open/play.spotify.com URL, stripping any /intl-<locale>/ prefix."""
+    try:
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return []
+    if parsed.scheme not in {"http", "https"} or host not in _SPOTIFY_URL_HOSTS:
+        return []
+    parts = [part for part in parsed.path.split("/") if part]
+    # Localized web players share /intl-<locale>/<type>/<id> (intl-de, intl-pt-br). Spotify's
+    # router accepts any intl-* first segment, so drop it before the positional read; same rule
+    # as hermes-agent's desktop embed matcher (embeds/providers/spotify.ts).
+    if parts and parts[0].startswith("intl-"):
+        parts = parts[1:]
+    return parts
+
+
+def _validate_spotify_id(item_id: str) -> str:
+    if not _SPOTIFY_ID_RE.fullmatch(item_id):
+        raise SpotifyError("Not a valid Spotify id, URI or open.spotify.com URL.")
+    return item_id
 
 
 def normalize_spotify_id(value: str, expected_type: Optional[str] = None) -> str:
@@ -130,19 +170,37 @@ def normalize_spotify_id(value: str, expected_type: Optional[str] = None) -> str
     cleaned = (value or "").strip()
     if not cleaned:
         raise SpotifyError("Spotify id/uri/url is required.")
-    # (type, id) segments of a URI or URL; a bare id (or malformed ref) has no segments and passes through.
-    parts = cleaned.split(":")[1:] if cleaned.startswith("spotify:") else []
-    if len(parts) < 2 and "open.spotify.com" in cleaned:
-        parts = [part for part in urlparse(cleaned).path.split("/") if part]
-        # Localized web players share /intl-<locale>/<type>/<id> (intl-de, intl-pt-br). Spotify's
-        # router accepts any intl-* first segment, so drop it before the positional read; same rule
-        # as hermes-agent's desktop embed matcher (embeds/providers/spotify.ts).
-        if parts and parts[0].startswith("intl-"):
-            parts = parts[1:]
-    if len(parts) >= 2:
+    if cleaned.startswith("spotify:"):
+        parts = cleaned.split(":")[1:]
+        if len(parts) != 2 or not parts[0]:
+            raise SpotifyError("Not a valid Spotify id, URI or open.spotify.com URL.")
         _check_type(parts[0], expected_type)
-        return parts[1]
-    return cleaned
+        return _validate_spotify_id(parts[1])
+    url_parts = _spotify_url_parts(cleaned)
+    if url_parts:
+        if len(url_parts) != 2:
+            raise SpotifyError("Not a valid Spotify id, URI or open.spotify.com URL.")
+        _check_type(url_parts[0], expected_type)
+        return _validate_spotify_id(url_parts[1])
+    return _validate_spotify_id(cleaned)
+
+
+def spotify_uri_type(value: str) -> Optional[str]:
+    """Return the item type encoded in a Spotify URI/URL, or None for a bare id.
+
+    Lets a caller derive ``expected_type`` from the input instead of hardcoding
+    one type, so a URI keeps the type it came with.
+    """
+    cleaned = (value or "").strip()
+    if cleaned.startswith("spotify:"):
+        parts = cleaned.split(":")
+        if len(parts) == 3 and parts[1]:
+            return parts[1]
+    else:
+        path_parts = _spotify_url_parts(cleaned)
+        if len(path_parts) == 2:
+            return path_parts[0]
+    return None
 
 
 def normalize_spotify_uri(value: str, expected_type: Optional[str] = None) -> str:
@@ -151,10 +209,9 @@ def normalize_spotify_uri(value: str, expected_type: Optional[str] = None) -> st
     if not cleaned:
         raise SpotifyError("Spotify URI/url/id is required.")
     if cleaned.startswith("spotify:"):
-        parts = cleaned.split(":")
-        if expected_type and len(parts) >= 3:
-            _check_type(parts[1], expected_type)
-        return cleaned
+        item_id = normalize_spotify_id(cleaned, expected_type)
+        item_type = cleaned.split(":")[1]
+        return f"spotify:{item_type}:{item_id}"
     item_id = normalize_spotify_id(cleaned, expected_type)
     return f"spotify:{expected_type}:{item_id}" if expected_type else cleaned
 

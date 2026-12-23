@@ -37,6 +37,8 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+# The pinned binary is the one measured: no background model-facts refresh or Claude Code update from the bench.
+os.environ.setdefault('_CLAUDE_DIRECTSDK_NO_BACKGROUND', '1')
 import directsdk
 
 VERBOSE = False

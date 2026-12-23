@@ -214,8 +214,10 @@ def test_blocked_stdin_has_deadline_and_cancellation(cli, cancel):
     started = time.monotonic()
     thread.start()
     try:
-        eventually(lambda: (cli.root / 'started').exists())
         if cancel:
+            # Cancel only once the child is up. Without cancel the deadline runs from the first write, started
+            # or not: waiting for the marker here only fails when the child takes longer than .3 s to start.
+            eventually(lambda: (cli.root / 'started').exists())
             time.sleep(.1)
             began = time.monotonic()
             client.cancel()

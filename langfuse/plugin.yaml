@@ -1,7 +1,7 @@
 name: langfuse
 label: Langfuse
 kind: standalone
-version: 2.0.0
+version: 2.1.1
 manifest_version: 2
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/langfuse
@@ -26,7 +26,7 @@ provides_hooks:
   - subagent_stop
 requires_env:
   - name: HERMES_LANGFUSE_PUBLIC_KEY
-    description: "Langfuse project public key (pk-lf-...)"
+    description: "Langfuse project public key (pk-lf-... or project ID)"
     url: https://cloud.langfuse.com
     secret: false
   - name: HERMES_LANGFUSE_SECRET_KEY
@@ -47,3 +47,10 @@ config_schema:
       Set each gateway trace's Langfuse userId to the sender's platform ID (for example a Matrix,
       Slack or Telegram user ID), so per-user views work. That ID is exported to your Langfuse
       project. Turns with no sender, such as CLI and cron runs, never get a userId.
+  host_label:
+    type: bool
+    default: false
+    label: Label traces with this machine's hostname
+    description: >-
+      Add this machine's hostname to every trace's metadata as `host`, so several machines sharing
+      one Langfuse project can be filtered apart. The hostname is exported to your Langfuse project.

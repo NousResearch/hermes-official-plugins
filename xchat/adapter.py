@@ -11,8 +11,10 @@ Inbound is a polling loop over ``GET /2/chat/conversations/{id}/events``
 (the same shape as X's own bot example). Conversations are auto-discovered
 via ``GET /2/chat/conversations`` (or pinned with
 ``XCHAT_CONVERSATION_IDS``); each is polled every ``XCHAT_POLL_INTERVAL``
-seconds with exponential backoff on errors. Outbound goes through
-``POST /2/chat/conversations/{id}/messages``.
+seconds with exponential backoff on errors. With an app Bearer token
+(``XCHAT_BEARER_TOKEN``) messages also arrive live over the X Activity API
+stream (``stream.py``) and the poll slows to a backstop while it is up.
+Outbound goes through ``POST /2/chat/conversations/{id}/messages``.
 
 Identity / key state (written by ``hermes xchat setup``):
 
@@ -35,6 +37,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -46,7 +49,8 @@ from gateway.platforms.base import (
     SendResult,
 )
 
-from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited
+from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited, persist_rotated_tokens
+from .stream import ActivityStream
 from .crypto import (
     XChatCrypto,
     detect_image_dimensions,
@@ -61,6 +65,10 @@ logger = logging.getLogger(__name__)
 MAX_MESSAGE_LENGTH = 9500
 
 DEFAULT_POLL_INTERVAL = 10.0
+# Between discoveries every known conversation gets an events read each cycle, and the events
+# endpoint has its own per-account allowance (10,000 per 24 h measured, #228). Keep that spend
+# under this many reads a day by stretching the cycle as the conversation count grows.
+EVENTS_READS_PER_DAY = 9000
 ERROR_BACKOFF = [5, 15, 30, 60, 120]
 DEDUP_MAX_SIZE = 5000
 # Bounded cache of recent decrypted events per conversation — used to build
@@ -70,6 +78,30 @@ REPLY_CACHE_MAX = 200
 MAX_INBOUND_ATTACHMENTS = 5
 # Message ids Hermes sent, kept so self-chat echoes are never answered.
 SENT_IDS_MAX = 500
+# Lock retries for the shared sent-id file: each LK_LOCK wait is up to ~9 s, so 4 keeps a
+# contended writer inside the lock protocol for ~40 s before giving up on it.
+SENT_ID_LOCK_ATTEMPTS = 4
+
+# Cross-process lock for the shared sent-id file (gateway + cron / `hermes send`).
+try:
+    import msvcrt as _msvcrt  # type: ignore
+
+    def _lock_fd(fd: int) -> None:
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+
+    def _unlock_fd(fd: int) -> None:
+        try:
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+except ImportError:  # pragma: no cover - Unix
+    import fcntl as _fcntl  # type: ignore
+
+    def _lock_fd(fd: int) -> None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+
+    def _unlock_fd(fd: int) -> None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
 
 # Group-chat mention wake words — same defaults as the other Hermes channels
 # so group gating behaves identically everywhere.
@@ -89,6 +121,11 @@ def _cursor_path() -> Path:
     return _state_dir() / "cursors.json"
 
 
+def _conversations_path() -> Path:
+    """Conversation ids seen so far — the fallback when the list endpoint is dark."""
+    return _state_dir() / "conversations.json"
+
+
 def _load_cursors() -> Dict[str, str]:
     """Per-conversation cursors (last processed event id), persisted to disk.
 
@@ -106,6 +143,55 @@ def _load_cursors() -> Dict[str, str]:
     return {str(k): str(v) for k, v in data.items() if str(v)}
 
 
+def _keys_path() -> Path:
+    return _state_dir() / "conversation_keys.json"
+
+
+def _load_conversation_keys() -> Dict[str, Dict[str, bytes]]:
+    """Verified conversation keys persisted across restarts (base64, mode 600).
+
+    Keys learned from a KeyChange live only in memory today: after a restart
+    the next message under a rotated key fails decrypt until its KeyChange
+    event happens to page in again — and that event may sit behind the
+    cursor. Persisting the verified cache closes the gap."""
+    import base64
+
+    try:
+        data = json.loads(_keys_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, Dict[str, bytes]] = {}
+    if isinstance(data, dict):
+        for conv, versions in data.items():
+            if isinstance(versions, dict):
+                decoded = {}
+                for version, blob in versions.items():
+                    try:
+                        decoded[str(version)] = base64.b64decode(str(blob))
+                    except Exception:
+                        continue
+                if decoded:
+                    out[str(conv)] = decoded
+    return out
+
+
+def _save_conversation_keys(conversation_keys: Dict[str, Dict[str, bytes]]) -> None:
+    import base64
+
+    try:
+        path = _keys_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {conv: {v: base64.b64encode(k).decode("ascii") for v, k in versions.items()}
+                   for conv, versions in conversation_keys.items()}
+        tmp = path.with_suffix(".json.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload) + "\n")
+        tmp.replace(path)
+    except OSError:
+        logger.debug("[xchat] conversation-key persist failed", exc_info=True)
+
+
 def _conv_key(conversation_id: str) -> str:
     """One cache key per conversation: events embed ``A:B``, URL paths and listings use ``A-B``."""
     return str(conversation_id).replace(":", "-")
@@ -121,12 +207,25 @@ def _sent_path() -> Path:
     return _state_dir() / "sent_message_ids.json"
 
 
-def _load_sent_ids() -> List[str]:
+def _read_sent_ids() -> List[str]:
+    """The recorded ids, ``[]`` when there is no file yet. A file that exists but cannot be read
+    right now raises: to a writer that is not an empty list it may overwrite."""
     try:
-        data = json.loads(_sent_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = _sent_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
         return []
     return [str(m) for m in data] if isinstance(data, list) else []
+
+
+def _load_sent_ids() -> List[str]:
+    try:
+        return _read_sent_ids()
+    except OSError:
+        return []
 
 
 def _remember_sent(message_id: str) -> None:
@@ -135,18 +234,74 @@ def _remember_sent(message_id: str) -> None:
     The gateway and out-of-process senders (cron, ``hermes send``) share this file, so in the
     self-chat the poll loop can tell Hermes' own messages from ones the owner typed. Ids are the
     SDK-generated message UUIDs, which the decrypted event carries back as ``id``.
+
+    The read-modify-write is serialized with a lock file and the temp file gets a unique name, so
+    two concurrent writers cannot clobber each other's id (or each other's temp file).
     """
     if not message_id:
         return
-    ids = [m for m in _load_sent_ids() if m != message_id] + [message_id]
     try:
-        path = _sent_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(ids[-SENT_IDS_MAX:]) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        lock_path = _sent_path().with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        logger.debug("[xchat] sent-id lock open failed", exc_info=True)
+        return
+    try:
+        # msvcrt's LK_LOCK blocks for ~9 s and then raises EDEADLK, so a contended lock looks like a
+        # failure rather than a wait. Writing unlocked after that let two writers that both timed out
+        # do an unlocked read-modify-write and lose one another's id, so retry the lock instead: the
+        # holders only hold it for one short line, and the retries outlast a whole LK_LOCK wait.
+        locked = False
+        for attempt in range(SENT_ID_LOCK_ATTEMPTS):
+            try:
+                _lock_fd(fd)
+                locked = True
+                break
+            except OSError:
+                if attempt == SENT_ID_LOCK_ATTEMPTS - 1:
+                    # Last resort: record the id anyway. Dropping it would make the poll loop answer
+                    # our own message, which is worse than a rare lost update between two writers.
+                    logger.debug("[xchat] sent-id lock acquire failed; writing unlocked", exc_info=True)
+                else:
+                    time.sleep(0.05 * (attempt + 1))
+        try:
+            # Windows refuses the read while another process replaces the file or a scanner holds
+            # it, the same sharing violation the replace below retries. Reading that as "no ids"
+            # would replace every recorded id with this one, so retry, then leave the file alone.
+            for attempt in range(5):
+                try:
+                    recorded = _read_sent_ids()
+                    break
+                except OSError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            ids = [m for m in recorded if m != message_id] + [message_id]
+            path = _sent_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+            tmp.write_text(json.dumps(ids[-SENT_IDS_MAX:]) + "\n", encoding="utf-8")
+            # Windows can raise sharing violations if another process is replacing
+            # concurrently; retry briefly.
+            for attempt in range(5):
+                try:
+                    tmp.replace(path)
+                    break
+                except OSError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        finally:
+            if locked:
+                _unlock_fd(fd)
     except OSError:
         logger.debug("[xchat] sent-id persist failed", exc_info=True)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _event_id_newer(a: str, b: str) -> bool:
@@ -223,6 +378,19 @@ def _compile_mention_patterns(raw: Any) -> List[re.Pattern]:
     return compiled or [re.compile(p, re.IGNORECASE) for p in _DEFAULT_MENTION_PATTERNS]
 
 
+def _key_change_participants(conv_id: str, events: List[Dict[str, Any]], account_id: str) -> set:
+    """Whose public keys a KeyChange in *conv_id* may be signed with.
+
+    KeyChange blobs are Thrift-encoded, so the signer is not readable before verification. A 1:1
+    id (``A-B``) names both participants; for a group, the page's message senders stand in. The
+    account itself is always included: its own other device is the #173 case.
+    """
+    key = _conv_key(conv_id)
+    named = set() if key.startswith("g") else {p for p in key.split("-") if p}
+    senders = {str(e.get("sender_id")) for e in events if e.get("sender_id")}
+    return named | senders | ({account_id} if account_id else set())
+
+
 class XChatAdapter(BasePlatformAdapter):
     """X Chat (encrypted X DMs) adapter."""
 
@@ -280,24 +448,40 @@ class XChatAdapter(BasePlatformAdapter):
             extra.get("mention_patterns") or os.getenv("XCHAT_MENTION_PATTERNS")
         )
 
+        # App Bearer token: when set, inbound arrives live on the X Activity API stream and the
+        # poll drops to a backstop cadence while the stream is connected (#228).
+        self._stream_bearer: str = (
+            extra.get("bearer_token") or os.getenv("XCHAT_BEARER_TOKEN", "")
+        ).strip()
+
         # Runtime state
         self._api: Optional[XChatApi] = None
         self._crypto: Optional[XChatCrypto] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._stream: Optional[ActivityStream] = None
+        self._stream_task: Optional[asyncio.Task] = None
+        # Set to cut the poll's sleep short: the stream came up (check the gap) or went down
+        # (resume the normal cadence now, not after a backstop interval).
+        self._poll_wake = asyncio.Event()
+        # Messages claimed by an intake, keyed by the signed message id both intakes decrypt
+        # (their envelope ids differ): False while dispatching, True once delivered.
+        self._message_claims: Dict[str, bool] = {}
         self._running = False
-        self._lock_acquired = False
 
         # Per-conversation cursors + dedup. Cursors persist across restarts
         # (~/.hermes/xchat/cursors.json) — they are the primary duplicate /
         # backlog guard; the in-memory dedup set is only a same-session
         # safety net (echo suppression of our own sends).
         self._conversations: Set[str] = set(self._pinned_conversations)
+        # Monotonic deadline before which the conversation list is not re-tried.
+        self._discovery_blocked_until = 0.0
         # Conversations that appeared after the first discovery pass: no backlog to skip.
         self._initial_discovery_done = False
+        self._last_discovery_at = 0.0
         self._live_conversations: Set[str] = set()
         self._cursors: Dict[str, str] = _load_cursors()
         self._seen_event_ids: Dict[str, float] = {}
-        self._conversation_keys: Dict[str, Dict[str, bytes]] = {}
+        self._conversation_keys: Dict[str, Dict[str, bytes]] = _load_conversation_keys()
         # Latest verified key version per conversation — media decrypt must
         # use the key for the EVENT's version, media encrypt the latest.
         self._latest_key_version: Dict[str, str] = {}
@@ -327,6 +511,9 @@ class XChatAdapter(BasePlatformAdapter):
         # Signing-key roster (accumulated; the SDK store is replaced wholesale)
         self._signing_keys: List[Dict[str, str]] = []
         self._known_senders: Set[str] = set()
+        # KeyChange blobs already seen: the events meta repeats them, and only a new one
+        # warrants re-fetching the participants' public keys.
+        self._seen_key_events: Set[str] = set()
 
         logger.info(
             "[xchat] adapter initialized: user_id=%s poll=%.0fs pinned=%d refresh=%s",
@@ -355,17 +542,10 @@ class XChatAdapter(BasePlatformAdapter):
             return False
 
         # One credential = one gateway. Prevents two profiles polling (and
-        # double-replying) on the same bot account.
-        try:
-            from gateway.status import acquire_scoped_lock
-
-            ok, holder = acquire_scoped_lock("xchat", self._access_token[:16])
-            if not ok:
-                logger.error("[xchat] credential already in use by another gateway: %s", holder)
-                return False
-            self._lock_acquired = True
-        except Exception:
-            logger.debug("[xchat] scoped lock unavailable; continuing", exc_info=True)
+        # double-replying) on the same account. The base helper remembers the key it took, so
+        # teardown releases that lock even after a token rotation changed _access_token.
+        if not self._acquire_platform_lock("xchat", self._access_token[:16], "X Chat access token"):
+            return False
 
         self._api = XChatApi(
             self._access_token,
@@ -401,21 +581,33 @@ class XChatAdapter(BasePlatformAdapter):
             await self._teardown()
             return False
 
+        self._load_conversations()
         self._running = True
         self._poll_task = asyncio.create_task(self._run_poll_loop())
+        if self._stream_bearer:
+            self._stream = ActivityStream(
+                self._stream_bearer,
+                self._bot_user_id,
+                self._api,
+                self._on_stream_event,
+                self._on_stream_state,
+            )
+            self._stream_task = asyncio.create_task(self._stream.run())
         self._mark_connected()
         logger.info("[xchat] connected as user %s", self._bot_user_id)
         return True
 
     async def disconnect(self) -> None:
         self._running = False
-        if self._poll_task is not None:
-            self._poll_task.cancel()
+        for task in (self._stream_task, self._poll_task):
+            if task is None:
+                continue
+            task.cancel()
             try:
-                await self._poll_task
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
-            self._poll_task = None
+        self._poll_task = self._stream_task = self._stream = None
         await self._teardown()
         logger.info("[xchat] disconnected")
 
@@ -423,27 +615,13 @@ class XChatAdapter(BasePlatformAdapter):
         if self._api is not None:
             await self._api.aclose()
             self._api = None
-        if self._lock_acquired:
-            try:
-                from gateway.status import release_scoped_lock
-
-                release_scoped_lock("xchat", self._access_token[:16])
-            except Exception:
-                pass
-            self._lock_acquired = False
+        self._release_platform_lock()
 
     async def _persist_rotated_tokens(self, access_token: str, refresh_token: str) -> None:
         """X rotates the refresh token on every renewal — persist both to .env."""
         self._access_token = access_token
         self._refresh_token = refresh_token
-        try:
-            from hermes_cli.config import save_env_value
-
-            save_env_value("XCHAT_ACCESS_TOKEN", access_token)
-            if refresh_token:
-                save_env_value("XCHAT_REFRESH_TOKEN", refresh_token)
-        except Exception:
-            logger.warning("[xchat] failed to persist rotated OAuth tokens", exc_info=True)
+        await persist_rotated_tokens(access_token, refresh_token)
 
     # -- Polling loop -----------------------------------------------------------
 
@@ -451,11 +629,18 @@ class XChatAdapter(BasePlatformAdapter):
         backoff_idx = 0
         while self._running:
             try:
-                # One conversation-list read per cycle says which conversations have
-                # anything newer than our cursor; only those get an events read. Events
-                # are billed per resource returned, so re-reading idle conversations
-                # every cycle is the dominant cost.
-                newest = await self._discover_conversations()
+                # A conversation-list read says which conversations have anything
+                # newer than our cursor; only those get an events read. But the list
+                # call itself is billed per call against a separate 1,000/day budget:
+                # at a 30 s poll interval, one list read per cycle spends it in ~8
+                # hours (#228). Discovery therefore runs on its own slower cadence;
+                # between discoveries every known conversation is polled (an idle
+                # events page returns no resources, so it stays cheap).
+                if self._discovery_due():
+                    newest = await self._discover_or_degrade()
+                    self._last_discovery_at = time.monotonic()
+                else:
+                    newest = {}
                 for conv_id in list(self._conversations):
                     if not self._running:
                         return
@@ -466,7 +651,7 @@ class XChatAdapter(BasePlatformAdapter):
                     await self._poll_conversation(conv_id)
 
                 backoff_idx = 0
-                await asyncio.sleep(self._poll_interval)
+                await self._idle(self._cycle_interval())
             except asyncio.CancelledError:
                 return
             except XChatRateLimited as e:
@@ -479,6 +664,38 @@ class XChatAdapter(BasePlatformAdapter):
                 backoff_idx += 1
                 logger.warning("[xchat] poll error (retry in %ds): %s", delay, e)
                 await asyncio.sleep(delay)
+
+    def _cycle_interval(self) -> float:
+        """The poll interval, stretched so reading every known conversation each cycle stays
+        inside the events allowance (one conversation at 10 s fits; ten need ~96 s). While the
+        activity stream is connected the poll is only a backstop: one cycle per discovery
+        cadence, so every cycle lists conversations and reads events only where the list shows
+        something past the cursor."""
+        interval = max(self._poll_interval, len(self._conversations) * 86400.0 / EVENTS_READS_PER_DAY)
+        if self._stream is not None and self._stream.connected:
+            return max(interval, self._discovery_cadence())
+        return interval
+
+    async def _idle(self, seconds: float) -> None:
+        """Sleep between cycles; with a stream configured its state changes cut the sleep short."""
+        if self._stream is None:
+            await asyncio.sleep(seconds)
+            return
+        try:
+            await asyncio.wait_for(self._poll_wake.wait(), seconds)
+        except asyncio.TimeoutError:
+            pass
+        self._poll_wake.clear()
+
+    def _discovery_cadence(self) -> float:
+        return max(600.0, self._poll_interval * 20)
+
+    def _discovery_due(self) -> bool:
+        """Discovery runs at most once per cadence (default 10 min, at least 20 poll
+        cycles): the first pass always runs so startup learns the conversation set."""
+        if not self._initial_discovery_done:
+            return True
+        return (time.monotonic() - self._last_discovery_at) >= self._discovery_cadence()
 
     async def _discover_conversations(self) -> Dict[str, str]:
         """List conversations; returns ``{conversation: newest_event_id}`` where reported."""
@@ -507,7 +724,74 @@ class XChatAdapter(BasePlatformAdapter):
         if self._pinned_conversations:
             return newest  # pinned: poll exactly those, never widen the set
         self._conversations |= found
+        if new:
+            self._persist_conversations()
         return newest
+
+    def _persist_conversations(self) -> None:
+        try:
+            path = _conversations_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self._conversations)))
+            os.chmod(tmp, 0o600)
+            tmp.replace(path)
+        except Exception as e:  # noqa: BLE001 - cache only
+            logger.warning("[xchat] could not persist conversation list: %s", e)
+
+    def _load_conversations(self) -> None:
+        if self._pinned_conversations:
+            return  # pinned: poll exactly those, never widen the set
+        path = _conversations_path()
+        before = len(self._conversations)
+        try:
+            if path.exists():
+                known = json.loads(path.read_text() or "[]")
+                if isinstance(known, list):
+                    self._conversations |= {str(c) for c in known if c}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[xchat] could not load known conversations: %s", e)
+        # Cursors are keyed by conversation, so a conversation we have polled
+        # before is recoverable even if the id list was never written.
+        self._conversations |= set(self._cursors)
+        if len(self._conversations) > before:
+            logger.info(
+                "[xchat] loaded %d known conversation(s)",
+                len(self._conversations) - before,
+            )
+
+    async def _discover_or_degrade(self) -> Dict[str, str]:
+        """List conversations, or fall back to known ones when the list is refused.
+
+        The list endpoint and the per-conversation events endpoint are metered
+        separately (1,000/day against 10,000/day on current limits), so a
+        throttled list does not mean inbound has to stop: known conversation ids
+        — persisted, so a restart mid-throttle still has them — can be polled
+        directly. Discovery is re-tried when the throttle is due to lift rather
+        than every cycle, which would spend a refused request per cycle.
+        """
+        now = time.monotonic()
+        if now >= self._discovery_blocked_until:
+            try:
+                return await self._discover_conversations()
+            except XChatRateLimited as e:
+                wait = 300.0
+                if e.reset_epoch:
+                    wait = min(max(60.0, e.reset_epoch - time.time()), 1800.0)
+                self._discovery_blocked_until = now + wait
+                logger.warning(
+                    "[xchat] conversation list throttled — polling %d known conversation(s) "
+                    "directly for the next %.0fs",
+                    len(self._conversations),
+                    wait,
+                )
+        if not self._conversations:
+            raise RuntimeError(
+                "conversation list throttled and no known conversations to fall back on"
+            )
+        # No head ids without the list: every known conversation is polled, and
+        # the cursor check inside _poll_conversation keeps that to one page each.
+        return {}
 
     async def _poll_conversation(self, conv_id: str) -> None:
         assert self._api is not None and self._crypto is not None
@@ -548,7 +832,15 @@ class XChatAdapter(BasePlatformAdapter):
 
         # Process oldest-first.
         collected.reverse()
-        await self._register_signing_keys(collected)
+        # A KeyChange is the signal that the participant roster itself moved: refresh the senders'
+        # keys even when they were already seen, or the new version's signing key never reaches the
+        # SDK and every rotated key stays unverifiable (#173).
+        new_key_events = [k for k in key_events_b64 if k not in self._seen_key_events]
+        self._seen_key_events.update(new_key_events)
+        refresh = (
+            _key_change_participants(conv_id, collected, self._bot_user_id) if new_key_events else set()
+        )
+        await self._register_signing_keys(collected, refresh=refresh)
 
         # Verify + cache any conversation-key changes FIRST (after signing
         # keys are registered — an unverifiable KeyChange is dropped by the
@@ -608,39 +900,143 @@ class XChatAdapter(BasePlatformAdapter):
                 self._set_cursor(conv_id, event_id)
                 continue
 
-            sender_id = str(event.get("sender_id") or item.get("sender_id") or "")
-            # The signature covers the canonical conversation id embedded in
-            # the event — prefer it for replies.
-            canonical_conv = str(event.get("conversation_id") or conv_id)
-            if sender_id == self._bot_user_id and not self._is_owner_self_chat_message(canonical_conv, event):
-                # Our own replies, and the account's messages in its other conversations.
-                self._set_cursor(conv_id, event_id)
-                continue
-            self._cache_event(canonical_conv, event_id, event_b64)
-
-            # Encrypted media attachments: download + decrypt + cache locally
-            # so vision / the agent can read them.
-            media_urls, media_types = await self._fetch_attachments(
-                conv_id, event, item
-            )
-
-            text = message_text(event) or ""
-            if not text and not media_urls:
-                self._set_cursor(conv_id, event_id)
-                continue
-
-            await self._dispatch_inbound(
-                conv_id=canonical_conv,
-                sender_id=sender_id,
-                text=text,
-                message_id=event_id,
-                raw=item,
-                media_urls=media_urls,
-                media_types=media_types,
-                reply_to=self._reply_context(canonical_conv, event),
+            state = self._claim_message(event)
+            if state == "pending":
+                # The stream is dispatching it right now: leave the cursor before it so the
+                # next cycle re-reads it if that dispatch fails and releases the claim.
+                return
+            # A streamed message carries no sequence id, so its read receipt goes out from here.
+            delivered = state == "done" or (
+                await self._deliver_claimed(conv_id, event, event_b64, item, event_id)
             )
             self._set_cursor(conv_id, event_id)
-            await self._maybe_mark_read(conv_id, item)
+            if delivered:
+                await self._maybe_mark_read(conv_id, item)
+
+    def _claim_message(self, event: Dict[str, Any]) -> str:
+        """Claim a decrypted message for dispatch: ``new`` (caller dispatches), ``pending`` or
+        ``done`` (the other intake has it). Synchronous, so a check and claim never interleave."""
+        message_id = str(event.get("id") or "")
+        if not message_id:
+            return "new"
+        key = f"{event.get('type')}:{message_id}"
+        if key in self._message_claims:
+            return "done" if self._message_claims[key] else "pending"
+        self._message_claims[key] = False
+        if len(self._message_claims) > DEDUP_MAX_SIZE:
+            for old in [k for k, done in self._message_claims.items() if done][: DEDUP_MAX_SIZE // 2]:
+                del self._message_claims[old]
+        return "new"
+
+    async def _deliver_claimed(
+        self,
+        conv_id: str,
+        event: Dict[str, Any],
+        event_b64: str,
+        raw: Dict[str, Any],
+        message_id: str,
+    ) -> bool:
+        """Dispatch a message this intake claimed; a failed dispatch releases the claim."""
+        key = f"{event.get('type')}:{event.get('id') or ''}"
+        try:
+            delivered = await self._deliver_message(conv_id, event, event_b64, raw, message_id)
+        except BaseException:
+            self._message_claims.pop(key, None)
+            raise
+        if key in self._message_claims:
+            self._message_claims[key] = True
+        return delivered
+
+    async def _deliver_message(
+        self,
+        conv_id: str,
+        event: Dict[str, Any],
+        event_b64: str,
+        raw: Dict[str, Any],
+        message_id: str,
+    ) -> bool:
+        """Dispatch one decrypted message; False when it is filtered out (own message, empty)."""
+        sender_id = str(event.get("sender_id") or raw.get("sender_id") or "")
+        # The signature covers the canonical conversation id embedded in
+        # the event — prefer it for replies.
+        canonical_conv = str(event.get("conversation_id") or conv_id)
+        if sender_id == self._bot_user_id and not self._is_owner_self_chat_message(canonical_conv, event):
+            # Our own replies, and the account's messages in its other conversations.
+            return False
+        self._cache_event(canonical_conv, message_id, event_b64)
+
+        # Encrypted media attachments: download + decrypt + cache locally
+        # so vision / the agent can read them.
+        media_urls, media_types = await self._fetch_attachments(conv_id, event, raw)
+
+        text = message_text(event) or ""
+        for url in self._shared_post_urls(event):
+            if url not in text:
+                text = f"{text}\n{url}".strip()
+        if not text and not media_urls:
+            return False
+
+        await self._dispatch_inbound(
+            conv_id=canonical_conv,
+            sender_id=sender_id,
+            text=text,
+            message_id=message_id,
+            raw=raw,
+            media_urls=media_urls,
+            media_types=media_types,
+            reply_to=self._reply_context(canonical_conv, event),
+        )
+        return True
+
+    # -- Activity stream intake ----------------------------------------------------
+
+    def _on_stream_state(self, connected: bool) -> None:
+        # Up: one poll now covers the gap the stream cannot replay. Down: back to the normal cadence.
+        self._poll_wake.set()
+
+    async def _on_stream_event(self, payload: Dict[str, Any]) -> None:
+        """One ``chat.received`` payload: the events-endpoint ciphertext plus any inline KeyChange."""
+        assert self._crypto is not None
+        conv_id = self._watch_conversation(str(payload.get("conversation_id") or ""))
+        if not conv_id:
+            return
+        item = {"sender_id": str(payload.get("sender_id") or ""), "conversation_id": conv_id}
+        key_change = payload.get("conversation_key_change_event")
+        refresh: set = set()
+        if key_change and key_change not in self._seen_key_events:
+            self._seen_key_events.add(key_change)
+            refresh = _key_change_participants(conv_id, [item], self._bot_user_id)
+        await self._register_signing_keys([item], refresh=refresh)
+        if key_change:
+            self._absorb_key_batch(conv_id, [key_change], label="stream key-change")
+        event_b64 = payload["encoded_event"]
+        try:
+            event = self._crypto.decrypt_one(event_b64, self._conversation_keys.get(_conv_key(conv_id)) or None)
+        except Exception as e:
+            logger.warning("[xchat] stream decrypt failed conv=%s: %s", conv_id, e)
+            return
+        if event.get("type") not in ("Message", "MessageEdit"):
+            return
+        if self._claim_message(event) == "new":
+            message_id = str(payload.get("id") or event.get("id") or "")
+            await self._deliver_claimed(conv_id, event, event_b64, payload, message_id)
+
+    def _watch_conversation(self, conversation_id: str) -> str:
+        """The poll's id for a streamed conversation, adding a new one to the poll set ('' when
+        it is outside the pinned set)."""
+        key = _conv_key(conversation_id)
+        if not key:
+            return ""
+        for known in self._conversations:
+            if _conv_key(known) == key:
+                return known
+        if self._pinned_conversations:
+            return ""
+        self._conversations.add(key)
+        if self._initial_discovery_done:
+            self._live_conversations.add(key)
+        self._persist_conversations()
+        return key
 
     def _is_owner_self_chat_message(self, conv_id: str, event: Dict[str, Any]) -> bool:
         """A message the account owner typed in their self-chat (not one Hermes sent)."""
@@ -649,8 +1045,12 @@ class XChatAdapter(BasePlatformAdapter):
         message_id = str(event.get("id") or "")
         if message_id in self._sent_ids:
             return False
-        # Cron / `hermes send` deliveries come from other processes: re-read their record.
-        self._sent_ids = set(_load_sent_ids())
+        # Cron / `hermes send` deliveries come from other processes: re-read their record. A file
+        # that cannot be read right now keeps the ids we already hold instead of forgetting them.
+        try:
+            self._sent_ids = set(_read_sent_ids())
+        except OSError:
+            logger.debug("[xchat] sent-id file unreadable; keeping the ids already loaded", exc_info=True)
         return bool(message_id) and message_id not in self._sent_ids
 
     def resolved_allowlist_user_ids(self) -> Set[str]:
@@ -677,6 +1077,7 @@ class XChatAdapter(BasePlatformAdapter):
         keys = (batch.get("conversation_keys") or {}).get("keys") or {}
         if keys:
             self._conversation_keys.setdefault(_conv_key(conv_id), {}).update(keys)
+            _save_conversation_keys(self._conversation_keys)
         latest = batch.get("latest_key_version")
         if latest:
             self._latest_key_version[_conv_key(conv_id)] = str(latest)
@@ -701,6 +1102,28 @@ class XChatAdapter(BasePlatformAdapter):
             "text": reply.get("message_text"),
             "author_id": str(reply.get("sender_id") or "") or None,
         }
+
+    @staticmethod
+    def _shared_post_urls(event: Dict[str, Any]) -> List[str]:
+        """URLs of posts shared into the chat, in attachment order.
+
+        A shared post arrives as an attachment whose only key is ``post``
+        (``post_url``, ``rest_id``, ``attachment_id``), sent from the share
+        sheet. The media path keeps only attachments carrying a
+        ``media_hash_key``, so without this the post is decrypted and then
+        discarded, and the agent sees the typed comment with no referent.
+        """
+        content = event.get("content")
+        if not isinstance(content, dict):
+            return []
+        raw = content.get("attachments") or []
+        urls: List[str] = []
+        for att in raw if isinstance(raw, (list, tuple)) else []:
+            post = att.get("post") if isinstance(att, dict) else None
+            url = post.get("post_url") if isinstance(post, dict) else None
+            if isinstance(url, str) and url.startswith("https://") and url not in urls:
+                urls.append(url)
+        return urls
 
     async def _fetch_attachments(
         self, conv_id: str, event: Dict[str, Any], item: Dict[str, Any]
@@ -807,20 +1230,31 @@ class XChatAdapter(BasePlatformAdapter):
         for eid, _ in items[: len(items) // 2]:
             self._seen_event_ids.pop(eid, None)
 
-    async def _register_signing_keys(self, events: List[Dict[str, Any]]) -> None:
-        """Fetch new senders' public keys into the SDK's signing-key store."""
+    async def _register_signing_keys(
+        self, events: List[Dict[str, Any]], refresh: Optional[set] = None
+    ) -> None:
+        """Fetch public keys for new senders, plus *refresh* senders unconditionally."""
         assert self._api is not None and self._crypto is not None
+        refresh = set(refresh or ())
         senders = {
             str(e.get("sender_id")) for e in events if e.get("sender_id")
-        } | {self._bot_user_id}
-        senders -= self._known_senders
+        } | {self._bot_user_id} | refresh
+        senders -= self._known_senders - refresh
         for sender_id in senders:
             try:
-                for pk in await self._api.get_public_keys(sender_id):
+                known = {
+                    (k.get("user_id"), k.get("public_key_version"))
+                    for k in self._signing_keys
+                }
+                rows = await self._api.get_public_keys(sender_id)
+                for pk in rows:
+                    version = str(pk.get("public_key_version") or "")
+                    if (sender_id, version) in known:
+                        continue
                     self._signing_keys.append(
                         {
                             "user_id": sender_id,
-                            "public_key_version": str(pk.get("public_key_version") or ""),
+                            "public_key_version": version,
                             "public_key": pk.get("signing_public_key") or "",
                             "identity_public_key": pk.get("public_key") or "",
                             "identity_public_key_signature": pk.get("identity_public_key_signature") or "",
@@ -1192,6 +1626,7 @@ async def _standalone_send(
 
     api = XChatApi(
         access_token,
+        on_token_refresh=persist_rotated_tokens,
         refresh_token=(extra.get("refresh_token") or os.getenv("XCHAT_REFRESH_TOKEN", "")).strip(),
         client_id=(extra.get("client_id") or os.getenv("XCHAT_CLIENT_ID", "")).strip(),
         client_secret=(extra.get("client_secret") or os.getenv("XCHAT_CLIENT_SECRET", "")).strip(),
@@ -1244,27 +1679,57 @@ async def _standalone_send(
                 crypto.set_signing_keys(signing_keys)
             try:
                 batch = crypto.decrypt_batch(events_b64)
+                verified_versions: Set[str] = set()
                 for m in batch.get("messages") or []:
-                    conv = (m.get("event") or {}).get("conversation_id")
-                    if conv:
+                    ev = m.get("event") or {}
+                    conv = ev.get("conversation_id")
+                    if conv and canonical == chat_id:
                         canonical = str(conv)
-                        break
+                    # chatxdk 0.4.x names the version ``key_version``, 0.8.x
+                    # ``conversation_key_version``.
+                    kc_version = ev.get("conversation_key_version") or ev.get("key_version")
+                    if ev.get("type") == "KeyChange" and ev.get("verified") is True and kc_version:
+                        verified_versions.add(str(kc_version))
                 conv_keys = (batch.get("conversation_keys") or {}).get("keys") or {}
+                # Only treat a backlog key as usable when decrypt_batch emitted
+                # a verified KeyChange event for it: chat_xdk returns raw keys
+                # in conversation_keys even when signature verification fails,
+                # while encrypt_text() only uses its verified-key cache.
+                verified_keys = {
+                    str(ver): key
+                    for ver, key in conv_keys.items()
+                    if key and str(ver) in verified_versions
+                }
                 latest = batch.get("latest_key_version")
-                if conv_keys:
-                    if latest and str(latest) in conv_keys:
+                if verified_keys:
+                    if latest and str(latest) in verified_keys:
                         raw_key_version = str(latest)
                     else:
                         try:
-                            raw_key_version = max(conv_keys, key=lambda v: int(v))
+                            raw_key_version = max(verified_keys, key=lambda v: int(v))
                         except (ValueError, TypeError):
-                            raw_key_version = next(iter(conv_keys))
-                    raw_key = conv_keys[raw_key_version]
+                            raw_key_version = next(iter(verified_keys))
+                    raw_key = verified_keys[raw_key_version]
             except Exception as e:
                 logger.debug("[xchat] standalone backlog decrypt: %s", e)
 
         explicit_key: Optional[bytes] = None
         explicit_key_version: Optional[str] = None
+
+        # Ensure a verified conversation key exists before encrypting/uploading
+        # media. For a bare user id with no verified backlog key, perform the
+        # conversation-key handshake upfront so attachments and the message
+        # both use the fresh key and canonical conversation id.
+        if raw_key is None and _is_bare_user_id(chat_id):
+            try:
+                init = await _initiate_conversation(api, crypto, user_id, chat_id)
+            except (XChatApiError, ValueError) as e:
+                return {"error": f"xchat: conversation-key handshake failed: {e}"}
+            canonical = init["conversation_id"] or chat_id
+            explicit_key = init["conversation_key"]
+            explicit_key_version = init["conversation_key_version"]
+            raw_key = explicit_key
+            raw_key_version = explicit_key_version
 
         # Encrypt + upload media attachments (needs the RAW conversation key).
         attachments: List[Dict[str, Any]] = []
@@ -1298,16 +1763,20 @@ async def _standalone_send(
         if media_errors:
             logger.warning("[xchat] standalone media skipped: %s", "; ".join(media_errors))
 
-        try:
+        if explicit_key is not None:
             body = crypto.encrypt_text(
-                canonical, message, attachments=attachments or None
+                canonical,
+                message,
+                attachments=attachments or None,
+                conversation_key=explicit_key,
+                conversation_key_version=explicit_key_version,
             )
-        except ValueError:
-            # No verified conversation key. For a bare recipient user id
-            # (brand-new 1:1), perform the conversation-key handshake:
-            # verify both parties' key bindings, wrap a fresh key for each,
-            # and POST it — then encrypt under the raw key directly.
-            if not _is_bare_user_id(chat_id):
+        else:
+            try:
+                body = crypto.encrypt_text(
+                    canonical, message, attachments=attachments or None
+                )
+            except ValueError:
                 return {
                     "error": (
                         "xchat: no verified conversation key — the target must have "
@@ -1315,28 +1784,20 @@ async def _standalone_send(
                         "recipient's bare user id to start a new one"
                     )
                 }
-            try:
-                init = await _initiate_conversation(api, crypto, user_id, chat_id)
-            except (XChatApiError, ValueError) as e:
-                return {"error": f"xchat: conversation-key handshake failed: {e}"}
-            canonical = init["conversation_id"] or chat_id
-            explicit_key = init["conversation_key"]
-            explicit_key_version = init["conversation_key_version"]
-            body = crypto.encrypt_text(
-                canonical,
-                message,
-                conversation_key=explicit_key,
-                conversation_key_version=explicit_key_version,
-            )
         _remember_sent(str(body.get("message_id") or ""))
         out = await api.send_message(canonical, body)
         data = out.get("data") or {}
-        return {
+        result: Dict[str, Any] = {
             "success": True,
             "platform": "xchat",
             "chat_id": canonical,
             "message_id": str(data.get("message_id") or body.get("message_id") or ""),
         }
+        if attachments:
+            result["media_delivered"] = True
+        if media_errors:
+            result["warnings"] = list(media_errors)
+        return result
     except XChatApiError as e:
         return {"error": f"xchat standalone send failed: {e}"}
     except Exception as e:
@@ -1403,7 +1864,10 @@ async def _initiate_conversation(
             }
         )
 
-    prepared = crypto.prepare_conversation_key_change(participants)
+    # The SDK derives a 1:1 id from two distinct users and refuses a self-chat's single one, so name
+    # the self-chat in the SDK's own ``A:B`` form.
+    self_chat_id = f"{bot_user_id}:{recipient_id}" if bot_user_id == recipient_id else None
+    prepared = crypto.prepare_conversation_key_change(participants, conversation_id=self_chat_id)
     resp = await api.add_conversation_keys(recipient_id, prepared["body"])
     data = resp.get("data") or {}
     return {

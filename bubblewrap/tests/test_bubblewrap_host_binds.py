@@ -207,6 +207,29 @@ def test_read_only_bind_from_inside_the_writable_directory_stops_the_build(home,
     assert str(home / "project") in str(exc.value)
 
 
+def test_setup_reports_a_refused_bind_before_any_command_runs(home, host_dir, monkeypatch):
+    """#453: probe() and doctor name the refused entry when the backend is set up, not as every
+    command's failure, and the check records no writable root for the sandboxes built after it."""
+    from bubblewrap_plugin import BubblewrapProvider
+
+    data = home / "project" / "data"
+    data.mkdir()
+    mnt = host_dir / "mnt"
+    mnt.mkdir()
+    monkeypatch.setenv("TERMINAL_CWD", str(home / "project"))
+    settings = {"binds": [{"src": str(data), "dest": str(mnt)}]}
+    provider = BubblewrapProvider(get_config=lambda key, default=None: settings.get(key, default))
+    recorded = {key: set(value) for key, value in sandbox._WRITABLE_ROOTS.items()}
+    status, detail = provider.probe()
+    assert status == "needs_setup"
+    assert "binds entry" in detail and str(data) in detail
+    rows = {name: (ok, text) for ok, name, text in provider.doctor_checks()}
+    assert rows["bubblewrap settings"][0] is False and str(data) in rows["bubblewrap settings"][1]
+    assert {key: set(value) for key, value in sandbox._WRITABLE_ROOTS.items()} == recorded
+    settings["binds"] = []
+    assert provider.probe() == ("ready", "")
+
+
 def test_read_only_bind_deep_in_the_writable_directory_is_not_left_writable(home):
     """Bound at its own path two levels down, the file is a "protect this" bind a command could swap."""
     protected = home / "project" / "sub" / "protected.txt"

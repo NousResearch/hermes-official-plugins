@@ -27,6 +27,17 @@ _POLL_S = .1
 _BEAT_S = 1.0
 
 
+class SlotCapacityCancelled(RuntimeError):
+    """``Client.cancel()`` (Hermes' stale watchdog, or an interrupt) stopped a call still queued behind a full
+    ``max_concurrent`` pool. It is the plugin's cancel error, classified as a timeout like any cancel; the message
+    also names the cap that kept the call from starting (#475)."""
+
+    def __init__(self, running, limit):
+        self.running, self.limit = running, limit
+        super().__init__(f'Claude request cancelled while waiting for a free Claude Code slot ({running} running, '
+                         f'max_concurrent {limit}). Raise the plugin setting max_concurrent to run more at once.')
+
+
 class _Waiter:
     """Compared by identity: two waiters with the same limit are still two places in the queue."""
     __slots__ = ('limit',)
@@ -97,6 +108,8 @@ def acquire(limit, cancelled, timeout, beat):
                     logger.info('Claude Code call started after waiting %.1f s for a free slot', waited)
                 return slot
             if cancelled.is_set():
+                if running >= limit:
+                    raise SlotCapacityCancelled(running, limit)
                 raise RuntimeError('Claude request cancelled')
             if waited >= timeout:
                 raise TimeoutError(f'Claude request timed out after {waited:.0f} s waiting for a free Claude Code '

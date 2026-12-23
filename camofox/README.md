@@ -122,6 +122,63 @@ Headed login, then headless reuse:
    `CAMOFOX_ADMIN_KEY` is unset: shut Node down gracefully instead, then start Camofox again.
 4. Set `interactive.mode` to `off`, restart Camofox, and start a new Hermes browser task.
 
+## Scheduled agents keep their own identity
+
+A cron job is an agent that outlives one run, so it can get a Camofox identity of its own instead of
+borrowing the profile's: the `userId` is derived from the job id (`cron:<job_id>`, the stable half of
+the `cron:<job_id>:<execution_id>` task id), so every fire lands in the same browser profile with the
+cookies the previous fire left. The identity is derived, never stored, so nothing drifts or
+duplicates, and one-off tasks (interactive chats, subagents) never inherit a job's profile.
+
+It is **off by default** — it puts a job's cookies on disk, so turn it on deliberately:
+
+```yaml
+browser:
+  camofox:
+    durable_agent_identity: true
+```
+
+With it on, a scheduled agent's `userId` is no longer the profile-scoped one, so a job that was
+signed in through `managed_persistence` starts signed out once and keeps its own login after that.
+Add `adopt_existing_tab: true` if you also want each fire to reuse the job's own tab instead of
+opening a new one.
+
+The identity has no lifecycle of its own: it goes away when you delete the agent and forget it.
+
+```bash
+hermes camofox identity <job_id>     # closes that job's Camofox session (tabs included)
+```
+
+Run that after `hermes cron remove <job_id>`: the plugin API has no cron-removal hook, so teardown is
+an explicit step rather than an automatic one.
+
+**The profile directory stays.** The Camofox server owns the on-disk profile (one directory per
+`userId` under its profile dir — `CAMOFOX_PROFILE_DIR` on the server, `~/.camofox/profiles` by
+default) and exposes no endpoint that deletes one; `DELETE /sessions/<userId>` closes tabs and
+checkpoints state, it does not erase it. So Hermes closes the session through the API and leaves the
+directory alone rather than guessing at the server's private layout: to drop the cookies as well,
+remove that `userId`'s directory by hand after the session is closed.
+
+## Is a site still signed in?
+
+Persisted cookies expire and sites log you out; an unattended job usually only finds out when the
+task fails mid-run. `hermes camofox signed-in` answers that beforehand, read-only, without
+navigating to the site (a command you or a script run, not a tool the agent sees). Like cookie
+import it needs `CAMOFOX_API_KEY`, which the server's storage-state route checks, and it refuses a
+plain-HTTP `CAMOFOX_URL` on a remote host (the export carries every cookie value) unless
+`browser.camofox.allow_insecure_transport` is `true`:
+
+```bash
+hermes camofox signed-in github.com
+# Signed in: yes — 4 cookie(s) for this origin, earliest expiry 2026-12-01T10:00:00Z (cookie _gh_sess)
+```
+
+It reports the live cookies for the origin — names only, never values — how many, and when the
+earliest expires; expired cookies never count as signed in. With no active Camofox session for the
+profile the answer is `unknown`; add `--open-session` to load the persisted profile first (it opens
+one about:blank tab in that profile). `--user-id` checks a scheduled agent's profile instead of
+this one.
+
 ## Externally managed sessions
 
 When another app drives the visible Camofox browser, Hermes can work inside that same identity:
@@ -168,7 +225,9 @@ ephemeral identity they last only while the same Camofox session lives.
 | `browser.command_timeout` | `30` | Per-request timeout in seconds (floor 5; navigation allows 60). |
 | `browser.snapshot_threshold` | `15000` | Snapshots longer than this are cut at a line boundary; the full tree is saved under `cache/web` and the cut says how to page it with `read_file`. |
 | `browser.restrict_evaluate` | `false` | Refuse `browser_console(expression=...)` that names sensitive primitives (cookies, storage, network calls). `browser.allow_unsafe_evaluate: true` overrides it. |
+| `browser.camofox.allow_insecure_transport` | `false` | Let `browser_vault` send a password over plain HTTP to a non-loopback `CAMOFOX_URL`. Only `true` (a YAML boolean) enables it. |
 | `browser.camofox.cookies_dir` | `~/.camofox/cookies` | Where `browser_import_cookies` reads cookie files. |
+| `browser.camofox.durable_agent_identity` | `false` | Give each scheduled agent (cron job) a Camofox profile of its own, derived from the job id. Off by default: see "Scheduled agents keep their own identity". |
 | `auxiliary.camofox_vision.*` | inherits `auxiliary.vision` | Model used by `browser_vision`. |
 
 Navigation refuses URLs that carry a Hermes secret, cloud-metadata endpoints, and hosts in your
@@ -193,16 +252,11 @@ plugin seam yet. Each is imported at its point of use:
 | `agent.redact.redact_sensitive_text`, `agent.redact._PREFIX_RE` | secret redaction in tool output; refusing URLs that embed a secret |
 | `tools.credential_files.to_agent_visible_cache_path` | the stored-snapshot path as the agent's file tools see it (Docker/SSH terminals) |
 
-Vault fill (`browser_vault` filling a login form) reaches the Camofox tab on Hermes cores that have
-the browser page backend seam (`ctx.register_browser_page_backend`): the vault reads the tab's origin,
-inspects the form and writes the password through Camofox's `/tabs/<id>/evaluate`, with the same
-exact-origin checks as on a CDP browser. It only fills a tab `browser_navigate` already opened (it
-never opens one), and sends the password only when `CAMOFOX_URL` is loopback or HTTPS. A value the
-vault filled shows as `«redacted-vault-secret»` in `browser_snapshot`. On older cores, type
-credentials with `browser_type`. Snapshots also mask values that look like secrets (API keys,
-tokens), but Camoufox prints every other filled field's value and does not mark which field is a
-password: a plain password typed into the page (by the agent, or by you over VNC) shows up in
-`browser_snapshot` and the navigate result.
+Vault fill (`browser_vault`) fills login forms on Camofox tabs via `/tabs/<id>/evaluate` using exact-origin checks. It only fills tabs previously opened by `browser_navigate` and, by default, only sends credentials over HTTPS or loopback HTTP.
+
+To allow plain HTTP to other hosts (e.g., over a container network), set `browser.camofox.allow_insecure_transport: true` in `config.yaml`. The password then crosses that network unencrypted.
+
+Values filled by the vault appear as `«redacted-vault-secret»` in `browser_snapshot`. On older cores, use `browser_type` instead. Note that plain credentials typed manually or via `browser_type` are not masked and will appear in snapshots.
 
 ## License
 

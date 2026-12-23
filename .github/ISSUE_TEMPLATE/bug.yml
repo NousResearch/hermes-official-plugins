@@ -8,8 +8,35 @@ body:
     attributes:
       label: Plugin
       options:
+        - accent-picker
+        - advanced-delegation
+        - agent-importers
+        - blender
+        - bubblewrap
+        - camofox
+        - claude-subscription-directsdk
+        - elevenlabs-music
+        - elevenlabs-sound-effects
+        - feishu
+        - google
+        - google-meet
+        - hermes-mobile-app-connector
+        - hermes-security
         - homeassistant
+        - langfuse
+        - mcp-serve
+        - memory-wiki
+        - meshy
+        - qqbot
+        - rea
+        - singularity
+        - snyk
         - spotify
+        - teams-pipeline
+        - touchdesigner
+        - weixin
+        - xchat
+        - other / repo-wide
     validations:
       required: true
   - type: textarea

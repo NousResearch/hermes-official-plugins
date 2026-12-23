@@ -52,8 +52,9 @@ changes.
 In chat, ask something like "scan this repo for security issues". Or open the
 **Security** page in Desktop, choose **New scan**, and fill in:
 
-1. **Repository:** a folder on the machine running Hermes. Pick a recent one,
-   use **Browse…**, or clone one with **From URL…**.
+1. **Repository:** a folder on the machine running Hermes. Pick a recent one
+   or one of your Hermes projects, use **Browse…**, or clone one with
+   **From URL…**.
 2. **What to scan:** **Whole codebase** or **Only my changes**. Only my changes
    means your uncommitted work, or your branch compared with the default branch.
    The plugin picks whichever applies.
@@ -77,7 +78,9 @@ trusted. Then it reviews the code, checks each candidate against the code (and
 with tests, if you allowed them), and traces whether an attacker can actually
 reach it. You don't need to install a scanner, because the review is done by the
 model. Vendored code, symlinks, special files, and files over 8 MB are skipped,
-and the report lists them.
+and the report lists them. An unreadable subfolder is listed as a coverage gap;
+the review continues through readable siblings, but cannot report full coverage.
+If the repository root itself cannot be enumerated, preparation still fails.
 
 The work is split by folder into chunks of about 4,000 lines, roughly what one
 reviewer can read at once. One more reviewer looks across the whole scope for

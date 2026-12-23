@@ -79,11 +79,20 @@ def _open_turn(mod, session="s1", platform="cli"):
     )
 
 
+# The deployment labels (service, opt-in host) ride on every trace, roots and children
+# alike; these tests are about attribution, so compare the propagated metadata without them.
+_DEPLOYMENT_LABELS = ("service", "host")
+
+
+def _identity(metadata):
+    return {k: v for k, v in metadata.items() if k not in _DEPLOYMENT_LABELS}
+
+
 def test_default_profile_is_named(traced):
     mod, roots, propagated, _ = traced
     _open_turn(mod)
     assert roots[0]["metadata"]["profile"] == "default"
-    assert propagated[0]["metadata"] == {"profile": "default"}
+    assert _identity(propagated[0]["metadata"]) == {"profile": "default"}
 
 
 def test_routed_turn_names_the_served_profile_not_the_launch_one(traced, monkeypatch):
@@ -98,7 +107,29 @@ def test_routed_turn_names_the_served_profile_not_the_launch_one(traced, monkeyp
     finally:
         reset_hermes_home_override(token)
     assert roots[0]["metadata"]["profile"] == "arkana"
-    assert propagated[0]["metadata"] == {"profile": "arkana"}
+    assert _identity(propagated[0]["metadata"]) == {"profile": "arkana"}
+
+
+def test_routed_profile_traces_into_its_own_langfuse_environment(traced, monkeypatch):
+    """Each profile's client gets the profile's name as its Langfuse environment (not the shared
+    ``default``), and an environment the profile sets itself still wins."""
+    mod, _, _, home = traced
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    built = []
+    monkeypatch.setattr(mod, "Langfuse", lambda **kw: built.append(kw) or object())
+    keys = {"HERMES_LANGFUSE_PUBLIC_KEY": "pk-lf-0a1b2c3d", "HERMES_LANGFUSE_SECRET_KEY": "sk-lf-4e5f6a7b"}
+    (home / "profiles" / "ops").mkdir()
+    for name, secrets in (("arkana", keys), ("ops", {**keys, "HERMES_LANGFUSE_ENV": "staging"})):
+        home_token, scope_token = set_hermes_home_override(str(home / "profiles" / name)), set_secret_scope(secrets)
+        try:
+            mod._build_client()
+        finally:
+            reset_secret_scope(scope_token)
+            reset_hermes_home_override(home_token)
+    assert [kw.get("environment") for kw in built] == ["arkana", "staging"]
 
 
 def test_kanban_worker_trace_names_its_board_task_and_run(traced, monkeypatch):
@@ -109,7 +140,7 @@ def test_kanban_worker_trace_names_its_board_task_and_run(traced, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
     _open_turn(mod)
     assert roots[0]["metadata"]["kanban_task_id"] == "t_8f2c" and roots[0]["metadata"]["kanban_run_id"] == "42"
-    assert propagated[0]["metadata"] == {"profile": "default", "kanban_task_id": "t_8f2c", "kanban_run_id": "42"}
+    assert _identity(propagated[0]["metadata"]) == {"profile": "default", "kanban_task_id": "t_8f2c", "kanban_run_id": "42"}
 
 
 # Platform / trigger / cron-job tags (hermes-agent#102755, #74930, #88502).
@@ -250,7 +281,7 @@ def test_gateway_turn_is_attributed_to_its_sender(opted_in):
     assert roots == []  # the turn-scoped hook must still not open an orphan root
     _open_turn(mod, platform="matrix")
     assert propagated[0]["user_id"] == "@alice:example.org"
-    assert propagated[0]["metadata"] == {"profile": "default"}
+    assert _identity(propagated[0]["metadata"]) == {"profile": "default"}
 
 
 def test_senderless_turn_leaves_user_unset(opted_in):
@@ -291,7 +322,7 @@ def test_sender_stash_is_bounded(opted_in, monkeypatch):
     mod._SENDER_BY_TURN.clear()
     for i in range(10):
         mod.on_pre_llm_call(session_id="s", turn_id=f"s:t{i}", sender_id=f"u{i}")
-    assert list(mod._SENDER_BY_TURN) == ["s:t6", "s:t7", "s:t8", "s:t9"]
+    assert list(mod._SENDER_BY_TURN) == [mod._profile_attribution_key(f"s:t{i}") for i in range(6, 10)]
 
 
 # Responses API tool items in generation input (hermes-agent#84186).

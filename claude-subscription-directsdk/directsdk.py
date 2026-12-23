@@ -30,23 +30,27 @@ from types import ModuleType, SimpleNamespace
 try:
     from . import concurrency
     from .admission import steer_tail
-    from .model_catalog import accepts_thinking_disable, native_model, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_profile_credential,
-        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, max_concurrent, note_version,
-        observe_rate_limit, version_key, reap_orphaned_refresh_lock, relay, resolve_upstream, session_settings, session_idle_seconds,
-        session_min_rounds, session_tested, session_versions, Upstream)
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
+        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
+        max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
+        resolve_upstream, scrub_hermes_internal_env, session_settings, session_idle_seconds, session_min_rounds, session_tested,
+        session_versions, Upstream)
 except ImportError:
     import concurrency
     from admission import steer_tail
-    from model_catalog import accepts_thinking_disable, native_model, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        ClaudeCodeLoggedOut, INSTALL_HINT, LOGGED_OUT_HINT, _resolve as resolve_claude, apply_config_dir, apply_profile_credential,
-        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, max_concurrent, note_version,
-        observe_rate_limit, version_key, reap_orphaned_refresh_lock, relay, resolve_upstream, session_settings, session_idle_seconds,
-        session_min_rounds, session_tested, session_versions, Upstream)
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
+        apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
+        max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock, relay,
+        resolve_upstream, scrub_hermes_internal_env, session_settings, session_idle_seconds, session_min_rounds, session_tested,
+        session_versions, Upstream)
 
 
 logger = logging.getLogger(__name__)
@@ -64,10 +68,32 @@ def _request_id(value):
     return value if isinstance(value, str) and re.fullmatch(r'req_[A-Za-z0-9_-]{1,124}', value) else None
 
 
+CACHE_WRITE_TIERS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')
+
+
+def cache_write_tiers(usage):
+    """The API's split of a request's cache writes by tier (``usage.cache_creation``), its two counts only.
+
+    A counter native did not report, or reported as anything but a count, stays absent: unknown, never 0.
+    """
+    creation = usage.get('cache_creation')
+    if not isinstance(creation, dict):
+        return {}
+    return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
+
+
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
-    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None):
+    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -77,6 +103,11 @@ class ClaudeAPIError(RuntimeError):
         # Core reads a limit's reopening (epoch seconds) from body['resets_at']; native's own text names a
         # clock time (`resets 3:45pm`) that core cannot parse.
         self.body = {'resets_at': resets_at} if resets_at else None
+        # The rejected window's own headers, where Hermes reads every provider's: a spent plan window moves a pooled
+        # login on this first 429 (retrying the used-up login only repeats the answer). No other header rides along.
+        if plan_window:
+            self.response = SimpleNamespace(status_code=status_code, headers=dict(plan_window), text='',
+                                            json=lambda: {})
 
 
 # The relay records a transport failure as an exception class name (``UpstreamIdle``,
@@ -95,6 +126,14 @@ _TRANSPORT_PHRASES = {
     "LocalProtocolError": "response ended prematurely",
     "IncompleteRead": "response ended prematurely",
     "ConnectionRefusedError": "connection refused",
+    # A plain OSError carries its network errno in the label (admission.failure_label), and a failed name
+    # lookup is socket.gaierror: connect failures, never a disconnect (#549).
+    "ENETUNREACH": "network is unreachable",
+    "ENETDOWN": "network is unreachable",
+    "EHOSTUNREACH": "no route to host",
+    "EHOSTDOWN": "no route to host",
+    "ENETRESET": "connection reset",
+    "gaierror": "getaddrinfo failed",
     "TimeoutError": "timed out",
     "socket.timeout": "timed out",
 }
@@ -109,6 +148,19 @@ def transport_phrase(failure):
 
 class RequestRejected(ValueError):
     """A request this transport cannot serve, refused before Claude Code starts: the same input fails every time."""
+
+
+class ClaudeModelNotFound(RequestRejected):
+    """Another vendor's model id (`gpt-5.1`, `gemini-3-pro`), refused before Claude Code starts.
+
+    Native has no route for it: it would spawn and send the turn upstream only for Anthropic's 404, which core
+    reads as an unknown, retryable error. The profile classifies this type as `model_not_found`.
+    """
+    status_code = 404
+
+    def __init__(self, model):
+        super().__init__(f'Model not found for provider claude-subscription-directsdk-experimental: {model!r} '
+                         'is not a Claude model')
 
 
 # Native's own error codes for errors it answers without a relayed upstream status.
@@ -144,13 +196,32 @@ def obj(value):
     return value
 
 
+_UNPARSED_ARGUMENTS_CAP = 2000
+
+
+def _parse_tool_arguments(args):
+    """Parse tool_calls[].function.arguments; degrade malformed JSON into a bounded dict so history stays sendable."""
+    if not isinstance(args, str):
+        return args
+    try:
+        parsed = json.loads(args)
+    except ValueError as err:
+        logger.warning('Malformed JSON in assistant tool_calls arguments (%s); preserving bounded raw text', err)
+        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}
+    if not isinstance(parsed, dict):
+        # A tool_use input must be an object: a list or scalar would 400 every retry of the same history.
+        logger.warning('Assistant tool_calls arguments are JSON %s, not an object; preserving bounded raw text',
+                       type(parsed).__name__)
+        return {'_unparsed_arguments': args[:_UNPARSED_ARGUMENTS_CAP]}
+    return parsed
+
+
 def projection(message):
     calls = []
     for tc in message.get('tool_calls') or []:
         f = tc['function']
-        args = f['arguments']
         calls.append({'id': tc['id'], 'name': f['name'],
-                      'input': json.loads(args) if isinstance(args, str) else args})
+                      'input': _parse_tool_arguments(f['arguments'])})
     return {'content': (message.get('content') or '').strip(), 'tool_calls': calls}
 
 
@@ -166,6 +237,10 @@ def content_blocks(content):
             result.append(copy.deepcopy(block))
         elif kind == 'image_url':
             url = block['image_url']['url']
+            if not isinstance(url, str):
+                # A malformed value must take the plugin's rejection path, not raise a raw
+                # TypeError/AttributeError/KeyError out of the URL prefix check below.
+                raise RequestRejected('Only base64 data image_url inputs are supported')
             if url[:8].lower().startswith(('http://', 'https://')):
                 # Native routing passes remote URLs through; the transport never fetches. A hint
                 # keeps the turn alive where an error would fail every retry of the same history.
@@ -337,7 +412,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy for the
+    models it answered for."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -377,7 +454,7 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if accepts_thinking_disable(kwargs.get('model')):
+            if accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -385,17 +462,21 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
-    response_format = kwargs.get('response_format', body.pop('response_format', None))
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
+    # Pop the extra_body contract first, then prefer an explicit non-None response_format.
+    # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
+    # the schema when a caller passed response_format=None (a common SDK default).
+    extra_response_format = body.pop('response_format', None)
+    response_format = kwargs.get('response_format') or extra_response_format
     if response_format and response_format.get('type') != 'text':
         if response_format.get('type') != 'json_schema':
             raise RequestRejected('Only json_schema structured output is supported')
@@ -458,6 +539,7 @@ class Request:
         self.cancelled = threading.Event()
         self.admission = None
         self.lock = threading.Lock()
+
 
     def cancel(self):
         self.cancelled.set()
@@ -1005,8 +1087,14 @@ class Native:
         """Hand native the history before the newest frame, one acknowledged frame at a time, then the newest."""
         for index, frame in enumerate(frames):
             frame = copy.deepcopy(frame)
-            if frame['type'] == 'user' and index < len(frames) - 1:
-                frame['shouldQuery'] = False
+            if frame['type'] == 'user':
+                # Every user frame is Hermes' text, never a line typed at native's prompt; native's own SDK mark says
+                # so. Unmarked, native runs a turn that opens with a built-in name (/skills, /help, /cost) as a local
+                # command even under --disable-slash-commands (#550), on replay too, and notes "The user @-mentioned
+                # X" for any @word in a replayed turn, including memory recall Hermes injected (#852).
+                frame = _queried(frame)
+                if index < len(frames) - 1:
+                    frame['shouldQuery'] = False
             self.send(request, frame, timeout)
             while frame.get('shouldQuery') is False:
                 ack = self.receive(request, timeout)
@@ -1156,6 +1244,22 @@ def _rate_limit_summary(event) -> "dict | None":
     return summary
 
 
+def _rejected_rate_limit(event):
+    """Epoch reset and rejected plan-window headers from a rejected ``rate_limit_event``, else ``(None, None)``."""
+    info = event.get('rate_limit_info') if isinstance(event, dict) else None
+    if not isinstance(info, dict) or str(info.get('status') or '').strip().lower() != 'rejected':
+        return None, None
+    raw = info.get('resetsAt')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        return None, None
+    reset = round(raw / 1000 if raw > 1e11 else raw)
+    headers = {'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-reset': str(reset)}
+    claim = str(info.get('rateLimitType') or '').strip()
+    if claim:
+        headers['anthropic-ratelimit-unified-representative-claim'] = claim
+    return reset, headers
+
+
 def _stderr_tail(native_stderr):
     """The first native stderr lines, for the raised error - a gateway-only failure with
     stderr sent to DEVNULL is undiagnosable (#44): the reporter had to patch the plugin to
@@ -1300,6 +1404,40 @@ def _create_private(path):
     return True
 
 
+def _under_git(path):
+    """True when path or a parent holds a `.git` entry, which is how Claude Code decides its "Is a git
+    repository" line: it ignores GIT_CEILING_DIRECTORIES and counts any `.git`, even a broken one.
+    Resolved first, as native's getcwd() sees it."""
+    real = Path(os.path.realpath(path))
+    return any(os.path.lexists(p / '.git') for p in (real, *real.parents))
+
+
+def profile_workdir():
+    """Native's cwd in this profile's Hermes home, or None when it would sit inside a git repo.
+
+    Native names its cwd and whether it is a git repo in the environment block of every request
+    (#385). A folder of our own outside any repo leaves those lines nothing wrong to say, unlike a
+    tempdir under a repo, and Hermes' scratch prune never reaches it. Created one level at a time
+    so a deleted profile's home is never brought back."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        return None
+    path = get_hermes_home() / 'plugin-data' / 'claude-subscription-directsdk' / 'workdir'
+    try:
+        if _under_git(path):
+            return None
+        for level in (path.parent.parent, path.parent):
+            with suppress(FileExistsError):
+                os.mkdir(level)
+        _create_private(path)
+        if not _private_dir(path):
+            return None
+    except OSError:
+        return None
+    return str(path)
+
+
 def shared_workdir():
     """One native cwd for every client of this OS user, or None to fall back to a private one.
 
@@ -1377,11 +1515,24 @@ def process_workdir():
         return _process_cwd
 
 
+def _queried(frame):
+    """A copy of the user frame native answers, marked as Hermes' text, never a command line: native runs a turn that
+    opens with one of its built-in names (/skills, /help, /cost) as a local command even under --disable-slash-commands,
+    and answers with no model request (#550), and notes "The user @-mentioned X" for any @word (#852). Native's own SDK
+    mark for such a message; the text it sends is unchanged. Every user frame native is handed carries it, replayed
+    ones (shouldQuery false) too."""
+    return {**frame, 'text_not_typed': True}
+
+
 class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
 
-    def __init__(self, command=None, args=None, env=None, timeout=180, **_):
+    def __init__(self, command=None, args=None, env=None, timeout=180, api_key=None, **_):
+        # The pooled Claude login core selected (`hermes auth add`), or None for the profile's single login. Core
+        # rebuilds this client with the next row after a usage limit, so one client keeps one login.
+        self._login = pool_login(api_key)
+        self._rejected_console_key = is_console_api_key(api_key)
         # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
         self.api_key = 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
@@ -1402,6 +1553,29 @@ class Client:
         # Not at interpreter exit, when the reaper may no longer run: _kill_draining ends every kept process there.
         weakref.finalize(self, _end_orphan, self._kept).atexit = False
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def effective_output_cap(self, **kwargs):
+        """The output cap ``create(**kwargs)`` will send, for Hermes' prompt-cache warmer.
+
+        The warmer replays only when this is at most the cap it asked for. We report the
+        ``max_tokens`` copied into the request body and ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``.
+        A call with no cap, a non-positive cap, or both limit fields (which ``create``
+        rejects) reports a value above any replay cap, so warming is skipped instead of
+        paying for an unbounded reply. Adaptive thinking is not given extra headroom here:
+        the cap we write is the cap we report.
+        """
+        cap = kwargs.get("max_tokens")
+        completion = kwargs.get("max_completion_tokens")
+        extra = kwargs.get("extra_body") if isinstance(kwargs.get("extra_body"), dict) else {}
+        if cap is not None and completion is not None:
+            return 2**31
+        if completion is not None:
+            cap = completion
+        elif cap is None and type(extra.get("max_tokens")) is int:
+            cap = extra["max_tokens"]
+        if type(cap) is not int or cap < 1:
+            return 2**31
+        return cap
 
     def cancel(self):
         """Fast cross-thread cancellation: signal owned groups; never close caller-thread FDs."""
@@ -1512,8 +1686,9 @@ class Client:
         native.release()
 
     def _workdir(self):
-        """The shared cwd, else the one private cwd of this process."""
-        return shared_workdir() or process_workdir()
+        """The profile's own cwd, else the shared tempdir one, else the one private cwd of this process.
+        Native runs no tools of its own (`--tools ''`): Hermes runs every tool in its own cwd."""
+        return profile_workdir() or shared_workdir() or process_workdir()
 
     def create(self, **kwargs):
         # Hermes' auxiliary seam returns this same object and awaits create. A running loop alone
@@ -1553,15 +1728,20 @@ class Client:
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about its models: this process's one frozen snapshot (the one the
+            # profile sized the context window from), a stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:
                 raise RequestRejected('model is required')
+            if names_foreign_model(kwargs['model']):
+                raise ClaudeModelNotFound(kwargs['model'])
         except BaseException:
             with self._lock:
                 self._requests.discard(request)
             raise
-        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames), request)
+        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames, facts), request)
         if kwargs.get('stream'):
             return stream
         try:
@@ -1572,7 +1752,7 @@ class Client:
         finally:
             stream.close()
 
-    def _run(self, request, kwargs, body, manifest, names, system, frames):
+    def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
         hermes_names = {native: hermes for hermes, native in names.items()}
         native, state, stepping, slot = None, {}, False, None
         try:
@@ -1588,14 +1768,23 @@ class Client:
                 conflicts += [key for key in ('CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY') if env.get(key, '').lower() not in ('', '0', 'false', 'no', 'off')]
                 if conflicts:
                     raise RequestRejected('OAuth provider refuses conflicting native auth/backend overrides: ' + ', '.join(conflicts))
+                # The refusal above saw the inherited overrides; the rest of Hermes' internal
+                # credential names never ride along either (#514): the launch profile's custom
+                # endpoint key_env, HERMES_CUSTOM_*/HERMES_PROVIDER_* keys, GATEWAY_RELAY_* auth,
+                # Tier-1 infrastructure and other-provider credentials.
+                scrub_hermes_internal_env(env)
             # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
             resolved = resolve_claude(self.command, env)
             if resolved is None:
-                raise ClaudeCodeMissing(INSTALL_HINT)
+                raise ClaudeCodeMissing(missing_hint(self.command, env))
+            if self._rejected_console_key:
+                raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
             apply_config_dir(env)
-            if self.env is None:
+            if self._login:
+                apply_pool_login(env, self._login)
+            elif self.env is None:
                 # The serving profile's own token, or none when its claude_config_dir picks the login.
-                apply_profile_credential(env)
+                apply_login(env)
             # A refresh lock an earlier native left mid-refresh would fail this request (claude-code#95236).
             reap_orphaned_refresh_lock(env)
             # Anthropic or the profile's opted-in gateway; an explicit Client(env=...) fixture may name its own.
@@ -1626,14 +1815,21 @@ class Client:
             # Hermes owns memory and instructions. --setting-sources '' leaves auto memory and the managed
             # CLAUDE.md loading, and native would put them in the conversation as a reminder on the user's
             # turn, where Claude reads Claude Code's notes as text smuggled into the user's message (#195).
-            env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1', CLAUDE_CODE_DISABLE_CLAUDE_MDS='1')
+            # Hermes owns context and tools. Native's @path expansion reads a file and injects it
+            # as a synthetic Read result without a Hermes tool call or approval (#467).
+            env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY='1', CLAUDE_CODE_DISABLE_CLAUDE_MDS='1',
+                       CLAUDE_CODE_DISABLE_FILE_MENTIONS='1')
             # One native session per conversation: native names a per-session scratchpad directory in the
             # environment message near the top of every request, so a new session id per spawn moved the cache
             # prefix on every call while feature flags are on.
             session_id = conversation_session_id(system, frames)
             # Everything a native is launched with: a kept one serves a step only while this is unchanged.
+            # Native names its cwd in the environment block of every request: the serving profile's own folder (#385),
+            # which a multiplexed gateway binds per call, so a kept process launched in another folder cannot serve.
             ident = hashlib.sha256(json.dumps([resolved, sorted(env.items()), upstream and [upstream.url, upstream.proxy],
-                                               kwargs['model'], body, system, session_id], default=str).encode()).hexdigest()
+                                               kwargs['model'], native_model(kwargs['model'], facts), body, system, session_id,
+                                               self._workdir()],
+                                              default=str).encode()).hexdigest()
             enabled, cap = session_settings()
             # max_sessions 0 keeps no process for this profile, one kept under a higher cap before included. A resume
             # asks for no place, so the cap is read here, as session_mode is, and not only when a new process asks.
@@ -1681,10 +1877,10 @@ class Client:
                             # always is, so no request shape the self-test did not run reaches upstream unproven. None
                             # built: per-call. A probe that raises still gives the place back (finally below).
                             unproven_first = self._per_call_request(request, env, resolved, upstream, kwargs, body,
-                                                                    manifest, system, frames, timeout, session_id)
+                                                                    manifest, system, frames, timeout, session_id, facts)
                             session = unproven_first is not None
                         native = self._launch(request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, session,
-                                              reservation if session else None, version)
+                                              reservation if session else None, version, facts=facts)
                     finally:
                         # However the launch ended, the reservation is spent: native holds the place now, or nothing does.
                         with _live_lock:
@@ -1707,7 +1903,7 @@ class Client:
                         # Its first resumed request is the first with rows native built itself past the launch's replay,
                         # so no earlier request proves them: it goes upstream only as per-call's own bytes.
                         expected = self._per_call_request(request, env, resolved, upstream, kwargs, body, manifest, system,
-                                                          frames, timeout, session_id)
+                                                          frames, timeout, session_id, facts)
                         # The probe took a while: drop what native echoed of its last step meanwhile, as _resume did.
                         why = 'unproven' if expected is None else None if native.settled() else 'exited'
                         if why:
@@ -1724,13 +1920,13 @@ class Client:
                     native.admission.eager = session_id not in _BUFFER_TOOL_INPUT
                     try:
                         if how[0] == 'user':
-                            native.send(request, how[1], timeout)
+                            native.send(request, _queried(how[1]), timeout)
                         else:
                             if how[0] == 'steer':
                                 # Native reads its stdin in order, so the steer is queued when the results arrive and
                                 # goes up with them in one request (as its own row; the relay puts it back where Hermes
                                 # has it).
-                                native.send(request, how[2], timeout)
+                                native.send(request, _queried(how[2]), timeout)
                             native.deliver(how[1])
                     except TimeoutError:
                         raise  # the step's own deadline passed while native would not read: no replay after it
@@ -1758,11 +1954,24 @@ class Client:
                             logger.warning('claude-subscription-directsdk: Claude Code %s is not on the tested list and '
                                            'its kept process did not send per-call\'s first request; it runs per-call '
                                            'from now on in this Hermes process', native.version)
+                    elif native.admission.transport_retry_used:
+                        # It was native's retry of a request whose connection failed before delivery (#664), which is
+                        # not per-call's request. A one-shot replays the step as per-call runs it, retry included: a
+                        # new kept process would meet the same failure and be replayed again, without end.
+                        session = False
                 except _Doubt as doubt:
                     # Before its request went upstream: this step replays per-call bytes on a fresh one-shot.
                     why, session = doubt.why, False
                 self._restart(native, why)
                 native = None
+        except (ClaudeCodeLoggedOut, ClaudeCodeMissing):
+            # Main's fail-closed refusals (no Claude Code, no login, a Console key, an isolated profile on the shared
+            # login, extra_usage's signed-out answer) come before a kept process is resumed. A per-call client keeps no
+            # process on that login or binary, so neither does this one: the one kept between steps, parked on a tool
+            # call (no idle timer) or idle, ends here. One that a step took is this step's and ends below.
+            if native is None:
+                self._end_session()
+            raise
         finally:
             outcome = state.get('outcome')
             try:
@@ -1781,11 +1990,11 @@ class Client:
                     if stepping and outcome != 'kept':
                         self._stepping = False
 
-    def _per_call_request(self, request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id):
+    def _per_call_request(self, request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, facts=None):
         """The request a per-call step sends for ``frames``, from a one-shot whose relay keeps it and sends nothing
         upstream; None when it could not be had."""
         probe = self._launch(request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, False,
-                             probe=True)
+                             probe=True, facts=facts)
         try:
             probe.replay(request, frames, timeout)
             probe.send(request, None, timeout)
@@ -1802,7 +2011,7 @@ class Client:
         return probe.admission.probed
 
     def _launch(self, request, env, resolved, upstream, kwargs, body, tools, system, frames, timeout, session_id, session, reservation=None,
-                version=None, probe=False):
+                version=None, probe=False, facts=None):
         """Start native for one step: a session (kept for the next step, taking the place ``reservation`` holds in
         ``_live``) or a one-shot (ends after this one)."""
         queried = frames[-1]['message']['content']
@@ -1842,7 +2051,7 @@ class Client:
             mcp = {'hermes': {'type': 'sdk', 'name': 'hermes'}} if session else {}
             limit = ['--allowedTools', 'mcp__hermes'] if session else ['--max-turns', '1']
             # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
-            command = resolved + ['-p', '--model', native_model(kwargs['model']), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *limit, '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps({'mcpServers': mcp})]
+            command = resolved + ['-p', '--model', native_model(kwargs['model'], facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *limit, '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps({'mcpServers': mcp})]
             # Native appends a per-turn effort message at its own level (the CLI default unless
             # --effort is given), which overrides the top-level output_config.effort from the extra body.
             effort = parsed.get('output_config', {}).get('effort')
@@ -1868,7 +2077,7 @@ class Client:
         Returns 'diverged' when the relay refused a kept native's request before it went upstream."""
         admission = native.admission
         assistants, results, stopped, emitted = [], [], False, ''
-        rate_limit = None
+        rate_limit = rejected_reset = rejected_window = None
         tool_stream = _ToolStream(hermes_names)
         native_error = native_error_code = None
         parked = False
@@ -1902,6 +2111,9 @@ class Client:
                     rate_limit = summary
                     if native.observe is None:  # a kept native's reader has fed it already
                         observe_rate_limit(env, summary)
+                reset, window_headers = _rejected_rate_limit(event)
+                if reset is not None:
+                    rejected_reset, rejected_window = reset, window_headers
             elif kind == 'stream_event':
                 event = event['event']
                 if event['type'] == 'message_stop':
@@ -1953,7 +2165,12 @@ class Client:
         if admission.used:
             if admission.status != 200 or not admission.capture.complete:
                 # Native's last error is the admission denial; name the first attempt's outcome so reports are diagnosable.
-                first = f'first upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + (f', relay failure {admission.failure}' if admission.failure else '') + f', native retries denied: {admission.denied}'
+                failure = ''
+                if admission.failure:
+                    failure = f', relay failure {admission.failure}'
+                    if admission.failure_source:
+                        failure += f' during {admission.failure_source}'
+                first = f'first upstream attempt: status {admission.status}, capture ' + ('complete' if admission.capture.complete else 'incomplete') + failure + f', native retries denied: {admission.denied}'
                 if admission.error_text():
                     first += ', upstream said: ' + admission.error_text()[:500]
                 # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
@@ -1963,7 +2180,8 @@ class Client:
                 if phrase and phrase not in message.lower():
                     # Keep the transport class visible to core's message-based classifier.
                     message += f' [{phrase}]'
-                raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at)
+                raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
+                                     plan_window=admission.plan_window)
             assistants = [admission.capture.message]
             stopped = True
         native_failure_handled = admission.denied or (admission.used and assistants[0].get('stop_reason') == 'refusal')
@@ -1975,8 +2193,20 @@ class Client:
                 home = env.get('HOME') or env.get('USERPROFILE')
                 login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
                 native.err_drain.join(timeout=1)
-                raise ClaudeCodeLoggedOut(f'{LOGGED_OUT_HINT} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}')
-            raise ClaudeAPIError('Native API error: ' + native_error, NATIVE_ERROR_STATUS.get(str(native_error_code)))
+                # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
+                # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
+                if (self._login and pool_has_another_login(self._login)
+                        and login_confirmed_signed_in(resolved, env)):
+                    raise ClaudeAPIError(
+                        f'Native authentication error (login verified signed in; native: {native_error}; '
+                        f'cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}', 401)
+                hint = logged_out_message(resolved[0], env.get('CLAUDE_CONFIG_DIR'), pooled=bool(self._login))
+                raise ClaudeCodeLoggedOut(f'{hint} (native: {native_error}; cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}', hint)
+            native_status = NATIVE_ERROR_STATUS.get(str(native_error_code))
+            if native_error_code == 'rate_limit' and rejected_reset is not None:
+                raise ClaudeAPIError('Native API error: ' + native_error, native_status,
+                                     resets_at=rejected_reset, plan_window=rejected_window)
+            raise ClaudeAPIError('Native API error: ' + native_error, native_status)
         if not assistants or not stopped or not (parked or len(results) == 1):
             native.err_drain.join(timeout=1)
             raise RuntimeError('Incomplete native response: assistant, message_stop and one result required' + _stderr_tail(native.stderr))
@@ -2046,6 +2276,10 @@ class Client:
         normalized_usage = {'prompt_tokens': inp, 'completion_tokens': usage['output_tokens'], 'total_tokens': inp + usage['output_tokens'], 'prompt_tokens_details': {'cached_tokens': usage.get('cache_read_input_tokens', 0)}, 'cache_creation_input_tokens': usage.get('cache_creation_input_tokens', 0), 'native_usage': usage,
                             'completion_tokens_details': {'reasoning_tokens': usage.get('output_tokens_details', {}).get('thinking_tokens', 0)},
                             'native_cost': {'total_cost_usd': spent, 'modelUsage': final.get('modelUsage')}}
+        # The tier each cache write was granted at, where core reads it: Hermes sends this route no cache marker,
+        # so without it /context can only assume 30 minutes.
+        if tiers := cache_write_tiers(usage):
+            normalized_usage['cache_creation'] = tiers
         normalized_usage['native_admission'] = {'upstream_requests': int(admission.used), 'blocked_requests': admission.denied, 'request_id': admission.request_id}
         if rate_limit:
             normalized_usage['native_admission']['rate_limit'] = rate_limit
@@ -2061,8 +2295,11 @@ class Client:
         # Fast return removes these per-request files while native drains: safe on POSIX;
         # ignore_cleanup_errors already tolerates files still held open on Windows.
         # Kept only when native holds exactly the history Hermes will send next: a clean step through the relay, every
-        # call parked on Hermes, nothing native answered itself.
+        # call parked on Hermes, and nothing native answered itself (a call whose arguments only parse leniently, #538).
+        # A turn that opens with '/' is kept too: per-call marks every frame it replays (#996), so its later steps send
+        # the turn as Hermes wrote it, as the kept process holds it.
         clean = (session and admission.used and not admission.denied and not native_error and not refused and not unparsed
+                 and not admission.capture.native_answers
                  and (routed if parked else final.get('subtype') == 'success' and not calls) and native.doubt is None)
         if session and native.doubt is not None:
             native.end_doubted()

@@ -96,11 +96,22 @@ cover `climate.office_thermostat`; use a glob such as `*office_thermostat*` to c
 When either list is set, `ha_call_service` follows this rule, checked before anything is sent:
 
 - Every entity the call names is checked: `entity_id`, and in `data` the keys `entity_id`, `target.entity_id`,
-  `*_entity_id(s)`, `entities` and `snapshot_entities`. One denied entity, or (with an allowlist) one entity
-  outside it, refuses the whole call. The error names the entity and the pattern that blocked it.
-- Calls that target by `area_id`, `device_id`, `floor_id` or `label_id`, or with `entity_id: all`, are refused:
-  Home Assistant resolves those on the server, where the lists cannot be checked. Target explicit entity IDs
-  instead (`ha_list_entities` with `area` finds them).
+  `*_entity_id(s)`, `entities`, `*_entities` (such as `snapshot_entities`, `add_entities`, `remove_entities`),
+  `group_members`, `media_player`, `source_player` and `transfer_id` (plus `group.<object_id>` on
+  `group.set` / `group.remove` and `scene.<scene_id>` on `scene.create`). Secondary keys (`media_player`,
+  `source_player`, `transfer_id`) and entity keys nested inside lists or non-`target` dicts are checked
+  against the lists without satisfying the "names a target entity" requirement on their own. One denied
+  entity, or (with an allowlist) one entity outside it, refuses the whole call. The error names the entity
+  and the pattern that blocked it.
+- Calls that target by `area_id`, `device_id`, `floor_id` or `label_id`, calls using service-specific indirect
+  targets (`recorder.purge_entities` with `entity_globs` or `domains`, `hdmi_cec.select_device` with `device`,
+  `deconz.configure` with `entity` or `field`, `ecobee.set_sensors_used_in_climate` with `device_ids`,
+  `zwave_js.multicast_set_value` with truthy `broadcast`, `bang_olufsen.beolink_expand` with `beolink_jids` or
+  truthy `all_discovered`, `bang_olufsen.beolink_unexpand` with `beolink_jids`, `bang_olufsen.beolink_join` with
+  `beolink_jid`, `bang_olufsen.beolink_allstandby`, `homeassistant.reload_config_entry` with `entry_id`, and
+  `music_assistant.transfer_queue` without an explicit `source_player`), or
+  calls with `entity_id: all`, are refused: Home Assistant resolves those on the server, where the lists cannot
+  be checked. Target explicit entity IDs instead (`ha_list_entities` with `area` finds them).
 - A call that names no entity is refused, because an entity service with no target can act on every entity of
   its domain (`light.turn_off` with no target turns off every light). Exceptions: `notify.*` and
   `persistent_notification.*` act on no entity and pass; `script.<name>` runs the entity `script.<name>` and is
@@ -134,6 +145,9 @@ platforms:
         - sensor.cpu_usage
         - sensor.memory_usage
       cooldown_seconds: 30
+      # Reuse one persistent notification for routine Hermes replies.
+      # Set an empty string to let Home Assistant create a new one per reply.
+      notification_id: hermes_agent
 ```
 
 | Setting | Default | Description |
@@ -146,6 +160,38 @@ platforms:
 | `ignore_entities` | *(none)* | Always ignore these entities (applied before domain/entity filters) |
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |
 | `ws_heartbeat_seconds` | `30` | WebSocket ping interval. Raise it if your instance does not answer a ping in time (the adapter then reconnects in a loop); `0` turns the ping off |
+| `notification_id` | `hermes_agent` | Persistent-notification ID for agent replies; set to an empty string to create a new notification per reply |
+| `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); the destination is that platform's home channel |
+| `deliver_mode` | `broadcast` | `broadcast` = send the alert to the target chat; `session` = inject the event into that chat's session, so the agent reasons inside its own history (one turn per event) |
+
+#### Cross-platform delivery (`deliver`)
+
+Watched events can be routed to another platform instead of (or in addition to) the Home
+Assistant notification. Entries accept either a plain string or a single-key dict form;
+the dict form sets per-entry options:
+
+```yaml
+platforms:
+  homeassistant:
+    enabled: true
+    extra:
+      deliver: whatsapp            # default target for all watched events
+      deliver_mode: broadcast      # 'broadcast' (default) or 'session'
+      watch_entities:
+        - sensor.front_door_battery
+        - binary_sensor.motion_drive:
+            deliver: telegram       # route this entity to Telegram instead
+            deliver_mode: session   # optional per-entry delivery mode
+```
+
+`deliver_mode: session` integrates with the target chat's agent session: the event is
+injected there with a source tag and an explicit silence contract, and the agent answers
+from within that chat's context (capped by a per-chat rolling-window budget; unmatched
+target sessions degrade to broadcast — a session is never created for an injected event).
+
+Routing reaches gateway internals that are not part of the published plugin API. If a Hermes
+update renames one, the gateway log says so once at startup (naming the missing symbol), and
+routed events fall back to the Home Assistant notification instead of being dropped.
 
 Events come from the instance the adapter authenticated to with `HASS_TOKEN`, so they are not
 subject to a user allowlist. The adapter reconnects automatically with 5s → 10s → 30s → 60s backoff.

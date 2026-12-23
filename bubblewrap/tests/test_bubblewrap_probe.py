@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -48,6 +49,14 @@ def _bwrap_usable() -> bool:
 
 
 BWRAP_USABLE = _bwrap_usable()
+
+
+def _is_hermes_scratch_prune(argv) -> bool:
+    """Hermes itself starts its hourly scratch-directory prune as a detached Python child, from
+    whichever process is first past the hour. That is Hermes housekeeping on the host, not a
+    command this backend runs for the agent."""
+    return bool(argv) and argv[0] == sys.executable and any(
+        isinstance(arg, str) and "hermes_constants_scratch_detach" in arg for arg in argv[1:])
 needs_bwrap = pytest.mark.skipif(not BWRAP_USABLE, reason="bwrap missing or its namespace probe failed")
 
 BWRAP = "/usr/bin/bwrap"
@@ -297,6 +306,9 @@ class TestEverySpawnIsWrapped:
         # The probe, the login bootstrap and the three commands: the probe
         # is bwrap alone, every other spawn is the prlimit limits and then
         # the sandbox prefix.
+        housekeeping = [argv for argv in recorded if _is_hermes_scratch_prune(argv)]
+        assert len(housekeeping) <= 1, housekeeping
+        recorded = [argv for argv in recorded if not _is_hermes_scratch_prune(argv)]
         assert len(recorded) >= 5
         assert env._bwrap_path == shutil.which("bwrap")
         assert env._prlimit_path == shutil.which("prlimit")

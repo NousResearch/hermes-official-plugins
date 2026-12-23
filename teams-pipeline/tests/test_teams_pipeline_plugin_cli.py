@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from argparse import ArgumentParser, Namespace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from teams_pipeline_plugin import cli
 from teams_pipeline_plugin.cli import register_cli, teams_pipeline_command
 from teams_pipeline_plugin.store import TeamsPipelineStore
 
@@ -117,3 +119,46 @@ def test_validate_accepts_msgraph_credentials_for_graph_delivery(monkeypatch, ca
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["issues"] == []
+
+
+def test_only_an_explicit_renewal_puts_a_listed_subscription_under_maintenance(monkeypatch, tmp_path):
+    """Listing used to store every subscription it saw, so maintenance then renewed ones Hermes never created."""
+    expires = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+    # Graph never returns the clientState in a listing.
+    listed = {"id": "sub-1", "resource": "communications/callRecords", "changeType": "created",
+              "notificationUrl": "https://elsewhere.example/hook", "clientState": None, "expirationDateTime": expires}
+    renewed = []
+
+    class Graph:
+        async def collect_paginated(self, path):
+            return [listed]
+
+        async def patch_json(self, path, *, json_body):
+            renewed.append(path)
+            return {**listed, **json_body}
+
+    monkeypatch.setattr(cli, "build_graph_client", Graph)
+    store = str(tmp_path / "store.json")
+
+    def run(action, **kwargs):
+        assert teams_pipeline_command(_make_args(teams_pipeline_action=action, store_path=store, **kwargs)) == 0
+
+    run("subscriptions")
+    run("maintain-subscriptions", client_state="ours")
+    assert renewed == []
+    run("renew-subscription", subscription_id="sub-1", expiration=expires)
+    run("maintain-subscriptions", client_state="ours")
+    assert renewed == ["/subscriptions/sub-1"] * 2
+
+
+@pytest.mark.parametrize(("other_store", "shared"), [("shared.json", True), ("own.json", False), (None, False)])
+def test_validate_names_the_profiles_on_the_same_store(capsys, monkeypatch, tmp_path, other_store, shared):
+    other = tmp_path / "profiles" / "other"
+    other.mkdir(parents=True)
+    (other / "config.yaml").write_text("{}\n", encoding="utf-8")
+    if other_store:
+        (other / ".env").write_text(f"MSGRAPH_WEBHOOK_STORE_PATH={(tmp_path / other_store).as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("MSGRAPH_WEBHOOK_STORE_PATH", str(tmp_path / "shared.json"))
+    teams_pipeline_command(_make_args(teams_pipeline_action="validate"))
+    warnings = json.loads(capsys.readouterr().out)["warnings"]
+    assert any("other profiles: other." in warning for warning in warnings) is shared

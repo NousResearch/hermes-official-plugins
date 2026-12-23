@@ -104,6 +104,9 @@ class TestBuildServicePayload:
 # ---------------------------------------------------------------------------
 
 
+UNRELATED_CHANGED_STATES = [{"entity_id": "sensor.temperature", "state": "21"}]
+
+
 class TestParseServiceResponse:
     def test_list_response_extracts_entities(self):
         ha_response = [
@@ -135,6 +138,27 @@ class TestParseServiceResponse:
         assert result["success"] is False
         assert "affected no entities" in result["error"]
 
+    def test_response_with_only_unrelated_changes_requires_verification(self):
+        result = _parse_service_response("light", "turn_on", UNRELATED_CHANGED_STATES, "light.bedroom")
+        assert result["success"] is False
+        assert result["error"] == "light.turn_on did not change light.bedroom"
+        assert result["affected_entities"] == UNRELATED_CHANGED_STATES
+
+    def test_response_with_target_and_unrelated_changes_is_success(self):
+        changed_states = UNRELATED_CHANGED_STATES + [{"entity_id": "light.bedroom", "state": "on"}]
+        result = _parse_service_response("light", "turn_on", changed_states, "light.bedroom")
+        assert result["success"] is True
+        assert "error" not in result
+        assert result["affected_entities"] == changed_states
+
+    def test_service_response_is_success_with_only_unrelated_changes(self):
+        forecast = {"forecast": [{"condition": "clear"}]}
+        ha_response = {"changed_states": UNRELATED_CHANGED_STATES, "service_response": forecast}
+        result = _parse_service_response("weather", "get_forecasts", ha_response, "weather.home")
+        assert result["success"] is True
+        assert "error" not in result
+        assert result["service_response"] == forecast
+
     def test_empty_response_without_entity_id_is_success(self):
         # No target entity (e.g. turn_on all lights): empty list is a valid success.
         result = _parse_service_response("light", "turn_on", [])
@@ -143,7 +167,7 @@ class TestParseServiceResponse:
 
 
 class TestCallServiceVerification:
-    """_async_call_service must verify an empty response instead of reporting a bare success."""
+    """Verify the target when the service response omits it."""
 
     @staticmethod
     def _err(status, message):
@@ -163,11 +187,11 @@ class TestCallServiceVerification:
         with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
             return asyncio.run(_async_call_service(domain, service, entity, None))
 
-    def test_missing_entity_explains(self):
-        # POST succeeded with an empty list; the verification GET 404s.
+    @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
+    def test_missing_entity_explains(self, post_result):
         async def fake_api_json(method, path, timeout, payload=None):
             if method == "POST":
-                return []
+                return post_result
             raise self._err(404, "message='Not Found'")
         with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
             result = asyncio.run(_async_call_service("light", "turn_on", "light.bedroom", None))
@@ -175,10 +199,11 @@ class TestCallServiceVerification:
         assert "does not exist" in result["error"]
         assert "ha_list_entities" in result["error"]
 
-    def test_wrong_domain_suggests_correct_one(self):
+    @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
+    def test_wrong_domain_suggests_correct_one(self, post_result):
         # Entity exists but is in the switch domain, not light.
         result = self._call(
-            post_result=[],
+            post_result=post_result,
             get_state_result={"entity_id": "switch.bedroom", "state": "off"},
             domain="light", service="turn_on", entity="switch.bedroom",
         )
@@ -201,13 +226,13 @@ class TestCallServiceVerification:
     # A Zigbee/Wi-Fi plug or bulb flips its state only when the device confirms, ~150-300 ms
     # after POST /api/services returns [], so the first state read still shows the old state.
 
-    def _call_with_states(self, states, domain, service, entity):
-        """POST returns []; successive GET /api/states reads return *states* in order (the last repeats)."""
+    def _call_with_states(self, states, domain, service, entity, post_result=()):
+        """POST returns the supplied changes. GET returns *states* in order and repeats the last."""
         reads = []
 
         async def fake_api_json(method, path, timeout, payload=None):
             if method == "POST":
-                return []
+                return list(post_result)
             if method == "GET" and path == f"/api/states/{entity}":
                 reads.append(path)
                 return {"entity_id": entity, "state": states[min(len(reads), len(states)) - 1]}
@@ -223,8 +248,11 @@ class TestCallServiceVerification:
             result = asyncio.run(_async_call_service(domain, service, entity, None))
         return result, len(reads), sleeps
 
-    def test_turn_off_on_a_device_that_confirms_late_reports_the_new_state(self):
-        result, reads, _ = self._call_with_states(["on", "on", "off"], "switch", "turn_off", "switch.plug")
+    @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
+    def test_turn_off_on_a_device_that_confirms_late_reports_the_new_state(self, post_result):
+        result, reads, _ = self._call_with_states(
+            ["on", "on", "off"], "switch", "turn_off", "switch.plug", post_result=post_result,
+        )
         assert result["success"] is True and "error" not in result
         assert "already" not in result["note"]
         assert "now 'off'" in result["note"]
@@ -266,30 +294,25 @@ class TestCallServiceVerification:
         assert "already" not in result["note"] and "'open'" in result["note"]
         assert reads == 2 and sleeps == []
 
-    def test_a_device_dropping_to_unavailable_is_not_reported_as_confirmed(self):
-        result, _, _ = self._call_with_states(["on", "unavailable"], "switch", "turn_off", "switch.plug")
+    @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
+    def test_a_device_dropping_to_unavailable_is_not_reported_as_confirmed(self, post_result):
+        result, _, _ = self._call_with_states(
+            ["on", "unavailable"], "switch", "turn_off", "switch.plug", post_result=post_result,
+        )
         assert result["success"] is False
         assert "'unavailable'" in result["error"] and "still" not in result["error"]
 
-    def test_a_synchronous_change_is_reported_as_a_change(self):
-        # The state flips synchronously, so the verification read sees the POST-change state.
-        # With no baseline to compare, an empty result would be reported as "already satisfied"
-        # even though this call changed the entity (#213's late-confirm sibling case).
-        reads = []
-
-        async def fake_api_json(method, path, timeout, payload=None):
-            if method == "POST":
-                return []
-            reads.append(path)
-            return {"entity_id": "light.bulb", "state": "on" if len(reads) == 1 else "off"}
-
-        with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
-            result = asyncio.run(_async_call_service("light", "turn_off", "light.bulb", None))
-
+    @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
+    def test_a_synchronous_change_is_reported_as_a_change(self, post_result):
+        result, reads, sleeps = self._call_with_states(
+            ["on", "off"], "light", "turn_off", "light.bulb", post_result=post_result,
+        )
         assert result["success"] is True
         assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
         assert "changed from 'on' to 'off'" in result["note"]
+        assert "The service response did not include light.bulb." in result["note"]
         assert "already in state" not in result["note"]
+        assert reads == 2 and sleeps == []
 
     def test_a_failed_recheck_while_waiting_is_reported_not_raised(self):
         reads = []

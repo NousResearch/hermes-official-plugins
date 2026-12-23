@@ -828,12 +828,17 @@ def _parse_service_response(domain: str, service: str, result: Any, entity_id: O
     out: Dict[str, Any] = {"success": True, "service": f"{domain}.{service}", "affected_entities": affected}
     if service_response is not None:
         out["service_response"] = service_response
-    if entity_id and not affected and service_response is None:
-        # HA returns 200 with an empty list when nothing changed — _async_call_service
-        # verifies why (missing / wrong domain / already in the requested state) and
-        # refines this message before it reaches the agent.
+        return out
+    target_missing = (
+        entity_id and "." in entity_id and "," not in entity_id
+        and not any(state["entity_id"] == entity_id for state in affected)
+    )
+    if entity_id and (not affected or target_missing):
         out["success"] = False
-        out["error"] = f"{domain}.{service} affected no entities for {entity_id}"
+        if not affected:
+            out["error"] = f"{domain}.{service} affected no entities for {entity_id}"
+        else:
+            out["error"] = f"{domain}.{service} did not change {entity_id}"
     return out
 
 
@@ -841,9 +846,8 @@ async def _async_call_service(
     domain: str, service: str, entity_id: Optional[str] = None, data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload = _build_service_payload(entity_id, data)
-    # Baseline read before the call: when the entity applies the change synchronously it is
-    # already in the target state when the empty result is verified, so an empty response
-    # alone cannot distinguish "was already satisfied" from "this call changed it".
+    # Read the baseline so verification can detect a synchronous change that the service
+    # response omitted, even if the target is already in the requested state by then.
     baseline = None
     if entity_id:
         try:
@@ -862,17 +866,15 @@ async def _async_call_service(
             raise
     out = _parse_service_response(domain, service, result, entity_id)
     if out.get("success") is False and entity_id:
-        # HA returns only states that actually changed: an empty result can mean the target
-        # is missing from this domain, OR the entity already had the requested state. Check
-        # which, so the agent gets an actionable answer instead of a guess.
+        # HA can include unrelated state changes. Read the target when the response omits it.
         import aiohttp
         try:
             state = await _api_json("GET", f"/api/states/{entity_id}", 10)
         except aiohttp.ClientResponseError as e:
             if e.status == 404:
                 out["error"] = (
-                    f"{domain}.{service} affected no entities: {entity_id} does not exist in "
-                    f"Home Assistant. Check the exact entity_id with ha_list_entities."
+                    f"{entity_id} does not exist in Home Assistant. "
+                    "Check the exact entity_id with ha_list_entities."
                 )
             else:
                 out["error"] += f" (could not verify {entity_id}: HTTP {e.status})"
@@ -885,9 +887,8 @@ async def _async_call_service(
         # any domain, so a domain mismatch there is not a mistake.
         if actual_domain != domain and domain != "homeassistant":
             out["error"] = (
-                f"{domain}.{service} affected no entities: {entity_id} exists but is in the "
-                f"'{actual_domain}' domain, not '{domain}'. Service calls only affect entities "
-                f"of their own domain — call {actual_domain}.{service} instead."
+                f"{domain}.{service} cannot target {entity_id} in the '{actual_domain}' domain. "
+                f"Call {actual_domain}.{service} instead."
             )
             return out
         if (
@@ -895,15 +896,12 @@ async def _async_call_service(
             and state.get("state") != baseline.get("state")
             and state.get("state") not in ("unavailable", "unknown", None)
         ):
-            # The call changed the entity (applied synchronously, so HA's empty result and the
-            # verification read both see the post-change state). Report that honestly rather
-            # than calling the call a no-op.
             out["success"] = True
             del out["error"]
             out["affected_entities"] = [{"entity_id": entity_id, "state": state["state"]}]
             out["note"] = (
                 f"{entity_id} changed from '{baseline['state']}' to '{state['state']}' "
-                f"via {domain}.{service} — Home Assistant returned an empty result but the state did change."
+                f"after {domain}.{service}. The service response did not include {entity_id}."
             )
             return out
         if state.get("state") in ("unavailable", "unknown", None):
@@ -920,8 +918,8 @@ async def _async_call_service(
 
 
 # How long to wait for a device that confirms after the service call returns (#213): a Zigbee or
-# Wi-Fi plug flips its state ~150-300 ms after HA answers, so HA's empty "changed states" list
-# does not mean the call was a no-op. Re-read the state at these intervals (1.5 s in all).
+# Wi-Fi plug flips its state ~150-300 ms after HA answers, too late for the service response to
+# include the change. Re-read the state at these intervals (1.5 s in all).
 _STATE_CONFIRM_DELAYS = (0.25, 0.5, 0.75)
 
 # Services that name the state they put an entity in, and the states that satisfy them.

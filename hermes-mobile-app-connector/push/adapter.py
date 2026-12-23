@@ -168,20 +168,24 @@ def _log_relay_outcome(http_status, result):
     logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
 
 
-def _notify_failure(status, response, *, log_outcome=False):
-    """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
-    purpose (a muted conversation, the devices' preferences, a duplicate)."""
+def _notify_outcome(status, response, *, log_outcome=False) -> tuple[str, dict | None]:
+    """Return the send error and minimal relay evidence for cron delivery confirmation."""
     if status != 200:
-        return f"HTTP {status}: {response}"
+        return f"HTTP {status}: {response}", None
     try:
         result = json.loads(response)
     except ValueError:
         result = None
     if isinstance(result, dict) and result.get("status") == "failed":
-        return f"delivery failed: {response}"
+        return f"delivery failed: {response}", None
     if log_outcome:
         _log_relay_outcome(status, result)
-    return ""
+    # Muted, filtered and duplicate notifications succeed without confirming a send.
+    if isinstance(result, dict) and result.get("status") == "sent":
+        sent = result.get("sent")
+        if type(sent) is int and sent > 0:
+            return "", {"status": "sent", "sent": sent}
+    return "", None
 
 
 def _send_message(relay_url, install_key, content, **kwargs):
@@ -1039,11 +1043,11 @@ class PushAdapter(BasePlatformAdapter):
             logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response, log_outcome=True)
+        failure, evidence = _notify_outcome(status, response, log_outcome=True)
         if failure:
             logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
-        return SendResult(success=True, message_id=None)
+        return SendResult(success=True, raw_response=evidence)
 
     async def get_chat_info(self, chat_id):
         return {"name": "Push", "type": "push"}
@@ -1112,10 +1116,11 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response, log_outcome=True)
+    failure, evidence = _notify_outcome(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
-    return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}
+    return {"success": True, "platform": "push", "chat_id": chat_id or "device",
+            "message_id": None, "raw_response": evidence}
 
 
 def _on_api_request(*args, **kwargs):
@@ -1963,7 +1968,8 @@ def _drain_deliveries():
         try:
             status, response = _post_notify(relay_url, install_key, payload)
             # The relay answers with delivery counts only; nothing private.
-            if _notify_failure(status, response):
+            failure, _ = _notify_outcome(status, response)
+            if failure:
                 logger.warning("Push relay could not deliver a %s notification: HTTP %s %s",
                                payload.get("kind") or "delivery", status, response[:200])
             else:

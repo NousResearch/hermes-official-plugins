@@ -120,17 +120,27 @@ def test_host_label_follows_the_served_profiles_opt_in(traced):
 
 
 @pytest.mark.parametrize(
-    ("platform", "channel", "expected"),
-    [("slack", "CCHANNEL1", "CCHANNEL1"), ("slack", "DDIRECT1", None), ("cli", "CCHANNEL1", None)],
+    ("platform", "channel", "expected", "warns"),
+    [
+        ("slack", "CCHANNEL1", "CCHANNEL1", False),
+        ("slack", "DDIRECT1", None, True),
+        ("slack", "", None, False),
+        ("cli", "DDIRECT1", None, False),
+        ("cli", "CCHANNEL1", None, False),
+    ],
 )
-def test_dedicated_slack_channel_stamps_root_and_generation(traced, platform, channel, expected):
+def test_dedicated_slack_channel_stamps_root_and_generation(traced, caplog, platform, channel, expected, warns):
     mod, roots, _, children, home = traced
     (home / "config.yaml").write_text(
-        f"plugins: {{entries: {{langfuse: {{settings: {{slack_channel_id: {channel}}}}}}}}}\n",
+        f"plugins: {{entries: {{langfuse: {{settings: {{slack_channel_id: {channel!r}}}}}}}}}\n",
         encoding="utf-8",
     )
     _open_turn(mod, platform=platform)
     assert [span["metadata"].get("slack_channel_id") for span in [*roots, *children]] == [expected, expected]
+    _open_turn(mod, platform=platform, turn=2)
+    warnings = [message for message in caplog.messages if "slack_channel_id" in message]
+    assert len(warnings) == int(warns)
+    assert all("C-prefixed" in message and channel not in message for message in warnings)
 
 
 @pytest.mark.parametrize("first_chunk_at", [1_760_000_000.25, None, 1_760_000_002.0])

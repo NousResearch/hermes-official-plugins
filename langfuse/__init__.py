@@ -175,6 +175,7 @@ def _failsafe(label: str):
 
 # Off unless the profile opts in: the machine's hostname then goes to Langfuse with every trace.
 _HOST_LABEL_SETTING = "host_label"
+_warned_invalid_slack_channel = False
 
 
 def _deployment_labels(platform: str, session_id: str) -> dict[str, str]:
@@ -185,6 +186,7 @@ def _deployment_labels(platform: str, session_id: str) -> dict[str, str]:
     ``resourceAttributes``. ``service`` is that same resource name. Read per turn: ``ctx.get_config``
     resolves the served profile's config.yaml under multiplexing.
     """
+    global _warned_invalid_slack_channel
     labels = {"service": _env("OTEL_SERVICE_NAME") or "hermes-agent"}
     if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_HOST_LABEL_SETTING, False) is True:
         labels["host"] = socket.gethostname()
@@ -192,6 +194,10 @@ def _deployment_labels(platform: str, session_id: str) -> dict[str, str]:
         channel = _PLUGIN_CTX.get_config("slack_channel_id", "")
         if isinstance(channel, str) and re.fullmatch(r"C[A-Z0-9]{6,31}", channel):
             labels["slack_channel_id"] = channel
+        elif channel not in ("", None) and not _warned_invalid_slack_channel:
+            _warned_invalid_slack_channel = True
+            logger.warning("Langfuse plugin: slack_channel_id must be a C-prefixed Slack channel ID. "
+                           "Traces get no channel label.")
     elif platform == "subagent" and (channel := _CHANNEL_BY_CHILD_SESSION.get(_profile_attribution_key(session_id))):
         labels["slack_channel_id"] = channel
     return labels

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from hermes_cli import auth as auth_mod
@@ -71,6 +72,51 @@ def test_terminal_refresh_failure_quarantines_dead_tokens(monkeypatch):
     assert persisted["last_auth_error"]["code"] == "spotify_refresh_failed"
     assert persisted["last_auth_error"]["reason"] == "runtime_refresh_failure"
     assert auth_mod.get_active_provider() == "nous"
+
+
+@pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
+def test_transient_refresh_http_error_preserves_refresh_token(monkeypatch, status_code):
+    """Temporary HTTP errors (408, 429, 5xx) must not trigger relogin or quarantine stored tokens."""
+    _seed(dict(_STATE))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_args, **_kwargs: httpx.Response(status_code, text="temporary error"),
+    )
+
+    with pytest.raises(AuthError) as exc_info:
+        spotify_auth.resolve_runtime_credentials()
+
+    assert exc_info.value.code == "spotify_refresh_failed"
+    assert exc_info.value.relogin_required is False
+    assert "hermes spotify login" not in str(exc_info.value)
+
+    persisted = auth_mod.get_provider_auth_state("spotify")
+    assert persisted["refresh_token"] == _STATE["refresh_token"]
+    assert persisted["access_token"] == _STATE["access_token"]
+    assert "last_auth_error" not in persisted
+
+
+def test_invalid_grant_refresh_http_400_quarantines_tokens(monkeypatch):
+    """A real OAuth grant rejection (HTTP 400 invalid_grant) still triggers relogin and quarantines tokens."""
+    _seed(dict(_STATE))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_args, **_kwargs: httpx.Response(400, json={"error": "invalid_grant"}),
+    )
+
+    with pytest.raises(AuthError) as exc_info:
+        spotify_auth.resolve_runtime_credentials()
+
+    assert exc_info.value.code == "spotify_refresh_failed"
+    assert exc_info.value.relogin_required is True
+    assert "hermes spotify login" in str(exc_info.value)
+
+    persisted = auth_mod.get_provider_auth_state("spotify")
+    assert "refresh_token" not in persisted
+    assert "access_token" not in persisted
+    assert persisted["last_auth_error"]["code"] == "spotify_refresh_failed"
 
 
 def test_status_and_logout_commands_read_and_clear_the_stored_login(capsys):

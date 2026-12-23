@@ -33,6 +33,9 @@ route saves. Subagents start blank and re-read files.
 
 - The advanced-delegation plugin enabled, in Model routes mode, with routes **ordered cheapest
   -> strongest**, each with a one-line description. The order is the ladder this skill climbs.
+  To try more reasoning before a stronger model, add a rung with the same model and a higher
+  `reasoning_effort` right after that model's route (set it up before the session: routes are
+  fixed per session).
   Set them up with `hermes delegation config`, or by hand:
 
   ```yaml
@@ -116,7 +119,10 @@ ladder `routes.json` in the same folder.
    task has a test result you ran.
 7. **Record every result**, passes included, with `add` and the real test evidence. Done when the
    ledger has one row per attempt.
-8. **Handle failures by cause**: `model` -> rerun on `escalate_on_model_failure_to`;
+8. **Handle failures by cause**: `model` -> rerun on `escalate_on_model_failure_to` (when the
+   ladder has a higher `reasoning_effort` route on the same model, that rung comes before
+   switching to a stronger model), then verify and record the attempt. If
+   `escalate_on_model_failure_to` is `null`, fix the brief or split the task instead.
    `spec`/`context` -> fix the brief, same route; `env`/`flaky` -> fix or retry, same route.
    Done when every failed task has passed or is reported as blocked.
 9. **Final review** of the combined change on the strongest route before reporting done.
@@ -126,6 +132,9 @@ ladder `routes.json` in the same folder.
 
 - Cost per successful task decides, never price per token: retries and corrections dominate.
 - Escalating on `spec`/`context` failures burns money and hides plan gaps.
+- On reasoning-related `model` failures, prefer a higher `reasoning_effort` route on the same
+  model (configured as the next ladder rung) before switching to a stronger model; jumping models
+  first confounds effort with model capability and muddies ledger evidence.
 - Parallel tasks must never edit the same file; the parent commits, children never do.
 - Route order is config order. A strong route listed first becomes the cheap route here.
 - A route renamed or removed in config drops out of the ladder; its old ledger rows no longer

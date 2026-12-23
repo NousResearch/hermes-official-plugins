@@ -377,8 +377,8 @@ def build_daily_logs(db, *, limit_days: int = 60, cache=None) -> list[dict]:
         return []
     limit = max(limit_days * 25, 100)
     while True:
-        # The daily log is an activity record: it keeps cron and subagent runs (#379), so a profile
-        # with frequent scheduled jobs can need far more than 25 sessions a day.
+        # The daily log is an activity record: it keeps non-conversation runs (#379, #808), so a
+        # profile with frequent workers can need far more than 25 sessions a day.
         sessions = _recent_sessions(db, limit=limit, conversations_only=False)
         logs = _daily_logs_from_units(_session_units(db, sessions, cache))
         if len(sessions) < limit:
@@ -525,12 +525,15 @@ def build_memory_overview(
     }
 
 
-# Cron scaffolding and delegated subagents are activity records, not conversations. Their prompt
-# text otherwise dominates the subject index and the Recent sessions list (#379). The daily log
-# keeps full coverage: it is an activity record, so it still includes them. The filter runs in the
-# query so the limit counts conversations: filtering after it left Recent sessions empty whenever the
-# newest rows were all cron runs.
-NON_CONVERSATION_SOURCES = ("cron", "subagent")
+# Automation and internal worker sessions are activity records, not conversations. Their prompt text
+# otherwise dominates the subject index and the Recent sessions list (#379, #808). This tuple is the
+# union of core's persistence.conversation.sessions.INTERNAL_LISTING_SOURCES and
+# tools.session_search_tool._HIDDEN_SESSION_SOURCES, plus cron. Keep it self-contained so the plugin
+# remains compatible with older Hermes versions that do not expose those current internal modules.
+# The daily log keeps full coverage: it is an activity record, so it still includes these sessions.
+# Filtering in the query makes the limit count conversations; filtering afterward can leave Recent
+# sessions empty whenever the newest rows are all internal runs.
+NON_CONVERSATION_SOURCES = ("cron", "subagent", "tool", "kanban", "oneshot")
 
 _CORE_CACHE_MODULE = "hermes_dashboard_plugin_memory_wiki_cache"
 _CACHE_LOAD_LOCK = threading.Lock()
@@ -620,8 +623,8 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     derived here in local time; cached units keep their day bucket until the
     session's next write, which is an acceptable staleness window.
 
-    Non-conversation sources (``cron``, ``subagent``) are excluded from the
-    subject index (#379) and read only by daily logs (via ``session`` and
+    Non-conversation sources are excluded from the subject index (#379, #808)
+    and read only by daily logs (via ``session`` and
     ``days``), so their units omit top-level ``candidates`` and
     ``snippets_by_slug`` instead of caching dead-weight subject data (#678).
     """

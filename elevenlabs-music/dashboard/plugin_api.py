@@ -141,7 +141,7 @@ def _refused(row: dict) -> HTTPException | None:
     """Why a file that is still there is not served: a symlink, or another hard link to it (a backup tool
     such as rsnapshot or ``cp -al``). The tools write each file once, so a second link may point anywhere."""
     name = row.get("file_name")
-    if not isinstance(name, str) or not _prov.AUDIO_NAME_RE.fullmatch(name):
+    if not _prov.is_valid_audio_name(name):
         return None
     path = _prov.audio_dir() / name
     try:

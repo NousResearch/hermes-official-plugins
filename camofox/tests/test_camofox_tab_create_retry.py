@@ -81,3 +81,70 @@ def test_client_timeout_is_retried_with_raised_budget(monkeypatch, camofox):
     assert session["tab_id"]
     assert len(calls) == 2
     assert calls[1] >= 60
+
+
+def test_overlapping_first_navigation_creates_one_tab(camofox, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    calls = []
+
+    def create(body):
+        calls.append(body["url"])
+        started.set()
+        assert release.wait(5)
+        return {"tabId": body["url"]}
+
+    monkeypatch.setattr(client, "create_tab", create)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.ensure_tab, "shared", "first")
+        assert started.wait(5)
+        second = pool.submit(client.ensure_tab, "shared", "second")
+        try:
+            second.result(timeout=0.3)
+        except TimeoutError:
+            pass
+        finally:
+            release.set()
+        session, created = first.result()
+        assert calls == ["first"]
+        assert created == {"tabId": "first"}
+        assert second.result() == (session, {})
+
+
+def test_overlapping_browser_navigate_reuses_created_tab(camofox, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from camofox_plugin.camofox_tools import browser_navigate
+
+    creating, waiting = Event(), Event()
+    route, ensure = camofox.route, client.ensure_tab
+    a, b = "https://example.com/A", "https://example.com/B"
+
+    def hold_create(method, path, query, body):
+        if method == "POST" and path == "/tabs" and body["url"] == a:
+            creating.set()
+            assert waiting.wait(5)
+        return route(method, path, query, body)
+
+    def observe_waiter(task_id, url):
+        if url == b:
+            waiting.set()
+        return ensure(task_id, url)
+
+    monkeypatch.setattr(camofox, "route", hold_create)
+    monkeypatch.setattr(client, "ensure_tab", observe_waiter)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(browser_navigate, a, "shared")
+        assert creating.wait(5)
+        second = pool.submit(browser_navigate, b, "shared")
+        assert json.loads(first.result())["success"]
+        result = json.loads(second.result())
+    assert result["success"] and result["url"] == b, result
+    assert "tab_created" not in result
+    assert len(camofox.calls("POST", "/tabs")) == 1
+    assert [req["body"]["url"] for req in camofox.calls("POST", "/navigate")] == [b]
+    assert camofox.tabs[client.get_session("shared")["tab_id"]]["url"] == b

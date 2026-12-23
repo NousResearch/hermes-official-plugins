@@ -68,7 +68,7 @@ def loaded(tmp_path, monkeypatch, plugin_root):
 @pytest.fixture
 def children(monkeypatch):
     """Record every child core builds (kwargs + the child object); children complete at once."""
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     built = []
 
     def build(**kwargs):
@@ -91,13 +91,13 @@ def _parent():
 def _definition():
     from tools.registry import registry
 
-    importlib.import_module("tools.delegate_tool")  # importing it registers delegate_task
+    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
     return registry.get_definitions({"delegate_task"})[0]["function"]
 
 
 def test_discovered_plugin_is_the_active_backend_and_extends_the_schema(loaded):
     from agent.delegation_registry import get_active_provider
-    from tools.delegate_tool_config import _load_config
+    from agent.subagents.config import _load_config
 
     assert get_active_provider(_load_config()).name == "profile_routes"
     definition = _definition()
@@ -109,7 +109,7 @@ def test_discovered_plugin_is_the_active_backend_and_extends_the_schema(loaded):
 
 
 def test_profile_task_is_built_as_that_profile_and_plain_task_inherits(loaded, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     out = json.loads(delegate_task(tasks=[
         {"goal": "refactor the parser module", "profile": "coder"},
@@ -130,7 +130,7 @@ def test_profile_task_is_built_as_that_profile_and_plain_task_inherits(loaded, c
 
 
 def test_out_of_list_or_missing_profiles_are_refused_before_any_child_is_built(loaded, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     typo = json.loads(delegate_task(tasks=[{"goal": "a task naming an unlisted profile", "profile": "admin"}],
                                     parent_agent=_parent()))
@@ -143,7 +143,7 @@ def test_out_of_list_or_missing_profiles_are_refused_before_any_child_is_built(l
 
 def test_configured_default_runs_tasks_without_a_profile_as_that_profile(tmp_path, monkeypatch, plugin_root,
                                                                        children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     launch, manager = _load(tmp_path, monkeypatch, plugin_root, {
         "backend": "profile_routes", "backends": {"profile_routes": {"profiles": PROFILES, "default": "coder"}}})
@@ -157,7 +157,7 @@ def test_configured_default_runs_tasks_without_a_profile_as_that_profile(tmp_pat
 
 
 def test_settings_at_the_old_location_are_not_read(tmp_path, monkeypatch, plugin_root, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     _, manager = _load(tmp_path, monkeypatch, plugin_root,
                        {"backend": "profile_routes", "profiles": PROFILES, "profiles_default": "coder"})
@@ -173,7 +173,7 @@ def test_settings_at_the_old_location_are_not_read(tmp_path, monkeypatch, plugin
 
 def test_in_this_mode_delegation_model_and_provider_do_not_route_a_task_without_profile(
         tmp_path, monkeypatch, plugin_root, children):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     _, manager = _load(tmp_path, monkeypatch, plugin_root, {
         "backend": "profile_routes", "backends": {"profile_routes": {"profiles": PROFILES}},

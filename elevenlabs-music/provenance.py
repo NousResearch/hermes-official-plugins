@@ -18,6 +18,7 @@ import datetime
 import json
 import os
 import re
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,22 @@ PLUGIN_ID = "elevenlabs-music"
 FILE_NAME = "tracks.jsonl"
 TRACK_ID_RE = re.compile(r"[0-9a-f]{12}")
 AUDIO_NAME_RE = re.compile(
-    r"(?:music|stem|score)_[a-z0-9-]{1,48}_\d{8}_\d{6}_[0-9a-f]{12}\.(?:mp3|opus|wav|flac|m4a|aac|ogg)")
+    r"(?:music|stem|score)_([^_./\\\s\x00]{1,48})_[0-9]{8}_[0-9]{6}_[0-9a-f]{12}\.(?:mp3|opus|wav|flac|m4a|aac|ogg)")
+
+
+def is_slug_char(ch: str) -> bool:
+    """Characters kept in track filename slugs: any Unicode letter, digit, or combining mark."""
+    return ch.isalnum() or unicodedata.category(ch).startswith("M")
+
+
+def is_valid_audio_name(name: Any) -> bool:
+    """Whether ``name`` matches the filename shape ``_save()`` writes in any script."""
+    if not isinstance(name, str):
+        return False
+    match = AUDIO_NAME_RE.fullmatch(name)
+    if not match:
+        return False
+    return all(ch == "-" or is_slug_char(ch) for ch in match.group(1))
 # Read at most the newest ~4 MB (many thousands of records); older lines stay on disk untouched.
 _TAIL_BYTES = 4 * 1024 * 1024
 _LOCK_OFFSET = 0x7FFFFFFF
@@ -158,7 +174,7 @@ def audio_path(row: dict[str, Any]) -> Path | None:
     is not one this plugin writes, the file is gone, it resolves (symlink) outside the folder, or it
     is hard-linked (possibly to a file elsewhere)."""
     name = row.get("file_name")
-    if not isinstance(name, str) or not AUDIO_NAME_RE.fullmatch(name):
+    if not is_valid_audio_name(name):
         return None
     root = audio_dir()
     try:

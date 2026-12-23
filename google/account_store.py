@@ -12,6 +12,7 @@ Zero private Hermes core imports so this package remains standalone-ready.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -19,16 +20,25 @@ import os
 import secrets
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
+try:
+    # Public plugin API (website/docs/developer-guide/plugins/public-api.md): ``Path.mkdir`` that keeps
+    # a directory created by an elevated Windows process usable by the same user unelevated.
+    from hermes_dir_acl import make_user_dir as _make_user_dir
+except ImportError:  # standalone use outside Hermes
+    _make_user_dir = None
+
 SCHEMA_VERSION = 1
 KEYCHAIN_SERVICE = "hermes-agent.google-ai-ultra"
 KEYCHAIN_REF_PREFIX = "keychain:"
 _STORE_FILENAME = "google_accounts.json"
+_COOLDOWN_FILENAME = "google_cooldowns.json"
 _NOT_A_KEYCHAIN = ("keyring.backends.fail", "keyring.backends.null", "keyrings.alt")
 _PATH_LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.RLock] = {}
@@ -63,6 +73,7 @@ class GoogleAccountRecord:
     storage_backend: str = "file"
     refresh_token_ref: Optional[str] = None
     dpop_private_key_ref: Optional[str] = None
+    keychain_unavailable: bool = False  # Session-local read failure, never persisted.
 
     def public_summary(self) -> dict[str, Any]:
         """Non-secret metadata suitable for status display or logs."""
@@ -214,7 +225,15 @@ def inherited_root_store_path(hermes_home: Optional[Path] = None) -> Optional[Pa
 
 
 def _ensure_private_dir(directory: Path) -> None:
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # On Windows, CPython >= 3.13 gives ``mkdir(mode=0o700)`` a protected DACL of SYSTEM,
+    # Administrators and OWNER RIGHTS. Created from an elevated process (owner Administrators),
+    # that leaves the same user's non-elevated gateway unable to read the store, and every later
+    # refresh would report the sign-in as a legacy credential. ``make_user_dir`` adds the user's
+    # inheriting ACE when elevated and repairs a directory an earlier elevated run left behind.
+    if _make_user_dir is not None:
+        _make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
+    else:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         os.chmod(directory, 0o700)
 
@@ -273,6 +292,28 @@ def _normalize_jwk(raw: Any) -> Optional[dict[str, str]]:
     return None
 
 
+# msvcrt.locking reports a byte range another process holds as EACCES (or EDEADLOCK).
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
+
+
+def _msvcrt_lock_wait(fd: int) -> None:
+    """Take a Windows byte lock on ``fd``, waiting as long as POSIX ``flock(LOCK_EX)`` does.
+
+    ``LK_LOCK`` gives up after ~10 s, so poll ``LK_NBLCK`` instead. Only contention is retried;
+    any other error (bad handle, invalid argument, ...) is permanent and raised at once.
+    """
+    import msvcrt
+
+    while True:
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                raise
+            time.sleep(0.05)
+
+
 @dataclass
 class GoogleAccountStore:
     """Multi-account ``sub``-keyed store backed by OS keychain with strict ``0600`` file fallback."""
@@ -316,6 +357,50 @@ class GoogleAccountStore:
             return root, True
         return self, False
 
+    def _effective_raw_state(self) -> tuple[Path, dict[str, Any]]:
+        state = self._read_raw()
+        if state.get("accounts"):
+            return self.store_path, state
+        root = self.inherited_root_store()
+        if root is not None:
+            root_state = root._read_raw()
+            if root_state.get("accounts"):
+                return root.store_path, root_state
+        return self.store_path, _empty_state()
+
+    def cooldown_store_path(self) -> Path:
+        """Cooldown file path in the same private directory as the effective account store."""
+        effective_path, _ = self._effective_raw_state()
+        return effective_path.parent / _COOLDOWN_FILENAME
+
+    def resolve_account_sub(self, access_token: Optional[str] = None) -> Optional[str]:
+        """Return the stored Google ``sub`` matching *access_token* (or the active/sole account)."""
+        _, state = self._effective_raw_state()
+        accounts = state.get("accounts") or {}
+        if not accounts:
+            return None
+        token = str(access_token or "").strip()
+        if token:
+            for sub_key, entry in accounts.items():
+                if isinstance(entry, Mapping) and str(entry.get("access_token") or "").strip() == token:
+                    resolved = str(entry.get("sub") or entry.get("subject") or sub_key).strip()
+                    if resolved:
+                        return resolved
+            if len(accounts) != 1:
+                return None
+        active = state.get("active_sub")
+        if active and isinstance(accounts.get(active), Mapping):
+            entry = accounts[active]
+            resolved = str(entry.get("sub") or entry.get("subject") or active).strip()
+            if resolved:
+                return resolved
+        for sub_key, entry in accounts.items():
+            if isinstance(entry, Mapping):
+                resolved = str(entry.get("sub") or entry.get("subject") or sub_key).strip()
+                if resolved:
+                    return resolved
+        return None
+
     def _resolve_keychain(self) -> Optional[KeychainBackend]:
         if self.keychain is not None:
             return self.keychain
@@ -355,13 +440,14 @@ class GoogleAccountStore:
             return None
         backend = self._resolve_keychain()
         if backend is None:
-            return None
+            logger.warning("OS keychain backend unavailable for saved Google sign-in")
+            raise KeychainUnavailable
         service, account = parsed
         try:
             return backend.get_password(service, account)
         except Exception:  # health: allow BLE001 -- locked/unreachable OS keychain raises backend-specific errors
-            logger.debug("OS keychain lookup failed for ref %s", account)
-            return None
+            logger.warning("OS keychain lookup failed; the keychain may be locked or unreachable")
+            raise KeychainUnavailable from None
 
     def _keychain_delete_ref(self, ref: Optional[str]) -> None:
         parsed = self._parse_keychain_ref(ref)
@@ -375,11 +461,23 @@ class GoogleAccountStore:
             backend.delete_password(service, account)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        lock = _path_lock(self.store_path)
+    def refresh_lock(self) -> Iterator[None]:
+        """Serialize token rotation for this store across threads AND processes.
+
+        Google refresh tokens are single-use: two processes sharing this store (gateway, CLI, cron,
+        another profile inheriting the root login) that refresh at once both send the same token,
+        and the loser gets ``invalid_grant``. Take this before re-reading the account and hold it
+        until the rotated pair is written. Order: ``refresh_lock()`` then ``_locked()``, never reverse.
+        """
+        with self._locked(suffix=".refresh.lock"):
+            yield
+
+    @contextlib.contextmanager
+    def _locked(self, *, suffix: str = ".lock") -> Iterator[None]:
+        lock_path = self.store_path.parent / f".{self.store_path.name}{suffix}"
+        lock = _path_lock(lock_path)
         with lock:
             _ensure_private_dir(self.store_path.parent)
-            lock_path = self.store_path.parent / f".{self.store_path.name}.lock"
             if os.name == "posix":
                 import fcntl
 
@@ -394,7 +492,32 @@ class GoogleAccountStore:
                 finally:
                     os.close(fd)
             else:
-                yield
+                import msvcrt
+
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    _msvcrt_lock_wait(fd)
+                    try:
+                        yield
+                    finally:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
+
+    def unreadable_error(self) -> Optional[OSError]:
+        """The ``OSError`` that keeps this process from opening an existing store file, else ``None``.
+
+        A missing file is ``None`` (no sign-in yet). :meth:`_read_raw` treats an unreadable file as
+        empty, so callers that would otherwise conclude "no account" check this first.
+        """
+        try:
+            with self.store_path.open("rb"):
+                return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return exc
 
     def _read_raw(self) -> dict[str, Any]:
         if not self.store_path.exists():
@@ -429,15 +552,19 @@ class GoogleAccountStore:
         dpop_ref = entry.get("dpop_private_key_ref") if isinstance(entry.get("dpop_private_key_ref"), str) else None
 
         refresh_token = entry.get("refresh_token") if isinstance(entry.get("refresh_token"), str) else None
-        if not refresh_token and refresh_ref:
-            refresh_token = self._keychain_load_secret(refresh_ref)
-
         dpop_jwk = _normalize_jwk(entry.get("dpop_jwk_private"))
-        if dpop_jwk is None and dpop_ref:
-            raw_jwk = self._keychain_load_secret(dpop_ref)
-            if raw_jwk:
-                with contextlib.suppress(ValueError):
-                    dpop_jwk = _normalize_jwk(json.loads(raw_jwk))
+        keychain_unavailable = False
+        try:
+            if not refresh_token and refresh_ref:
+                refresh_token = self._keychain_load_secret(refresh_ref)
+            if dpop_jwk is None and dpop_ref:
+                raw_jwk = self._keychain_load_secret(dpop_ref)
+                if raw_jwk:
+                    with contextlib.suppress(ValueError):
+                        dpop_jwk = _normalize_jwk(json.loads(raw_jwk))
+        except KeychainUnavailable:
+            # Keep metadata readable for status and unrelated accounts in the same store.
+            keychain_unavailable = True
 
         scopes_raw = entry.get("granted_scopes")
         granted_scopes = (
@@ -459,6 +586,7 @@ class GoogleAccountStore:
             storage_backend=storage_backend,
             refresh_token_ref=refresh_ref,
             dpop_private_key_ref=dpop_ref,
+            keychain_unavailable=keychain_unavailable,
         )
 
     def _serialize_entry(self, record: GoogleAccountRecord) -> dict[str, Any]:
@@ -590,14 +718,24 @@ class GoogleAccountStore:
         refresh_token: Optional[str] = None,
         refresh_token_expires_at: Optional[int] = None,
         dpop_nonce: Optional[str] = None,
+        expected_refresh_token: Optional[str] = None,
     ) -> Optional[GoogleAccountRecord]:
-        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*."""
+        """Atomically persist rotated tokens and/or ``DPoP-Nonce`` for *sub*.
+
+        With *expected_refresh_token*, write only while the stored grant is still that refresh
+        token (checked under the store lock); a newer sign-in is left untouched and ``None`` returned.
+        """
         with self._locked():
             state = self._read_raw()
             raw_entry = state["accounts"].get(sub)
             if not isinstance(raw_entry, Mapping):
                 return None
             current = self._hydrate(sub, raw_entry)
+            if current.keychain_unavailable:
+                # Never overwrite saved references with a partially hydrated record.
+                raise KeychainUnavailable("OS keychain unavailable during token update")
+            if expected_refresh_token is not None and current.refresh_token != expected_refresh_token:
+                return None
             updated = GoogleAccountRecord(
                 sub=current.sub,
                 email=current.email,
@@ -622,13 +760,22 @@ class GoogleAccountStore:
             self._write_raw(state)
             return self._hydrate(sub, serialized)
 
-    def delete_account(self, sub: str) -> bool:
-        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts."""
+    def delete_account(self, sub: str, *, expected_refresh_token: Optional[str] = None) -> bool:
+        """Delete local tokens, DPoP key, and keychain entries for *sub*; preserve other accounts.
+
+        With *expected_refresh_token*, delete only while the stored grant is still that refresh token.
+        """
         with self._locked():
             state = self._read_raw()
-            entry = state["accounts"].pop(sub, None)
+            entry = state["accounts"].get(sub)
             if not isinstance(entry, Mapping):
                 return False
+            if (
+                expected_refresh_token is not None
+                and self._hydrate(sub, entry).refresh_token != expected_refresh_token
+            ):
+                return False
+            del state["accounts"][sub]
             self._keychain_delete_ref(entry.get("refresh_token_ref"))
             self._keychain_delete_ref(entry.get("dpop_private_key_ref"))
             # Also clean deterministic account names in case refs were omitted or migrated.

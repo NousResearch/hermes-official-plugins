@@ -1,11 +1,12 @@
 name: feishu
 label: Feishu / Lark
 kind: platform
-version: 2.0.1
-# Oldest Hermes tested: 0.23.4 (stable and canary). While core still bundles Feishu the plugin registers nothing
+version: 2.1.3
+# Oldest Hermes: 1.0.0 (first stable with approval.slash_confirm:resolve on the plugin API, used by the
+# slash-command confirm card). While core still bundles Feishu the plugin registers nothing
 # (register.core_ships_feishu); core's adapter and feishu_* tools keep serving, and the plugin takes over once
 # core drops them.
-requires_hermes: ">=0.23.4"
+requires_hermes: ">=1.0.0"
 description: >
   Feishu / Lark gateway adapter for Hermes Agent. Connects to Feishu (China) or Lark
   (International) via the official lark-oapi SDK over WebSocket or webhook and

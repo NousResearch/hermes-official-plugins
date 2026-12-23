@@ -37,6 +37,7 @@ SecurityService = importlib.import_module('.service', _PACKAGE_NAME).SecuritySer
 resolve_data_dir = importlib.import_module('.config', _PACKAGE_NAME).resolve_data_dir
 SecurityError = importlib.import_module('.errors', _PACKAGE_NAME).SecurityError
 ValidationError = importlib.import_module('.errors', _PACKAGE_NAME).ValidationError
+TargetRefused = importlib.import_module('.errors', _PACKAGE_NAME).TargetRefused
 redact_secrets = importlib.import_module('.target', _PACKAGE_NAME).redact_secrets
 
 _services = {}
@@ -51,6 +52,9 @@ _ERRORS = {
     'sealed': (409, 'This scan is sealed.'),
     'policy_denied': (403, 'This action is not authorized by the safety policy.'),
 }
+# A folder the plugin refuses (the home directory, the filesystem root, one that is not there) is a
+# fixable request. Other target errors (Git unable to run, an unreadable tree) stay server faults.
+_REFUSED_TARGET = (400, 'The selected folder cannot be scanned.')
 
 
 def get_service():
@@ -64,10 +68,14 @@ def get_service():
         return _services[directory]
 
 
+def _redacted(text):
+    result = redact_secrets(text)
+    return result[0] if isinstance(result, tuple) else result
+
+
 def _redacted_traceback():
     """The current exception's traceback with secrets masked: messages can quote target text."""
-    result = redact_secrets(traceback.format_exc())
-    return result[0] if isinstance(result, tuple) else result
+    return _redacted(traceback.format_exc())
 
 
 def _error(code):
@@ -97,7 +105,17 @@ class SecurityRoute(APIRoute):
                 return response
             except RequestValidationError:
                 return _error('invalid_input')
+            except TargetRefused as exc:
+                # The client gets the 4xx; the fixed-string reason goes to the gateway log.
+                _log.info('%s %s refused its target: %s', request.method, request.url.path, str(exc))
+                status, message = _REFUSED_TARGET
+                return JSONResponse({'error': {'code': exc.code, 'message': message}}, status_code=status)
             except SecurityError as exc:
+                if exc.code not in _ERRORS:
+                    # Our messages are fixed strings; a traceback or the cause's text would quote paths.
+                    cause = exc.__cause__ or exc.__context__
+                    _log.error('%s %s failed: %s: %s%s', request.method, request.url.path, type(exc).__name__,
+                               _redacted(str(exc)), f' (caused by {type(cause).__name__})' if cause else '')
                 return _error(exc.code)
             except Exception:
                 # The client only sees a generic message; the gateway log keeps the cause.

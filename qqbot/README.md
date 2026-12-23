@@ -86,7 +86,7 @@ platforms:
       group_policy: "allowlist"    # open | allowlist | disabled
       group_allow_from: ["group_openid_1"]
       stt:
-        provider: "zai"            # zai / glm (GLM-ASR) or openai (Whisper)
+        provider: "zai"            # zai / glm (GLM-ASR) or openai (gpt-transcribe by default)
         baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4"
         apiKey: "your-stt-key"
         model: "glm-asr"

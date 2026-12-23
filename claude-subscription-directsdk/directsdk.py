@@ -28,19 +28,19 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
 except ImportError:
     import concurrency
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
@@ -78,10 +78,18 @@ def cache_write_tiers(usage):
     return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
 
 
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
     def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -400,7 +408,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy for the
+    models it answered for."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -440,7 +450,7 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if accepts_thinking_disable(kwargs.get('model')):
+            if accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -448,16 +458,16 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
@@ -1105,7 +1115,10 @@ class Client:
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about its models: this process's one frozen snapshot (the one the
+            # profile sized the context window from), a stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:
                 raise RequestRejected('model is required')
@@ -1115,7 +1128,7 @@ class Client:
             with self._lock:
                 self._requests.discard(request)
             raise
-        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames), request)
+        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames, facts), request)
         if kwargs.get('stream'):
             return stream
         try:
@@ -1126,7 +1139,7 @@ class Client:
         finally:
             stream.close()
 
-    def _run(self, request, kwargs, body, manifest, names, system, frames):
+    def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
         hermes_names = {native: hermes for hermes, native in names.items()}
         p = None
         reader = None
@@ -1219,7 +1232,7 @@ class Client:
                 if 'max_tokens' in parsed:
                     env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(parsed['max_tokens'])
                 # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
-                command = resolved + ['-p', '--model', native_model(kwargs['model']), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--max-turns', '1', '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
+                command = resolved + ['-p', '--model', native_model(kwargs['model'], facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--max-turns', '1', '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
                 # Native appends a per-turn effort message at its own level (the CLI default unless
                 # --effort is given), which overrides the top-level output_config.effort from the extra body.
                 effort = parsed.get('output_config', {}).get('effort')
@@ -1304,13 +1317,15 @@ class Client:
                         raise RuntimeError('Claude request cancelled')
                 for index, frame in enumerate(frames):
                     frame = copy.deepcopy(frame)
-                    if frame['type'] == 'user' and index < len(frames) - 1:
-                        frame['shouldQuery'] = False
-                    elif frame['type'] == 'user':
-                        # Hermes' text, never a command line: native runs a turn that opens with one of its built-in
-                        # names (/skills, /help, /cost) as a local command even under --disable-slash-commands, and
-                        # answers with no model request (#550). Native's own SDK mark for such a message.
+                    if frame['type'] == 'user':
+                        # Every user frame is Hermes' text, never a line typed at native's prompt; native's own SDK
+                        # mark says so. Unmarked, native runs a turn that opens with a built-in name (/skills, /help,
+                        # /cost) as a local command even under --disable-slash-commands (#550), on replay too, and
+                        # notes "The user @-mentioned X" for any @word in a replayed turn, including memory recall
+                        # Hermes injected (#852). The mark changes nothing else upstream.
                         frame['text_not_typed'] = True
+                        if index < len(frames) - 1:
+                            frame['shouldQuery'] = False
                     send(json.dumps(frame, allow_nan=False) + '\n')
                     if frame.get('shouldQuery') is False:
                         while True:

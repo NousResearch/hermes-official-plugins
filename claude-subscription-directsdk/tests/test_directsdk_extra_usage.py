@@ -1,7 +1,9 @@
 """#43: the extra_usage setting acts on the signal Claude Code already reports (rate_limit_event's
 isUsingOverage, get_usage's extra_usage + full plan windows), before the next request is billed."""
+import contextlib
 import json
 import logging
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -226,3 +228,68 @@ def test_a_get_usage_refusal_names_the_window_that_holds_the_account(native, mon
     context = extract_api_error_context(raised.value)
     assert context.get("subscription_window") == window
     assert context.get("reset_at") == (pytest.approx(1893628800, abs=1) if window else None)
+
+
+def test_a_usage_check_that_times_out_once_is_asked_again_before_stop_refuses(native, monkeypatch):
+    # #841: one slow get_usage answer dropped the message under stop. Ask once more; send if the retry can tell.
+    import directsdk_setup
+    import extra_usage
+    _settings(extra_usage="stop")
+    answers = iter([subprocess.TimeoutExpired("claude", 8),
+                    _answer({"extra_usage": {"is_enabled": True}, "limits": [{"kind": "session", "percent": 50}]})])
+    probes, sleeps = [], []
+
+    def fake_run(argv, **kwargs):
+        probes.append(argv)
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(stdout=answer, returncode=0)
+    monkeypatch.setattr(directsdk_setup.subprocess, "Popen", popen_from_run(fake_run, turns=directsdk_setup.subprocess.Popen))
+    monkeypatch.setattr(extra_usage.time, "sleep", sleeps.append)
+    native()
+    assert native.spawns() == 1 and len(probes) == 2 and sleeps == [extra_usage._RETRY_S]
+
+
+def _limits(percent):
+    return {"extra_usage": {"is_enabled": True},
+            "limits": [{"kind": "session", "percent": percent, "resets_at": "2030-01-01T00:00:00Z"}]}
+
+
+TIMED_OUT = (None, "Claude Code did not answer in time")
+
+
+@pytest.mark.parametrize("mode", ["stop", "ask"])
+@pytest.mark.parametrize("answers, refused, probed_again", [
+    ([TIMED_OUT, (_limits(50), None)], None, False),
+    ([TIMED_OUT, (_limits(100), None)], "resets at 2030-01-01T00:00:00Z", False),
+    ([TIMED_OUT, TIMED_OUT], "did not answer in time", True),  # still unknown: refuse, and remember nothing
+    ([TIMED_OUT, (None, "Claude Code returned no plan limits")], "returned no plan limits", True),
+    ([(None, "Claude Code returned no plan limits")], "returned no plan limits", True),  # not slow: no retry
+], ids=["retry-within", "retry-spilling", "retry-timed-out", "retry-unknown", "no-retry"])
+def test_only_a_timed_out_usage_check_is_retried_and_only_once(monkeypatch, mode, answers, refused, probed_again):
+    import extra_usage
+    extra_usage.reset()
+    calls, sleeps = list(answers), []
+    monkeypatch.setattr(extra_usage.time, "sleep", sleeps.append)
+    settings = {"extra_usage": mode}
+    setting = lambda key, default="": settings.get(key, default)
+    if refused:
+        with pytest.raises(extra_usage.ClaudeExtraUsageBlocked, match=refused):
+            extra_usage.admit("k", setting, lambda: calls.pop(0))
+    else:
+        extra_usage.admit("k", setting, lambda: calls.pop(0))
+    assert calls == [] and sleeps == ([extra_usage._RETRY_S] if len(answers) == 2 else [])
+    # An answer is kept for the next turn; an unknown is not, so the next turn asks again.
+    calls.append((_limits(50), None))
+    with contextlib.suppress(extra_usage.ClaudeExtraUsageBlocked):  # a kept spilling answer refuses again
+        extra_usage.admit("k", setting, lambda: calls.pop(0))
+    assert (calls == []) is probed_again
+
+
+@pytest.mark.parametrize("mode", ["allow", "notify"])
+def test_modes_that_never_refuse_never_ask(mode):
+    import extra_usage
+    extra_usage.reset()
+    extra_usage.admit("k", lambda key, default="": mode if key == "extra_usage" else default,
+                      lambda: pytest.fail("allow and notify must not run the usage check"))

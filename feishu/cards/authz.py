@@ -59,6 +59,30 @@ def is_operator_authorized(
     return verdict
 
 
+def operator_refusal(
+    check_fn: Any, open_id: str, *, user_id: str = "", union_id: str = "",
+) -> tuple[Optional[str], str]:
+    """Check an actor-refusal predicate across all Feishu operator ID forms (user_id, open_id,
+    union_id). Returns ``(None, accepted_id)`` as soon as a form is accepted, else
+    ``(first_refusal, "")``. Callers that re-check the actor later (approval settlement) must pass
+    ``accepted_id``, not ``user_id or open_id``, or the accepted click is refused there.
+
+    Mirrors ``is_operator_authorized``: an inbound command may record the opener as ``open_id``
+    while the card-action callback also carries the tenant ``user_id`` (or vice versa).
+    """
+    candidates = list(dict.fromkeys(
+        x for x in (str(user_id or "").strip(), str(open_id or "").strip(), str(union_id or "").strip()) if x
+    ))
+    first_refusal: Optional[str] = None
+    for candidate in candidates or [""]:
+        refusal = check_fn(candidate)
+        if refusal is None:
+            return None, candidate
+        if first_refusal is None:
+            first_refusal = refusal
+    return first_refusal, ""
+
+
 def validate_card_action(
     adapter: Any, *, event: Any, state: dict[str, str], label: str, ident: Any,
 ) -> Optional[tuple[str, str, str, str, str]]:
@@ -82,7 +106,7 @@ def validate_card_action(
 
 
 def pop_validated_prompt_state(
-    adapter: Any, *, states: dict[int, dict[str, str]], ident: Any, label: str, open_id: str, chat_id: str,
+    adapter: Any, *, states: dict[Any, dict[str, str]], ident: Any, label: str, open_id: str, chat_id: str,
     unauthorized_fmt: str, operator_repr: str, user_id: str = "", union_id: str = "",
 ) -> Optional[dict[str, str]]:
     """Re-validate on the loop thread (state may have changed since the callback) and pop."""

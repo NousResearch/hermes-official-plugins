@@ -29,6 +29,9 @@ MODES = ("allow", "notify", "ask", "stop")
 DEFAULT_MODE = "notify"
 # How long a probe or event answer stands when it names no reset time.
 _RECHECK_S = 15 * 60
+# A probe that timed out is asked once more after this pause before ask/stop refuses (#841).
+_RETRY_S = 1
+_TIMED_OUT = "did not answer in time"  # directsdk_setup._ask_usage's reason for a probe past its deadline
 
 _lock = threading.Lock()
 _state = {}  # account key -> {"using_overage": bool, "resets_at": float | None, "until": float, "window": str | None}
@@ -123,6 +126,15 @@ def usage_percent(value, fraction=False):
     return value * 100.0 if fraction and value <= 1 else float(value)
 
 
+def window_percent(window):
+    """A legacy ``five_hour``-style window's ``utilization`` as a percent; one with ``utilization_precise`` is
+    already in whole percents, so 1 there means 1%, not 100%. The key decides, not its value: Claude Code sends
+    ``utilization_precise: null`` when it does not know the decimal, and ``utilization`` is still 0-100 then."""
+    if not isinstance(window, dict):
+        return None
+    return usage_percent(window.get("utilization"), fraction="utilization_precise" not in window)
+
+
 def reserve_percent(setting):
     """The opt-in early-stop threshold as a percent in (0, 100]; unset or invalid means 100 (#398)."""
     value = setting(RESERVE_SETTING, "") if setting else ""
@@ -150,7 +162,7 @@ def observe_usage(key, limits, threshold=100.0):
     if not limits.get("limits"):
         for name in ("five_hour", "seven_day"):
             window = limits.get(name) if isinstance(limits.get(name), dict) else {}
-            if (usage_percent(window.get("utilization"), fraction=True) or 0) >= threshold:
+            if (window_percent(window) or 0) >= threshold:
                 full.append((_parse(window.get("resets_at")), name))
     # The full window that reopens last is the one that holds the account.
     resets_at, window = max(full, key=lambda pair: pair[0] or 0, default=(None, None))
@@ -180,7 +192,8 @@ def admit(key, setting, probe):
 
     ``probe()`` runs Claude Code's zero-inference ``get_usage`` and returns ``(rate_limits, reason)``; it is
     called only under ``ask``/``stop`` when this process holds no current answer for the account. A probe that
-    cannot tell refuses: these modes exist to prevent unapproved spend. That unknown is not remembered.
+    times out is asked once more. One that still cannot tell refuses: these modes exist to prevent unapproved
+    spend. That unknown is not remembered.
     """
     current = mode(setting)
     if current in ("allow", "notify"):
@@ -195,6 +208,9 @@ def admit(key, setting, probe):
         with _lock:
             _state.pop(key, None)  # a stale answer must not outlive a probe that could not tell
         limits, reason = probe()
+        if limits is None and _TIMED_OUT in (reason or ""):
+            time.sleep(_RETRY_S)
+            limits, reason = probe()
         if limits is None:
             raise ClaudeExtraUsageBlocked(
                 f"Could not check whether this Claude account is drawing paid extra usage ({reason}), and the "

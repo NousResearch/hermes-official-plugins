@@ -9,21 +9,23 @@ from providers.base import ProviderProfile
 
 # Dual import: the Hermes loader imports this directory as a package; the flat test path does not.
 try:
-    from .model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from .model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from .directsdk_setup import _resolve, missing_hint
-    from .extra_usage import usage_percent as _percent
+    from .extra_usage import usage_percent as _percent, window_percent as _window_percent
     # Resolve once at module import: plugin re-discovery can evict this package from sys.modules,
     # and a lazy relative import inside a method then fails as "No module named 'directsdk'".
     from . import directsdk as _directsdk
     from . import directsdk_setup as _directsdk_setup
     from . import login_pool as _login_pool
+    from . import cli_update as _cli_update
 except ImportError:
-    from model_catalog import ALIASES, MODEL_METADATA, MODEL_CAPABILITIES, PICKER_ROUTES, native_model
+    from model_catalog import ALIASES, MODEL_METADATA, PICKER_ROUTES, capabilities, context_window, native_model
     from directsdk_setup import _resolve, missing_hint
-    from extra_usage import usage_percent as _percent
+    from extra_usage import usage_percent as _percent, window_percent as _window_percent
     import directsdk as _directsdk
     import directsdk_setup as _directsdk_setup
     import login_pool as _login_pool
+    import cli_update as _cli_update
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,12 @@ logger = logging.getLogger(__name__)
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
 _found = _resolve(None, os.environ)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
+# The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
+# The requests, the context window, the /model aliases and the capabilities below all read it.
+try:
+    _facts_at_start = _directsdk_setup.installed_facts(refresh=False)
+except Exception:  # never fail the provider's registration over the facts file
+    _facts_at_start = None
 
 
 # A `limits[]` kind maps to a fixed label; a model-scoped limit reads "<model> week" (Fable's own
@@ -39,6 +47,17 @@ LIMIT_LABELS = {'session': 'Current session', 'weekly_all': 'Current week'}
 # The older top-level windows, for a response without `limits` (core's Anthropic fetcher reads these).
 LEGACY_WINDOWS = (('five_hour', 'Current session'), ('seven_day', 'Current week'),
                   ('seven_day_opus', 'Opus week'), ('seven_day_sonnet', 'Sonnet week'))
+# The legacy windows that cap one model family, as core's Anthropic fetcher marks them.
+LEGACY_MODEL_WINDOWS = frozenset({'seven_day_opus', 'seven_day_sonnet'})
+
+
+def _window(model_only=False, **fields):
+    """A /usage window; ``model_only`` marks one that caps a single model family (scope ``model``), so core never
+    reads it as the whole login used up (#985). A core before ``AccountUsageWindow.scope`` gets the window as is."""
+    from agent.account_usage import AccountUsageWindow
+    if model_only and 'scope' in getattr(AccountUsageWindow, '__dataclass_fields__', {}):
+        fields['scope'] = 'model'
+    return AccountUsageWindow(**fields)
 
 
 def _reset_at(value):
@@ -63,7 +82,6 @@ def _money(value):
 
 def _usage_details(payload, windows):
     """Extra usage, spend, per-surface and per-model lines; shown whatever shape the windows came in."""
-    from agent.account_usage import AccountUsageWindow
     details = []
     extra = payload.get('extra_usage') if isinstance(payload.get('extra_usage'), dict) else None
     if extra is not None:
@@ -92,14 +110,13 @@ def _usage_details(payload, windows):
     for row in payload.get('model_scoped') if isinstance(payload.get('model_scoped'), list) else ():
         name = row.get('display_name') if isinstance(row, dict) else None
         if isinstance(name, str) and name and f'{name} week' not in shown:
-            windows.append(AccountUsageWindow(label=f'{name} week', used_percent=_percent(row.get('utilization')),
-                                              reset_at=_reset_at(row.get('resets_at'))))
+            windows.append(_window(True, label=f'{name} week', used_percent=_percent(row.get('utilization')),
+                                   reset_at=_reset_at(row.get('resets_at'))))
     return details
 
 
 def usage_windows(payload):
     """Plan-limits body (Claude Code's `get_usage` `rate_limits`, the `/api/oauth/usage` shape) -> (windows, detail lines). Untrusted shapes degrade, never raise."""
-    from agent.account_usage import AccountUsageWindow
     limits = payload.get('limits')
     limits = [entry for entry in limits if isinstance(entry, dict)] if isinstance(limits, list) else []
     windows = []
@@ -110,15 +127,24 @@ def usage_windows(payload):
         name = model.get('display_name')
         label = (LIMIT_LABELS.get(kind) if isinstance(kind, str) else None) or (
             f'{name} week' if isinstance(name, str) and name else str(kind or 'unknown'))
-        windows.append(AccountUsageWindow(label=label, used_percent=_percent(entry.get('percent')),
-                                          reset_at=_reset_at(entry.get('resets_at'))))
+        windows.append(_window(bool(model), label=label, used_percent=_percent(entry.get('percent')),
+                               reset_at=_reset_at(entry.get('resets_at'))))
     if not limits:
         for key, label in LEGACY_WINDOWS:
             window = payload.get(key)
-            used = _percent(window.get('utilization'), fraction=True) if isinstance(window, dict) else None
+            used = _window_percent(window)
             if used is not None:
-                windows.append(AccountUsageWindow(label=label, used_percent=used, reset_at=_reset_at(window.get('resets_at'))))
+                windows.append(_window(key in LEGACY_MODEL_WINDOWS, label=label, used_percent=used,
+                                       reset_at=_reset_at(window.get('resets_at'))))
     return windows, _usage_details(payload, windows)
+
+
+def _client_command(kwargs):
+    """The command a client built from ``kwargs`` runs (``directsdk.Client``: command + args), or None for its default."""
+    command = kwargs.get('command')
+    if not command:
+        return None
+    return ([command] if isinstance(command, str) else list(command)) + list(kwargs.get('args') or [])
 
 
 def _delegated_child(cache_scope_id):
@@ -134,8 +160,13 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
     model_metadata = MODEL_METADATA
 
     def get_model_context_length(self, model):
-        route = native_model(model)
-        pinned = self.model_metadata.get(route, {}).get('context_window')
+        # An alias answers for the model the installed Claude Code resolves it to: the process's frozen snapshot, which
+        # the requests read too, so the window and the route always agree (a stat-only read, no spawn).
+        facts = _directsdk_setup.installed_facts(refresh=False)
+        route = native_model(model, facts)
+        # Pinned, or a newer model of a long-context family (model_catalog.context_window): the route carries [1m].
+        pinned = self.model_metadata.get(route, {}).get('context_window') or (
+            context_window(route.removesuffix('[1m]'), facts) if route.endswith('[1m]') else None)
         # Unpinned: behind the relay native Claude Code runs a plain id within its 200K default, and
         # Hermes' own family guess (claude-opus-5-5 -> 1M before it was pinned) would outgrow that.
         # A [1m] id stays unreported: no Hermes guess exceeds the 1M native budget, nor is it promised.
@@ -162,6 +193,9 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
                           label=format_cost_label(amount), notes=('native API list-price equivalent; not subscription invoice; extra usage unknown',))
 
     def create_client(self, **client_kwargs):
+        # First real use in this process: a plugin version this profile has not seen updates Claude Code once,
+        # in the background (cli_update).
+        _cli_update.maybe_update(_client_command(client_kwargs), client_kwargs.get('env'))
         return _directsdk.Client(**client_kwargs)
 
     def fetch_models(self, **kwargs):
@@ -186,7 +220,9 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
         return _directsdk_setup.login_evidence()
 
     def discover_models(self, **kwargs):
-        return _directsdk_setup.discover_models(**kwargs)
+        rows = _directsdk_setup.discover_models(**kwargs)
+        _cli_update.maybe_update(kwargs.get('command'), kwargs.get('env'))
+        return rows
 
     def build_api_kwargs_extras(self, *, reasoning_config=None, **context):
         extra = {'reasoning': dict(reasoning_config)} if reasoning_config else {}
@@ -281,7 +317,7 @@ profile = ClaudeOAuthDirectSDKProfile(
     supports_health_check=False,
     # Per-model only: the profile-wide supports_vision would also flip computer_use screenshots
     # for unpinned ids to native, where the executor still treats them as text-only.
-    model_capabilities=MODEL_CAPABILITIES,
+    model_capabilities=capabilities(_facts_at_start),
     native_reasoning_details_type='claude-subscription-directsdk-experimental.native_assistant',
     env_vars=(),
     base_url='process://claude-subscription-directsdk-experimental',
@@ -291,7 +327,10 @@ profile = ClaudeOAuthDirectSDKProfile(
     default_aux_model='claude-sonnet-5[1m]',
     # Access-gated models (Mythos) stay out: an account sees one only when its own picker offers it.
     fallback_models=PICKER_ROUTES,
-    model_aliases={alias: native_model(alias) for alias in ALIASES},
+    # Core's /model resolves these before the request reaches the plugin, so they follow the installed Claude Code's
+    # own aliases from this process's one snapshot (installed_facts, taken here at import), else the pinned table.
+    model_aliases={alias: native_model(alias, _facts_at_start) for alias in
+                   {**ALIASES, **((_facts_at_start or {}).get('aliases') or {})}},
     # A dataclass field (Hermes >= 0.21.4), so a method on the subclass would be shadowed by its None default.
     classify_api_error=classify_api_error,
 )
@@ -311,6 +350,11 @@ profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
 # This provider serves Claude Code's login, so Hermes' built-in `anthropic` provider stops borrowing it while the
 # plugin is enabled: no second "Claude" entry signed in through it, no requests billed to its extra usage.
 profile.serves_cli_logins = ("claude_code",)
+# Native places this route's cache markers and picks their 5m/1h tier, so Hermes' payload carries none. Declaring the
+# spec they follow puts the process:// route on core's Anthropic clock (a read restarts the tier, the window ends)
+# instead of an assumed OpenAI 30-minute renewal on a local host that never ends (hermes-agent#163323). A plain
+# attribute like those above: a core that predates it ignores it.
+profile.prompt_cache_spec = 'anthropic_spec'
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

@@ -71,6 +71,7 @@ class NodeServer:
         self.token_path = Path(token_path) if token_path is not None else (
             Path(get_hermes_home()) / "workspace" / "meetings" / "node_token.json")
         self._token: Optional[str] = None
+        self._pm_lock: Optional[asyncio.Lock] = None  # one process_manager call at a time, off the event loop
 
     def ensure_token(self) -> str:
         """Return the persisted shared secret, generating one on first use."""
@@ -101,8 +102,14 @@ class NodeServer:
             return _proto.make_error(req_id, f"unhandled type: {t!r}")
         # Import lazily so test mocks can monkeypatch freely.
         from .. import process_manager as pm
+        if self._pm_lock is None:
+            self._pm_lock = asyncio.Lock()
         try:
-            return _proto.make_response(req_id, handler(msg["payload"], pm))
+            # pm.stop() can wait out a ~12 s shutdown: run it in a worker thread so pings and other
+            # connections are still served, and serialize calls so start/stop never overlap (#720).
+            async with self._pm_lock:
+                result = await asyncio.to_thread(handler, msg["payload"], pm)
+            return _proto.make_response(req_id, result)
         except _RpcError as exc:
             return _proto.make_error(req_id, str(exc))
         except Exception as exc:

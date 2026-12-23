@@ -5,17 +5,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 from typing import Any, Callable
 
-from hermes_constants import display_hermes_home
+from hermes_constants import display_hermes_home, get_hermes_home
 from gateway.config import Platform, load_gateway_config
-from agent.secret_scope import get_secret
+from agent.secret_scope import get_secret, load_env_file
 
 from .meetings import (
     enrich_meeting_with_call_record, fetch_preferred_transcript_text, list_recording_artifacts, resolve_meeting_reference)
 from .pipeline import TeamsMeetingPipeline
 from .runtime import build_pipeline_runtime
-from .store import TeamsPipelineStore, resolve_teams_pipeline_store_path
+from .store import DEFAULT_TEAMS_PIPELINE_STORE_FILENAME, TeamsPipelineStore, resolve_teams_pipeline_store_path
 from .subscriptions import (
     build_graph_client, maintain_graph_subscriptions, sync_graph_subscription_record, utc_timestamp)
 from .graph_auth import MicrosoftGraphConfigError, MicrosoftGraphTokenProvider
@@ -62,6 +63,20 @@ def _int_arg(args: argparse.Namespace, name: str, default: int) -> int:
 
 def _open_store(args: argparse.Namespace) -> TeamsPipelineStore:
     return TeamsPipelineStore(resolve_teams_pipeline_store_path(getattr(args, "store_path", None)))
+
+
+def _profiles_sharing_store(path: Path) -> list[str]:
+    """Other profiles whose own ``.env``, or default location, names the store at ``path``."""
+    from hermes_cli.profiles import profiles_to_serve
+
+    sharing = []
+    for name, home in profiles_to_serve(True, include_standalone=True, include_parked=True):
+        if home.resolve() == get_hermes_home().resolve():
+            continue
+        explicit = load_env_file(home / ".env").get("MSGRAPH_WEBHOOK_STORE_PATH", "").strip()
+        if Path(explicit or home / DEFAULT_TEAMS_PIPELINE_STORE_FILENAME).resolve() == path.resolve():
+            sharing.append(name)
+    return sharing
 
 
 def _print_json(payload: Any) -> None:
@@ -143,6 +158,8 @@ def _cmd_validate(args) -> None:
             issues.append("TEAMS_CHANNEL_ID is required for graph delivery mode.")
     else:
         warnings.append("TEAMS_DELIVERY_MODE is not set.")
+    if sharing := _profiles_sharing_store(store.path):
+        warnings.append(f"The job store is shared with other profiles: {', '.join(sharing)}. Give each profile its own store.")
     _print_json({
         "ok": not issues, "issues": issues, "warnings": warnings, "graph_config": graph,
         "webhook_enabled": webhook_enabled, "teams_enabled": teams_enabled, "teams_delivery_mode": teams_mode,
@@ -203,13 +220,7 @@ def _cmd_fetch(args) -> None:
 
 
 def _cmd_subscriptions(args) -> None:
-    store = _open_store(args)
     subscriptions = asyncio.run(build_graph_client().collect_paginated("/subscriptions"))
-    for sub in subscriptions:
-        try:
-            sync_graph_subscription_record(store, sub, status="active")
-        except Exception:
-            continue
     _print_records("Microsoft Graph subscription(s)", "No Microsoft Graph subscriptions found.", [
         (sub.get("id") or "unknown", [
             ("resource", sub.get("resource") or "unknown", True),
@@ -294,12 +305,13 @@ _SUBCOMMANDS: list[tuple[str, list[str], str, list[tuple[str, dict[str, Any]]], 
      [_opt("--meeting-id", **_EMPTY), _opt("--join-web-url", **_EMPTY),
       _opt("--organizer-user-id", default="", help="Microsoft Entra user ID for organizer-scoped online meeting lookup"),
       _opt("--tenant-id", **_EMPTY), _opt("--call-record-id", **_EMPTY)], _cmd_fetch),
-    ("subscriptions", ["subs"], "List Graph subscriptions", [_STORE_PATH], _cmd_subscriptions),
+    ("subscriptions", ["subs"], "List Graph subscriptions",
+     [_opt("--store-path", default="", help="Accepted for compatibility; listing does not use the store")], _cmd_subscriptions),
     ("subscribe", [], "Create a Microsoft Graph subscription",
      [_opt("--resource", required=True), _opt("--notification-url", required=True), _opt("--change-type", **_EMPTY),
       _opt("--expiration", **_EMPTY), _opt("--client-state", **_EMPTY), _opt("--lifecycle-notification-url", **_EMPTY),
       _opt("--latest-supported-tls-version", default="v1_2"), _STORE_PATH], _cmd_subscribe),
-    ("renew-subscription", [], "Renew a Microsoft Graph subscription",
+    ("renew-subscription", [], "Renew a Microsoft Graph subscription and adopt it for maintain-subscriptions",
      [_opt("subscription_id"), _opt("--expiration", required=True), _STORE_PATH], _cmd_renew_subscription),
     ("delete-subscription", [], "Delete a Microsoft Graph subscription", [_opt("subscription_id"), _STORE_PATH], _cmd_delete_subscription),
     ("maintain-subscriptions", [], "Renew near-expiry managed subscriptions",

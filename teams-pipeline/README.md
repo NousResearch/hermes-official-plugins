@@ -64,7 +64,7 @@ platforms:
 ```
 
 The job store defaults to `teams_pipeline_store.json` in the profile's Hermes home
-(`MSGRAPH_WEBHOOK_STORE_PATH` overrides it).
+(`MSGRAPH_WEBHOOK_STORE_PATH` overrides it). `validate` and the gateway log warn when profiles share one.
 
 ## Operator CLI
 
@@ -74,8 +74,8 @@ hermes teams-pipeline show <job_id>
 hermes teams-pipeline run <job_id>             # re-run a stored job with the gateway's config and sinks
 hermes teams-pipeline fetch ...                # dry-run artifact resolution for a meeting
 hermes teams-pipeline subscribe ...            # create a Graph subscription
-hermes teams-pipeline subscriptions            # list stored subscriptions
-hermes teams-pipeline renew-subscription ...
+hermes teams-pipeline subscriptions            # list Graph subscriptions, changes nothing
+hermes teams-pipeline renew-subscription ...   # also adopts it for maintain-subscriptions
 hermes teams-pipeline delete-subscription <subscription_id>
 hermes teams-pipeline maintain-subscriptions   # renew near-expiry subscriptions (cron-friendly)
 hermes teams-pipeline token-health [--force-refresh]
@@ -96,7 +96,7 @@ All tests run without network access, against stand-ins:
 | Notion delivery | the pipeline records a stand-in Notion writer's page id when one is passed in (`tests/test_teams_pipeline_plugin.py`) | the real `NotionWriter` HTTP call to api.notion.com |
 | Linear delivery | the runtime building a `LinearWriter` (`tests/test_teams_sinks_wiring.py`) | the `LinearWriter` GraphQL call to api.linear.app |
 | Teams delivery | a stand-in sender in the pipeline test; the sender itself lives in core (`plugins/platforms/teams`) | a real Teams post |
-| Operator CLI | `show` and `validate` (`tests/test_teams_pipeline_plugin_cli.py`) | `run` against a real job (its config wiring is in `tests/test_teams_sinks_wiring.py`), `fetch`, the subscription commands, `token-health` |
+| Operator CLI | `show`, `validate`, and listing, renewing and maintaining a subscription (`tests/test_teams_pipeline_plugin_cli.py`, stubbed Graph client) | `run` against a real job (its config wiring is in `tests/test_teams_sinks_wiring.py`), `fetch`, `subscribe`, `delete-subscription`, `token-health` |
 | Wiring to the `msgraph_webhook` adapter | `tests/test_teams_pipeline_runtime_wiring.py` | a live gateway receiving real Graph notifications |
 
 ## Development

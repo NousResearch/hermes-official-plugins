@@ -17,9 +17,9 @@ from contextlib import suppress
 from pathlib import Path
 
 try:
-    from .model_catalog import FAMILY_ALIASES, family_target
+    from .model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
 except ImportError:
-    from model_catalog import FAMILY_ALIASES, family_target
+    from model_catalog import CLAUDE_MODEL_ID, FAMILY_ALIASES, family_target
 
 FILE_NAME = 'claude-code-models.json'
 # Rows the CLI answers for a picker entry rather than a model (`default`, `best`): they reach the facts only through
@@ -86,7 +86,7 @@ def from_picker(rows, version=None):
     (granted per organization, so the answer would be one account's). ``models`` holds each model's
     thinking facts. A row without ``supportsThinkingOff`` says nothing about thinking, so its model keeps the pinned
     policy; on a row that has it, an absent ``supportsAdaptiveThinking`` means no adaptive thinking (Haiku 4.5)."""
-    aliases, models = {}, {}
+    aliases, models, listed = {}, {}, []
     rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     # A model's own row (`opus`, `claude-opus-4-6`) before a picker-only row naming it (`default`).
     rows.sort(key=lambda row: str(row.get('value') or '').removesuffix('[1m]') in _PICKER_ONLY)
@@ -95,6 +95,8 @@ def from_picker(rows, version=None):
         value = str(row.get('value') or '').removesuffix('[1m]')
         if not resolved:
             continue
+        if CLAUDE_MODEL_ID.fullmatch(resolved) and resolved not in listed:
+            listed.append(resolved)  # every model the CLI announces, thinking flags or not
         if value in FAMILY_ALIASES and family_target(value, {'aliases': {value: resolved}}) is not None:
             aliases.setdefault(value, resolved)
         levels = row.get('supportedEffortLevels')
@@ -106,7 +108,7 @@ def from_picker(rows, version=None):
                 'adaptive': row.get('supportsAdaptiveThinking') is True,
                 'efforts': [str(level) for level in levels] if isinstance(levels, list) and levels else None,
             }
-    return {'claude_code_version': version, 'aliases': aliases, 'models': models}
+    return {'claude_code_version': version, 'aliases': aliases, 'models': models, 'listed': listed}
 
 
 def _read(path):
@@ -139,8 +141,10 @@ def load(resolved):
     # Only the four family aliases, each onto a Claude model id that is not access-gated; any other alias (a hand
     # edit, another version's shape) is dropped and that alias keeps its pinned target.
     aliases = facts.get('aliases') if isinstance(facts.get('aliases'), dict) else {}
+    listed = facts.get('listed') if isinstance(facts.get('listed'), list) else []
     return {**facts, 'aliases': {alias: aliases[alias] for alias in FAMILY_ALIASES
-                                 if family_target(alias, {'aliases': aliases}) is not None}}
+                                 if family_target(alias, {'aliases': aliases}) is not None},
+            'listed': [model for model in listed if isinstance(model, str) and CLAUDE_MODEL_ID.fullmatch(model)]}
 
 
 def _well_formed(facts):

@@ -151,6 +151,18 @@
   login) end the process kept between steps, as per-call keeps none. Before, one parked on a tool call (which runs
   no idle timer) stayed on the signed-out login until its client went.
 
+## [0.5.10] - 2026-12-22
+
+### Added
+
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, is offered twice in the model list, its `[1m]` row (1M route, window and capabilities) and its plain 200K row, and a family alias resolving to it runs at 1M; all from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. If the API refuses the 1M window for such a model, the user sees the API's own error and picks the plain row; a plugin pin fixes the exception for everyone.
+
+## [0.5.9] - 2026-12-22
+
+### Fixed
+
+- The 0.5.8 Claude Code update could leave Claude Code unable to start. For an npm copy under a global prefix the user owns, the plugin ran `npm install --global --prefix <P> @anthropic-ai/claude-code@<newest>`; npm 12 (the npm Hermes bundles) blocks install scripts by default, so Claude Code's postinstall, which downloads the native binary, never ran and `claude` answered every call with "claude native binary not installed". The update recorded `unverified` and logged no error. Now npm gets `--allow-scripts=@anthropic-ai/claude-code` (npm 10.9 accepts it and installs as before); after any update the binary must answer `--version`, else the package's own `install.cjs` runs once with the node npm uses; still broken is `failed`, logged with a pasteable repair command (quoted for the platform). A plugin version is now marked done only on a verified outcome (updated, current, or a layout the plugin leaves alone); an offline registry, a failed or interrupted install or a binary that still does not start is retried after a backoff (6 h, doubling per consecutive failure, capped at a day), never on every start. There is no install when the installed copy is already the newest version.
+
 ## [0.5.8] - 2026-12-22
 
 ### Added

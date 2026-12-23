@@ -76,3 +76,53 @@ def test_a_binary_replaced_on_disk_ends_the_kept_process_and_the_turn_runs_per_c
     assert not psutil.pid_exists(first) or psutil.Process(first).status() == psutil.STATUS_ZOMBIE
     assert 'Claude session restart (version): replaying into a new process' in [r.getMessage() for r in caplog.records]
     assert upstream.bodies == per_call
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the stand-in for an updated binary is a POSIX shell script')
+def test_a_binary_that_does_not_start_after_an_update_fails_the_kept_step_as_per_call(home, upstream, monkeypatch, tmp_path):
+    """Main's 0.5.9: an npm update can leave a binary that does not start until install.cjs repairs it. Meanwhile the
+    kept process from before the update must not answer: the step fails as per-call's does, and after the repair the
+    turn goes on with per-call's bytes."""
+    wrapper = tmp_path / 'claude'
+    working = f'#!/bin/sh\nexec "{CLAUDE}" "$@"\n'
+    wrapper.write_text(working)
+    wrapper.chmod(0o755)
+    monkeypatch.setattr(s, 'CLAUDE', str(wrapper))
+
+    def broken():
+        wrapper.write_text('#!/bin/sh\necho "postinstall did not run" >&2\nexit 1\n')
+        wrapper.chmod(0o755)
+
+    def repaired():
+        wrapper.write_text(working + '# repaired\n')
+        wrapper.chmod(0o755)
+
+    def run(session):
+        c = client(home, upstream, monkeypatch, session=session)
+        messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
+        try:
+            while True:  # the first turn, on the working binary
+                m = c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000).choices[0].message.model_dump()
+                messages.append({k: v for k, v in m.items() if k in ('role', 'content', 'tool_calls', 'reasoning_details') and v is not None})
+                if not m.get('tool_calls'):
+                    break
+                messages += [{'role': 'tool', 'tool_call_id': t['id'], 'content': 'contents of ' + t['id']} for t in m['tool_calls']]
+            kept_before = session_pids(c)
+            messages.append({'role': 'user', 'content': 'and now?'})
+            broken()
+            with pytest.raises(Exception) as failed:
+                c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000)
+            gone = all(not psutil.pid_exists(p) or psutil.Process(p).status() == psutil.STATUS_ZOMBIE for p in kept_before)
+            repaired()
+            c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000)
+            return type(failed.value).__name__, gone, kept_before
+        finally:
+            c.close()
+            wrapper.write_text(working)
+            wrapper.chmod(0o755)
+    per_call = run(False)
+    per_call_bodies, upstream.bodies = list(upstream.bodies), []
+    kept = run(True)
+    assert kept[2], 'the first turn kept no process'
+    assert kept[0] == per_call[0] and kept[1], (kept, per_call)
+    assert upstream.bodies == per_call_bodies

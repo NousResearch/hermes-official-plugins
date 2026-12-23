@@ -29,8 +29,8 @@ const PLUGIN_ID = 'pen-canvas'
 const WORKSPACE_ID = 'pen-canvas'
 const EDITOR_URL = 'https://app.pen.dev/new?embed'
 const EDITOR_ORIGIN = 'https://app.pen.dev'
-// Under the tool's own 300 s wait: the editor converts a large page (images, fonts, many nodes) in seconds.
-const IMPORT_TIMEOUT_MS = 280_000
+// Matches pen's 10-minute (600 s) editor import budget; the Python tool waits 620 s.
+const IMPORT_TIMEOUT_MS = 600_000
 // Plugin teardown makes one short save attempt; the editor autosaves every few seconds anyway.
 const TEARDOWN_SAVE_MS = 3_000
 

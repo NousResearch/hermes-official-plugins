@@ -35,6 +35,7 @@ test('answers the editor from the host, then runs its tools once it is ready', a
   assert.equal(win.seen.connect.type, 'pen:connect')
   assert.equal(win.seen.connect.fileURI, DOC.uri)
   assert.equal(win.seen.connect.theme, 'dark')
+  assert.equal(win.seen.connect.shouldAgentMakeImages, true)
 
   const editor = win.seen.port
 

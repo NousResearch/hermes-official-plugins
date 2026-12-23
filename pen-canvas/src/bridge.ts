@@ -108,6 +108,7 @@ export class PenBridge {
         cursorColor: AGENT_CURSOR,
         embedder: { name: 'hermes-desktop' },
         fileURI: this.doc.uri,
+        shouldAgentMakeImages: true,
         theme: this.theme(),
         type: 'pen:connect'
       },

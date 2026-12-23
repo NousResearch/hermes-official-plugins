@@ -34,8 +34,9 @@ REQUEST = "canvas"
 # large page can take a while.
 _EDITOR_TIMEOUT_S = 150.0
 _INFO_TIMEOUT_S = 30.0
-# The editor converts a large page (images, fonts, thousands of nodes) in a few seconds; leave room.
-_IMPORT_TIMEOUT_S = 300.0
+# Pen's editor allows 10 minutes (600 s) for browser-import; leave 20 s of round-trip headroom so
+# the tool never reports a timeout while the editor is still finishing the import.
+_IMPORT_TIMEOUT_S = 620.0
 # Pen results are design-document JSON (node trees, Print output): cap what reaches the model. pen's
 # own guides (read_skill) are read whole: execute.md alone is ~55k chars and the agent needs all of it.
 _MAX_RESULT_CHARS = 48_000

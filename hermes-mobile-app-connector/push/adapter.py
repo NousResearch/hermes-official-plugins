@@ -387,7 +387,7 @@ _MAX_LOGGED_CLIENTS = 16
 DEFAULT_ACTIVE_SECONDS = 300
 # The push platform's own settings the hooks read (``platforms.push`` in config.yaml, its
 # ``extra``), by the Hermes home whose adapter was configured with them: the hooks run without it.
-_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active")
+_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active", "quiet_native_deliveries")
 _platform_settings = {}
 _platform_settings_stat = {}
 _platform_settings_explicit = {}
@@ -581,13 +581,23 @@ def _active_seconds(settings=None):
     return DEFAULT_ACTIVE_SECONDS
 
 
-def _quiet_while_active(settings=None):
-    """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
-    value = (_presence_settings() if settings is None else settings).get("quiet_while_active")
+def _setting_on(value):
+    """A boolean push setting: True, 1, or a string such as "true"/"yes"/"on"/"1"; anything else is off."""
     if isinstance(value, str):
         return value.strip().lower() in {"true", "yes", "on", "1"}
     # The integer 1 is on, as the string "1" is; any other number is off, as "2" or "1.0" is.
     return value is True or (type(value) is int and value == 1)
+
+
+def _quiet_while_active(settings=None):
+    """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
+    return _setting_on((_presence_settings() if settings is None else settings).get("quiet_while_active"))
+
+
+def _quiet_native_deliveries(settings=None):
+    """``quiet_native_deliveries``: whether a cron run whose every delivery target notifies natively
+    (``NATIVELY_NOTIFYING``: Telegram, Discord, Slack, ...) sends no push of its own. Off by default."""
+    return _setting_on((_presence_settings() if settings is None else settings).get("quiet_native_deliveries"))
 
 
 def _active_at_computer(viewer, active_seconds):
@@ -1278,6 +1288,11 @@ def _on_session_end(*args, **kwargs):
                 return  # The addressed delivery emits this job's notification.
             if "bot-chat" in lowered:
                 return  # The Bot Chat turn emits this job's notification.
+            if lowered and lowered <= NATIVELY_NOTIFYING and _quiet_native_deliveries():
+                # Opt-in: every target's own app already notifies, so a push would double it.
+                logger.info("Cron job %s delivers only to natively notifying platforms (%s); "
+                            "no push (quiet_native_deliveries)", job_id or "?", ", ".join(sorted(lowered)))
+                return
         if _autonomous_silence(body):
             return
         subtitle = job_name or "Scheduled task"

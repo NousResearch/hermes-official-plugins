@@ -1,4 +1,4 @@
-"""spotify_playlists: paging through a playlist's items."""
+"""spotify_playlists: paging through and editing playlist items."""
 
 from __future__ import annotations
 
@@ -32,6 +32,40 @@ def test_items_accepts_share_url_and_clamps_limit(monkeypatch):
     client, _ = _playlists(monkeypatch, action="items", playlist_id="https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x",
                            limit=100, market="DE")
     assert client.calls == [("GET", "/playlists/37i9dQZF1DXcBWIGoYBM5M/items", {"limit": 50, "offset": 0, "market": "DE"}, None)]
+
+
+def test_add_items_normalizes_share_urls(monkeypatch):
+    client, _ = _playlists(
+        monkeypatch, action="add_items", playlist_id="playlist-1", position=0,
+        uris=[
+            "https://open.spotify.com/track/track-1?si=abc",
+            "https://open.spotify.com/intl-de/episode/episode-1?si=abc",
+            "spotify:track:track-2",
+        ],
+    )
+    assert client.calls == [("POST", "/playlists/playlist-1/items", None, {
+        "uris": ["spotify:track:track-1", "spotify:episode:episode-1", "spotify:track:track-2"],
+        "position": 0,
+    })]
+
+
+def test_remove_items_normalizes_share_urls(monkeypatch):
+    client, _ = _playlists(
+        monkeypatch, action="remove_items", playlist_id="playlist-1", snapshot_id="snapshot-1",
+        uris=[
+            "https://open.spotify.com/intl-pt-br/track/track-1?si=abc",
+            "https://open.spotify.com/episode/episode-1?si=abc",
+            "spotify:episode:episode-2",
+        ],
+    )
+    assert client.calls == [("DELETE", "/playlists/playlist-1/items", None, {
+        "items": [
+            {"uri": "spotify:track:track-1"},
+            {"uri": "spotify:episode:episode-1"},
+            {"uri": "spotify:episode:episode-2"},
+        ],
+        "snapshot_id": "snapshot-1",
+    })]
 
 
 def test_get_is_unchanged(monkeypatch):

@@ -181,6 +181,29 @@ def test_normalize_spotify_uri_accepts_locale_prefixed_urls(url, item_type, expe
     assert spotify_mod.normalize_spotify_uri(url, item_type) == expected
 
 
+@pytest.mark.parametrize("value, expected", [
+    ("https://open.spotify.com/track/track-1?si=abc", "spotify:track:track-1"),
+    ("https://open.spotify.com/episode/episode-1", "spotify:episode:episode-1"),
+    ("https://open.spotify.com/intl-de/episode/episode-1?si=abc", "spotify:episode:episode-1"),
+    ("https://open.spotify.com/intl-pt-br/album/album-1?si=abc", "spotify:album:album-1"),
+    ("https://open.spotify.com/intl-de/playlist/playlist-1?si=abc", "spotify:playlist:playlist-1"),
+    ("spotify:track:track-1", "spotify:track:track-1"),
+    ("spotify:episode:episode-1", "spotify:episode:episode-1"),
+    ("  track-1  ", "track-1"),
+])
+def test_normalize_spotify_uri_without_expected_type(value, expected):
+    assert spotify_mod.normalize_spotify_uri(value) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "https://open.spotify.com/intl-de/track/..?si=abc",
+    "https://open.spotify.com/intl-de/track/track-1/extra?si=abc",
+])
+def test_normalize_spotify_uri_rejects_invalid_share_urls(url):
+    with pytest.raises(spotify_mod.SpotifyError):
+        spotify_mod.normalize_spotify_uri(url)
+
+
 @pytest.mark.parametrize("value", [
     "spotify:album:album-1",
     "https://open.spotify.com/album/album-1",
@@ -197,6 +220,14 @@ def test_normalize_spotify_uris_deduplicates_in_first_seen_order():
         "track-2",
         "spotify:track:track-2",
     ], "track") == ["spotify:track:track-1", "spotify:track:track-2"]
+
+
+def test_normalize_spotify_uris_deduplicates_share_url_and_uri_without_expected_type():
+    assert spotify_mod.normalize_spotify_uris([
+        "https://open.spotify.com/track/track-1?si=abc",
+        "spotify:episode:episode-1",
+        "spotify:track:track-1",
+    ]) == ["spotify:track:track-1", "spotify:episode:episode-1"]
 
 
 def test_get_currently_playing_returns_explanatory_empty_payload(monkeypatch, client):

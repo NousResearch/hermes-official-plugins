@@ -121,6 +121,7 @@ _TRANSPORT_PHRASES = {
     "UpstreamIdle": "response ended prematurely",
     "ConnectionResetError": "connection reset",
     "ConnectionAbortedError": "connection reset",
+    "RemoteDisconnected": "connection reset",  # hung up without answering
     "BrokenPipeError": "connection reset",
     "RemoteProtocolError": "response ended prematurely",
     "LocalProtocolError": "response ended prematurely",
@@ -134,6 +135,9 @@ _TRANSPORT_PHRASES = {
     "EHOSTDOWN": "no route to host",
     "ENETRESET": "connection reset",
     "gaierror": "getaddrinfo failed",
+    "SSLError": "connection reset",
+    "SSLEOFError": "connection reset",
+    "SSLZeroReturnError": "connection reset",
     "TimeoutError": "timed out",
     "socket.timeout": "timed out",
 }
@@ -171,6 +175,9 @@ NATIVE_ERROR_STATUS = {
     'overloaded': 529,
     'server_error': 503,  # native's code for capacity, 5xx and OAuth-refresh races: transient
 }
+
+# An error Anthropic sends inside a 200 stream, by the status it gives the same error before the headers.
+STREAM_ERROR_STATUS = {'rate_limit_error': 429, 'overloaded_error': 529, 'api_error': 500, 'timeout_error': 504}
 
 
 CARRIER = 'claude-subscription-directsdk-experimental.native_assistant'
@@ -1536,9 +1543,18 @@ class Client:
                         if admission.error_text():
                             first += ', upstream said: ' + admission.error_text()[:500]
                         # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
-                        status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else None
-                        message = f'Incomplete upstream response ({first})' + (': ' + native_error if native_error else '')
-                        phrase = transport_phrase(admission.failure)
+                        status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else \
+                            STREAM_ERROR_STATUS.get(str(admission.capture.error.get('type')))
+                        said, failed = native_error, admission.failure
+                        if failed and said and 'ANTHROPIC_BASE_URL' in said:
+                            # Native saw only this relay hang up and blames "the gateway", which is this relay.
+                            said = ('Could not reach ' if admission.failure_source == 'upstream_connect' else 'Lost the connection to ') + str(admission.upstream.hostname)
+                        elif not failed and not said and status is None:
+                            said = f'Claude Code exited ({proc_returncode}) before the answer was complete{_stderr_tail(native_stderr)}'
+                        elif not failed and admission.status == 200 and not admission.capture.error:
+                            failed = 'IncompleteRead'  # the stream just stopped, with no fault to name
+                        message = f'Incomplete upstream response ({first})' + (': ' + said if said else '')
+                        phrase = transport_phrase(failed)
                         if phrase and phrase not in message.lower():
                             # Keep the transport class visible to core's message-based classifier.
                             message += f' [{phrase}]'

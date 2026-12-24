@@ -117,6 +117,7 @@ class _FakeWS:
     def __init__(self, reply_builder):
         self._reply_builder = reply_builder
         self.sent = []
+        self.recv_timeouts = []
 
     def __enter__(self):
         return self
@@ -128,6 +129,7 @@ class _FakeWS:
         self.sent.append(raw)
 
     def recv(self, timeout=None):
+        self.recv_timeouts.append(timeout)
         return self._reply_builder(self.sent[-1])
 
 
@@ -167,6 +169,53 @@ def test_client_rpc_sends_correct_envelope_and_parses_response(monkeypatch):
     assert sent["payload"] == {"hello": 1}
     assert sent["id"]  # non-empty
     assert holder["url"] == "ws://remote:1"
+
+
+def test_server_answers_ping_while_a_slow_stop_runs(tmp_path, monkeypatch):
+    """A stop() waiting out a worker's shutdown must not freeze the node's event loop (#720)."""
+    import time
+
+    from google_meet_plugin import process_manager as pm
+    from google_meet_plugin.node import protocol
+    from google_meet_plugin.node.server import NodeServer
+
+    monkeypatch.setattr(pm, "stop", lambda **_kw: (time.sleep(0.6), {"ok": True})[1])
+    node = NodeServer(token_path=tmp_path / "node_token.json")
+    tok = node.ensure_token()
+    done = []
+
+    async def call(kind):
+        out = await node._handle_request(protocol.make_request(kind, tok, {}))
+        done.append(kind)
+        return out
+
+    async def main():
+        stop_task = asyncio.create_task(call("stop"))
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(call("ping"), timeout=0.3)
+        return await stop_task
+
+    assert _run(main())["payload"] == {"ok": True}
+    assert done == ["ping", "stop"]
+
+
+def test_client_waits_out_a_node_stop_deadline(monkeypatch):
+    """stop/start_bot replies can take the node's full ~12 s stop deadline; the client must not give up at 10 s."""
+    from google_meet_plugin.node import protocol
+    from google_meet_plugin.node.client import NodeClient
+
+    def reply(raw_out):
+        req = protocol.decode(raw_out)
+        return protocol.encode(protocol.make_response(req["id"], {"ok": True}))
+
+    holder = _install_fake_ws(monkeypatch, reply)
+    c = NodeClient("ws://remote:1", "tok123")
+    waits = []
+    for call in (c.stop, lambda: c.start_bot("https://meet.google.com/abc-defg-hij"), c.status):
+        call()
+        waits.append(holder["ws"].recv_timeouts[-1])
+    assert waits[0] >= 15 and waits[1] >= 15  # stop, and start_bot (which stops a running bot first)
+    assert waits[2] == 10.0
 
 
 # ---------------------------------------------------------------------------

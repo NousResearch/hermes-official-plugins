@@ -1,6 +1,6 @@
 {
   "name": "hermes-elevenlabs-sound-effects-desktop",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "ElevenLabs sound effects for Hermes Desktop: inline sound cards and a sound library tab.",
   "license": "MIT",

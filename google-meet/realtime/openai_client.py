@@ -30,6 +30,14 @@ def _decode_audio(b64: str) -> bytes:
         return b""
 
 
+def _connection_closed_exceptions() -> tuple[type[BaseException], ...]:
+    try:
+        from websockets.exceptions import ConnectionClosed  # type: ignore
+    except ImportError:
+        return ()
+    return (ConnectionClosed,)
+
+
 class RealtimeSession:
     """Minimal sync client for the OpenAI Realtime WebSocket API; ``speak`` and ``cancel_response``
     may run on different threads — a lock serializes WebSocket writes."""
@@ -83,16 +91,55 @@ class RealtimeSession:
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
         self._send_json({"type": "response.create", "response": {"output_modalities": ["audio"]}})
         bytes_written = 0
+        closed_errors = _connection_closed_exceptions()
         with contextlib.ExitStack() as stack:
             sink_fp = None
             if self.audio_sink_path is not None:
                 self.audio_sink_path.parent.mkdir(parents=True, exist_ok=True)
                 sink_fp = stack.enter_context(open(self.audio_sink_path, "ab"))
             while True:
-                frame = self._recv_frame(start + timeout, timeout)
-                if frame is None or frame.get("type") in _TERMINAL_FRAMES:  # peer closed / response done
-                    break
+                try:
+                    frame = self._recv_frame(start + timeout, timeout)
+                except closed_errors as exc:
+                    detail = str(exc).strip()
+                    error = (
+                        f"Realtime connection closed before response completed: {detail}"
+                        if detail
+                        else "Realtime connection closed before response completed"
+                    )
+                    return {
+                        "ok": False,
+                        "status": "closed",
+                        "error": error,
+                        "bytes_written": bytes_written,
+                        "duration_ms": (time.monotonic() - start) * 1000.0,
+                    }
+                if frame is None:
+                    return {
+                        "ok": False,
+                        "status": "closed",
+                        "error": "Realtime connection closed before response completed",
+                        "bytes_written": bytes_written,
+                        "duration_ms": (time.monotonic() - start) * 1000.0,
+                    }
                 ftype = frame.get("type")
+                if ftype in _TERMINAL_FRAMES:
+                    response = frame.get("response")
+                    response = response if isinstance(response, dict) else {}
+                    status = response.get("status")
+                    if ftype == "response.cancelled":
+                        status = "cancelled"
+                    if status and status != "completed":
+                        details = response.get("status_details")
+                        error = f"Realtime response {status}: {details}" if details else f"Realtime response {status}"
+                        return {
+                            "ok": False,
+                            "status": status,
+                            "error": error,
+                            "bytes_written": bytes_written,
+                            "duration_ms": (time.monotonic() - start) * 1000.0,
+                        }
+                    break
                 if ftype == "error":
                     raise RuntimeError(f"realtime error: {frame.get('error') or frame}")
                 chunk = _decode_audio(frame.get("delta") or frame.get("audio") or "") if (

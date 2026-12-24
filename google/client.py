@@ -61,7 +61,10 @@ def uses_interactions(model: str, base_url: str) -> bool:
     bare = bare_gemini_model_id(model)
     choice = _configured_api((model or "").strip(), bare)
     # ``auto``: the models that take ``thinking_level`` (Gemini 3+ and the ``-latest`` aliases).
-    return choice == API_INTERACTIONS or (choice == API_AUTO and gemini_uses_thinking_level(bare))
+    # Match ``gemini-helium`` directly too so older cores (gemini_version == (0, 0)) stay on Interactions.
+    return choice == API_INTERACTIONS or (
+        choice == API_AUTO and (gemini_uses_thinking_level(bare) or bare.lower().startswith("gemini-helium"))
+    )
 
 
 class GeminiClient(GeminiNativeClient):
@@ -121,7 +124,8 @@ class GeminiClient(GeminiNativeClient):
             dropped: Optional[httpx.HTTPError] = None
             try:
                 headers = {**self._headers(), "Accept": "text/event-stream"}
-                with self._http.stream("POST", url, json=body, headers=headers, timeout=timeout) as response:
+                req_timeout = self._request_timeout if timeout is None else timeout
+                with self._http.stream("POST", url, json=body, headers=headers, timeout=req_timeout) as response:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in wire.iter_events(_iter_sse_events(response)):
@@ -138,9 +142,13 @@ class GeminiClient(GeminiNativeClient):
             if resume is None or sends >= _MAX_TOKEN_SENDS or (state.hop_done and state.completed_hops >= max_hops):
                 if state.hop_done:
                     yield wire.finish_ceiling(model, state)  # nothing to continue from, or the hop ceiling: cut short
-                elif dropped is not None:  # nothing committed to resume from: the turn is retried from the start
+                    return
+                if dropped is not None:  # nothing committed to resume from: the turn is retried from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {dropped}", code="gemini_stream_error") from dropped
-                return
+                raise GeminiAPIError(
+                    f"Gemini stream ended before interaction.completed (status {state.status or 'unknown'})",
+                    code="gemini_stream_error",
+                )
             if not state.hop_done:
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", dropped or "ended early")
                 state.close_dropped_hop()

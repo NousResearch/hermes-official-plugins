@@ -273,3 +273,77 @@ def test_a_plan_section_without_styles_keeps_the_previous_sections(loaded):
     assert result["success"] is True, result
     sent = stand_in.requests[-1]["body"]["composition_plan"]["chunks"]
     assert sent[1]["positive_styles"] == ["indie pop", "female vocals"]
+
+
+def test_understated_deflated_size_bounds_memory(monkeypatch):
+    import struct
+    import tracemalloc
+    from elevenlabs_music_plugin import music_tools as tools
+
+    inflated = 32 * 1024 * 1024
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("track.wav", b"x" * inflated)
+    blob = bytearray(buf.getvalue())
+    # Central directory: uncompressed size starts 24 bytes after the signature.
+    struct.pack_into("<I", blob, blob.index(b"PK\x01\x02") + 24, 10)
+    monkeypatch.setattr(tools, "_save", lambda *args: pytest.fail("published a damaged track"))
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        start = tracemalloc.get_traced_memory()[0]
+        with pytest.raises(tools.ToolFailure, match="damaged ZIP"):
+            tools._extract_zip(bytes(blob), "stem", "mix", {}, "wav", "")
+        peak = tracemalloc.get_traced_memory()[1] - start
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert peak < inflated // 4
+
+
+@pytest.mark.parametrize("damage", ["crc", "over_budget"])
+def test_zip_member_failure_before_saving(monkeypatch, damage):
+    from elevenlabs_music_plugin import music_tools as tools
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("one.wav", b"first")
+        archive.writestr("two.wav", b"second")
+    blob = buf.getvalue()
+    if damage == "crc":
+        blob = blob.replace(b"second", b"broken")
+    else:
+        monkeypatch.setattr(tools, "_MAX_STEM_TOTAL", 11)
+        # Simulate a reader returning more data than the directory declared.
+        monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, member, *args: io.BytesIO(b"abcdef"))
+    monkeypatch.setattr(tools, "_save", lambda *args: pytest.fail("published a partial archive"))
+    with pytest.raises(tools.ToolFailure, match="damaged ZIP" if damage == "crc" else "unpacks to more"):
+        tools._extract_zip(blob, "stem", "mix", {}, "wav", "")
+
+
+@pytest.mark.parametrize("corruption", ["utf8_filename", "patched_flag"])
+def test_zip_member_open_errors_report_damaged_zip_without_saving(monkeypatch, corruption):
+    import struct
+    from elevenlabs_music_plugin import music_tools as tools
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("vocals.mp3", b"first")
+        archive.writestr("dr\u00fcms.mp3", b"second")
+    blob = bytearray(buf.getvalue())
+    first_lh = blob.index(b"PK\x03\x04")
+    second_lh = blob.index(b"PK\x03\x04", first_lh + 4)
+    first_cd = blob.index(b"PK\x01\x02")
+    second_cd = blob.index(b"PK\x01\x02", first_cd + 4)
+    if corruption == "utf8_filename":
+        # Local header filename begins 30 bytes after PK\x03\x04; flip high bit of 3rd byte.
+        blob[second_lh + 30 + 2] ^= 0x80
+    else:
+        # Central directory general-purpose bit flag starts 8 bytes after PK\x01\x02; set bit 5.
+        flags = struct.unpack_from("<H", blob, second_cd + 8)[0]
+        struct.pack_into("<H", blob, second_cd + 8, flags | 0x20)
+    monkeypatch.setattr(tools, "_save", lambda *args: pytest.fail("published a partial archive"))
+    with pytest.raises(tools.ToolFailure, match="damaged ZIP"):
+        tools._extract_zip(bytes(blob), "stem", "mix", {}, "mp3", "")

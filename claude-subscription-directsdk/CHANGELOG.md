@@ -2,6 +2,79 @@
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-22
+
+### Added
+
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, is offered twice in the model list, its `[1m]` row (1M route, window and capabilities) and its plain 200K row, and a family alias resolving to it runs at 1M; all from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. If the API refuses the 1M window for such a model, the user sees the API's own error and picks the plain row; a plugin pin fixes the exception for everyone.
+
+## [0.5.9] - 2026-12-22
+
+### Fixed
+
+- The 0.5.8 Claude Code update could leave Claude Code unable to start. For an npm copy under a global prefix the user owns, the plugin ran `npm install --global --prefix <P> @anthropic-ai/claude-code@<newest>`; npm 12 (the npm Hermes bundles) blocks install scripts by default, so Claude Code's postinstall, which downloads the native binary, never ran and `claude` answered every call with "claude native binary not installed". The update recorded `unverified` and logged no error. Now npm gets `--allow-scripts=@anthropic-ai/claude-code` (npm 10.9 accepts it and installs as before); after any update the binary must answer `--version`, else the package's own `install.cjs` runs once with the node npm uses; still broken is `failed`, logged with a pasteable repair command (quoted for the platform). A plugin version is now marked done only on a verified outcome (updated, current, or a layout the plugin leaves alone); an offline registry, a failed or interrupted install or a binary that still does not start is retried after a backoff (6 h, doubling per consecutive failure, capped at a day), never on every start. There is no install when the installed copy is already the newest version.
+
+## [0.5.8] - 2026-12-22
+
+### Added
+
+- The installed Claude Code now decides which models exist. The plugin records what Claude Code itself says about its models (its zero-inference `initialize` answer, per installed binary), and the `opus`, `sonnet`, `haiku` and `fable` aliases (never onto an organization-gated model) and effort levels follow it, as do thinking-off and adaptive-thinking support for models the plugin does not pin (for pinned ones its own policy wins). A new model therefore works after `claude update` and a Hermes restart, and an older Claude Code never receives a model it predates (on Claude Code 2.1.346 `opus` is Opus 5.5 again, not 5.6). A process reads the answer once, when it loads the plugin, and keeps it for its life, so its context window, `/model` and every request always agree. The pinned table is the fallback until Claude Code has answered, and still supplies each pinned model's 1M window; a model only Claude Code knows runs at its 200K default until it is pinned.
+- Updating the plugin updates Claude Code: the first time a process uses the provider under a new plugin version, Claude Code's own `claude update` runs once in the background. A copy `claude update` would miss is updated by npm only when it is npm's link into a global prefix you own; any other npm copy is left alone. An exported `DISABLE_AUTOUPDATER` skips it. A model refused because Claude Code is too old now says to run `claude update`.
+
+## [0.5.7] - 2026-12-21
+
+### Added
+
+- Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them as Claude Code 2.1.354 did. Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting (`disabled` or `between_tools`), so a reasoning-off request (title generation, `/reasoning none`) omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned for anyone who keeps them.
+
+## [0.5.6] - 2026-12-18
+
+### Fixed
+
+- The usage check (`extra_usage: stop` or `ask`, and `/usage`) and the model list no longer kill Claude Code while it refreshes your login. A check that ran out of time just after the access token expired could stop Claude Code after the server had replaced the refresh token but before Claude Code saved the new one, and every later message then said no Claude login was found until you signed in again. A check that runs out of time during a refresh now waits for the refresh to finish, for at most a minute, then gives the answer its usual time again (#864).
+- A plan limit that caps one model family ("Fable week", "Opus week", "Sonnet week") is reported to Hermes as model-only, as core's own Anthropic reader does. Before, a used-up model week could mark the whole pooled login as limited, with that week's reset as its recovery time, while the session and all-models week still had room (#985).
+- An `@word` in an earlier message no longer reaches Claude as "The user @-mentioned word". Claude Code added that note to every replayed message with an `@` in it, including recalled memory Hermes appended (an `@600 DPI` in a memory read as the user asking for 600 DPI), and ran an earlier message opening with `/help`, `/skills` or `/cost` as its own command, putting that command's output in the history. Every message the plugin hands Claude Code now carries Claude Code's own mark for text that was not typed at its prompt; the text Claude sees is unchanged (#852).
+- The prompt-cache clock now follows Anthropic's rules on this route (needs a Hermes with hermes-agent#163323's fix). Hermes sends this route no cache markers, since Claude Code places them, so core filed it as OpenAI spec (a read renews the window to 30 minutes) and read the `process://` URL as a local host whose cache never expires. The profile now declares the spec Claude Code's markers follow (`prompt_cache_spec = 'anthropic_spec'`). A read restarts the 5m or 1h tier the reply proved, the window ends at that tier's expiry, so `/context` and Desktop's cache pill show a real end, and cold-cache offload acts once that end has passed instead of never. A reply that names no tier is reported unknown instead of an assumed 30 minutes. An older Hermes ignores the declaration and behaves as before.
+- A second Claude login is no longer refused as a duplicate of the profile's default login because of a stale `~/.claude/.claude.json`. The duplicate check now reads the default login's account from `~/.claude.json`, where Claude Code keeps it when it runs that login, so a different account is added and a folder signed in to the default login's own account is refused (#984).
+- With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.
+- With `extra_usage: stop` or `ask`, a usage check that runs out of time is asked once more, a second later, before the message is refused. Before, one slow answer from Claude Code dropped the message even though the account was not drawing extra usage. A check that still cannot tell refuses as before, so no possibly-paid request is sent (#841).
+- A `get_usage` plan window at 1% reads as 1%, not 100% used: windows that carry `utilization_precise` (Claude Code 2.1.340+) send whole percents, so a nearly empty session no longer benches a pooled login or trips `extra_usage: ask`/`stop` when the answer has no `limits[]`.
+
+## [0.5.5] - 2026-12-13
+
+### Added
+
+- Sign in to Claude from Hermes Desktop with clicks (needs a Hermes with hermes-agent#169055): the provider declares Claude Code's own sign-in (`claude auth login`) and its login folder (`CLAUDE_CONFIG_DIR`), so Desktop runs the sign-in for you, opens the page in your browser, takes a pasted code when the page shows one, and continues. **Add another Claude account** in Settings → Providers signs a second account in to its own folder and adds it to this profile's pool (the row `hermes auth add` makes); the profile's own signed-in login joins the pool first, so adding an account never drops the one in use. Pooled rows are named by the account `claude auth status` reports and remember their folder, so Desktop can list them with their state and sign a signed-out one in again.
+
+### Fixed
+
+- A signed-out pooled login's reply names every step back: sign in, then `hermes auth reset claude-subscription-directsdk-experimental` (the pool keeps it out of rotation until then), then send the message again. The `extra_usage` usage check's signed-out refusal carries the sign-in command too, instead of only "Claude Code isn't signed in where Hermes runs it."
+- On a multiplexed gateway with `isolate_profile_logins`, a served profile without a Claude folder of its own names its own `~/.claude-<profile>` folder in sign-in hints and Desktop's sign-in, never the folder the launch profile exported.
+- Windows sign-in lines quote paths and folders as PowerShell single-quoted literals, so a `$` or backtick in a path is not expanded.
+- Under `extra_usage: stop` or `ask`, a missing Claude login is refused as signed out (Hermes offers the sign-in) instead of as used-up included usage (it offered billing settings). Only an explicit `loggedIn: false` from `claude auth status` says so; a usage check that cannot answer still refuses as before (#835).
+
+## [0.5.4] - 2026-12-13
+
+### Fixed
+
+- Every "Claude Code isn't signed in" reply (CLI, TUI, messaging chats) is one sentence with the exact sign-in command for the login that failed, including its `CLAUDE_CONFIG_DIR` when the profile's login lives outside Claude Code's default folder. Before, the chat said `hermes auth add … --type oauth` and then a paragraph of three alternatives cut off mid-path. On macOS it also names the background-service keychain case and its `claude setup-token` workaround (C#147655). Needs a Hermes core that shows a provider's own wording; older cores keep their lead sentence and show this text after it.
+- A signed-out pooled login leaves rotation and the next login serves the turn. With every login signed out, or Claude Code missing where Hermes runs, the turn goes to your `fallback_providers` as before and Hermes says it switched ("Provider fallback: … unavailable; using …"); with no fallback configured, the reply is the one install or sign-in sentence above. `hermes model` still stops when Claude Code is not installed, and saves nothing.
+- A Claude plan limit (an `extra_usage` `ask`/`stop` refusal, or the "Third-party apps now draw from your extra usage" 400) no longer ends the turn while another route is open: the next pooled login takes the request, then your `fallback_providers`, and Hermes says it switched, quoting the limit and its reset time ("Provider fallback: … billing or quota exhausted: Claude plan limit reached (resets at 2026-12-13T03:00:00Z) …"). With no fallback configured the reply is the plan-limit message, as before. The refusal now names the reset time first.
+- The "not installed" copy names Claude Code's own installer (`curl -fsSL https://claude.ai/install.sh | bash`, PowerShell on Windows) instead of npm, and a `CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND` that points at a file that is gone is named in setup and `/usage`, with the fix (C#164760). Claude Code installed through mise, asdf or Nix is found from a gateway service whose `PATH` lacks their shim directories (C#150427). A pin that points at a file that is gone falls back to `claude` on `PATH` or an install prefix, as Hermes core does when it includes hermes-agent#169040 (older cores refuse the dead path), so setup, `/usage` and the turn agree on the binary; it is named only when no Claude Code is found at all.
+- `hermes auth add` refuses a Claude folder that adds no usable login: a signed-out folder when it would be the pool's only login (every request would fail), and a folder signed in to the same Claude account as a pooled one (it shares that plan limit). A path that doesn't exist is named with the sign-in that creates it. Each refusal names the one sign-in command that fixes it and the exact `hermes auth add … --api-key <that folder>` to run after; sign-in hints in `hermes auth add/status` name the binary as your shell runs it and never a `<dir>` placeholder. On Windows the commands run as written in PowerShell: a quoted path gets `& ` in front, and a folder path with spaces is quoted.
+- `hermes auth status claude-subscription-directsdk-experimental` with no pooled logins reports what Claude Code says about the profile's own login (signed in with its plan, or the sign-in command), instead of "logged in" whenever the `claude` binary exists.
+- Model pickers (Desktop, `/api/model/options`) can tell a signed-out Claude Code from a signed-in one: the plugin reports sign-in evidence without starting Claude Code (a setup-token, or the account Claude Code records at sign-in), for cores that read it (C#166755). A profile that runs only on pooled logins reads as signed in.
+- The `hermes model` provider list calls it "Claude Code (subscription)", the name every sign-in and error message uses, instead of "Claude Subscription DirectSDK, experimental".
+- `hermes model` signs in the profile's `claude_config_dir` login instead of Claude Code's default one (for cores that read `login_env`), and sign-in hints (chat replies, cron notices, Desktop's sign-in card) name `claude auth login` for cores that read the plugin's declared login.
+
+## [0.5.3] - 2026-12-12
+
+### Fixed
+
+- With several pooled logins, a config-directory login that Claude Code refuses once (`authentication_failed` before any request, e.g. a refresh that lost a race) while its own `claude auth status` still reads signed in to a subscription is benched for five minutes and the next login takes the request, instead of being marked signed out for good until `hermes auth status` or `hermes auth reset`. A login that really is signed out, a `claude setup-token` login, a single login and the last login still in rotation keep today's signed-out answer with the sign-in hint (#689, #695, thanks @kvnloo and @willbohn).
+- Under `isolate_profile_logins`, a served profile without its own `CLAUDE_CODE_OAUTH_TOKEN` whose `claude_config_dir` (or profile-scoped `CLAUDE_CONFIG_DIR` / `CLAUDE_SUBSCRIPTION_DIRECTSDK_CONFIG_DIR`) is relative or resolves (through `~`, `..`, symlinks or case-insensitive paths) to the shared native login is now refused with the sign-in hint instead of running on the login of the profile Hermes was started for (#729, #802, thanks @willbohn, building on #770 by @SHANNWD).
+- The `hermes auth add` prompt says that typing is hidden, so an empty-looking prompt is not mistaken for a hang (#686, thanks @MK-Henry).
+
 ## [0.5.2] - 2026-12-08
 
 ### Fixed

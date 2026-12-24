@@ -6,7 +6,7 @@ import pytest
 
 from agent import i18n
 from gateway.config import PlatformConfig
-from weixin_plugin.adapter import WeixinAdapter
+from weixin_plugin.adapter import ITEM_IMAGE, WeixinAdapter
 
 
 def _adapter():
@@ -57,6 +57,28 @@ async def test_approval_replies_keep_timestamp_retry_protection(text, first_time
 
 
 @pytest.mark.asyncio
+async def test_equal_approval_timestamps_are_scoped_to_the_chat():
+    adapter = _adapter()
+    adapter._group_policy = "open"
+    for room in ("first", "second"):
+        await adapter._process_message({**_message("yes", room, 100), "room_id": room})
+    assert [call.args[0].source.chat_id for call in adapter.handle_message.await_args_list] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_approval_word_as_image_caption_keeps_media_dedup():
+    adapter = _adapter()
+    adapter._download_media = AsyncMock(return_value=("/tmp/image.jpg", "image/jpeg"))
+    for index, image in enumerate(("one", "one", "two")):
+        message = _message("yes", str(index))
+        message["item_list"].append({
+            "type": ITEM_IMAGE, "image_item": {"media": {"encrypt_query_param": image}},
+        })
+        await adapter._process_message(message)
+    assert [call.args[0].message_id for call in adapter.handle_message.await_args_list] == ["0", "2"]
+
+
+@pytest.mark.asyncio
 async def test_plaintext_reply_delivery_id_replay_is_still_dropped():
     adapter = _adapter()
     await adapter._process_message(_message("yes", "same-id", 100))
@@ -83,10 +105,11 @@ async def test_plaintext_approval_replies_still_require_intake_authorization(tex
 
 
 @pytest.mark.asyncio
-async def test_ordinary_duplicate_text_keeps_content_dedup_and_batching():
+@pytest.mark.parametrize("text", ["yes please explain", "yes\nno", "   "])
+async def test_ordinary_duplicate_text_keeps_content_dedup_and_batching(text):
     adapter = _adapter()
-    await adapter._process_message(_message("yes please explain", "first"))
-    await adapter._process_message(_message("yes please explain", "second"))
+    await adapter._process_message(_message(text, "first"))
+    await adapter._process_message(_message(text, "second"))
     adapter._enqueue_text_event.assert_called_once()
     adapter.handle_message.assert_not_awaited()
 

@@ -18,6 +18,7 @@ import math
 import os
 import queue
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -36,10 +37,14 @@ _ctx = None
 _missing_seams_logged = set()
 
 
-def _log_missing_seam_once(name, detail):
-    if name not in _missing_seams_logged:
-        _missing_seams_logged.add(name)
-        logger.debug("Hermes does not expose %s; %s", name, detail)
+def _log_missing_seam_once(name, detail, *, level=logging.DEBUG, malformed=False):
+    key = f"{name}:malformed" if malformed else name
+    if key not in _missing_seams_logged:
+        _missing_seams_logged.add(key)
+        if malformed:
+            logger.log(level, "Hermes seam %s returned a malformed shape; %s", name, detail)
+        else:
+            logger.log(level, "Hermes does not expose %s; %s", name, detail)
 
 REQUEST_TIMEOUT_SECONDS = 15
 # Cloudflare bans bare Python-urllib signatures (error 1010); identify honestly.
@@ -151,7 +156,19 @@ def _post_notify(relay_url, install_key, payload):
         return resp.status, resp.read().decode("utf-8", "replace")[:500]
 
 
-def _notify_failure(status, response):
+def _log_relay_outcome(http_status, result):
+    fields = []
+    if isinstance(result, dict):
+        status = result.get("status")
+        if status in ("sent", "muted", "filtered", "skipped"):
+            fields.append(f"status={status}")
+        for name in ("sent", "failed", "pruned", "filtered"):
+            if type(result.get(name)) in (int, float):
+                fields.append(f"{name}={result[name]}")
+    logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
+
+
+def _notify_failure(status, response, *, log_outcome=False):
     """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
     purpose (a muted conversation, the devices' preferences, a duplicate)."""
     if status != 200:
@@ -159,9 +176,11 @@ def _notify_failure(status, response):
     try:
         result = json.loads(response)
     except ValueError:
-        return ""
+        result = None
     if isinstance(result, dict) and result.get("status") == "failed":
         return f"delivery failed: {response}"
+    if log_outcome:
+        _log_relay_outcome(status, result)
     return ""
 
 
@@ -330,11 +349,15 @@ def _well_formed_client(client):
             and isinstance(client.get("name"), (str, type(None))))
 
 
+def _normalized_kind(kind):
+    return kind.strip().lower() if isinstance(kind, str) else None
+
+
 def _client_source(client):
     """The source label for the turn's *client* (``turn_client()``), ``""`` when it names none."""
     if client is None or not _well_formed_client(client):
         return ""
-    kind, name = client.get("kind"), client.get("name")
+    kind, name = _normalized_kind(client.get("kind")), client.get("name")
     if kind in _CLIENT_KIND_SOURCES:
         return _CLIENT_KIND_SOURCES[kind]
     if kind == "mobile":
@@ -344,6 +367,21 @@ def _client_source(client):
 
 # Clients a person reads at a computer: the Desktop app and the Webapp.
 _COMPUTER_CLIENT_KINDS = frozenset({"desktop", "webapp"})
+# Minor negative idle_seconds from clock skew are clamped to 0.0; anything further below is rejected.
+_IDLE_SKEW_MIN_SECONDS = -5.0
+# Allowed values for privacy-safe decision logging.
+_KNOWN_PRESENCE_BASES = frozenset({"system", "page", "input"})
+_KNOWN_LOG_CLIENT_KINDS = frozenset({"desktop", "webapp", "mobile", "tui", "cli", "acp"})
+_KNOWN_LOG_SOURCES = NATIVELY_NOTIFYING | frozenset({
+    "desktop", "gui", "ios", "android", "mobile", "web", "cli", "tui", "local",
+    "subagent", "cron", "webhook", "msgraph_webhook", "kanban", "oneshot",
+    "homeassistant", "api_server", "curator", "push", "tool", "bot-chat",
+})
+_KNOWN_LOG_TURN_ORIGINS = _RELABELLED_TURN_ORIGINS | frozenset({
+    "kanban_wake", "restart_resume", "cron", "kanban", "bot_chat",
+    "plugin_injection", "goal_continuation", "loop",
+})
+_MAX_LOGGED_CLIENTS = 16
 # How recently a computer's user must have given input for it to count as active, unless the
 # platform's ``active_seconds`` says otherwise.
 DEFAULT_ACTIVE_SECONDS = 300
@@ -351,6 +389,10 @@ DEFAULT_ACTIVE_SECONDS = 300
 # ``extra``), by the Hermes home whose adapter was configured with them: the hooks run without it.
 _PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active")
 _platform_settings = {}
+_platform_settings_stat = {}
+_platform_settings_explicit = {}
+_platform_settings_gen = 0
+_platform_settings_lock = threading.Lock()
 # Homes already logged as using the defaults while another home has settings.
 _unconfigured_homes_logged = set()
 # Homes already warned about an ``active_seconds`` that is not a positive number.
@@ -358,36 +400,168 @@ _unusable_active_seconds_warned = set()
 
 
 def _settings_home():
-    """The running Hermes home the settings are kept by, or ``None`` when Hermes cannot name it."""
+    """The normalized running Hermes home the settings are kept by, or ``None`` when unavailable."""
     try:
         from hermes_constants import get_hermes_home
-        return str(get_hermes_home())
+        return os.path.normcase(os.path.realpath(os.fspath(get_hermes_home())))
     except Exception:
         return None
 
 
+def _config_stat(home):
+    """``(mtime_ns, size, ino)`` for ``<home>/config.yaml`` if it is a regular file, else ``None``."""
+    try:
+        info = os.stat(os.path.join(home, "config.yaml"))
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def _extract_presence_settings(extra):
+    return {key: extra[key] for key in _PRESENCE_SETTINGS if key in extra}
+
+
+def _same_setting(left, right):
+    return type(left) is type(right) and left == right
+
+
+def _read_config_via_gateway(home):
+    """Read ``push`` presence settings via Hermes' read-only config loader, or ``_UNKNOWN`` when
+    unavailable (older Hermes or stubbed standalone tests)."""
+    try:
+        from gateway.config import PlatformConfig as GatewayPlatformConfig
+        from gateway.config_loader import platform_blocks, read_yaml_layers
+    except ImportError:
+        return _UNKNOWN
+    if not (callable(platform_blocks) and callable(read_yaml_layers)
+            and callable(getattr(GatewayPlatformConfig, "from_dict", None))):
+        return _UNKNOWN
+    path = Path(home)
+    # Parse strictly first so malformed YAML raises without with_yaml_fallback logging raw syntax.
+    read_yaml_layers(path)
+    block = platform_blocks(path, also=frozenset({"push"})).get("push")
+    if not isinstance(block, dict):
+        return {}
+    return _extract_presence_settings(GatewayPlatformConfig.from_dict(block).extra)
+
+
+def _read_config_fallback(home):
+    """Minimal YAML fallback when ``gateway.config_loader`` is unavailable."""
+    text = Path(home, "config.yaml").read_text(encoding="utf-8-sig")
+    try:
+        import yaml
+        data = yaml.safe_load(text)
+    except ImportError:
+        from ruamel.yaml import YAML
+        data = YAML(typ="safe", pure=True).load(text)
+    if not isinstance(data, dict):
+        return {}
+    gw = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
+    sources = (
+        gw["platforms"].get("push") if isinstance(gw.get("platforms"), dict) else None,
+        data["platforms"].get("push") if isinstance(data.get("platforms"), dict) else None,
+        gw.get("push"),
+        data.get("push"),
+    )
+    merged, merged_extra = {}, {}
+    for block in sources:
+        if isinstance(block, dict):
+            if isinstance(block.get("extra"), dict):
+                merged_extra.update(block["extra"])
+            merged.update(block)
+    merged.update(merged_extra)
+    return _extract_presence_settings(merged)
+
+
+def _read_config_presence_settings(home):
+    """Read ``active_seconds`` and ``quiet_while_active`` from ``<home>/config.yaml``.
+
+    Returns a dict of only those keys when parsed (``{}`` when absent), or ``None`` if reading
+    or parsing fails so callers can keep any previously valid settings without logging values."""
+    try:
+        via_gateway = _read_config_via_gateway(home)
+        if via_gateway is not _UNKNOWN:
+            return via_gateway
+        return _read_config_fallback(home)
+    except Exception:  # noqa: BLE001 -- YAML parsers (and cached C-extension errors) vary
+        # Never log the exception text: a config error may quote the values it read.
+        logger.debug("Could not read platforms.push presence settings from config.yaml")
+        return None
+
+
+def _sync_platform_settings_from_config(home):
+    """Refresh *home*'s cached presence settings when its ``config.yaml`` changes on disk (or
+    exists before ``PushAdapter.__init__`` has run). Explicit overrides set at adapter init stay
+    pinned across config.yaml creation, edits, and deletion. Returns the cached dict or ``None``."""
+    stat_sig = _config_stat(home)
+    with _platform_settings_lock:
+        gen = _platform_settings_gen
+        if home in _platform_settings_stat and _platform_settings_stat[home] == stat_sig:
+            return _platform_settings.get(home)
+        if stat_sig is None:
+            prev_stat = _platform_settings_stat.pop(home, None)
+            if home in _platform_settings_explicit:
+                restored = dict(_platform_settings_explicit[home])
+                _platform_settings[home] = restored
+                _platform_settings_stat[home] = None
+                return restored
+            if prev_stat is not None:
+                _platform_settings.pop(home, None)
+            return _platform_settings.get(home)
+    loaded = _read_config_presence_settings(home)
+    with _platform_settings_lock:
+        if _platform_settings_gen != gen or _config_stat(home) != stat_sig:
+            return _platform_settings.get(home)
+        _platform_settings_stat[home] = stat_sig
+        if loaded is not None:
+            explicit = _platform_settings_explicit.get(home)
+            _platform_settings[home] = {**loaded, **explicit} if explicit else loaded
+        return _platform_settings.get(home)
+
+
 def _remember_platform_settings(extra):
+    global _platform_settings_gen
     home = _settings_home()
     if home is not None:  # Settings no home can be named for are never shared: nothing is kept.
-        _platform_settings[home] = {key: extra[key] for key in _PRESENCE_SETTINGS if key in extra}
+        picked = _extract_presence_settings(extra)
+        stat_sig = _config_stat(home)
+        file_settings = _read_config_presence_settings(home) if stat_sig is not None else {}
+        base = file_settings if isinstance(file_settings, dict) else {}
+        explicit = {key: value for key, value in picked.items()
+                    if key not in base or not _same_setting(base[key], value)}
+        with _platform_settings_lock:
+            _platform_settings_gen += 1
+            _platform_settings[home] = picked
+            _platform_settings_explicit[home] = explicit
+            _platform_settings_stat[home] = stat_sig
 
 
-def _platform_setting(name):
-    """The push platform's setting *name* for this turn's Hermes home; ``None`` when that home set
-    none, or Hermes cannot name it. One home's settings never apply to another."""
+def _presence_settings():
+    """Snapshot of the push platform's presence settings for this turn's Hermes home (``{}`` when
+    that home set none, or Hermes cannot name it). One home's settings never apply to another."""
     home = _settings_home()
-    settings = _platform_settings.get(home) if home is not None else None
-    if settings is None and home is not None and _platform_settings and home not in _unconfigured_homes_logged:
-        # A gateway that builds a profile's adapter under another home lands here; say so once.
-        _unconfigured_homes_logged.add(home)
-        logger.debug("No push platform settings for Hermes home %s while %d other home(s) have some; "
-                     "using the defaults", home, len(_platform_settings))
-    return (settings or {}).get(name)
+    if home is None:
+        return {}
+    settings = _sync_platform_settings_from_config(home)
+    if settings is None:
+        with _platform_settings_lock:
+            other_count = len(_platform_settings)
+            should_log = other_count > 0 and home not in _unconfigured_homes_logged
+            if should_log:
+                _unconfigured_homes_logged.add(home)
+        if should_log:
+            # A gateway that builds a profile's adapter under another home lands here; say so once.
+            logger.debug("No push platform settings for Hermes home %s while %d other home(s) have some; "
+                         "using the defaults", home, other_count)
+        return {}
+    return dict(settings)
 
 
-def _active_seconds():
+def _active_seconds(settings=None):
     """``active_seconds``: a positive number of seconds, else ``DEFAULT_ACTIVE_SECONDS``."""
-    value = _platform_setting("active_seconds")
+    value = (_presence_settings() if settings is None else settings).get("active_seconds")
     if value is None:
         return DEFAULT_ACTIVE_SECONDS
     seconds = None
@@ -407,9 +581,9 @@ def _active_seconds():
     return DEFAULT_ACTIVE_SECONDS
 
 
-def _quiet_while_active():
+def _quiet_while_active(settings=None):
     """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
-    value = _platform_setting("quiet_while_active")
+    value = (_presence_settings() if settings is None else settings).get("quiet_while_active")
     if isinstance(value, str):
         return value.strip().lower() in {"true", "yes", "on", "1"}
     # The integer 1 is on, as the string "1" is; any other number is off, as "2" or "1.0" is.
@@ -419,16 +593,19 @@ def _quiet_while_active():
 def _active_at_computer(viewer, active_seconds):
     """Whether *viewer* (one of ``active_clients()`` or ``session_viewers()``) is a computer
     whose user gave input less than *active_seconds* ago and that can get the user's attention
-    itself. A client of a shape Hermes does not report (a kind that is not a string, an idle time
-    that is not a number of seconds from 0 up, a ``can_alert`` that is neither a boolean nor
-    ``None``) does not count."""
-    if not isinstance(viewer, dict) or not isinstance(viewer.get("kind"), str):
+    itself. Minor negative ``idle_seconds`` in ``[-5.0, 0.0)`` (clock skew) are clamped to ``0.0``;
+    a client of a shape Hermes does not report (a kind that is not a string, an idle time below
+    ``-5.0`` or not a finite number, a ``can_alert`` that is neither a boolean nor ``None``) does
+    not count."""
+    if not isinstance(viewer, dict):
         return False
-    if viewer["kind"] not in _COMPUTER_CLIENT_KINDS:
+    if _normalized_kind(viewer.get("kind")) not in _COMPUTER_CLIENT_KINDS:
         return False
     idle, can_alert = viewer.get("idle_seconds"), viewer.get("can_alert")
     if isinstance(idle, bool) or not isinstance(idle, (int, float)):
         return False  # None: no input seen from it.
+    if _IDLE_SKEW_MIN_SECONDS <= idle < 0.0:
+        idle = 0.0
     # The threshold is a finite number of seconds, so NaN and infinity are never within it.
     return 0 <= idle < active_seconds and (can_alert is True or can_alert is None)
 
@@ -439,9 +616,22 @@ def _desktop_active(facts, active_seconds):
     as present (via ``active_clients()``, else ``session_viewers()``) is active
     (``_active_at_computer``). That need not be the computer that sent the turn."""
     client, present = facts
-    if client is None or client.get("kind") not in _COMPUTER_CLIENT_KINDS:
+    if client is None or _normalized_kind(client.get("kind")) not in _COMPUTER_CLIENT_KINDS:
         return False
     return any(_active_at_computer(viewer, active_seconds) for viewer in present)
+
+
+def _unattributed_turn_presence(platform, facts, active_seconds):
+    """Evaluate unattributed-turn relabelling, returning ``(present, turn_origin)`` without
+    reading ``turn_origin()`` unless the turn is eligible for relabelling."""
+    if facts is _UNKNOWN or facts[0] is not None or not platform or platform not in _OWN_SURFACES:
+        return False, None
+    origin = _plugin_session_fact("turn_origin")
+    if origin is _UNKNOWN:
+        return False, None
+    if not isinstance(origin, str) or origin not in _RELABELLED_TURN_ORIGINS:
+        return False, origin
+    return any(_active_at_computer(viewer, active_seconds) for viewer in facts[1]), origin
 
 
 def _present_for_unattributed_turn(platform, facts):
@@ -454,26 +644,69 @@ def _present_for_unattributed_turn(platform, facts):
     server or the curator, and cron and Kanban runs are decided before) under a platform the hook
     named, and a Desktop or Webapp reported as present (via ``active_clients()``, else
     ``session_viewers()``) is active (``_active_at_computer``). Anything else says no."""
-    if facts is _UNKNOWN or facts[0] is not None or not platform or platform not in _OWN_SURFACES:
-        return False
-    origin = _plugin_session_fact("turn_origin")
-    if not isinstance(origin, str) or origin not in _RELABELLED_TURN_ORIGINS:
-        return False
-    active_seconds = _active_seconds()
-    return any(_active_at_computer(viewer, active_seconds) for viewer in facts[1])
+    return _unattributed_turn_presence(platform, facts, _active_seconds())[0]
+
+
+def _turn_presence_with_source():
+    """``(present, presence_source)`` for the running turn: ``ctx.active_clients()`` (authoritative
+    whenever it returns a list or tuple, including empty), else ``ctx.session_viewers()``, else
+    ``(_UNKNOWN, "none")``."""
+    if not callable(getattr(_ctx, "active_clients", None)):
+        _log_missing_seam_once(
+            "active_clients",
+            "falling back to session_viewers() for desktop presence",
+            level=logging.INFO,
+        )
+    else:
+        clients = _plugin_session_fact("active_clients")
+        if isinstance(clients, (list, tuple)):
+            return clients, "active_clients"
+        if clients is not _UNKNOWN:
+            _log_missing_seam_once(
+                "active_clients",
+                "falling back to session_viewers() for desktop presence",
+                level=logging.WARNING,
+                malformed=True,
+            )
+    viewers = _plugin_session_fact("session_viewers")
+    if isinstance(viewers, (list, tuple)):
+        return viewers, "session_viewers"
+    return _UNKNOWN, "none"
 
 
 def _turn_presence():
     """The computers present for the running turn: ``ctx.active_clients()`` (gateway-wide across
     live connections) when this Hermes exposes it and answers with a list or tuple, else
     ``ctx.session_viewers()`` (attached to this session), else ``_UNKNOWN``."""
-    clients = _plugin_session_fact("active_clients")
-    if isinstance(clients, (list, tuple)):
-        return clients
-    viewers = _plugin_session_fact("session_viewers")
-    if isinstance(viewers, (list, tuple)):
-        return viewers
-    return _UNKNOWN
+    return _turn_presence_with_source()[0]
+
+
+def _read_turn_facts(fields, platform):
+    """``(facts, presence_source)`` for a finished turn whose reply is its own."""
+    if _delegated_turn(fields) or platform in _WEBHOOK_SURFACES:
+        return _UNKNOWN, "none"
+    if not callable(getattr(_ctx, "turn_client", None)):
+        _log_missing_seam_once(
+            "turn_client",
+            "per-client reply source and desktop presence are off",
+            level=logging.INFO,
+        )
+        return _UNKNOWN, "none"
+    client = _plugin_session_fact("turn_client")
+    if client is _UNKNOWN:
+        return _UNKNOWN, "none"
+    if not _well_formed_client(client):
+        _log_missing_seam_once(
+            "turn_client",
+            "per-client reply source and desktop presence are off",
+            level=logging.WARNING,
+            malformed=True,
+        )
+        return _UNKNOWN, "none"
+    present, presence_source = _turn_presence_with_source()
+    if present is _UNKNOWN:
+        return _UNKNOWN, "none"
+    return (client, present), presence_source
 
 
 def _turn_facts(fields, platform):
@@ -483,15 +716,87 @@ def _turn_facts(fields, platform):
     not give (``_well_formed_client``), or when neither presence accessor answers with a list or
     tuple. A delegated child's completion and a webhook run's reply are no client's turn: for them
     no accessor is read, and their push is today's."""
-    if _delegated_turn(fields) or platform in _WEBHOOK_SURFACES:
-        return _UNKNOWN
-    client = _plugin_session_fact("turn_client")
-    if client is _UNKNOWN or not _well_formed_client(client):
-        return _UNKNOWN
-    present = _turn_presence()
-    if present is _UNKNOWN:
-        return _UNKNOWN
-    return client, present
+    return _read_turn_facts(fields, platform)[0]
+
+
+def _safe_log_token(value, allowed, *, empty="none"):
+    if value is None or value == "":
+        return empty
+    if isinstance(value, str) and value in allowed:
+        return value
+    return "other"
+
+
+def _format_idle_s(idle):
+    if isinstance(idle, bool) or not isinstance(idle, (int, float)):
+        return "None"
+    try:
+        value = float(idle)
+    except OverflowError:
+        return "None"
+    if not math.isfinite(value):
+        return "None"
+    rounded = round(value, 1)
+    if rounded == 0:
+        rounded = 0.0
+    return f"{rounded:.1f}"
+
+
+def _format_can_alert(can_alert):
+    if can_alert is None:
+        return "None"
+    if isinstance(can_alert, bool):
+        return "True" if can_alert else "False"
+    return "invalid"
+
+
+def _format_basis(basis):
+    if basis is None:
+        return "None"
+    if isinstance(basis, str) and basis in _KNOWN_PRESENCE_BASES:
+        return basis
+    return "other"
+
+
+def _format_clients_summary(facts):
+    if facts is _UNKNOWN:
+        return "0[]"
+    present = facts[1]
+    computers = []
+    for entry in present:
+        if not isinstance(entry, dict):
+            continue
+        kind = _normalized_kind(entry.get("kind"))
+        if kind not in _COMPUTER_CLIENT_KINDS:
+            continue
+        if len(computers) < _MAX_LOGGED_CLIENTS:
+            computers.append(
+                f"({kind},{_format_idle_s(entry.get('idle_seconds'))},"
+                f"{_format_can_alert(entry.get('can_alert'))},"
+                f"{_format_basis(entry.get('basis'))})"
+            )
+        else:
+            computers.append("...")
+            break
+    return f"{len(present)}[{','.join(computers)}]"
+
+
+def _reply_decision_summary(*, hermes, facts, turn_origin, presence_source, active_seconds):
+    """Privacy-safe structured summary of a reply push decision. Never reads message text,
+    prompts, titles, previews, keys, tokens, session ids, or client/device names."""
+    source = _safe_log_token(hermes.get("source"), _KNOWN_LOG_SOURCES)
+    da = hermes.get("desktop_active")
+    desktop_active = "true" if da is True else ("false" if da is False else "omitted")
+    facts_state = "ok" if facts is not _UNKNOWN else "unknown"
+    raw_kind = facts[0].get("kind") if facts is not _UNKNOWN and isinstance(facts[0], dict) else None
+    client_kind = _safe_log_token(_normalized_kind(raw_kind), _KNOWN_LOG_CLIENT_KINDS)
+    origin_token = _safe_log_token(turn_origin, _KNOWN_LOG_TURN_ORIGINS)
+    clients = _format_clients_summary(facts)
+    return (
+        f"source={source} desktop_active={desktop_active} facts_state={facts_state} "
+        f"client_kind={client_kind} turn_origin={origin_token} "
+        f"presence_source={presence_source} clients={clients} active_s={active_seconds:g}"
+    )
 
 
 def _turn_source(fields, platform, facts):
@@ -515,8 +820,8 @@ def _origin_metadata(fields, *, use_context=False):
     session_id = str(fields.get("session_id") or fields.get("session_key") or "")
     if use_context and not source and not session_id:
         # An addressed message (send(), no hook): the session that sent it.
-        source = _session_env("HERMES_SESSION_PLATFORM").strip().lower()
-        session_id = _session_env("HERMES_SESSION_ID")
+        source = _turn_session_env("HERMES_SESSION_PLATFORM").strip().lower()
+        session_id = _turn_session_env("HERMES_SESSION_ID")
         # A child can inherit the parent's messaging platform in its tool
         # context. Hermes' task-local/subprocess marker identifies the actual
         # caller without mutating the parent's environment.
@@ -631,7 +936,8 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         if k not in ("title", "thread_id", "desktop_active") and not str(k).startswith("_")
         and isinstance(v, (str, int, float, bool))
     }
-    hermes.update(_origin_metadata(meta, use_context=True))
+    # A manually triggered job doesn't belong to the turn that requested it.
+    hermes.update(_origin_metadata(meta, use_context=not (cron_result or meta.get("job_id"))))
     # The apps file a notification by its sealed kind (the relay sees only the public one).
     hermes.setdefault("kind", payload["kind"])
     if payload["kind"] == "delivery" and not hermes.get("session_id"):
@@ -727,15 +1033,15 @@ class PushAdapter(BasePlatformAdapter):
                 detail = exc.read().decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
-            logger.warning("push relay rejected notification: %s %s", exc.code, detail)
+            logger.warning("push relay rejected notification: HTTP %s", exc.code)
             return SendResult(success=False, error=f"HTTP {exc.code}: {detail}")
         except Exception as exc:
-            logger.warning("push relay unreachable: %s", exc)
+            logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response)
+        failure = _notify_failure(status, response, log_outcome=True)
         if failure:
-            logger.warning("push relay did not deliver the notification: %s", failure)
+            logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
         return SendResult(success=True, message_id=None)
 
@@ -806,7 +1112,7 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response)
+    failure = _notify_failure(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
     return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}
@@ -911,10 +1217,15 @@ def _on_approval_response(*args, **kwargs):
 
 
 def _on_unload():
+    global _platform_settings_gen
     _prompt_watches.clear()
     _open_prompts.clear()
-    _platform_settings.clear()
-    _unconfigured_homes_logged.clear()
+    with _platform_settings_lock:
+        _platform_settings_gen += 1
+        _platform_settings.clear()
+        _platform_settings_stat.clear()
+        _platform_settings_explicit.clear()
+        _unconfigured_homes_logged.clear()
     _unusable_active_seconds_warned.clear()
     _missing_seams_logged.clear()
     _report_activity("unload")
@@ -1010,11 +1321,13 @@ def _on_session_end(*args, **kwargs):
     surface = _surface_label(platform)
     # Read here, in the turn's own finalization, where its context still names the turn and its
     # session, and only for a turn that notifies; the stream hooks run off the turn's thread.
-    # ``facts``: the turn's client and its session's viewers, or unknown (``_turn_facts``).
-    facts = _turn_facts(fields, platform)
+    # ``facts``: the turn's client and its presence list, or unknown (``_read_turn_facts``).
+    facts, presence_source = _read_turn_facts(fields, platform)
+    settings = _presence_settings()
+    active_seconds = _active_seconds(settings)
     # A turn Hermes started itself reads as a Desktop reply while the user is active at a computer
-    # attached to its session, so each device's choice for Desktop replies applies to it too.
-    present = _present_for_unattributed_turn(platform, facts)
+    # reported as present, so each device's choice for Desktop replies applies to it too.
+    present, turn_origin = _unattributed_turn_presence(platform, facts, active_seconds)
     source = "desktop" if present else _turn_source(fields, platform, facts)
     hermes = {
         **_origin_metadata({**fields, "platform": platform, "source": source}),
@@ -1029,11 +1342,20 @@ def _on_session_end(*args, **kwargs):
     if present:
         hermes["desktop_active"] = True
     elif facts is not _UNKNOWN and hermes.get("source") == "desktop":
-        hermes["desktop_active"] = _desktop_active(facts, _active_seconds())
-    if hermes.get("desktop_active") is True and _quiet_while_active():
+        hermes["desktop_active"] = _desktop_active(facts, active_seconds)
+    summary = _reply_decision_summary(
+        hermes=hermes,
+        facts=facts,
+        turn_origin=turn_origin,
+        presence_source=presence_source,
+        active_seconds=active_seconds,
+    )
+    if hermes.get("desktop_active") is True and _quiet_while_active(settings):
         # The user is active at a computer. The turn's end is already reported
         # and its reply taken, as for a reply that says nothing.
+        logger.info("Push reply suppressed by quiet_while_active: %s", summary)
         return
+    logger.info("Push reply dispatch: %s", summary)
     _deliver_in_background({
         "title": "Hermes",
         **({"subtitle": surface} if surface else {}),
@@ -1316,6 +1638,24 @@ def _session_env(name):
         from gateway.session_context import get_session_env
         return str(get_session_env(name, "") or "")
     except Exception:
+        return ""
+
+
+def _turn_session_env(name):
+    """Once turns bind sessions, the process environment may name an unrelated turn."""
+    try:
+        from gateway import session_context
+        bound = getattr(session_context, "bound_session_env", None)
+        engaged = getattr(session_context, "session_context_engaged", None)
+        if not (callable(bound) and callable(engaged) and engaged()):
+            return _session_env(name)
+    except Exception:
+        logger.debug("Could not check session context", exc_info=True)
+        return _session_env(name)
+    try:
+        return str(bound(name) or "")
+    except Exception:
+        logger.debug("Could not read the sending turn's session", exc_info=True)
         return ""
 
 

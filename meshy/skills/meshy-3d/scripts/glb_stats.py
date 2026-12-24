@@ -17,13 +17,32 @@ import struct
 import sys
 
 
+_MAX_JSON_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for glTF JSON chunk
+
+
 def stats(path: str) -> dict:
     with open(path, "rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
         head = fh.read(20)
         if len(head) < 20 or head[:4] != b"glTF":
             raise ValueError("not a binary glTF (.glb) file")
-        (json_len,) = struct.unpack("<I", head[12:16])
-        doc = json.loads(fh.read(json_len))
+        (_version, total_len, json_len) = struct.unpack("<III", head[4:16])
+        chunk_type = head[16:20]
+        if chunk_type != b"JSON":
+            raise ValueError("first glTF chunk is not JSON")
+        remaining = min(file_size, total_len) - 20 if total_len >= 20 else file_size - 20
+        if json_len == 0 or json_len > remaining:
+            raise ValueError(
+                f"glTF JSON chunk length ({json_len}) exceeds remaining bytes ({max(remaining, 0)})"
+            )
+        if json_len > _MAX_JSON_CHUNK_BYTES:
+            raise ValueError(
+                f"glTF JSON chunk length ({json_len}) exceeds maximum allowed ({_MAX_JSON_CHUNK_BYTES})"
+            )
+        raw_json = fh.read(json_len)
+        if len(raw_json) < json_len:
+            raise ValueError("truncated glTF JSON chunk")
+        doc = json.loads(raw_json)
         if not isinstance(doc, dict):
             raise ValueError("glTF JSON chunk is not an object")
     accessors = doc.get("accessors", [])

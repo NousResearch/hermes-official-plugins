@@ -3,10 +3,11 @@ from pathlib import Path
 import atexit
 import functools
 import os
+import stat
 import subprocess
 import tempfile
 from ..canonical import canonical_json, sha256_hex
-from ..errors import TargetError
+from ..errors import TargetError, TargetRefused
 
 # Line-ending settings change how Git compares working-tree bytes, but never run
 # anything. Installers put them in system/global config (Git for Windows ships
@@ -45,7 +46,11 @@ def _sanitized_system_config():
     return path
 
 
-def git_bytes(root, *args, optional=False):
+def git_bytes(root, *args, optional=False, not_repo=None):
+    """Git's stdout; failures raise TargetError, or return None when optional.
+
+    With not_repo set, a run Git answered with "not a git repository" returns not_repo instead.
+    """
     # Remove inherited Git routing/config variables, including indexed -c overrides.
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     system_config = _sanitized_system_config()
@@ -82,6 +87,14 @@ def git_bytes(root, *args, optional=False):
         if optional: return None
         raise TargetError('Git operation unavailable') from exc
     if proc.returncode:
+        # Only Git's own verdict counts: exit 128 with its final line being the C-locale
+        # diagnostic. Other refusals (e.g. dubious ownership) can quote a path containing those words.
+        # On another filesystem Git appends one fixed line after the verdict.
+        lines = proc.stderr.rstrip().split(b'\n')
+        if len(lines) > 1 and lines[-1].startswith(b'Stopping at filesystem boundary'):
+            lines.pop()
+        if not_repo is not None and proc.returncode == 128 and lines[-1].startswith(b'fatal: not a git repository'):
+            return not_repo
         if optional: return None
         raise TargetError('Git operation failed')
     return proc.stdout
@@ -107,16 +120,33 @@ def _default_base(root, dirty, revision):
     return parent.decode('ascii').strip() if parent else 'HEAD'
 
 
+def _readable_without_git_dir(root):
+    """True when the folder lists and holds no .git: Git saying "not a repository" is then the folder's truth."""
+    try:
+        return '.git' not in os.listdir(root)
+    except OSError:
+        return False
+
+
 def resolve_target(path, *, scope=None, base=None, head=None, mode='standard'):
+    # Refuse only what is proven wrong with the request; a path the server cannot inspect is its fault.
     try:
         root = Path(path).expanduser().resolve(strict=True)
-    except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        raise TargetError('Target must be an existing directory') from exc
-    if not root.is_dir() or root == Path(root.anchor) or root == Path.home().resolve():
-        raise TargetError('Refusing non-directory, filesystem root, or home directory')
+        is_dir = stat.S_ISDIR(root.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError, TypeError) as exc:
+        raise TargetRefused('Target must be an existing directory') from exc
+    except OSError as exc:
+        raise TargetError('Target cannot be inspected') from exc
+    if not is_dir or root == Path(root.anchor) or root == Path.home().resolve():
+        raise TargetRefused('Refusing non-directory, filesystem root, or home directory')
     if scope is not None and (not isinstance(scope, list) or any(not isinstance(p, str) or not p or p.startswith('/') or '..' in p.split('/') for p in scope)):
-        raise TargetError('Scope must contain relative globs')
-    top = git_bytes(root, 'rev-parse', '--show-toplevel', optional=True)
+        raise TargetRefused('Scope must contain relative globs')
+    # False = proven outside any repository; None = Git could not tell (not installed, unreadable metadata).
+    # The folder must list without .git both before and after Git answers: a change in between is indeterminate.
+    plain_before = _readable_without_git_dir(root)
+    top = git_bytes(root, 'rev-parse', '--show-toplevel', optional=True, not_repo=False)
+    if top is False and not (plain_before and _readable_without_git_dir(root)):
+        top = None
     # A nested directory retains its explicit scope rather than scanning its parent.
     kind = 'git' if top and Path(os.fsdecode(top.rstrip(b'\n'))).resolve() == root else 'directory'
     revision = None
@@ -126,10 +156,12 @@ def resolve_target(path, *, scope=None, base=None, head=None, mode='standard'):
         revision = rev.decode('ascii').strip() if rev else None
         dirty = bool(git_bytes(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'))
     if (base is not None or head is not None or mode == 'diff') and kind != 'git':
-        raise TargetError('Diff requires a Git repository')
+        if top is None:
+            raise TargetError('Git operation unavailable')
+        raise TargetRefused('Diff requires a Git repository')
     def commit(value):
         if not isinstance(value, str) or not value or value.startswith('-') or '\x00' in value:
-            raise TargetError('Invalid revision')
+            raise TargetRefused('Invalid revision')
         return git_bytes(root, 'rev-parse', '--verify', '--end-of-options', value + '^{commit}').decode('ascii').strip()
     if base is None and mode == 'diff':
         base = _default_base(root, dirty, revision)

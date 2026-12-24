@@ -25,13 +25,16 @@ from typing import Any, Iterator, Optional
 from .native_adapter import (
     _FREE_TIER_GUIDANCE,
     _SKIP_SIGNATURE,
+    _TRIMMED_HISTORY_PLACEHOLDER,
     GeminiAPIError,
+    _audio_inline_data_part,
     _response_text,
     gemini_http_error,
     _coerce_content_to_text,
     _effective_gemini_max_output_tokens,
     _envelope,
     _function_declaration,
+    _inline_data_part,
     _looks_like_json_schema,
     _make_stream_chunk,
     _normalize_thinking_config,
@@ -94,6 +97,14 @@ def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     return {"type": "image", "mime_type": mime, "data": data} if mime in _IMAGE_MIME_TYPES else None
 
 
+def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``video`` content for a ``video_url`` item carrying a ``data:`` URL (what ``video_analyze``
+    sends); None otherwise, so remote URLs are dropped as on the generateContent path."""
+    inline = _inline_data_part(item) if item.get("type") == "video_url" else None
+    mime = str(inline["inlineData"]["mimeType"]).strip().lower() if inline else ""
+    return {"type": "video", "mime_type": mime, "data": inline["inlineData"]["data"]} if mime.startswith("video/") else None
+
+
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
     if not isinstance(content, list):
         text = _coerce_content_to_text(content)
@@ -103,8 +114,11 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
         text = _text_of(item)
         if text:
             blocks.append({"type": "text", "text": text})
-        elif isinstance(item, dict) and (image := _image_content(item)):
-            blocks.append(image)
+        elif isinstance(item, dict) and item.get("type") == "input_audio":
+            inline = _audio_inline_data_part(item)["inlineData"]
+            blocks.append({"type": "audio", "mime_type": inline["mimeType"], "data": inline["data"]})
+        elif isinstance(item, dict) and (media := _image_content(item) or _video_content(item)):
+            blocks.append(media)
     return blocks
 
 
@@ -125,9 +139,9 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
     except json.JSONDecodeError:
         parsed = None
-    images = [b for b in _content_blocks(raw) if b["type"] == "image"] if isinstance(raw, list) else []
-    if images:
-        result: Any = [*([{"type": "text", "text": text}] if text else []), *images]
+    media = [b for b in _content_blocks(raw) if b["type"] in ("image", "audio")] if isinstance(raw, list) else []
+    if media:
+        result: Any = [*([{"type": "text", "text": text}] if text else []), *media]
     elif isinstance(parsed, dict) and not _looks_like_json_schema(parsed):
         # Same rule as generateContent: a result that is itself a JSON Schema ($ref pointers) goes as text.
         result = parsed
@@ -169,6 +183,17 @@ def _assistant_steps(message: dict[str, Any], names: dict[str, str]) -> list[dic
     return steps
 
 
+def _opens_with_function_call(steps: list[dict[str, Any]]) -> bool:
+    """True when the leading model turn (before any user_input or function_result) carries a function_call."""
+    for step in steps:
+        kind = step.get("type")
+        if kind == "function_call":
+            return True
+        if kind not in ("thought", "model_output"):
+            return False
+    return False
+
+
 def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
@@ -189,6 +214,12 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
                 steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
             else:
                 steps.append({"type": "user_input", "content": blocks})
+    # Interactions enforces the same turn-order rule as generateContent: a model function_call turn
+    # must follow a user_input or function_result step (HTTP 400 "function call turn comes immediately
+    # after a user turn or after a function response turn"). History trimming or compaction can leave
+    # a model function_call first, so open with a placeholder user_input step.
+    if _opens_with_function_call(steps):
+        steps.insert(0, {"type": "user_input", "content": [{"type": "text", "text": _TRIMMED_HISTORY_PLACEHOLDER}]})
     joined = "\n".join(part for part in system if part).strip()
     return steps, joined or None
 

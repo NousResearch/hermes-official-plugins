@@ -12,8 +12,8 @@ What is never exposed, whatever the profile enables:
   included), so it is the shell by another route.
 * delegate_task / memory / session_search / todo / clarify: they need a running agent.
 
-The exposed tools stay off this machine's files: ``web_extract`` takes only web
-URLs (no ``file:``), ``vision_analyze`` only web or ``data:`` images (no local paths), and
+The exposed tools stay off this machine's files: ``web_extract`` takes only web URLs (no ``file:``),
+``vision_analyze`` and ``image_generate`` take only web or ``data:`` images (no local paths), and
 ``text_to_speech`` writes only into Hermes' own cache (``output_path`` is not offered). Web URLs include
 local-network addresses, as they do for the Hermes model.
 
@@ -42,11 +42,18 @@ EXPOSED_TOOLS: tuple[str, ...] = (
 
 # Arguments an MCP client may not set: they write outside Hermes' cache.
 _DROPPED_ARGS: dict[str, tuple[str, ...]] = {"text_to_speech": ("output_path",)}
-# (argument, data: URLs allowed, bare hosts allowed) that must be web URLs, never local paths or
-# file:/javascript: URLs. vision_analyze reads any scheme-less source (``pic.png``, ``shots/a.png``) as a
-# file path, so it needs an explicit scheme.
-_URL_ARGS: dict[str, tuple[str, bool, bool]] = {
-    "web_extract": ("urls", False, True), "vision_analyze": ("image_url", True, False),
+# Per-tool (argument, data: URLs allowed, bare hosts allowed) rules that must be web URLs, never local
+# paths or file:/javascript: URLs. vision_analyze and image_generate read scheme-less sources
+# (``pic.png``, ``shots/a.png``) as file paths, so they need an explicit scheme.
+_URL_ARGS: dict[str, tuple[tuple[str, bool, bool], ...]] = {
+    "web_extract": (("urls", False, True),),
+    "vision_analyze": (("image_url", True, False),),
+    "image_generate": (("image_url", True, False), ("reference_image_urls", True, False)),
+}
+# Optional URL arguments where core ignores None / whitespace-only values, so text-only calls from
+# clients that send "" for unset optional parameters still dispatch.
+_OPTIONAL_BLANK_URL_ARGS: dict[str, frozenset[str]] = {
+    "image_generate": frozenset({"image_url", "reference_image_urls"}),
 }
 _SCHEME_RE = re.compile(r"^\s*([a-zA-Z][a-zA-Z0-9+.-]*):(?!\d)")
 _JSON_TO_PY = {"string": str, "integer": int, "number": float, "boolean": bool, "array": list, "object": dict}
@@ -73,25 +80,39 @@ def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict
 def _is_web_url(value: Any, *, allow_data: bool, allow_bare: bool = True) -> bool:
     """http(s) URL or, if allowed, a bare host (``example.com``, ``localhost:8080``); ``data:`` only if
     allowed."""
-    text = str(value or "")
+    if not isinstance(value, str):
+        return False
+    text = value
+    if not allow_bare:
+        # Match core's resolve_image_source: only case-sensitive http://, https://, and data:
+        # prefixes are accepted as non-local; scheme-less and malformed forms fall through to
+        # filesystem resolution (unknown scheme:// forms are rejected as unsupported).
+        prefixes = ("http://", "https://", "data:") if allow_data else ("http://", "https://")
+        return text.strip().startswith(prefixes)
     match = _SCHEME_RE.match(text)
     if match is None:
-        return allow_bare and bool(text.strip()) and not text.lstrip().startswith(("/", "~", "\\", "."))
+        return bool(text.strip()) and not text.lstrip().startswith(("/", "~", "\\", "."))
     return match.group(1).lower() in ({"http", "https", "data"} if allow_data else {"http", "https"})
 
 
 def _refusal(tool_name: str, args: dict) -> Optional[str]:
     """Why *args* may not reach *tool_name* from an MCP client, else None."""
-    arg, allow_data, allow_bare = _URL_ARGS.get(tool_name, ("", False, True))
-    value = args.get(arg) if arg else None
-    if value is None:
-        return None
-    values = value if isinstance(value, list) else [value]
-    bad = [v for v in values if not _is_web_url(v, allow_data=allow_data, allow_bare=allow_bare)]
-    if not bad:
-        return None
-    kinds = "http(s) or data: URLs" if allow_data else "http(s) URLs"
-    return f"{tool_name} over MCP accepts only {kinds}, not local files: {bad[0]!r}"
+    optional_blanks = _OPTIONAL_BLANK_URL_ARGS.get(tool_name, ())
+    for arg, allow_data, allow_bare in _URL_ARGS.get(tool_name, ()):
+        value = args.get(arg)
+        if value is None:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        skip_blank = arg in optional_blanks
+        bad = [
+            v for v in values
+            if not (skip_blank and (v is None or (isinstance(v, str) and not v.strip())))
+            and not _is_web_url(v, allow_data=allow_data, allow_bare=allow_bare)
+        ]
+        if bad:
+            kinds = "http(s) or data: URLs" if allow_data else "http(s) URLs"
+            return f"{tool_name} over MCP accepts only {kinds}, not local files: {bad[0]!r}"
+    return None
 
 
 def _make_handler(tool_name: str, schema: dict | None, description: str):

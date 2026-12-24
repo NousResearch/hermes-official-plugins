@@ -33,7 +33,7 @@ credentials are there; no reinstall.
 
 The plugin's Python dependencies (`lark-oapi`, `qrcode`) come from its `pyproject.toml` at install time.
 
-Installs on Hermes 0.23.4 and later (stable and canary). While a Hermes core still ships its own Feishu
+Installs on Hermes 1.0.0 and later (stable and canary). While a Hermes core still ships its own Feishu
 support (adapter and `feishu_*` tools), that support keeps serving and the plugin stays inactive: it registers
 nothing and logs one debug line (`the plugin stays inactive until core drops it`). The first Hermes without the
 built-in Feishu loads the plugin's adapter and tools instead, with the same settings and tool names. The check is whether core's Feishu files are present (`plugins/platforms/feishu/` or
@@ -585,6 +585,19 @@ When `policy` is omitted, an entry with an `allowlist` key uses `allowlist` (an 
 
 Set `require_mention: false` on a `group_rules` entry to skip the @-mention requirement for that specific chat. When omitted, the chat inherits the global `FEISHU_REQUIRE_MENTION` value.
 
+### Topic threads
+
+A group can keep its main chat mention-gated while letting its **topic threads** answer without an `@`:
+
+```yaml
+      group_rules:
+        "oc_group_chat_id_1":
+          require_mention: true          # the group's main chat still needs an @
+          thread_require_mention: false  # every topic in it, including ones created later
+```
+
+`thread_require_mention` is independent of `require_mention`, and it also exists at platform level (`platforms.feishu.extra.thread_require_mention` in config.yaml; when unset, topics follow the global `require_mention`). For one inbound message the gate is resolved in this order: a `group_rules` entry keyed by the topic's own `omt_` id → the group's `thread_require_mention` → the group's `require_mention` → the platform `thread_require_mention` → the global `require_mention`. Only the mention gate is thread-scoped; `policy`, `allowlist` and `blacklist` stay keyed by the group `oc_` id.
+
 Groups not listed in `group_rules` fall back to `default_group_policy` (defaults to the value of `FEISHU_GROUP_POLICY`).
 
 ### Deduplication
@@ -647,6 +660,6 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 
 ### Toolset
 
-Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers the `feishu_doc` and `feishu_drive` toolsets, used by the document-comment replies above.
+Feishu / Lark sessions get the same core tools as other gateway platforms. The plugin also registers the `feishu_doc` and `feishu_drive` toolsets, used by the document-comment replies above and in chats. In chats they act with the app's own document permissions; the document-comment access rules do not apply. Turn them off for Feishu with `hermes tools` if you don't want that.
 
 Bugs and fixes: open an issue or PR on [hermes-official-plugins](https://github.com/NousResearch/hermes-official-plugins).

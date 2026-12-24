@@ -96,11 +96,22 @@ cover `climate.office_thermostat`; use a glob such as `*office_thermostat*` to c
 When either list is set, `ha_call_service` follows this rule, checked before anything is sent:
 
 - Every entity the call names is checked: `entity_id`, and in `data` the keys `entity_id`, `target.entity_id`,
-  `*_entity_id(s)`, `entities` and `snapshot_entities`. One denied entity, or (with an allowlist) one entity
-  outside it, refuses the whole call. The error names the entity and the pattern that blocked it.
-- Calls that target by `area_id`, `device_id`, `floor_id` or `label_id`, or with `entity_id: all`, are refused:
-  Home Assistant resolves those on the server, where the lists cannot be checked. Target explicit entity IDs
-  instead (`ha_list_entities` with `area` finds them).
+  `*_entity_id(s)`, `entities`, `*_entities` (such as `snapshot_entities`, `add_entities`, `remove_entities`),
+  `group_members`, `media_player`, `source_player` and `transfer_id` (plus `group.<object_id>` on
+  `group.set` / `group.remove` and `scene.<scene_id>` on `scene.create`). Secondary keys (`media_player`,
+  `source_player`, `transfer_id`) and entity keys nested inside lists or non-`target` dicts are checked
+  against the lists without satisfying the "names a target entity" requirement on their own. One denied
+  entity, or (with an allowlist) one entity outside it, refuses the whole call. The error names the entity
+  and the pattern that blocked it.
+- Calls that target by `area_id`, `device_id`, `floor_id` or `label_id`, calls using service-specific indirect
+  targets (`recorder.purge_entities` with `entity_globs` or `domains`, `hdmi_cec.select_device` with `device`,
+  `deconz.configure` with `entity` or `field`, `ecobee.set_sensors_used_in_climate` with `device_ids`,
+  `zwave_js.multicast_set_value` with truthy `broadcast`, `bang_olufsen.beolink_expand` with `beolink_jids` or
+  truthy `all_discovered`, `bang_olufsen.beolink_unexpand` with `beolink_jids`, `bang_olufsen.beolink_join` with
+  `beolink_jid`, `bang_olufsen.beolink_allstandby`, `homeassistant.reload_config_entry` with `entry_id`, and
+  `music_assistant.transfer_queue` without an explicit `source_player`), or
+  calls with `entity_id: all`, are refused: Home Assistant resolves those on the server, where the lists cannot
+  be checked. Target explicit entity IDs instead (`ha_list_entities` with `area` finds them).
 - A call that names no entity is refused, because an entity service with no target can act on every entity of
   its domain (`light.turn_off` with no target turns off every light). Exceptions: `notify.*` and
   `persistent_notification.*` act on no entity and pass; `script.<name>` runs the entity `script.<name>` and is

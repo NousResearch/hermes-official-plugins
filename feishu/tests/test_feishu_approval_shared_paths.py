@@ -10,7 +10,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -56,8 +56,11 @@ def _bind_card_sdk(monkeypatch):
     monkeypatch.setattr(fx.feishu_module, "CallBackToast", SimpleNamespace, raising=False)
 
 
-def _click(adapter, uid, chat_id="oc_1"):
-    data = fx._make_card_action_data({"hermes_action": "approve_once", "approval_id": 1}, chat_id=chat_id, open_id=uid)
+def _click(adapter, uid, chat_id="oc_1", user_id=None, value=None):
+    data = fx._make_card_action_data(value or {"hermes_action": "approve_once", "approval_id": 1},
+                                     chat_id=chat_id, open_id=uid)
+    if user_id is not None:  # the callback also carries the tenant user_id
+        data.event.operator.user_id = user_id
 
     def submit(coro, _loop):
         asyncio.run(coro)
@@ -87,6 +90,57 @@ def test_feishu_card_click_honours_approvers(approvers, allowed, monkeypatch):
     if not allowed:
         assert response.toast.content == REFUSAL and response.card is None
         assert 1 in adapter._approval_state  # Alice's card still answers
+
+
+def test_requester_recorded_by_open_id_settles_a_card_whose_callback_adds_a_tenant_id(monkeypatch):
+    """Alice asked under her open_id; her click also carries a tenant user_id. The card must settle the
+    pending approval (not just read "Approved"), and another member's click must leave it pending."""
+    from tools import approval
+
+    write_approvers([])  # only the requester answers
+    entry = _enqueue("sess-f", "feishu", "ou_alice", "Alice", "rm -rf build")
+    approval.restrict_gateway_approval_card_to_deny("sess-f", entry.data["request_id"], restricted=False)
+    adapter = fx._make_adapter()
+    adapter._loop = MagicMock(is_closed=MagicMock(return_value=False))
+    adapter._allowed_group_users = {"ou_alice", "ou_bob"}
+    adapter._approval_state[1] = {"session_key": "sess-f", "message_id": "m", "chat_id": "oc_1",
+                                  "request_id": entry.data["request_id"]}
+    _bind_card_sdk(monkeypatch)
+
+    refused = _click(adapter, "ou_bob", user_id="u_bob")
+    assert refused.toast.content == REFUSAL and not entry.event.is_set() and 1 in adapter._approval_state
+
+    response = _click(adapter, "ou_alice", user_id="u_alice")
+    assert response.card is not None and 1 not in adapter._approval_state
+    assert entry.event.is_set() and entry.result == "once"
+
+
+def test_requester_recorded_by_open_id_confirms_a_slash_command_whose_callback_adds_a_tenant_id(monkeypatch):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools import slash_confirm
+
+    write_approvers([])
+    ran = []
+
+    async def handler(choice):
+        ran.append(choice)
+        return "done"
+
+    tokens = set_session_vars(platform="feishu", user_id="ou_alice", user_name="Alice", session_key="sess-s")
+    try:
+        slash_confirm.register("sess-s", "7", "/reload-mcp", handler)
+    finally:
+        clear_session_vars(tokens)
+    adapter = fx._make_adapter()
+    adapter._loop = MagicMock(is_closed=MagicMock(return_value=False))
+    adapter._allowed_group_users = {"ou_alice"}
+    adapter._slash_confirm_state["7"] = {"session_key": "sess-s", "message_id": "m", "chat_id": "oc_1"}
+    adapter._feishu_send_with_retry = AsyncMock()
+    _bind_card_sdk(monkeypatch)
+
+    response = _click(adapter, "ou_alice", user_id="u_alice", value={"hermes_slash_confirm": "once", "confirm_id": "7"})
+
+    assert response.card is not None and ran == ["once"]
 
 
 @pytest.mark.parametrize(("admins", "member_answers"), [([ADMIN], False), ([], True)], ids=["gated", "ungated"])

@@ -17,9 +17,9 @@ import { host, PALETTE_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA } from '
 import { useEffect, useState } from 'react'
 
 import { PICKABLE_EXTENSIONS } from './formats.ts'
-import { createProgressTracker, isMeshyCall, type ProgressState } from './active.ts'
+import { createProgressTracker, isMeshyCall, type EventOrigin, type ProgressState } from './active.ts'
 import { ProgressChip } from './progress.tsx'
-import { createProvenanceWriter, creationsFrom, isForeignOrigin } from './provenance.ts'
+import { type Creation, createProvenanceWriter, creationsFrom, isForeignOrigin } from './provenance.ts'
 import { createLocalityTracker, eventScopeKey, type Locality, locatingOs, scopeKey, watchScope } from './scope.ts'
 import { type Balance, createStatusStore, type MeshySettings } from './status.ts'
 import { uploadModel } from './upload.ts'
@@ -181,14 +181,44 @@ const plugin: HermesPlugin = {
     const provenance = createProvenanceWriter(body => ctx.rest('provenance', { method: 'POST', body }))
     ctx.onDispose(provenance.dispose)
 
+    // Gateway events carry a runtime id. Only session.info supplies the key in the profile's state.db.
+    const storedIds = new Map<string, string>()
+    // Primary-socket events can carry different foreground profile tags within one turn.
+    let waiting: Array<{ key: string; creation: Creation; origin: EventOrigin }> = []
+    ctx.onEvent('session.info', event => {
+      const stored = (event.payload as { stored_session_id?: unknown } | undefined)?.stored_session_id
+      if (!event.session_id || typeof stored !== 'string' || !stored.trim()) {
+        return
+      }
+      const key = event.session_id
+      storedIds.delete(key)
+      storedIds.set(key, stored)
+      if (storedIds.size > 200) {
+        storedIds.delete(storedIds.keys().next().value!)
+      }
+      waiting = waiting.filter(row => {
+        if (row.key !== key) return true
+        provenance.record({ ...row.creation, session_id: stored }, row.origin)
+        return false
+      })
+    })
+
     ctx.onEvent('tool.complete', event => {
       const payload = (event.payload ?? {}) as { name?: unknown; args?: unknown; result?: unknown }
       // Meshy tools sit behind tool search: most calls arrive as `tool_call` wrapping mcp_meshy_*.
       if (isMeshyCall(payload.name, payload.args)) {
         refreshBalance()
-        for (const rec of creationsFrom(payload.name, payload.args, payload.result)) {
-          // The renderer's source tags let a completion from a background profile/connection wait locally.
-          provenance.record({ ...rec, session_id: event.session_id }, { profile: event.profile, connectionId: event.connectionId })
+        if (!event.session_id) return
+        const key = event.session_id
+        const stored = storedIds.get(key)
+        const origin = { profile: event.profile, connectionId: event.connectionId }
+        for (const creation of creationsFrom(payload.name, payload.args, payload.result)) {
+          if (stored) {
+            provenance.record({ ...creation, session_id: stored }, origin)
+          } else {
+            // A completion can precede session.info. Bound this queue like the writer's retry queue.
+            waiting = [...waiting, { key, creation, origin }].slice(-200)
+          }
         }
       }
     })

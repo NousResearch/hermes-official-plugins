@@ -696,7 +696,18 @@ class _ToolStream:
         return out
 
 
-def _hand_off(process, admission, reader, err_drain, slot, settling=None):
+def _close_pipes(process, reader, *names):
+    for name in names:
+        pipe = getattr(process, name)
+        if not pipe or pipe.closed or (name == 'stdout' and reader is not None and reader.is_alive()):
+            continue  # A helper that outlived native holds stdout open: close() would wait for the reader's lock.
+        # Closing stdin re-flushes bytes a dead child never read; that BrokenPipe must not replace the cancellation
+        # or timeout already raised.
+        with suppress(OSError):
+            pipe.close()
+
+
+def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
     _draining.add(process)
 
     def drain():
@@ -710,19 +721,18 @@ def _hand_off(process, admission, reader, err_drain, slot, settling=None):
                 kill_process_tree(process)
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=5)
-            reader.join(timeout=5)
-            err_drain.join(timeout=5)
         finally:
+            # The answer returned long ago; the slot frees only now that this native has exited.
+            slot.release()
             try:
                 # Keep late native requests behind the consumed admission until it exits.
                 admission.close()
             finally:
-                for pipe in (process.stdin, process.stdout, process.stderr):
-                    if pipe and not pipe.closed:
-                        pipe.close()
                 _draining.discard(process)
-                # The answer returned long ago; the slot frees only now that this native has exited.
-                slot.release()
+                shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
+                reader.join(timeout=5)
+                err_drain.join(timeout=5)
+                _close_pipes(process, reader, 'stdin', 'stdout')
 
     threading.Thread(target=drain, daemon=True, name='directsdk-drain').start()
 
@@ -1010,6 +1020,23 @@ def shared_workdir():
     return str(path)
 
 
+_REQUEST_FILES = {'system.md', 'settings.json', 'tools.json', 'inert_mcp.py'}
+_swept = False
+
+
+def _sweep_dead_requests():
+    """Once per process: delete request folders (they hold the system prompt) that a killed Hermes process left more
+    than a day ago. Only a folder with our name and nothing but our own files in it goes."""
+    with suppress(OSError):
+        for entry in os.scandir(tempfile.gettempdir()):
+            if not re.fullmatch(r'claude-directsdk-[a-z0-9_]{8}', entry.name):
+                continue
+            with suppress(OSError):
+                if time.time() - entry.stat(follow_symlinks=False).st_mtime > 86400 and entry.is_dir(follow_symlinks=False) \
+                        and set(os.listdir(entry.path)) <= _REQUEST_FILES:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+
+
 _process_cwd = None
 _process_cwd_lock = threading.Lock()
 
@@ -1211,12 +1238,17 @@ class Client:
         err_drain = None
         slot = None
         watch = None
+        tmp = None
         native_stderr = deque(maxlen=40)
         try:
             timeout = kwargs.get('timeout', self.timeout)
             timeout = getattr(timeout, 'read', timeout)
             if not isinstance(timeout, (int, float)) or timeout <= 0:
                 raise RequestRejected('timeout must be positive seconds')
+            global _swept
+            if not _swept:
+                _swept = True
+                threading.Thread(target=_sweep_dead_requests, daemon=True, name='directsdk-sweep').start()
             # Per-request files only; native runs in the stable cwd from _workdir. Windows stragglers
             # can still hold these open for a moment, and cleanup must not fail the request.
             with tempfile.TemporaryDirectory(prefix='claude-directsdk-', ignore_cleanup_errors=True) as tmp:
@@ -1464,7 +1496,7 @@ class Client:
                         admission = request.admission
                         request.process = None
                         request.admission = None
-                    _hand_off(p, admission, reader, err_drain, slot)
+                    _hand_off(p, admission, reader, err_drain, slot, tmp)
                     p = slot = None
                 else:
                     p.wait(timeout=max(.1, deadline-time.monotonic()))
@@ -1607,22 +1639,19 @@ class Client:
                 request.cancel()
                 if p is not None and request.settling is not None and unreaped(p):
                     # The caller has its cancel error now; the slot frees when this native has exited.
-                    _hand_off(p, request.admission, reader, err_drain, slot, request.settling)
+                    _hand_off(p, request.admission, reader, err_drain, slot, tmp, request.settling)
                     p = slot = request.admission = None
                 if request.admission is not None:
                     request.admission.close()
                 if p is not None:
-                    p.wait(timeout=5)
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:  # must not replace the error already raised
+                        logger.warning('Claude Code (pid %s) is still running after it was stopped', p.pid)
+                    shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
                     if reader is not None:
                         reader.join(timeout=5)
-                    for pipe in (p.stdin, p.stdout):
-                        if pipe and not pipe.closed:
-                            # Closing stdin re-flushes bytes a dead child never read; that BrokenPipe must
-                            # not replace the cancellation or timeout already raised.
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
+                    _close_pipes(p, reader, 'stdin', 'stdout')
             finally:
                 if slot is not None:
                     slot.release()

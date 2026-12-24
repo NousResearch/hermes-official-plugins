@@ -4261,6 +4261,24 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._remember_thread_anchor(thread_id, anchor)
         return anchor
 
+    async def _is_p2p_chat(self, chat_id: str) -> bool:
+        """True only when *chat_id* is positively known to be a direct (p2p) chat.
+
+        Checks ``raw_mode == "p2p"`` rather than ``type == "dm"`` because
+        ``get_chat_info`` falls back to ``type="dm"`` without ``raw_mode`` on lookup
+        errors, which must not disable ``reply_in_thread`` in group chats.
+        """
+        if not chat_id:
+            return False
+        if chat_id.startswith(("ou_", "feishu_user_id:")):
+            return True
+        try:
+            chat_info = await self.get_chat_info(chat_id)
+        except Exception:
+            logger.debug("[Feishu] chat type check for reply_in_thread failed", exc_info=True)
+            return False
+        return str((chat_info or {}).get("raw_mode") or "").strip().lower() == "p2p"
+
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
         uuid_value: Optional[str] = None,
@@ -4294,9 +4312,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
             thread_id = None
         if effective_reply_to:
-            # ``reply_in_thread`` setting: thread every reply even when the trigger was a
-            # top-level group message (root message creates a fresh thread on reply).
-            always_thread = bool(thread_id) or bool(getattr(self, "_reply_in_thread", False))
+            # ``reply_in_thread`` setting: thread every group reply even when the trigger was a
+            # top-level message (root message creates a fresh thread on reply). Direct messages
+            # stay flat so DMs never open topic threads.
+            always_thread = bool(thread_id) or (
+                bool(getattr(self, "_reply_in_thread", False))
+                and not await self._is_p2p_chat(chat_id)
+            )
             body = self._build_reply_message_body(
                 content=payload, msg_type=msg_type, reply_in_thread=always_thread, uuid_value=uuid_value,
             )

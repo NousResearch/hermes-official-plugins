@@ -42,8 +42,15 @@ def kill_process_tree(process):
     if os.name == 'nt':
         if process.poll() is not None:
             return
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **no_window_kwargs())
+        try:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, **no_window_kwargs())
+        except (OSError, subprocess.SubprocessError):
+            # It hung, could not start or was refused: end at least native itself, which holds the request.
+            try:
+                process.kill()
+            except OSError:
+                pass  # Already on its way out.
         return
     if not unreaped(process):
         return

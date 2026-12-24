@@ -38,13 +38,13 @@ try:
     from . import cli_facts, extra_usage
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from .process_tree import kill_process_tree, own_process_group
+    from .process_tree import kill_process_tree, own_process_group, unreaped
 except ImportError:
     import cli_facts
     import extra_usage
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from process_tree import kill_process_tree, own_process_group
+    from process_tree import kill_process_tree, own_process_group, unreaped
 try:
     from agent.secret_scope import UnscopedSecretError
 except ImportError:  # a core without per-profile secret scopes never raises it
@@ -71,12 +71,15 @@ OVERRIDE_ENV = "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND"
 def missing_hint(command, env):
     """Why no Claude Code resolves: a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere is named (the CLI
     moved between installs, #164760; the pin is never second-guessed while it resolves), with the install step."""
-    pinned = (env.get(OVERRIDE_ENV) or "").strip() if not command else ""
+    pinned = (env.get(OVERRIDE_ENV) or "").strip()
+    if command and list(command)[0] != pinned:  # the request path hands over the pin itself as its command
+        pinned = ""
     if pinned:
         # Only reached when `claude` does not resolve either (``_resolve`` falls back to it past a dead pin).
-        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Claude Code is not installed where Hermes "
-                f"runs either: remove it from {_hermes_env_file()} (or point it at the new path), or "
-                f"{INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
+        # A request hands the pin over as its command and never looks for that other `claude`.
+        lead = "Remove" if command else "Claude Code is not installed where Hermes runs either: remove"
+        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. {lead} it from {_hermes_env_file()} "
+                f"(or point it at the new path), or {INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
     return INSTALL_HINT
 
 
@@ -874,15 +877,27 @@ def _refresh_in_flight(env):
         return False
 
 
-_probes = set()
+def refresh_in_flight(env):
+    return env is not None and _refresh_in_flight(env)
+
+
+def wait_out_refresh(env, running):
+    """Wait while ``running()`` and a live Claude Code holds the refresh lock, for at most the lock's stale window."""
+    settle = time.monotonic() + _REFRESH_LOCK_STALE_S
+    while running() and _refresh_in_flight(env) and time.monotonic() < settle:
+        time.sleep(0.1)
+
+
+_probes = {}  # process -> the env it runs with
 _probes_lock = threading.Lock()
 _reaper_registered = False
 
 
 def _reap_probes():
     with _probes_lock:
-        live = tuple(_probes)
-    for process in live:
+        live = tuple(_probes.items())
+    for process, env in live:
+        wait_out_refresh(env, lambda: unreaped(process))  # as _probe does before it kills
         kill_process_tree(process)
         try:
             process.wait(timeout=5)
@@ -911,7 +926,7 @@ def _probe(argv, *, input, env, timeout, prefix):
                                    text=True, encoding="utf-8", errors="replace", cwd=scratch.name, env=env,
                                    **own_process_group())
         with _probes_lock:
-            _probes.add(process)
+            _probes[process] = env
         # Not communicate(): it reaps the leader, and once reaped its group id no longer proves the group is ours,
         # so a launcher that exited first would leave the real CLI running.
         try:
@@ -945,7 +960,7 @@ def _probe(argv, *, input, env, timeout, prefix):
             except subprocess.TimeoutExpired:
                 pass
             with _probes_lock:
-                _probes.discard(process)
+                _probes.pop(process, None)
         scratch.cleanup()
 
 
@@ -1257,7 +1272,7 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
         return None, str(error)
     limits, reason = _ask_usage(resolved, child, env, upstream, timeout)
     if limits is not None:
-        extra_usage.observe_usage(extra_usage.account_key(child), limits)
+        extra_usage.observe_usage(extra_usage.account_key(child), limits, threshold=extra_usage.reserve_percent(_setting))
     return limits, reason
 
 

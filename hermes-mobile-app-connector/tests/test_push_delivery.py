@@ -264,6 +264,76 @@ class BackgroundDeliveryTests(unittest.TestCase):
         self.assertNotIn("secret-key", logs.output[0])
 
 
+class DeliveryWorkerTests(unittest.TestCase):
+    """The delivery thread ends with its queue, so a plugin reload leaves none behind."""
+
+    def setUp(self):
+        self.sent = []
+        self.workers = []
+
+    def load_adapter(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        adapter, _ = load_push_adapter(Path(directory.name))
+        adapter._post_notify = self.post
+        return adapter
+
+    def post(self, relay_url, install_key, payload):
+        self.workers.append(threading.current_thread())
+        self.sent.append(payload["number"])
+        return 200, '{"sent": 1}'
+
+    def send(self, adapter, number):
+        adapter._deliver_in_background({"kind": "approval", "number": number}, relay=("https://relay.example", "key"))
+
+    def assert_workers_end(self):
+        for worker in set(self.workers):
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "the delivery thread is still running")
+
+    def test_repeated_reloads_leave_no_worker_behind(self):
+        for number in range(3):
+            adapter = self.load_adapter()
+            self.send(adapter, number)
+            adapter._delivery_queue.join()
+            adapter._on_unload()
+        self.assertEqual(self.sent, [0, 1, 2])
+        self.assert_workers_end()
+
+    def test_a_full_queue_still_goes_out_when_unload_meets_a_slow_post(self):
+        adapter = self.load_adapter()
+        posting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_post(*args):
+            posting.set()
+            release.wait(10)
+            return self.post(*args)
+        adapter._post_notify = slow_post
+        self.send(adapter, 0)
+        self.assertTrue(posting.wait(5))
+        last = adapter._delivery_queue.maxsize + 1
+        for number in range(1, last + 1):
+            self.send(adapter, number)
+        adapter._on_unload()
+        release.set()
+        adapter._delivery_queue.join()
+        self.assertEqual(self.sent, [0, *range(2, last + 1)], "only the oldest waiting one is dropped")
+        self.assertEqual(len(set(self.workers)), 1)
+        self.assert_workers_end()
+
+    def test_a_notification_prepared_during_unload_starts_a_new_worker(self):
+        adapter = self.load_adapter()
+        self.send(adapter, 0)
+        adapter._delivery_queue.join()
+        self.assert_workers_end()
+        adapter._on_unload()
+        self.send(adapter, 1)
+        adapter._delivery_queue.join()
+        self.assertEqual(self.sent, [0, 1])
+        self.assert_workers_end()
+
+
 def _hermes_redactor():
     try:
         from agent.redact import redact_sensitive_text

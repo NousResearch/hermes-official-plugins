@@ -572,6 +572,8 @@ class Request:
 
 
 DRAIN_GRACE_S = 10.0
+# How long a finished answer waits for native's own result line, which normally follows within milliseconds.
+RESULT_GRACE_S = 15.0
 _draining = set()
 
 
@@ -586,6 +588,13 @@ def _kill_draining():
 
 
 atexit.register(_kill_draining)
+
+
+def _answered(admission, stopped, native_error):
+    """The relay holds the whole answer and native has passed all of it on. If native now hangs or dies without its
+    result line, the answer still stands: failing it would make Hermes pay for, and show, the same reply twice."""
+    return bool(stopped and native_error is None and admission.used and admission.status == 200
+                and admission.capture.complete and admission.denied == 0)
 
 
 def _fast_eligible(result, admission, stopped, native_error):
@@ -1445,10 +1454,19 @@ class Client:
                 rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
-                fast = False
+                fast = unfinished = False
                 while True:
-                    event = receive()
+                    if not results and _answered(request.admission, stopped, native_error):
+                        deadline = min(deadline, time.monotonic() + RESULT_GRACE_S)
+                    try:
+                        event = receive()
+                    except (RuntimeError, TimeoutError):
+                        if request.cancelled.is_set() or results or not _answered(request.admission, stopped, native_error):
+                            raise
+                        fast = unfinished = True  # the drain ends a native that hangs
+                        break
                     if event is None:
+                        unfinished = not results and _answered(request.admission, stopped, native_error)
                         break
                     kind = event.get('type')
                     if kind == 'assistant':
@@ -1550,6 +1568,10 @@ class Client:
                         raise ClaudeAPIError('Native API error: ' + native_error, native_status,
                                              resets_at=rejected_reset, plan_window=rejected_window)
                     raise ClaudeAPIError('Native API error: ' + native_error, native_status)
+                if unfinished:
+                    logger.warning('Claude Code %s after a complete answer, without its result line; the answer is kept%s',
+                                   'hung' if fast else f'exited ({proc_returncode})', _stderr_tail(native_stderr))
+                    results = [{'subtype': 'success'}]
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]
@@ -1574,7 +1596,7 @@ class Client:
                 # (error_max_turns, exit 1): the same boundary as a kept call.
                 turn_with_calls = bool(calls) or bool(admission.capture.unparsed)
                 boundary = turn_with_calls and final.get('subtype') == 'error_max_turns' and (fast or proc_returncode == 1)
-                if not boundary and not native_failure_handled and ((not fast and proc_returncode != 0) or final.get('is_error') or final.get('subtype') != 'success'):
+                if not boundary and not unfinished and not native_failure_handled and ((not fast and proc_returncode != 0) or final.get('is_error') or final.get('subtype') != 'success'):
                     raise RuntimeError('Native request failed: ' + str(final.get('subtype')) + _stderr_tail(native_stderr))
                 usage = assistants[0]['usage'] if admission.used else final.get('usage')
                 if not isinstance(usage, dict) or not all(isinstance(usage.get(k), (int, float)) for k in ('input_tokens', 'output_tokens')):

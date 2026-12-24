@@ -1272,7 +1272,7 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
         return None, str(error)
     limits, reason = _ask_usage(resolved, child, env, upstream, timeout)
     if limits is not None:
-        extra_usage.observe_usage(extra_usage.account_key(child), limits)
+        extra_usage.observe_usage(extra_usage.account_key(child), limits, threshold=extra_usage.reserve_percent(_setting))
     return limits, reason
 
 

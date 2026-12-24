@@ -267,6 +267,15 @@ def update_command(resolved, env, before=None):
     return [npm, 'install', '--global', ALLOW_SCRIPTS, '--prefix', str(prefix), f'{PACKAGE}@{latest}']
 
 
+def update_hint(exe):
+    """The update to run by hand. On a Windows npm copy `claude update` leaves npm without permission for the install
+    script, and npm 12 then takes the binary away without fetching the new one."""
+    modules = cli_facts.npm_modules(exe) if os.name == 'nt' and exe else None
+    if modules is None or not (modules.parent / 'claude.cmd').is_file():
+        return 'claude update'
+    return _shell(['npm', 'install', '--global', ALLOW_SCRIPTS, '--prefix', str(modules.parent), f'{PACKAGE}@latest'])
+
+
 def _postinstall(resolved, command, env, output):
     """Run the npm package's own postinstall (``node -e "require('./install.cjs')"`` in the package, as npm does)
     for a copy whose binary does not answer; the node next to the npm that installed it, else PATH's. Returns the

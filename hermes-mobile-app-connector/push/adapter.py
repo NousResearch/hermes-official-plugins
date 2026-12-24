@@ -1570,6 +1570,7 @@ _HUMAN_REQUESTS = {
     "vault.unlock_prompt": ("input", "Input needed"),
     "vault.code": ("input", "Input needed"),
     "vault.save_login": ("input", "Input needed"),
+    "card": ("input", "Answer needed"),
 }
 
 
@@ -1606,6 +1607,9 @@ def _server_request_payload(method, request_id, params, origin):
         hint = str(params.get("hint") or "").strip()
         if hint:
             body += "\n" + _preview_excerpt(hint, 200)
+    elif method == "card":
+        view = params.get("view") if isinstance(params.get("view"), dict) else {}
+        body = str(view.get("title") or "").strip() or "Hermes needs an answer to continue."
     else:
         site = str(params.get("site") or params.get("origin") or "").strip()
         body = f"Save a login for {site}?" if site else "Save a login?"
@@ -1811,13 +1815,16 @@ def _on_session_prompt(*args, **kwargs):
     params = fields.get("params") if isinstance(fields.get("params"), dict) else {}
     if kind not in _HUMAN_REQUESTS or not prompt_id:
         return
+    # A card is asked again, under a new prompt id, each time it changes. The person hears of it once.
+    notified_id = str(params.get("card_id") or prompt_id) if kind == "card" else prompt_id
     with _request_lock:
         watch = _prompt_watch(session_id)
         if watch is not None and not watch["notifies"]:
             return  # Notified from on_human_input_request.
-        if prompt_id in _notified_requests:
+        repeated = notified_id in _notified_requests
+        if repeated and kind != "card":
             return
-        _notified_requests[prompt_id] = None
+        _notified_requests[notified_id] = None
         while len(_notified_requests) > 512:
             _notified_requests.pop(next(iter(_notified_requests)))
     if watch is None:
@@ -1829,6 +1836,8 @@ def _on_session_prompt(*args, **kwargs):
         while len(_open_prompts) > 512:
             _open_prompts.pop(next(iter(_open_prompts)))
     _report_activity("attention", activity_id, True)
+    if repeated:
+        return  # The Live Activity waits on the person again; the notification already went out.
     if kind == "approval":
         params = {**params, "request_id": prompt_id}  # What answers it on the gateway (``approval.respond``).
     _deliver_in_background(_server_request_payload(kind, prompt_id, params, origin), relay=relay)

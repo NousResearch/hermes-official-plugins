@@ -16,6 +16,7 @@ import pytest
 import admission
 import concurrency
 import directsdk
+import process_tree
 
 PRELUDE = r'''
 import json, os, subprocess, sys, time
@@ -196,3 +197,32 @@ def test_a_slow_first_byte_still_gets_the_whole_request_timeout(monkeypatch):
     finally:
         listener.close()
         gate.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="taskkill is Windows only")
+@pytest.mark.parametrize("failure", ["hangs", "refused"])
+def test_a_taskkill_that_does_not_work_still_ends_claude(make, monkeypatch, failure):
+    real = subprocess.run
+
+    def run(argv, **kwargs):
+        if argv[0] != "taskkill":
+            return real(argv, **kwargs)
+        if failure == "hangs":
+            if not kwargs.get("timeout"):
+                time.sleep(8)  # stands in for "for ever"
+                return subprocess.CompletedProcess(argv, 1)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if kwargs.get("check"):
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 1)
+    monkeypatch.setattr(process_tree.subprocess, "run", run)
+    client, held = make("time.sleep(60)\n"), concurrency._pool.held
+    thread, errors = background(client)
+    until(lambda: make.log.exists() and make.log.read_text(), 20, "the fake claude never started")
+    began = time.monotonic()
+    client.cancel()
+    thread.join(20)
+    assert str(errors[0]) == "Claude request cancelled", repr(errors[0])
+    assert time.monotonic() - began < 6
+    assert not psutil.pid_exists(int(make.log.read_text())), "claude kept running after a failed taskkill"
+    assert concurrency._pool.held == held

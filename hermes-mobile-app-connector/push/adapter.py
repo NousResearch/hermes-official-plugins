@@ -1958,8 +1958,16 @@ _delivery_worker = None
 
 
 def _drain_deliveries():
+    """Sends what is queued, then ends: an idle worker would outlive a plugin reload.
+    It retires under the lock producers hold, so a new notification starts the next one."""
+    global _delivery_worker
     while True:
-        relay_url, install_key, payload = _delivery_queue.get()
+        with _delivery_lock:
+            try:
+                relay_url, install_key, payload = _delivery_queue.get_nowait()
+            except queue.Empty:
+                _delivery_worker = None
+                return
         try:
             status, response = _post_notify(relay_url, install_key, payload)
             # The relay answers with delivery counts only; nothing private.

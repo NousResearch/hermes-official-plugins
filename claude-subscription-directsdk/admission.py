@@ -608,7 +608,7 @@ class Capture:
         self.pending += self.decoder.decode(chunk)
         while match := re.search(r'\r?\n\r?\n', self.pending):
             frame, self.pending = self.pending[:match.start()], self.pending[match.end():]
-            data = '\n'.join(line[5:].lstrip(' ') for line in frame.splitlines() if line.startswith('data:'))
+            data = '\n'.join(line[5:].lstrip(' ') for line in frame.split('\n') if line.startswith('data:'))
             if data:
                 self.event(json.loads(data))
 
@@ -662,6 +662,15 @@ class Capture:
     def _delta(self, event):
         self.message.update(event.get('delta', {}))
         self.message['usage'].update(event.get('usage', {}))
+
+    def whole(self, body):
+        """An unstreamed answer: how native asks again when a stream broke before its first byte."""
+        try:
+            message = json.loads(body)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get('stop_reason') and isinstance(message.get('content'), list):
+            self.message, self.complete = message, True
 
     def _stop(self, event):
         for index in sorted(self.unparsed, reverse=True):
@@ -1032,6 +1041,10 @@ class Handler(BaseHTTPRequestHandler):
             idle = min(gate.timeout, UPSTREAM_IDLE_SECONDS)
             if not response.isclosed():
                 upstream_socket.settimeout(idle)
+            if response.status == 200 and (response.getheader('Content-Type') or '').startswith('application/json'):
+                stage = 'upstream_read'
+                prefix = response.read()
+                gate.capture.whole(prefix)
             while True:
                 stage = 'upstream_read'
                 try:

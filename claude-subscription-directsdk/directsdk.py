@@ -28,6 +28,7 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
+    from .cli_facts import npm_modules
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
@@ -38,6 +39,7 @@ try:
         wait_out_refresh)
 except ImportError:
     import concurrency
+    from cli_facts import npm_modules
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
@@ -1038,6 +1040,46 @@ def process_workdir():
         return _process_cwd
 
 
+# An update takes the Claude Code binary away and puts a new one in its place within seconds. A process that has already
+# run this binary waits for it, counted once per disappearance; one it never saw is missing at once. Kept short: when
+# the update itself failed, the chat this turn falls back to may be what repairs it.
+UPDATE_GAP_S = 60
+_seen_cli, _gone_since = set(), {}
+
+
+def _resolve_program(command, env):
+    """``resolve_claude``, but None for the ~1 KB placeholder npm unpacks before its install script fetches the program."""
+    resolved = resolve_claude(command, env)
+    with suppress(OSError):
+        if resolved and npm_modules(resolved[0]) and os.path.getsize(resolved[0]) < 100_000:
+            return None
+    return resolved
+
+
+def _resolve_through_update(command, env, cancelled, timeout, beat):
+    """A generator returning ``resolve_claude(command, env)``; while it waits it yields ``beat()`` about once a second,
+    as ``concurrency.acquire`` does, so Hermes' stale timer sees a live call."""
+    key = (*command, env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND'))
+    resolved = _resolve_program(command, env)
+    if resolved is None and key in _seen_cli:
+        now = time.monotonic()
+        end = min(_gone_since.setdefault(key, now) + UPDATE_GAP_S, now + timeout)
+        if now < end:
+            logger.warning('Claude Code at %s is gone, probably being updated; waiting up to %.0f s for it', command[0], end - now)
+        next_beat = now + 1
+        while resolved is None and time.monotonic() < end:
+            if cancelled.wait(.2):
+                raise RuntimeError('Claude request cancelled')
+            if time.monotonic() >= next_beat:
+                next_beat = time.monotonic() + 1
+                yield beat()
+            resolved = _resolve_program(command, env)
+    if resolved is not None:
+        _seen_cli.add(key)
+        _gone_since.pop(key, None)
+    return resolved or resolve_claude(command, env)
+
+
 class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -1200,7 +1242,8 @@ class Client:
                     # Tier-1 infrastructure and other-provider credentials.
                     scrub_hermes_internal_env(env)
                 # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
-                resolved = resolve_claude(self.command, env)
+                resolved = yield from _resolve_through_update(self.command, env, request.cancelled, timeout,
+                                                              lambda: self._chunk(kwargs['model'], {}))
                 if resolved is None:
                     raise ClaudeCodeMissing(missing_hint(self.command, env))
                 if self._rejected_console_key:

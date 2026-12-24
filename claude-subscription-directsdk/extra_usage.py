@@ -96,6 +96,13 @@ def _record(key, using, resets_at, now=None, window=None):
                        "window": _ACCOUNT_WINDOWS.get(window) if using else None}
 
 
+def _standing(key):
+    """The account's recorded spill while its limit has not reset, else None."""
+    with _lock:
+        known = _state.get(key)
+    return known if known and known["using_overage"] and known["until"] > time.time() else None
+
+
 def observe(key, summary, setting=None):
     """Feed one native ``rate_limit_event`` summary; warns once per window under ``notify``."""
     using, resets_at = bool(summary.get("using_overage")), _epoch(summary.get("resets_at"))
@@ -107,6 +114,8 @@ def observe(key, summary, setting=None):
         reserve = reserve_percent(setting)
         used = usage_percent(summary.get("utilization"), fraction=True)
         using = reserve < 100 and used is not None and used >= reserve
+    if not using and setting is not None and mode(setting) in ("ask", "stop") and _standing(key):
+        return  # a turn sent before the limit was reached: it must not lift the refusal
     _record(key, using, resets_at, window=summary.get("window"))
     if not using or setting is None or mode(setting) != "notify":
         return
@@ -167,6 +176,10 @@ def observe_usage(key, limits, threshold=100.0):
     # The full window that reopens last is the one that holds the account.
     resets_at, window = max(full, key=lambda pair: pair[0] or 0, default=(None, None))
     using = bool(extra.get("is_enabled")) and bool(full)
+    known = _standing(key) if extra.get("is_enabled") and not using else None
+    if known and any(isinstance(entry, dict) and (usage_percent(entry.get("percent")) or 0) >= 100
+                     for entry in (limits.get("limits") if isinstance(limits.get("limits"), list) else ())):
+        return True, known["resets_at"]  # spilling on one model's own limit, which the account-wide windows do not show
     _record(key, using, resets_at, window=window)
     return using, resets_at
 

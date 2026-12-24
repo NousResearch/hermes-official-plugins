@@ -4,9 +4,10 @@ Hermes loads the launch profile's ``.env`` into its process, and a multiplexed g
 profile from it: any other credential in that environment - a custom endpoint's ``key_env``,
 ``HERMES_CUSTOM_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1 infrastructure tokens, other providers'
 keys - would reach every child this plugin spawns. The turn and setup spawn paths scrub with core's
-subprocess rules (``tools/environments/local_env_policy.py``); only an explicit ``Client(env=...)``
+subprocess rules (``terminal_backends/local_env_policy.py``); only an explicit ``Client(env=...)``
 fixture keeps its values. Each test reads the environment the fake CLI actually received.
 """
+import importlib
 import logging
 import sys
 
@@ -29,6 +30,8 @@ SECRETS = dict(
     HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="dpw",
     OPENAI_API_KEY="oak",
 )
+POLICY_MODULE = "terminal_backends.local_env_policy"
+OLD_POLICY_MODULE = "tools.environments.local_env_policy"  # before Hermes 0.23.6
 KEPT = dict(HTTP_PROXY="http://127.0.0.1:9", MY_UNRELATED_VALUE="stay")
 
 
@@ -79,11 +82,30 @@ def test_an_explicit_env_keeps_its_values(profile, tmp_path):
     assert _picked(env, _merged()) == _merged()
 
 
+@pytest.mark.parametrize("served, missing", [(POLICY_MODULE, OLD_POLICY_MODULE), (OLD_POLICY_MODULE, POLICY_MODULE)],
+                         ids=["current-core", "older-core"])
+def test_the_scrub_finds_the_policy_module_under_either_name(monkeypatch, caplog, served, missing):
+    """Core moved the module: a core that serves only one of the two names still scrubs, without a warning."""
+    import directsdk_setup
+
+    try:
+        policy = importlib.import_module(POLICY_MODULE)
+    except ModuleNotFoundError:
+        policy = importlib.import_module(OLD_POLICY_MODULE)
+    monkeypatch.setitem(sys.modules, served, policy)
+    monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
+    with caplog.at_level(logging.WARNING):
+        assert directsdk_setup.scrub_hermes_internal_env(_merged()) == KEPT
+    assert not [r for r in caplog.records if "child-env policy is unavailable" in r.getMessage()]
+
+
 def test_without_the_core_policy_module_the_env_passes_through(monkeypatch, caplog):
     """A core without the spawn-policy module keeps today's behavior instead of failing the spawn."""
     import directsdk_setup
 
-    monkeypatch.setitem(sys.modules, "tools.environments.local_env_policy", None)
+    for name in (POLICY_MODULE, OLD_POLICY_MODULE):
+        monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
     env = dict(HERMES_CUSTOM_X_API_KEY="hx", OPENAI_API_KEY="oak", KEEP="1")
     with caplog.at_level(logging.WARNING):

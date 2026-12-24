@@ -33,6 +33,9 @@ MAX_BREAKPOINTS = 4
 # (180 s, native 2.1.263-2.1.286). Behind this relay native widens its watchdog to 300 s, the same as Hermes'
 # compression floor and stall detector, so a silent upstream surfaced as a stall instead of this error.
 UPSTREAM_IDLE_SECONDS = 180
+# Longest wait for the upstream to accept the connection and finish TLS. A cancel cannot interrupt this stage (the
+# socket is not ours to close yet), and the request's own timeout can be half an hour.
+CONNECT_SECONDS = 30
 # Probe a quiet upstream socket so a dead path fails in ~30 s instead of waiting on TCP retransmits.
 KEEPALIVE = (('TCP_KEEPIDLE', 15), ('TCP_KEEPALIVE', 15), ('TCP_KEEPINTVL', 5), ('TCP_KEEPCNT', 3))
 GZIP_HOSTS = ('api.anthropic.com',)
@@ -864,18 +867,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _connect_upstream(self):
         gate, target = self.server.admission, self.server.admission.upstream
+        timeout = min(gate.timeout, CONNECT_SECONDS)
         if target.scheme == 'https':
             if gate.proxy:
                 proxy_host, proxy_port, tunnel_headers = gate.proxy
-                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout, context=gate.context or ssl.create_default_context())
                 conn.set_tunnel(target.hostname, target.port or 443, headers=tunnel_headers)
             else:
-                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=timeout, context=gate.context or ssl.create_default_context())
         else:
-            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=gate.timeout)
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
         try:
             conn.connect()
             sock = conn.sock
+            sock.settimeout(gate.timeout)
             keepalive(sock)
             with gate.lock:
                 if gate.cancelled:

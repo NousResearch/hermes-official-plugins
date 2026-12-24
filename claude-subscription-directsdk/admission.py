@@ -603,6 +603,8 @@ class Capture:
         self.unparsed = []
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
+        # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
+        self.error = {}
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
@@ -620,6 +622,7 @@ class Capture:
             'content_block_stop': self._block_stop,
             'message_delta': self._delta,
             'message_stop': self._stop,
+            'error': self._error,
         }.get(event['type'])
         if handler:
             handler(event)
@@ -662,6 +665,10 @@ class Capture:
     def _delta(self, event):
         self.message.update(event.get('delta', {}))
         self.message['usage'].update(event.get('usage', {}))
+
+    def _error(self, event):
+        if isinstance(event.get('error'), dict):
+            self.error = event['error']
 
     def whole(self, body):
         """An unstreamed answer: how native asks again when a stream broke before its first byte."""
@@ -812,6 +819,8 @@ class Admission:
 
     def error_text(self):
         """The upstream's own message for a non-200 answer, '' when none was captured."""
+        if self.capture.error:
+            return str(self.capture.error.get('message') or self.capture.error.get('type') or '')
         text = self.error_body.decode('utf-8', errors='replace')
         try:
             message = json.loads(text)['error']['message']
@@ -921,7 +930,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(error, dict) or error.get('type') != 'authentication_error':
             return False
         gate.auth_retry_used = True
-        gate.error_body = b''  # The retry's own answer is the one Hermes reports.
+        gate.error_body = b''  # The retry's own answer is the one Hermes reports, or none if it never gets one.
+        gate.status = gate.request_id = None
         gate.failure_source = None
         return True
 

@@ -34,7 +34,8 @@ try:
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wait_out_refresh)
 except ImportError:
     import concurrency
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
@@ -43,7 +44,8 @@ except ImportError:
         CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wait_out_refresh)
 
 
 logger = logging.getLogger(__name__)
@@ -535,20 +537,34 @@ class Request:
         self.cancelled = threading.Event()
         self.admission = None
         self.lock = threading.Lock()
-
+        self.env = None
+        self.settling = None
 
     def cancel(self):
         self.cancelled.set()
         if self.admission is not None:
             self.admission.abort()
         with self.lock:
-            if self.process is not None:
-                kill_process_tree(self.process)
+            if self.process is None or self.settling is not None:
+                return
+            if refresh_in_flight(self.env) and unreaped(self.process):
+                # Killed between the server rotating its refresh token and the new login reaching disk, Claude Code
+                # loses the login (#864). The relay is already closed, so let it save, then kill it off this thread.
+                self.settling = threading.Thread(target=self._kill_after_refresh, args=(self.process,), daemon=True,
+                                                 name='directsdk-refresh-settle')
+                self.settling.start()
+                return
+            kill_process_tree(self.process)
+
+    def _kill_after_refresh(self, process):
+        wait_out_refresh(self.env, lambda: unreaped(process))
+        kill_process_tree(process)
 
     def spawn(self, command, *, stdin=subprocess.DEVNULL, **kwargs):
         with self.lock:
             if self.cancelled.is_set():
                 raise RuntimeError('Claude request cancelled')
+            self.env = kwargs.get('env')
             self.process = subprocess.Popen(command, stdin=stdin, **kwargs, **own_process_group())
         return self.process
 
@@ -558,6 +574,11 @@ _draining = set()
 
 
 def _kill_draining():
+    for thread in threading.enumerate():
+        if thread.name == 'directsdk-refresh-settle':
+            # A cancelled native still saving its refreshed login; the wait has its own limit (_kill_after_refresh).
+            logger.warning('Waiting for Claude Code to finish refreshing its login before Hermes exits')
+            thread.join()
     for process in list(_draining):
         kill_process_tree(process)
 
@@ -673,11 +694,13 @@ class _ToolStream:
         return out
 
 
-def _hand_off(process, admission, reader, err_drain, slot):
+def _hand_off(process, admission, reader, err_drain, slot, settling=None):
     _draining.add(process)
 
     def drain():
         try:
+            if settling is not None:
+                settling.join()  # a cancelled native still saving its refreshed login (Request.cancel)
             try:
                 # Kanban may reap native first; its exit code is irrelevant after result.
                 process.wait(timeout=DRAIN_GRACE_S)
@@ -1539,6 +1562,10 @@ class Client:
                 if watch is not None:
                     watch.stop()
                 request.cancel()
+                if p is not None and request.settling is not None and unreaped(p):
+                    # The caller has its cancel error now; the slot frees when this native has exited.
+                    _hand_off(p, request.admission, reader, err_drain, slot, request.settling)
+                    p = slot = request.admission = None
                 if request.admission is not None:
                     request.admission.close()
                 if p is not None:

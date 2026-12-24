@@ -96,6 +96,7 @@ from gateway.platforms.helpers import caption_is_command, prompt_id_counter, sen
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
+from .feishu_message_text import location_text_content
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
 from hermes_constants import get_hermes_home
@@ -855,6 +856,8 @@ def normalize_feishu_message(
         return _normalize_share_chat_message(payload)
     if normalized_type in {"interactive", "card"}:
         return _normalize_interactive_message(normalized_type, payload)
+    if normalized_type == "location":
+        return FeishuNormalizedMessage(raw_type="location", text_content=location_text_content(payload))
     return FeishuNormalizedMessage(raw_type=normalized_type, text_content="")
 
 

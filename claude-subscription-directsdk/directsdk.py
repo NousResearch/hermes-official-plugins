@@ -29,6 +29,7 @@ from types import SimpleNamespace
 try:
     from . import concurrency
     from .cli_facts import npm_modules
+    from .cli_update import update_hint
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
@@ -40,6 +41,7 @@ try:
 except ImportError:
     import concurrency
     from cli_facts import npm_modules
+    from cli_update import update_hint
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
@@ -85,15 +87,15 @@ def cache_write_tiers(usage):
 # Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
 CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
                          r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
-CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `claude update`, then send your message again.'
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `%s`, then send your message again.'
 
 
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
-    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None, cli=None):
         if status_code == 400 and CLI_TOO_OLD.search(message):
-            message = CLI_TOO_OLD_HINT + ' ' + message
+            message = CLI_TOO_OLD_HINT % update_hint(cli) + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -1559,7 +1561,7 @@ class Client:
                             # Keep the transport class visible to core's message-based classifier.
                             message += f' [{phrase}]'
                         raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
-                                             plan_window=admission.plan_window)
+                                             plan_window=admission.plan_window, cli=resolved[0])
                     assistants = [admission.capture.message]
                     stopped = True
                 native_failure_handled = admission.denied or (admission.used and assistants[0].get('stop_reason') == 'refusal')
@@ -1583,7 +1585,7 @@ class Client:
                     if native_error_code == 'rate_limit' and rejected_reset is not None:
                         raise ClaudeAPIError('Native API error: ' + native_error, native_status,
                                              resets_at=rejected_reset, plan_window=rejected_window)
-                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status, cli=resolved[0])
                 if unfinished:
                     logger.warning('Claude Code %s after a complete answer, without its result line; the answer is kept%s',
                                    'hung' if fast else f'exited ({proc_returncode})', _stderr_tail(native_stderr))

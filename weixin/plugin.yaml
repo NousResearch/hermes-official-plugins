@@ -10,7 +10,7 @@ description: >
   built into Hermes core.
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/weixin
-requires_hermes: ">=0.22.3"
+requires_hermes: ">=0.23.2"
 provides_tools: []
 provides_hooks: []
 requires_env:

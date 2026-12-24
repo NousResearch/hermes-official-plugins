@@ -69,13 +69,14 @@ def test_home_channel_env_applies_to_credentials_kept_in_config_yaml(_isolated_h
     """Token and account in ``platforms.weixin``, only ``WEIXIN_HOME_CHANNEL`` in the env: core's send path
     resolved that home, so the plugin's bridge must not gate it on env credentials."""
     from gateway.config import Platform, load_gateway_config
-    from gateway.outbound.send import _home_chat_id
     (_isolated_hermes_home / "config.yaml").write_text(
         f"platforms:\n  weixin:\n    enabled: {enabled}\n    token: tok-1234\n    extra:\n      account_id: acc@im.bot\n",
         encoding="utf-8")
     monkeypatch.setenv("WEIXIN_HOME_CHANNEL", " wxid_test ")
     config = load_gateway_config()
-    assert _home_chat_id(config, Platform("weixin"), "weixin") == ("wxid_test", None, None)
+    home = config.get_home_channel(Platform("weixin"))
+    assert home is not None and home.chat_id == "wxid_test"
+    assert home.thread_id is None
 
 
 @pytest.mark.plugin_registry

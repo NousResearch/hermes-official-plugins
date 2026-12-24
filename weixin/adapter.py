@@ -32,7 +32,7 @@ from gateway.platforms.helpers import MessageDeduplicator, cancel_task, greedy_p
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from ._i18n import t
 from gateway.platforms.base import (
-    gateway_trust_env, BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
+    gateway_trust_env, BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction, t as gateway_t,
     cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType
@@ -761,6 +761,22 @@ def _quoted_prefix(item: dict[str, Any]) -> str:
     return f"[引用: msg {ref_id}]" if ref_id else "[引用: 内容不可用]"
 
 
+def _is_plaintext_approval_reply(text: str) -> bool:
+    """Only guide delivery. The gateway checks for a pending approval and decides how to act."""
+    reply = text.strip().lower()
+    if not reply:
+        return False
+    if reply in {"👍", "👎"}:
+        return True
+    # Match the gateway's English and active-profile inputs, including locale overlays.
+    for choice in ("approve", "deny", "always", "session"):
+        key = f"approval.inputs.{choice}"
+        for words in (gateway_t(key, lang="en"), gateway_t(key)):
+            if words != key and any(reply == word.strip().lower() for word in words.split(",")):
+                return True
+    return False
+
+
 def _extract_text(item_list: list[dict[str, Any]]) -> str:
     for item in item_list:
         if item.get("type") == ITEM_TEXT:
@@ -1227,12 +1243,16 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         text = _extract_text(item_list)
         words = text.split(maxsplit=1)
         is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
-        # Identical approval commands can answer different prompts. When creation time is
-        # unavailable, the delivery-ID check above is the only dedup for these commands.
-        created_at = message.get("create_time_ms") if is_approval_command else None
+        # An attachment caption is not a bare reply. Keep the normal media fingerprint for it.
+        is_approval_reply = is_approval_command or (
+            len(item_list) == 1 and item_list[0].get("type") == ITEM_TEXT and _is_plaintext_approval_reply(text)
+        )
+        # Identical approval replies can answer different prompts. When creation time is
+        # unavailable, the delivery-ID check above is the only dedup for these replies.
+        created_at = message.get("create_time_ms") if is_approval_reply else None
         has_creation_time = type(created_at) is int and created_at > 0
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
-        if text and (not is_approval_command or has_creation_time):
+        if text and (not is_approval_reply or has_creation_time):
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
             dedup_material = json.dumps(
                 [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None,
@@ -1290,7 +1310,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
             media_types=media_types, timestamp=datetime.now(), **voice_kwargs)
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
-        if event.message_type == MessageType.TEXT:
+        if event.message_type == MessageType.TEXT and not is_approval_reply:
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)

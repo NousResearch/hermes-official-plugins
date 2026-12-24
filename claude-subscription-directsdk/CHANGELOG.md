@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The credential scrub for Claude Code children (#514) now imports core's child-environment policy from `terminal_backends.local_env_policy`, where it lives since Hermes 0.23.6. Newer Hermes resolves the old `tools.environments` path only through a temporary alias; without it, the plugin would log one warning, and the spawns that rely on this scrub would keep the credential variables it strips. If the new path is missing, the plugin falls back to the old one.
+
 ## [0.5.10] - 2026-12-22
 
 ### Added

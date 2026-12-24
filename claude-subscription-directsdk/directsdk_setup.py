@@ -71,12 +71,15 @@ OVERRIDE_ENV = "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND"
 def missing_hint(command, env):
     """Why no Claude Code resolves: a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere is named (the CLI
     moved between installs, #164760; the pin is never second-guessed while it resolves), with the install step."""
-    pinned = (env.get(OVERRIDE_ENV) or "").strip() if not command else ""
+    pinned = (env.get(OVERRIDE_ENV) or "").strip()
+    if command and list(command)[0] != pinned:  # the request path hands over the pin itself as its command
+        pinned = ""
     if pinned:
         # Only reached when `claude` does not resolve either (``_resolve`` falls back to it past a dead pin).
-        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Claude Code is not installed where Hermes "
-                f"runs either: remove it from {_hermes_env_file()} (or point it at the new path), or "
-                f"{INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
+        # A request hands the pin over as its command and never looks for that other `claude`.
+        lead = "Remove" if command else "Claude Code is not installed where Hermes runs either: remove"
+        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. {lead} it from {_hermes_env_file()} "
+                f"(or point it at the new path), or {INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
     return INSTALL_HINT
 
 

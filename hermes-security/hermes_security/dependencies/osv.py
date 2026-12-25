@@ -123,7 +123,7 @@ def run_scanner(executable, root, work_dir, *, timeout=900):
     home = work / 'home'
     home.mkdir(exist_ok=True)
     config = work / 'osv-scanner.toml'
-    config.write_text('')
+    config.write_text('', encoding='utf-8')
     report = work / f'osv-{uuid.uuid4().hex}.json'
     env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), TEMP=str(home), TMP=str(home), TMPDIR=str(home))

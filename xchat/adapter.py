@@ -746,7 +746,7 @@ class XChatAdapter(BasePlatformAdapter):
         before = len(self._conversations)
         try:
             if path.exists():
-                known = json.loads(path.read_text() or "[]")
+                known = json.loads(path.read_text(encoding="utf-8") or "[]")
                 if isinstance(known, list):
                     self._conversations |= {str(c) for c in known if c}
         except Exception as e:  # noqa: BLE001

@@ -76,7 +76,7 @@ def load_key(create=False, home=None):
             if not path.exists():
                 key_fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 with os.fdopen(key_fd, "w") as output:
-                    output.write(legacy.read_text().strip() if legacy.is_file()
+                    output.write(legacy.read_text(encoding="utf-8").strip() if legacy.is_file()
                                  else base64.b64encode(os.urandom(32)).decode("ascii"))
                     output.flush()
                     os.fsync(output.fileno())

@@ -43,9 +43,10 @@ def _read_active() -> Optional[dict[str, Any]]:
     if not p.is_file():
         return None
     try:
-        return json.loads(p.read_text(encoding="utf-8-sig"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
+    return data if isinstance(data, dict) else None
 
 
 def _write_active(data: dict[str, Any]) -> None:

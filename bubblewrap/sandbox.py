@@ -1196,7 +1196,7 @@ def run_probe() -> tuple[str | None, str | None]:
     try:
         result = subprocess.run(
             [path, *PROBE_ARGS],
-            capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return path, f"bwrap probe timed out after {PROBE_TIMEOUT_SECONDS} s: {path} {' '.join(PROBE_ARGS)}"

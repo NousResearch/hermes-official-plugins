@@ -725,7 +725,72 @@ def _coerce_bool(value: Any, default: bool = True) -> bool:
     return True if text in {"1", "true", "yes", "on"} else False if text in {"0", "false", "no", "off"} else default
 
 
-def _quoted_prefix(item: dict[str, Any]) -> str:
+# Server message ids iLink may explicitly return in a sendmessage success response. The
+# response is normally a missing receipt (``{"ret": 0}`` with no id — #825), so absence is
+# the norm and records nothing; when one of these fields IS present it is the server-assigned
+# id of the delivered message. An echo of our own ``client_id`` never counts (#quote-restore).
+_SERVER_MSG_ID_RESP_KEYS = ("svr_id", "svrid", "new_msg_id", "newmsgid", "server_msg_id", "server_id", "msg_id", "message_id")
+
+
+class _QuotedOutboundStore:
+    """Server message id → sent text, so a user's quote of a bot reply can be named precisely.
+
+    Recorded ONLY from a sendmessage success response that explicitly carries one of
+    ``_SERVER_MSG_ID_RESP_KEYS`` — never the minted ``client_id``, never a guess. Keyed
+    strictly by ``(account_id, chat_id, server_id)``: a quote only resolves in the same
+    chat of the same account that produced the message. In-memory only (nothing about
+    outbound text reaches disk), short TTL, capped count, truncated text.
+    """
+
+    _TTL_SECONDS = 6 * 3600
+    _MAX_ENTRIES = 256
+    _TEXT_MAX = 2000
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str, str], list[Any]] = {}  # key -> [text, recorded_at]
+
+    def record(self, account_id: str, chat_id: str, server_id: str, text: str, *, now: Optional[float] = None) -> None:
+        key_id = str(server_id or "").strip()
+        body = str(text or "").strip()
+        if not key_id or not body:
+            return
+        key = (str(account_id or ""), str(chat_id or ""), key_id)
+        self._entries.pop(key, None)  # a newer send with the same id wins
+        self._entries[key] = [body[: self._TEXT_MAX], time.time() if now is None else float(now)]
+        while len(self._entries) > self._MAX_ENTRIES:
+            self._entries.pop(min(self._entries, key=lambda k: self._entries[k][1]))
+
+    def lookup(self, account_id: str, chat_id: str, server_id: str, *, now: Optional[float] = None) -> Optional[str]:
+        key = (str(account_id or ""), str(chat_id or ""), str(server_id or "").strip())
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        text, recorded_at = entry
+        current = time.time() if now is None else float(now)
+        if current - recorded_at >= self._TTL_SECONDS:
+            self._entries.pop(key, None)
+            return None
+        return text
+
+    def record_from_response(self, account_id: str, chat_id: str, resp: Any, client_id: str, text: str) -> None:
+        """Record ``text`` under the id ``resp`` explicitly carries, if any; silence otherwise."""
+        if not isinstance(resp, dict):
+            return
+        minted = str(client_id or "").strip()
+        for name in _SERVER_MSG_ID_RESP_KEYS:
+            value = resp.get(name)
+            if value is None or isinstance(value, (bool, list, dict)):
+                continue
+            candidate = str(value).strip()
+            if candidate and candidate != minted:
+                self.record(account_id, chat_id, candidate, text)
+                return
+
+
+_OUTBOUND_QUOTES = _QuotedOutboundStore()
+
+
+def _quoted_prefix(item: dict[str, Any], quote_lookup: Optional[Callable[[str], Optional[str]]] = None) -> str:
     """``[引用: …]`` prefix for one item's ``ref_msg``, or ``""`` when there is no quote.
 
     iLink delivers quotes in several shapes and both ``ref_msg`` fields are optional. The
@@ -753,6 +818,15 @@ def _quoted_prefix(item: dict[str, Any]) -> str:
     # return contradicting the marker below, silently losing a quote that can be named.
     if not ref_item and not title and not ref_id:
         return ""
+    # A quote of the bot's own reply carries no body: resolve the id against what this
+    # account actually sent into this chat. A hit names the message precisely; a miss
+    # (unrecorded, other chat/account, expired) falls through to the degraded marker.
+    # The restored text stays inside the bracket — quoted material is data, not instructions.
+    if ref_id and quote_lookup is not None:
+        restored = quote_lookup(ref_id)
+        if restored:
+            logger.debug("[weixin] quoted bot reply restored from the outbound id map")
+            return f"[引用: {restored}]"
     # Shape metadata only: the quoted title/body must never reach routine logs.
     logger.debug(
         "[weixin] quoted reply without a delivered body: item_type=%s id_present=%s title_present=%s",
@@ -761,11 +835,11 @@ def _quoted_prefix(item: dict[str, Any]) -> str:
     return f"[引用: msg {ref_id}]" if ref_id else "[引用: 内容不可用]"
 
 
-def _extract_text(item_list: list[dict[str, Any]]) -> str:
+def _extract_text(item_list: list[dict[str, Any]], quote_lookup: Optional[Callable[[str], Optional[str]]] = None) -> str:
     for item in item_list:
         if item.get("type") == ITEM_TEXT:
             text = str((item.get("text_item") or {}).get("text") or "")
-            prefix = _quoted_prefix(item)
+            prefix = _quoted_prefix(item, quote_lookup)
             return f"{prefix}\n{text}".strip() if prefix else text
     for item in item_list:
         if item.get("type") == ITEM_VOICE:
@@ -1216,6 +1290,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             await asyncio.to_thread(self._persist_seen_message_ids, seen_ids.copy())
         return False
 
+    def _quoted_outbound_lookup(self, chat_id: str) -> Callable[[str], Optional[str]]:
+        """Resolve a quoted server id against what THIS account sent into THIS chat; None on any miss."""
+        return lambda ref_id: _OUTBOUND_QUOTES.lookup(self._account_id, chat_id, ref_id)
+
     async def _process_message(self, message: dict[str, Any]) -> None:
         assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
@@ -1224,14 +1302,16 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []
-        text = _extract_text(item_list)
+        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
+        # Quote restoration is chat-strict: the outbound id map is keyed by the chat the bot
+        # sent into, so the lookup must carry exactly this chat's id (the peer id for DMs).
+        text = _extract_text(item_list, quote_lookup=self._quoted_outbound_lookup(effective_chat_id))
         words = text.split(maxsplit=1)
         is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
         # Identical approval commands can answer different prompts. When creation time is
         # unavailable, the delivery-ID check above is the only dedup for these commands.
         created_at = message.get("create_time_ms") if is_approval_command else None
         has_creation_time = type(created_at) is int and created_at > 0
-        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         if text and (not is_approval_command or has_creation_time):
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
             dedup_material = json.dumps(
@@ -1424,6 +1504,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._rate_limit_circuit_until = 0.0
                     if stale_token is not None:
                         await self._discard_refused_token(chat_id, stale_token)
+                    # The one capture point every outbound path (reply, webhook, cron) funnels
+                    # through: keep the sent chunk under the server id the response explicitly
+                    # carried, so a later quote of it can be named. No id in the response —
+                    # iLink's usual missing receipt — records nothing and never guesses.
+                    _OUTBOUND_QUOTES.record_from_response(self._account_id, chat_id, resp, client_id, chunk)
+                    logger.debug("[%s] sendmessage success response keys: %s", self.name, sorted(resp) if isinstance(resp, dict) else type(resp).__name__)
                     return context_token
                 except Exception as exc:
                     last_error = exc

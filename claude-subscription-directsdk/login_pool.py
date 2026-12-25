@@ -96,7 +96,8 @@ def _account(path):
     state = os.path.join(env["CLAUDE_CONFIG_DIR"], ".claude.json") if env.get("CLAUDE_CONFIG_DIR") \
         else str(_env_home(env) / ".claude.json")
     try:
-        account = json.loads(open(state, encoding="utf-8").read()).get("oauthAccount")
+        with open(state, encoding="utf-8") as fh:
+            account = json.loads(fh.read()).get("oauthAccount")
     except (OSError, ValueError, AttributeError):
         return None
     if not isinstance(account, dict) or not account.get("accountUuid"):

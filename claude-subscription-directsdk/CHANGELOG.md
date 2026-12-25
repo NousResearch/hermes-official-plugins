@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Raising `max_concurrent` now reaches the calls already waiting. A waiting call kept the limit it was queued with, so once later calls filled the new places, every one of them overtook it and it sat until its own request timeout (30 minutes with Hermes' default) behind nothing but a spinner. A waiting call now reads the setting again about once a second.
+
 ## [0.5.10] - 2026-12-22
 
 ### Added

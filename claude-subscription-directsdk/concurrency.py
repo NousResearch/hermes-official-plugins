@@ -84,9 +84,13 @@ def acquire(limit, cancelled, timeout, beat):
     """A generator that returns a held ``Slot``. While it waits it yields ``beat()`` about once a second: a
     liveness chunk, without which Hermes' stale timer kills the waiting call and sends it to the back of the queue.
 
+    ``limit`` is a number, or a callable read again on every beat: a call queued before ``max_concurrent`` was raised
+    waits under the new cap too. Frozen at the old one, every later call overtook it until its own timeout.
+
     Raises the plugin's cancel error within ``_POLL_S`` of ``cancelled`` being set, and ``TimeoutError`` once it
     has waited ``timeout`` seconds."""
-    me, started = _Waiter(limit), time.monotonic()
+    read_limit = limit if callable(limit) else lambda: limit
+    me, started = _Waiter(read_limit()), time.monotonic()
     next_beat, noticed = started + _BEAT_S, False
     with _pool.cond:
         _pool.waiting.append(me)
@@ -108,17 +112,18 @@ def acquire(limit, cancelled, timeout, beat):
                     logger.info('Claude Code call started after waiting %.1f s for a free slot', waited)
                 return slot
             if cancelled.is_set():
-                if running >= limit:
-                    raise SlotCapacityCancelled(running, limit)
+                if running >= me.limit:
+                    raise SlotCapacityCancelled(running, me.limit)
                 raise RuntimeError('Claude request cancelled')
             if waited >= timeout:
                 raise TimeoutError(f'Claude request timed out after {waited:.0f} s waiting for a free Claude Code '
-                                   f'slot ({running} running, max_concurrent {limit})')
+                                   f'slot ({running} running, max_concurrent {me.limit})')
             if not noticed and waited >= WAIT_NOTICE_S:
                 noticed = True
-                _notice(running, limit, waited)
+                _notice(running, me.limit, waited)
             if time.monotonic() >= next_beat:
                 next_beat = time.monotonic() + _BEAT_S
+                me.limit = read_limit()
                 yield beat()
     finally:
         with _pool.cond:

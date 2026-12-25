@@ -687,6 +687,8 @@ _SSE_DONE = object()  # sentinel: terminal [DONE] frame
 def _parse_sse_line(line: str) -> Any:
     """One SSE line → payload dict, ``_SSE_DONE`` for the terminal frame, or None."""
     line = line.rstrip("\r")
+    if line.startswith('{"error"'):  # Google can end a stream with a bare JSON error, no ``data:`` prefix
+        line = f"data: {line}"
     if not line.startswith("data: "):
         return None
     if (data := line[6:]) == "[DONE]":
@@ -941,6 +943,13 @@ class GeminiNativeClient:
                 f"Invalid JSON from Gemini native API: {exc}", code="gemini_invalid_json", status_code=response.status_code, response=response,
             ) from exc
 
+    def _stream_error(self, response: httpx.Response, err: dict[str, Any]) -> GeminiAPIError:
+        """An error Google sent inside a 200 stream, mapped like the same error sent as an HTTP status."""
+        code = err.get("code")
+        status = code if type(code) is int and 400 <= code <= 599 else 500
+        wire = httpx.Response(status, headers=response.headers, request=response.request)
+        return self._http_error(wire, json.dumps({"error": err}))
+
     def _stream_completion(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[_GeminiStreamChunk]:
         tool_call_indices: dict[str, dict[str, Any]] = {}  # shared across hops: they form one model turn
         hop_usage: list[dict[str, Any]] = []
@@ -958,6 +967,12 @@ class GeminiNativeClient:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in _iter_sse_events(response):
+                        if isinstance(event.get("error"), dict) and not finished:
+                            error = self._stream_error(response, event["error"])
+                            if resume and sends < _MAX_TOKEN_SENDS and error.status_code >= 500:
+                                logger.warning("Gemini stream failed (%s); resuming from its last checkpoint", error)
+                                break
+                            raise error
                         hops_done = len(hop_usage)
                         event, token = split_stream_continuation(event, hop_usage)
                         if token and len(hop_usage) > hops_done and len(hop_usage) >= max_hops:

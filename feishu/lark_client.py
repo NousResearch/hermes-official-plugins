@@ -121,7 +121,7 @@ def raw_body(response):
     raw = getattr(response, "raw", None)
     try:
         body = json.loads(raw.content) if raw and hasattr(raw, "content") else None
-    except (json.JSONDecodeError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
         return None
     return body if isinstance(body, dict) else None
 
@@ -130,7 +130,7 @@ def response_data(response) -> dict:
     """``data`` of a lark response: prefer the raw JSON body, fall back to typed .data."""
     body = raw_body(response)
     data = body.get("data", {}) if body is not None else {}
-    if data:
+    if isinstance(data, dict) and data:
         return data
     resp_data = getattr(response, "data", None)
     if isinstance(resp_data, dict):

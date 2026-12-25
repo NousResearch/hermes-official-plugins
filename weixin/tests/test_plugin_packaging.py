@@ -75,7 +75,8 @@ def test_home_channel_env_applies_to_credentials_kept_in_config_yaml(_isolated_h
         encoding="utf-8")
     monkeypatch.setenv("WEIXIN_HOME_CHANNEL", " wxid_test ")
     config = load_gateway_config()
-    assert _home_chat_id(config, Platform("weixin"), "weixin") == ("wxid_test", None, None)
+    weixin = Platform("weixin")
+    assert _home_chat_id(config, weixin, "weixin", config.platforms[weixin]) == ("wxid_test", None, None)
 
 
 @pytest.mark.plugin_registry

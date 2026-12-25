@@ -49,7 +49,7 @@ def _log_missing_seam_once(name, detail, *, level=logging.DEBUG, malformed=False
 REQUEST_TIMEOUT_SECONDS = 15
 # Cloudflare bans bare Python-urllib signatures (error 1010); identify honestly.
 PLUGIN_VERSION = next(line.split(":", 1)[1].strip().strip("\"'")
-                      for line in (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text().splitlines()
+                      for line in (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8").splitlines()
                       if line.startswith("version:"))
 USER_AGENT = f"hermes-mobile-app-connector/{PLUGIN_VERSION}"
 # How much of a message rides in the payload; privacy.py shortens the preview further.

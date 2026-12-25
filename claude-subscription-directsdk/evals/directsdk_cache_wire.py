@@ -133,7 +133,7 @@ def run(binary, model):
         env.update({key: "http://127.0.0.1:1" for key in
                     ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")})
         version = subprocess.check_output([str(binary), "--version"], env=env,
-                                          stdin=subprocess.DEVNULL, text=True, timeout=15).strip()
+                                          stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', timeout=15).strip()
         client = native.Client(command=str(binary), env=env, timeout=45)
         history = [{"role": "system", "content": "PUBLIC SYNTHETIC SYSTEM\n" * 300}]
         for i in range(12):

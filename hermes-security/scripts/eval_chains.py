@@ -14,7 +14,7 @@ def main():
     failures = []
     files = sorted((ROOT / "evals" / "chains").glob("*.json"))
     for path in files:
-        case = json.loads(path.read_text())
+        case = json.loads(path.read_text(encoding="utf-8"))
         actual = build_chains_doc(case["scanId"], case["findings"], snapshot_digest=case["snapshotDigest"])
         expected = case["expected"]
         want = {(kind, tuple(ids)) for kind in ("chains", "broken") for ids in expected[kind]}

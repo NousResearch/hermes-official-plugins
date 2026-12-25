@@ -170,7 +170,7 @@ def run(binary):
                 thread.join()
                 peer.server_close()
     assert hashlib.sha256(Path(binary).read_bytes()).hexdigest() == before
-    return {'native_version':subprocess.check_output([binary, '--version'], text=True, stdin=subprocess.DEVNULL).strip(),
+    return {'native_version':subprocess.check_output([binary, '--version'], text=True, encoding='utf-8', errors='replace', stdin=subprocess.DEVNULL).strip(),
             'native_sha256':before, 'synthetic_peer':True, 'cases':rows}
 
 

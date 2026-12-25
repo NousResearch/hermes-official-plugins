@@ -153,3 +153,26 @@ def test_a_crashed_native_frees_its_slot_for_the_next_call(natives):
     crash_end = next(e['t'] for evs in by_tag.values() if evs[0]['tag'] == 'crash' for e in evs if e['event'] == 'end')
     next_start = next(evs[0]['t'] for evs in by_tag.values() if evs[0]['tag'] == 'next')
     assert next_start >= crash_end, 'the next call started while the crashing native still held the only slot'
+
+
+def test_a_raised_limit_reaches_a_call_already_queued(natives):
+    """The limit goes from 1 to 2 while one call runs and one waits: the waiting call starts beside the running one.
+    Before, it kept the limit it was queued with, so later calls took every free place and it waited out its timeout."""
+    natives.limit(1)
+    holder, waiter = natives.client('holder', mode='hang'), natives.client('waiter', timeout=5)
+    held = threading.Thread(target=lambda: holder.create(**query()))
+    held.start()
+    deadline = time.monotonic() + 10
+    while not natives.events() and time.monotonic() < deadline:
+        time.sleep(.01)
+    results = {}
+    queued = threading.Thread(target=lambda: results.update(run_all({'waiter': lambda: waiter.create(**query())})))
+    queued.start()
+    time.sleep(.5)
+    assert [e['tag'] for e in natives.events() if e['event'] == 'start'] == ['holder'], 'the call over the limit started a process'
+    natives.limit(2)
+    queued.join(10)
+    assert not isinstance(results['waiter'], Exception), f'the queued call never saw the raised limit: {results["waiter"]}'
+    assert results['waiter'].choices[0].message.content == 'ok'
+    natives.release()
+    held.join(10)

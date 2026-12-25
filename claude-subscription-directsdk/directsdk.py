@@ -1194,7 +1194,7 @@ class Client:
                 upstream = (Upstream(env['ANTHROPIC_BASE_URL'], None, None, False) if env.get('ANTHROPIC_BASE_URL')
                             else resolve_upstream())
                 # Wait for a free slot (#329), then check extra usage: calls that ran meanwhile may have crossed the limit.
-                slot = yield from concurrency.acquire(max_concurrent(), request.cancelled, timeout,
+                slot = yield from concurrency.acquire(max_concurrent, request.cancelled, timeout,
                                                       lambda: self._chunk(kwargs['model'], {}))
                 # The extra_usage setting refuses here, before anything is billed (#43).
                 check_extra_usage(resolved, dict(env), upstream)

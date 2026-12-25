@@ -120,4 +120,4 @@ if __name__ == '__main__':
         report.update(first_step_s=round(walls[0], 4), step_s=dist(walls[1:]))
     print(json.dumps(report, indent=1))
     if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=1))
+        Path(args.out).write_text(json.dumps(report, indent=1), encoding="utf-8")

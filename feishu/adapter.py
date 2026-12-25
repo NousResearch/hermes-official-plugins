@@ -140,7 +140,7 @@ _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
 
 # Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
-_CONTAINER_PREFIX = r"(?:[ \t]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[ \t]*"
+_CONTAINER_PREFIX = r"(?:[^\S\n]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[^\S\n]*"
 _CONTAINER_PREFIX_RE = re.compile(_CONTAINER_PREFIX)
 # A code fence run of any length, after any container prefix.
 _FENCE_RUN_RE = re.compile(_CONTAINER_PREFIX + r"(?:`{3,}|~{3,})")
@@ -149,6 +149,10 @@ _FENCE_RUN_RE = re.compile(_CONTAINER_PREFIX + r"(?:`{3,}|~{3,})")
 _LINK_REFERENCE_DEF_RE = re.compile(r"^" + _CONTAINER_PREFIX + r"\[(?:[^\[\]\\]|\\[\s\S])*\]:", re.MULTILINE)
 # A row of only pipes, colons, dashes and spaces: a possible table separator row.
 _SEPARATOR_LIKE_RE = re.compile(r"[|:\-\s]*-[|:\-\s]*")
+# A lone CR: the guards split on \n only, so a bare CR hides every line after it.
+_LONE_CR_RE = re.compile(r"\r(?!\n)")
+# An inline code span (its content is shown verbatim, so ``<`` inside it is not markup).
+_INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)[^`]+?(?<!`)\1(?!`)")
 # A pipe not escaped by a backslash (an even run of backslashes before it).
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 
@@ -170,6 +174,8 @@ def _tables_ambiguous(text: str) -> bool:
     for line in text.split("\n"):
         row = line[_CONTAINER_PREFIX_RE.match(line).end():]
         if _SEPARATOR_LIKE_RE.fullmatch(row) and ("|" in row or ":" in row or "|" in previous):
+            if header_cells:
+                return True
             tables, header_cells = tables + 1, _cell_count(previous)
         elif not row.strip():
             header_cells = 0
@@ -184,7 +190,21 @@ def _card_markup_ambiguous(text: str) -> bool:
     link reference definition, more tables than one markdown element holds or a row wider than its
     table, or a code fence run after a container prefix or left open.  Such a reply keeps the plain
     post/text path."""
+    if _LONE_CR_RE.search(text) or _card_markup_unrenderable(text):
+        return True
     return bool(_LINK_REFERENCE_DEF_RE.search(text)) or _tables_ambiguous(text) or _code_segments(text) is None
+
+
+def _card_markup_unrenderable(text: str) -> bool:
+    """True when *text* outside code holds raw HTML (a comment, CDATA, a PI, a tag: the client may
+    show nothing for it) or image markdown (``![alt](url)``: the alt text never shows in a card)."""
+    split = _code_segments(text)
+    if split is None:
+        return False
+    segments, is_code = split
+    prose = "\n".join(seg for seg, code in zip(segments, is_code) if not code)
+    prose = _INLINE_CODE_SPAN_RE.sub("", prose).replace("<u>", "").replace("</u>", "")
+    return "<" in prose or "![" in prose
 
 
 # --- Card JSON 2.0 limits ---

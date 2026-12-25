@@ -359,3 +359,66 @@ def test_card_shows_every_source_line_once_property():
         assert _nonblank("\n".join(sections)) == _nonblank(text), (prefix, [s[:30] for s in sections])
         assert any(table in s for s in sections), (prefix, [s[:30] for s in sections])
     assert counts["card"] > 50 and counts["post"] > 50, counts
+
+
+def test_separator_row_inside_a_table_keeps_the_plain_path():
+    """A separator-like row that follows a table's data rows is a row the client drops or reads as a
+    new header: ``| - | - |`` after two data rows made the client render one column and lose the
+    OVERDUE cell.  Such a reply goes through the plain path instead of a card."""
+    replies = [
+        "| Account | Amount |\n|---|---|\n| - | - | - |\n| - | - |\n| Checking | $540 | OVERDUE |",
+        "| x | OVERDUE |\n|-|\n---\n| x | OVERDUE |\nOVERDUE 3 rows",
+        "| Account | Amount |\n|---|---|\n| Checking | $540 |\n| - | - |",
+    ]
+    for text in replies:
+        on, off = _Chat(), _Chat()
+        assert asyncio.run(_final_send(_wire(on), text)).success
+        inst = _wire(off)
+        inst._reply_as_card = False
+        assert asyncio.run(_final_send(inst, text)).success
+        assert "interactive" not in on.creates, (text[:30], on.creates)
+        assert (on.creates, on.shown) == (off.creates, off.shown), text[:30]
+
+
+def test_raw_html_image_markdown_and_lone_cr_keep_the_plain_path():
+    """Outside code, a card shows nothing for raw HTML (a comment, CDATA, a processing instruction, a
+    declaration, a tag) and never shows an image's alt text, and the guards split lines on ``\\n``
+    only so a lone ``\\r`` hides every line after it.  All of these keep the plain path; the card's own
+    ``<u>`` tag, a ``<`` inside code, and a CRLF line ending still make a card."""
+    plain = [
+        "# Report\r\r[Status]: FAILED\r[Balance]: $540",
+        "# Report\n\n<!-- OVERDUE -->\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n<![CDATA[OVERDUE]]>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n<?php echo OVERDUE; ?>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n<!DOCTYPE x>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n<details><summary>OVERDUE</summary></details>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n![OVERDUE](https://example.com/chart.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\nif a < b then\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+    ]
+    for text in plain:
+        on = _Chat()
+        assert asyncio.run(_final_send(_wire(on), text)).success
+        assert "interactive" not in on.creates, (text[:30], on.creates)
+    cards = [
+        "# Report\n\n<u>OVERDUE</u>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\nuse `<div>` for that\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\n```html\n<!-- OVERDUE -->\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\r\n\r\n| a | b |\r\n|---|---|\r\n| 1 | 2 |",
+    ]
+    for text in cards:
+        on = _Chat()
+        assert asyncio.run(_final_send(_wire(on), text)).success
+        assert on.creates == ["interactive"], (text[:30], on.creates)
+
+
+def test_fence_indented_with_unicode_whitespace_is_read_the_same_way():
+    """CommonMark counts any Unicode whitespace as indentation, so a fence after a no-break space or
+    an em space is a fence.  The guards only knew ``[ \\t]``: a no-break-space fence could still be
+    sent as a card after the client's own normalisation, and the em-space one was misread."""
+    for indent in ("\u00a0", "\u2003", "\u2009"):
+        text = "Total\n" + indent + "```\nOVERDUE\n" + indent + "```"
+        assert _adapter._single_card_payload(text) is None, repr(indent)
+        on = _Chat()
+        assert asyncio.run(_final_send(_wire(on), text)).success
+        assert "interactive" not in on.creates, (repr(indent), on.creates)
+        assert on.visible().count("OVERDUE") == 1, on.visible()

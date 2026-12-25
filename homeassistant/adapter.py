@@ -223,6 +223,9 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         self._listen_task: Optional[asyncio.Task] = None
         self._teardown_tasks: Set["asyncio.Task"] = set()
         self._msg_id: int = 0
+        self._bootstrap_id: int | None = None
+        self._zone_boot_until: float | None = None
+        self._seen_zones: set[str] = set()
         extra = config.extra or {}
 
         # URL is scoped like the token below: a secondary's HASS_TOKEN must never be posted to the
@@ -512,17 +515,25 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 socket.receive_json(), timeout=_HANDSHAKE_TIMEOUT)
             if msg.get("type") != "auth_ok":
                 return "Auth failed: %s", msg
-            await asyncio.wait_for(
-                socket.send_json({
-                    "id": self._next_id(),
-                    "type": "subscribe_events",
-                    "event_type": "state_changed",
-                }),
-                timeout=_HANDSHAKE_TIMEOUT)
-            msg = await asyncio.wait_for(
-                socket.receive_json(), timeout=_HANDSHAKE_TIMEOUT)
-            if not msg.get("success"):
-                return "Failed to subscribe to events: %s", msg
+            self._bootstrap_id = None
+            self._zone_boot_until = None
+            self._seen_zones.clear()
+            async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                # HA 2026.12+ sends the current bootstrap phase, then changes through
+                # 'running'. Pipeline the requests: never wait for progress to subscribe.
+                if ("zone" in self._watch_domains or self._watch_all
+                        or any(e.startswith("zone.") for e in self._watch_entities)):
+                    self._bootstrap_id = self._next_id()
+                    await socket.send_json({"id": self._bootstrap_id, "type": "subscribe_bootstrap_progress"})
+                state_id = self._next_id()
+                await socket.send_json({
+                    "id": state_id, "type": "subscribe_events", "event_type": "state_changed",
+                })
+                msg = await socket.receive_json()
+                while self._bootstrap_frame(msg):
+                    msg = await socket.receive_json()
+                if msg.get("id") != state_id or msg.get("type") != "result" or not msg.get("success"):
+                    return "Failed to subscribe to events: %s", msg
             return None
 
         try:
@@ -611,6 +622,9 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                     self.name, label, e)
 
     async def _cleanup_ws(self) -> None:
+        self._bootstrap_id = None
+        self._zone_boot_until = None
+        self._seen_zones.clear()
         ws, self._ws = self._ws, None
         session, self._session = self._session, None
         await self._close_connection(ws, session)
@@ -686,8 +700,26 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             except json.JSONDecodeError:
                 logger.debug("Invalid JSON from HA WS: %s", ws_msg.data[:200])
                 continue
-            if data.get("type") == "event":
+            if data.get("type") == "event" and not self._bootstrap_frame(data):
                 await self._handle_ha_event(data.get("event", {}))
+
+    def _bootstrap_frame(self, frame: dict[str, Any]) -> bool:
+        """Consume only this socket's optional progress frames, including before the state ACK."""
+        if self._bootstrap_id is None or frame.get("id") != self._bootstrap_id:
+            return False
+        if frame.get("type") == "event":
+            progress = frame.get("event")
+            phase = progress.get("phase") if isinstance(progress, dict) else None
+            if phase in ("preparing", "setup", "wrap_up", "starting"):
+                if self._zone_boot_until is None:  # ticks cannot extend or rearm a finished boot
+                    self._zone_boot_until = time.monotonic() + 60
+                return True
+        elif frame.get("type") == "result" and frame.get("success") is True:
+            return True
+        # Running, unknown phase, or an older HA rejecting the command: fail open.
+        self._zone_boot_until = 0.0
+        self._seen_zones.clear()
+        return True
 
     def _close_reason(self) -> str:
         """A one-line description of why the WebSocket ended."""
@@ -721,6 +753,15 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         entity_id: str = event_data.get("entity_id", "")
         if not entity_id or not self._passes_filters(entity_id):
             return
+        if (self._zone_boot_until and entity_id.startswith("zone.")
+                and entity_id not in self._seen_zones and time.monotonic() < self._zone_boot_until):
+            old = event_data.get("old_state")
+            new = (event_data.get("new_state") or {}).get("state")
+            initial = old is None or old.get("state") == "unknown"
+            if not (initial and new == "unknown"):  # a placeholder is not the first count
+                self._seen_zones.add(entity_id)
+            if initial and new == "0":
+                return  # Initial empty count, not a departure. Don't spend the zone's cooldown.
         now = time.time()
         if (now - self._last_event_time.get(entity_id, 0)) < self._cooldown_seconds:
             return

@@ -164,6 +164,14 @@ platforms:
 | `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); the destination is that platform's home channel |
 | `deliver_mode` | `broadcast` | `broadcast` = send the alert to the target chat; `session` = inject the event into that chat's session, so the agent reasons inside its own history (one turn per event) |
 
+**Zone startup reports.** On HA versions that provide `subscribe_bootstrap_progress`
+(2026.12+), the adapter skips a watched zone's first count during bootstrap if it has no
+previous state (or `unknown`) and the new count is `0`. This does not start the cooldown.
+Known counts, nonzero arrivals and other domains follow the normal rules. The filter ends
+when HA reports `running` or after 60 seconds from the first startup phase, whichever comes
+first. A reconnect alone does not activate it. Without progress information (including on
+older HA versions), events are processed as before.
+
 #### Cross-platform delivery (`deliver`)
 
 Watched events can be routed to another platform instead of (or in addition to) the Home

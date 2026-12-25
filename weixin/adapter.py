@@ -1222,7 +1222,6 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         message_id = str(message.get("message_id") or "").strip()
         if not sender_id or sender_id == self._account_id or (message_id and await self._is_duplicate_message_id(message_id)):
             return
-        # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
         words = text.split(maxsplit=1)
@@ -1232,7 +1231,18 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         created_at = message.get("create_time_ms") if is_approval_command else None
         has_creation_time = type(created_at) is int and created_at > 0
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
-        if text and (not is_approval_command or has_creation_time):
+        if chat_type == "group":
+            if not self._is_group_allowed(effective_chat_id):
+                return
+            dm_approved = True
+        elif not self._is_dm_intake_allowed(sender_id):
+            return
+        else:
+            dm_approved = self._is_dm_sender_approved(sender_id, effective_chat_id)
+        # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
+        # Authorized traffic only: a DM rejected while the sender is still unpaired must not put its
+        # text in the TTL cache, or the same text sent again after pairing is approved is dropped here.
+        if dm_approved and text and (not is_approval_command or has_creation_time):
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
             dedup_material = json.dumps(
                 [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None,
@@ -1244,14 +1254,6 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if self._dedup.is_duplicate(fingerprint):
                 logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
                 return
-        if chat_type == "group":
-            if not self._is_group_allowed(effective_chat_id):
-                return
-            dm_approved = True
-        elif not self._is_dm_intake_allowed(sender_id):
-            return
-        else:
-            dm_approved = self._is_dm_sender_approved(sender_id, effective_chat_id)
         context_token = str(message.get("context_token") or "").strip()
         if not dm_approved and context_token:
             self._pending_context_tokens.pop(sender_id, None)

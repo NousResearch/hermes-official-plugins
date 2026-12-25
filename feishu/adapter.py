@@ -4735,14 +4735,17 @@ def _post_registration(base_url: str, body: dict[str, str]) -> dict:
     )
     try:
         with urlopen(req, timeout=_ONBOARD_REQUEST_TIMEOUT_S) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
     except HTTPError as exc:
         body_bytes = exc.read()
         if body_bytes:
             try:
-                return json.loads(body_bytes.decode("utf-8"))
+                parsed = json.loads(body_bytes.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
             except (ValueError, json.JSONDecodeError):
-                raise exc from None
+                pass
         raise
 
 

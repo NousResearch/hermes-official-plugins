@@ -8,6 +8,9 @@
 ### Fixed
 
 - The credential scrub for Claude Code children (#514) now imports core's child-environment policy from `terminal_backends.local_env_policy`, where it lives since Hermes 0.23.6. Newer Hermes resolves the old `tools.environments` path only through a temporary alias; without it, the plugin would log one warning, and the spawns that rely on this scrub would keep the credential variables it strips. If the new path is missing, the plugin falls back to the old one.
+### Fixed
+
+- Raising `max_concurrent` now reaches the calls already waiting. A waiting call kept the limit it was queued with, so once later calls filled the new places, every one of them overtook it and it sat until its own request timeout (30 minutes with Hermes' default) behind nothing but a spinner. A waiting call now reads the setting again about once a second.
 
 ## [0.5.10] - 2026-12-22
 

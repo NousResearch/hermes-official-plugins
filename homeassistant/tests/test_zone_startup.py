@@ -24,12 +24,12 @@ def _change(entity, old=None, new="0"):
     }}
 
 
-async def _stream(adapter, phase, events):
+async def _stream(adapter, phase, events, *, config=None, version="2026.12.3"):
     """HA sends the initial progress directly after its result, before the state ACK."""
     ws = MagicMock(closed=False, close=AsyncMock())
     session = MagicMock(closed=False, close=AsyncMock(), ws_connect=AsyncMock(return_value=ws))
     adapter._new_session = MagicMock(return_value=session)
-    replies = [{"type": "auth_required"}, {"type": "auth_ok", "ha_version": "2026.12.3"}]
+    replies = [{"type": "auth_required"}, {"type": "auth_ok", "ha_version": version}]
     ids = {}
     assert adapter._ws is None
 
@@ -37,13 +37,21 @@ async def _stream(adapter, phase, events):
         kind = command["type"]
         if kind == "auth":
             return
-        if kind != "subscribe_bootstrap_progress":
-            assert kind == "subscribe_events" and command["event_type"] == "state_changed"
         ids[kind] = command["id"]
-        progress = kind == "subscribe_bootstrap_progress"
-        replies.append({"id": ids[kind], "type": "result", "success": not progress or phase is not None})
-        if progress and phase is not None:
-            replies.append({"id": ids[kind], "type": "event", "event": {"phase": phase}})
+        reply = {"id": ids[kind], "type": "result", "success": True}
+        replies.append(reply)
+        if kind == "get_config":
+            if config is ...:  # optional reply missing; state subscription still succeeds
+                replies.pop()
+            else:
+                reply.update(success=config is not None, result=config)
+        elif kind == "subscribe_bootstrap_progress":
+            if phase is None:
+                reply.update(success=False, error={"code": "unknown_command"})
+            else:
+                replies.append({"id": ids[kind], "type": "event", "event": {"phase": phase}})
+        else:
+            assert kind == "subscribe_events" and command["event_type"] == "state_changed"
 
     ws.send_json = send
     ws.receive_json = AsyncMock(side_effect=lambda: replies.pop(0))
@@ -141,4 +149,43 @@ async def test_initial_unknown_placeholder_is_not_an_occupancy_count():
 async def test_running_cannot_rearm_on_the_same_socket():
     adapter = _adapter(watch_domains=["zone"])
     await _stream(adapter, "running", [{"phase": "setup"}, _change("zone.example")])
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["NOT_RUNNING", "STARTING"])
+async def test_legacy_boot_requires_a_positive_snapshot_and_expires(state, monkeypatch):
+    clock = MagicMock()
+    clock.monotonic.return_value = 100
+    clock.time.return_value = 1000
+    monkeypatch.setattr("homeassistant_plugin.adapter.time", clock)
+    adapter = _adapter(watch_domains=["zone"], cooldown_seconds=3)
+    await _stream(adapter, None, [_change("zone.first"), _change("zone.second", "unknown")],
+                  config={"state": state}, version="2025.12.0")
+    adapter.handle_message.assert_not_awaited()
+    await adapter._handle_ha_event(_change("zone.first", "0", "1"))
+    adapter.handle_message.assert_awaited_once()
+    clock.monotonic.return_value = 160
+    await adapter._handle_ha_event(_change("zone.late"))
+    assert adapter.handle_message.await_count == 2
+    assert "zone.late" in adapter.handle_message.await_args.args[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [
+    {"state": "RUNNING"}, {"state": "STOPPING"}, {"state": "other"}, {}, [], None, ...,
+])
+async def test_legacy_reconnect_without_boot_evidence_delivers(config):
+    adapter = _adapter(watch_entities=["zone.example"])
+    await _stream(adapter, None, [], config={"state": "STARTING"}, version="2025.12.0")
+    await adapter._cleanup_ws()
+    await _stream(adapter, None, [_change("zone.example")], config=config, version="2025.12.0")
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["running", "unrecognized"])
+async def test_snapshot_does_not_override_an_accepted_progress_subscription(phase):
+    adapter = _adapter(watch_domains=["zone"])
+    await _stream(adapter, phase, [_change("zone.example")], config={"state": "STARTING"})
     adapter.handle_message.assert_awaited_once()

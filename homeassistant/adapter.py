@@ -45,6 +45,7 @@ _NOTIFY_SERVICE = re.compile(r"[a-z0-9_]+")
 
 # Bound HA handshake and teardown waits so a wedged socket cannot stall #67470.
 _HANDSHAKE_TIMEOUT = 30.0
+_ZONE_BOOT_LIMIT = 60.0
 _DRAIN_TIMEOUT = 5.0
 _TEARDOWN_REGISTRY: Set["asyncio.Task"] = set()
 
@@ -519,21 +520,39 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             self._zone_boot_until = None
             self._seen_zones.clear()
             async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
-                # HA 2026.12+ sends the current bootstrap phase, then changes through
-                # 'running'. Pipeline the requests: never wait for progress to subscribe.
+                # Pipeline all requests: do not leave a gap in state delivery while
+                # discovering support. HA sends the current phase before the state ACK.
+                config_id = None
                 if ("zone" in self._watch_domains or self._watch_all
                         or any(e.startswith("zone.") for e in self._watch_entities)):
                     self._bootstrap_id = self._next_id()
                     await socket.send_json({"id": self._bootstrap_id, "type": "subscribe_bootstrap_progress"})
+                    config_id = self._next_id()
+                    await socket.send_json({"id": config_id, "type": "get_config"})
                 state_id = self._next_id()
                 await socket.send_json({
                     "id": state_id, "type": "subscribe_events", "event_type": "state_changed",
                 })
-                msg = await socket.receive_json()
-                while self._bootstrap_frame(msg):
+                legacy = snapshot_booting = False
+                while True:
                     msg = await socket.receive_json()
-                if msg.get("id") != state_id or msg.get("type") != "result" or not msg.get("success"):
-                    return "Failed to subscribe to events: %s", msg
+                    if config_id is not None and msg.get("id") == config_id:
+                        # Keep only the lifecycle signal; never log the config payload.
+                        result = msg.get("result")
+                        snapshot_booting = (msg.get("type") == "result" and msg.get("success") is True
+                                            and isinstance(result, dict)
+                                            and result.get("state") in ("NOT_RUNNING", "STARTING"))
+                    elif self._bootstrap_frame(msg):
+                        if msg.get("type") == "result" and msg.get("success") is False:
+                            legacy = True
+                    elif msg.get("id") == state_id and msg.get("type") == "result":
+                        if not msg.get("success"):
+                            return "Failed to subscribe to events: %s", msg.get("error")
+                        break
+                    else:
+                        return "Unexpected subscription response: %s", msg.get("type")
+                if legacy and snapshot_booting:
+                    self._zone_boot_until = time.monotonic() + _ZONE_BOOT_LIMIT
             return None
 
         try:
@@ -712,11 +731,11 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             phase = progress.get("phase") if isinstance(progress, dict) else None
             if phase in ("preparing", "setup", "wrap_up", "starting"):
                 if self._zone_boot_until is None:  # ticks cannot extend or rearm a finished boot
-                    self._zone_boot_until = time.monotonic() + 60
+                    self._zone_boot_until = time.monotonic() + _ZONE_BOOT_LIMIT
                 return True
         elif frame.get("type") == "result" and frame.get("success") is True:
             return True
-        # Running, unknown phase, or an older HA rejecting the command: fail open.
+        # End progress filtering. Only the handshake can arm the legacy fallback.
         self._zone_boot_until = 0.0
         self._seen_zones.clear()
         return True

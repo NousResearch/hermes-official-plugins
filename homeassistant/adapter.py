@@ -214,6 +214,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
     # the adapter reconnects in a loop (issue #139). Configurable per install:
     # ``platforms.homeassistant.extra.ws_heartbeat_seconds``; 0 turns it off.
     DEFAULT_WS_HEARTBEAT = 30
+    _events_read_until: Optional[float] = None  # when the last event read had fired
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("homeassistant"))
@@ -559,6 +560,9 @@ class HomeAssistantAdapter(BasePlatformAdapter):
 
         self._session = session
         self._ws = ws
+        self._events_read_until = None
+        if hasattr(self, "note_intake_gap"):  # older cores have none of the intake hooks
+            self.note_intake_gap("new Home Assistant connection")  # HA does not replay what was missed
         return True
 
     async def _handshake_failed(self, fmt: str, detail: Any) -> bool:
@@ -687,7 +691,24 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 logger.debug("Invalid JSON from HA WS: %s", ws_msg.data[:200])
                 continue
             if data.get("type") == "event":
+                if hasattr(self, "read_intake"):
+                    self.read_intake(self._note_event, data.get("event") or {})
                 await self._handle_ha_event(data.get("event", {}))
+
+    def _note_event(self, event: Dict[str, Any]) -> None:
+        """Every event as HA sent it, before any filter: who caused it, and how far the stream was read."""
+        user_id = (event.get("context") or {}).get("user_id")
+        if user_id:
+            self.note_inbound(user_id, "state_changed")
+        self._events_read_until = datetime.fromisoformat(event["time_fired"]).timestamp()
+
+    @property
+    def intake_age(self) -> Optional[float]:
+        """HA sends events in order, so all that fired before the last one read has been read. A house where nothing
+        changes gives no certainty."""
+        if not self.is_connected or self._ws is None or self._ws.closed or self._events_read_until is None:
+            return None
+        return max(0.0, time.time() - self._events_read_until)
 
     def _close_reason(self) -> str:
         """A one-line description of why the WebSocket ended."""

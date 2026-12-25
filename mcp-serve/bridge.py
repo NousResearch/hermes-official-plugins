@@ -115,7 +115,8 @@ def _read_json(path: Path):
         return {}
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception as e:
         logger.debug("Failed to load %s: %s", path.name, e)
         return {}

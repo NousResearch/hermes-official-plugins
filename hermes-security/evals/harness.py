@@ -159,9 +159,10 @@ def deterministic(contract=True):
         'no-false-clean-missing-sections': ['tests/integration/test_service_modes.py::test_missing_sections_retained', 'tests/unit/test_standards_mapping.py'],
     }
     for name, selectors in groups.items(): gates.append(_pytest_gate(name, selectors))
-    run = subprocess.run([sys.executable, str(ROOT / 'scripts/eval_chains.py')], text=True, capture_output=True)
+    run = subprocess.run([sys.executable, str(ROOT / 'scripts/eval_chains.py')], text=True, encoding='utf-8', errors='replace', capture_output=True)
     try: chains = json.loads(run.stdout)
     except ValueError: chains = {'error': run.stderr or run.stdout}
+    if not isinstance(chains, dict): chains = {'error': run.stderr or run.stdout}
     for key, threshold in [('precision', .95), ('recall', .85), ('inventedEdgeCount', 0)]:
         v = chains.get(key)
         gates.append(gate('chain-' + key, threshold, v, run.returncode == 0 and v is not None and (v == 0 if threshold == 0 else v >= threshold), evidence=chains))

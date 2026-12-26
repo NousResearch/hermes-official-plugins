@@ -114,6 +114,7 @@ logger = logging.getLogger(__name__)
 PLATFORM_NAME = "feishu"
 
 # --- Regex patterns ---
+# Shared markdown-hint regex: also the only thing that lets a reply become a card (``reply_as_card``).
 _MARKDOWN_HINT_RE = re.compile(
     # Pipe table: any header line + separator line both starting with '|'.
     r"(^\|.*\|\s*\n\|[-:|\s]+\|)"
@@ -137,6 +138,92 @@ _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
 _MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
+
+# Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
+_CONTAINER_PREFIX = r"(?:[^\S\n]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[^\S\n]*"
+_CONTAINER_PREFIX_RE = re.compile(_CONTAINER_PREFIX)
+# A code fence run of any length, after any container prefix.
+_FENCE_RUN_RE = re.compile(_CONTAINER_PREFIX + r"(?:`{3,}|~{3,})")
+# A line CommonMark may read as a link reference definition (``[label]: dest``, label possibly over
+# several lines): it renders nothing, so its text would vanish from a card.
+_LINK_REFERENCE_DEF_RE = re.compile(r"^" + _CONTAINER_PREFIX + r"\[(?:[^\[\]\\]|\\[\s\S])*\]:", re.MULTILINE)
+# A row of only pipes, colons, dashes and spaces: a possible table separator row.
+_SEPARATOR_LIKE_RE = re.compile(r"[|:\-\s]*-[|:\-\s]*")
+# A lone CR: the guards split on \n only, so a bare CR hides every line after it.
+_LONE_CR_RE = re.compile(r"\r(?!\n)")
+# A backslash escape, or an inline code span (its content is shown verbatim, so ``<`` inside it is
+# not markup).  Escapes are consumed first so ``\`` never opens a span, and a span never crosses a
+# line or a table cell: past those boundaries the client may not read a span at all.
+_INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!`)(`+)(?!`)[^`\n|]+?(?<!`)\1(?!`)")
+# A pipe not escaped by a backslash (an even run of backslashes before it).
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+
+
+def _cell_count(row: str) -> int:
+    """Cells in a table row: unescaped pipes split cells, even inside code spans; outer pipes are edges."""
+    row = row.strip()
+    pipes = list(_UNESCAPED_PIPE_RE.finditer(row))
+    edges = row.startswith("|") + bool(pipes and pipes[-1].end() == len(row) and len(row) > 1)
+    return max(1, len(pipes) + 1 - edges)
+
+
+def _tables_ambiguous(text: str) -> bool:
+    """True when *text* may hold more tables than one markdown element renders, or a table row with
+    more cells than its header (the client drops the extra cells).  Every separator-like row (with or
+    without outer pipes, inside blockquotes or list items) that has a pipe or colon, or follows a line
+    with a pipe, counts as a table."""
+    tables, previous, header_cells = 0, "", 0
+    for line in text.split("\n"):
+        row = line[_CONTAINER_PREFIX_RE.match(line).end():]
+        if _SEPARATOR_LIKE_RE.fullmatch(row) and ("|" in row or ":" in row or "|" in previous):
+            if header_cells:
+                return True
+            tables, header_cells = tables + 1, _cell_count(previous)
+        elif not row.strip():
+            header_cells = 0
+        elif header_cells and _cell_count(row) > header_cells:
+            return True
+        previous = row
+    return tables > _CARD_MAX_TABLES
+
+
+def _card_markup_ambiguous(text: str) -> bool:
+    """True when the client could read *text* so that some of its text shows nothing in a card: a
+    link reference definition, more tables than one markdown element holds or a row wider than its
+    table, or a code fence run after a container prefix or left open.  Such a reply keeps the plain
+    post/text path."""
+    if _LONE_CR_RE.search(text) or _card_markup_unrenderable(text):
+        return True
+    return bool(_LINK_REFERENCE_DEF_RE.search(text)) or _tables_ambiguous(text) or _code_segments(text) is None
+
+
+def _card_markup_unrenderable(text: str) -> bool:
+    """True when *text* outside code holds raw HTML (a comment, CDATA, a PI, a tag: the client may
+    show nothing for it) or image markdown (``![alt](url)``: the alt text never shows in a card)."""
+    split = _code_segments(text)
+    if split is None:
+        return False
+    segments, is_code = split
+    prose = "\n".join(seg for seg, code in zip(segments, is_code) if not code)
+    prose = _INLINE_CODE_SPAN_RE.sub(lambda m: "" if m.group(1) else m.group(0), prose)
+    prose = prose.replace("<u>", "").replace("</u>", "")
+    return "<" in prose or "![" in prose
+
+
+# --- Card JSON 2.0 limits ---
+# Max characters per markdown element in a Card JSON 2.0 payload: the longest reply sent as a card.
+_CARD_MD_ELEMENT_MAX_CHARS = 3800
+# Feishu Card JSON 2.0 total payload size limit (official ~30 KB, we use 28 KB).
+_CARD_PAYLOAD_MAX_BYTES = 28000
+# Tables per markdown element (Feishu doc: 单个富文本组件中最多可放置四个表格).
+_CARD_MAX_TABLES = 4
+# ``(adapter, task)`` while that adapter's ``_send_with_retry`` runs in that task: the gateway's normal
+# (non-streamed) send of a finished reply.  Only a ``send`` made by the same adapter in the same task
+# may become a card.  The stream consumer never calls ``_send_with_retry``, and a task created inside
+# the bracket copies this value but runs as another task, so a streamed reply never becomes a card.
+_NON_STREAMED_SEND: contextvars.ContextVar[Optional[tuple[Any, Any]]] = contextvars.ContextVar(
+    "feishu_non_streamed_send", default=None,
+)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -357,6 +444,7 @@ class FeishuAdapterSettings:
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
+    reply_as_card: bool = False  # True = send a finished markdown reply that fits one Card JSON 2.0 card as that card
 
 
 @dataclass
@@ -477,6 +565,92 @@ def _coerce_int(value: Any, default: Optional[int] = None, min_value: int = 0) -
 def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
     parsed = _coerce_int(value, default=default, min_value=min_value)
     return default if parsed is None else parsed
+
+
+# --- Card JSON 2.0 payload builder (reply_as_card) ---
+
+
+def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Assemble a Card JSON 2.0 structure from a list of elements."""
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "enable_forward": True, "update_multi": True},
+        "body": {"elements": elements},
+    }
+
+
+def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
+    """Split *content* at code-fence lines into (segments, is_code), or None when a fence is ambiguous.
+
+    Only a flush-left fence line opens or closes a block.  Any other fence run of backticks or tildes,
+    of any length and after any container prefix (an inline span such as ```` ```Invoice #1234``` ````,
+    an indented, quoted or list-item fence, an info string on a would-be closer, a ``~~~`` fence) or a
+    block left open could be read either way by the client, so the reply is not sent as a card.  The segments together hold every source line exactly once.
+    """
+    segments: List[str] = []
+    is_code: List[bool] = []
+    current: List[str] = []
+    in_code_block = False
+
+    def _flush() -> None:
+        nonlocal current
+        segment = "\n".join(current)
+        if segment.strip():
+            segments.append(segment)
+            is_code.append(in_code_block)
+        current = []
+
+    for line in content.split("\n"):
+        fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
+        is_fence = bool(fence_re.match(line)) and not line[:1].isspace()
+        if not is_fence and _FENCE_RUN_RE.match(line):
+            return None
+        if is_fence and not in_code_block:
+            if not re.fullmatch(r"[\w+#.-]*", line[3:].strip()):  # an info string never shows
+                return None
+            _flush()
+            in_code_block = True
+            current.append(line)
+            continue
+        current.append(line)
+        if is_fence:
+            _flush()
+            in_code_block = False
+    if in_code_block:
+        return None
+    _flush()
+    return segments, is_code
+
+
+def _nonblank_lines(text: str) -> List[str]:
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def _single_card_payload(content: str) -> Optional[str]:
+    """The Card JSON 2.0 payload showing *content* as ONE card section, or None when it cannot.
+
+    A card is built only when the whole reply fits one markdown section
+    (``_CARD_MD_ELEMENT_MAX_CHARS``): nothing is ever cut.  Code blocks become their own elements
+    (``"text_size": "notation"``), and the elements must hold the source's lines exactly once, in
+    order.  None sends the whole reply through the plain post/text path instead (the one used with
+    ``reply_as_card`` off): empty or longer content, markup ``_card_markup_ambiguous`` declines, or a
+    serialized card over the payload budget.
+    """
+    if not content.strip() or len(content) > _CARD_MD_ELEMENT_MAX_CHARS:
+        return None
+    split = _code_segments(content)
+    if split is None or _card_markup_ambiguous(content):
+        return None
+    elements: List[Dict[str, Any]] = []
+    for seg, code_seg in zip(*split):
+        element: Dict[str, Any] = {"tag": "markdown", "content": seg}
+        if code_seg:
+            element["text_size"] = "notation"
+        elements.append(element)
+    if not elements or _nonblank_lines("\n".join(e["content"] for e in elements)) != _nonblank_lines(content):
+        return None
+    payload = json.dumps(_assemble_card(elements), ensure_ascii=False)
+    return payload if len(payload.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES else None
 
 
 # --- Post payload builders and parsers ---
@@ -1617,6 +1791,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._pending_inbound_max_depth = 1000  # cap queue; drop oldest beyond
         self._chat_locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()  # chat_id → lock (per-chat serial processing, LRU-bounded)
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
+        # Ids of messages sent as cards: an edit of one must PATCH a card, never PUT text.
+        self._card_message_ids: OrderedDict[str, None] = OrderedDict()
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
@@ -1730,6 +1906,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             thread_require_mention=(
                 _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
+            reply_as_card=_to_boolean(extra.get("reply_as_card", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1984,6 +2161,12 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             return SendResult(success=False, error="Not connected")
 
         formatted = self.format_message(content)
+        card = (self._reply_card_payload(content, formatted)
+                if self._in_non_streamed_send() and (metadata or {}).get("notify") else None)
+        if card is not None:
+            sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
+            if sent is not None:
+                return sent
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         # Decide markdown-vs-text once for the whole message: a chunk of a long
         # markdown reply may be plain prose that fails the per-chunk regex and would
@@ -2026,6 +2209,60 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    def _reply_card_payload(self, content: str, formatted: str) -> Optional[str]:
+        """One-card payload for a markdown reply when ``reply_as_card`` is on, else None.  Ambiguous
+        markup is checked on the raw *content* too, before ``format_message`` strips indentation."""
+        if not getattr(self, "_reply_as_card", False) or not _MARKDOWN_HINT_RE.search(formatted):
+            return None
+        if _card_markup_ambiguous(content):
+            return None
+        return _single_card_payload(formatted)
+
+    async def _send_with_retry(self, *args: Any, **kwargs: Any) -> SendResult:
+        """The gateway's normal send of a finished reply (never used by the stream consumer):
+        only sends made inside it may become a reply card."""
+        token = _NON_STREAMED_SEND.set((self, asyncio.current_task()))
+        try:
+            return await super()._send_with_retry(*args, **kwargs)
+        finally:
+            _NON_STREAMED_SEND.reset(token)
+
+    def _in_non_streamed_send(self) -> bool:
+        owner = _NON_STREAMED_SEND.get()
+        return owner is not None and owner[0] is self and owner[1] is asyncio.current_task()
+
+    def _remember_card(self, message_id: str) -> None:
+        ids = self.__dict__.setdefault("_card_message_ids", OrderedDict())
+        ids[message_id] = None
+        ids.move_to_end(message_id)
+        while len(ids) > 1024:
+            ids.popitem(last=False)
+
+    async def _send_card(
+        self, chat_id: str, payload: str, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Send one reply card.  None = Feishu refused it, so nothing is on screen and the caller
+        sends the whole reply through the plain path, once.  A raised send may still have landed
+        (timeout, reset), so it is returned as a failure exactly like a plain send's: re-sending it
+        as text here could show the reply twice."""
+        try:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type="interactive", payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Card send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] Card refused (code=%s msg=%s); sending the reply as plain post/text",
+                getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return None
+        result = self._finalize_send_result(response, "send failed")
+        if result.message_id:
+            self._remember_card(str(result.message_id))
+        return result
 
     async def _send_plain_fallback(
         self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any,
@@ -2080,6 +2317,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             response = await self._run_blocking(self._client.im.v1.message.update, request)
             return self._finalize_send_result(response, "update failed")
 
+        if message_id in self.__dict__.get("_card_message_ids", ()):
+            return await self._edit_card(message_id, content)
+
         try:
             msg_type, payload = self._build_outbound_payload(content)
             result = await _update(msg_type, payload)
@@ -2094,6 +2334,26 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    async def _edit_card(self, message_id: str, content: str) -> SendResult:
+        """PATCH a reply card with *content* when it still fits one card.  Feishu cannot turn a card
+        into text by an edit, so anything else fails without sending: the caller's own fallback
+        then delivers the text, and no second card is ever opened for one reply."""
+        payload = _single_card_payload(content)
+        if payload is None:
+            return SendResult(success=False, error="card edit refused: the content no longer fits one card")
+        try:
+            body = _sdk_build(PatchMessageRequestBody, content=payload)
+            request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
+            result = self._finalize_send_result(
+                await self._run_blocking(self._client.im.v1.message.patch, request), "card update failed",
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Failed to edit card %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if result.success:
+            result.message_id = message_id
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (used by stream-consumer preview cleanup)."""

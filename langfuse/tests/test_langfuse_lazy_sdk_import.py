@@ -128,6 +128,47 @@ def test_build_client_imports_sdk_on_demand_when_credentials_exist(monkeypatch):
     assert plugin.propagate_attributes is fake.propagate_attributes
 
 
+def test_missing_sdk_with_malformed_url_fails_open_once_in_pre_tool_call(monkeypatch, caplog):
+    _clear_langfuse_env(monkeypatch)
+    blocker = _BlockLangfuseFinder()
+    plugin = _fresh_plugin(monkeypatch, blocker)
+    _FakeSdk.instances.clear()
+    _set_credentials(monkeypatch)
+    monkeypatch.setenv("HERMES_LANGFUSE_BASE_URL", "http://[")
+
+    with caplog.at_level(logging.WARNING, logger=plugin.__name__):
+        plugin.on_pre_tool_call(tool_name="synthetic", task_id="task", session_id="session")
+        plugin.on_pre_tool_call(tool_name="synthetic", task_id="task", session_id="session")
+
+    messages = [r.getMessage() for r in caplog.records if r.name == plugin.__name__]
+    assert blocker.attempts == ["langfuse"]
+    assert plugin.Langfuse is None
+    assert len(messages) == 1
+    assert SDK_UNAVAILABLE in messages[0] and "tracing is disabled" in messages[0]
+    assert plugin._LANGFUSE_CLIENT is plugin._INIT_FAILED
+    assert not _FakeSdk.instances
+
+
+def test_missing_sdk_never_logs_short_invalid_secret(monkeypatch, caplog):
+    _clear_langfuse_env(monkeypatch)
+    blocker = _BlockLangfuseFinder()
+    plugin = _fresh_plugin(monkeypatch, blocker)
+    _FakeSdk.instances.clear()
+    monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-synthetic-public")
+    monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "tiny-secret")
+
+    with caplog.at_level(logging.WARNING, logger=plugin.__name__):
+        plugin.on_pre_tool_call(tool_name="synthetic", task_id="task", session_id="session")
+
+    messages = [r.getMessage() for r in caplog.records if r.name == plugin.__name__]
+    assert blocker.attempts == ["langfuse"]
+    assert len(messages) == 1
+    assert SDK_UNAVAILABLE in messages[0]
+    assert "tiny-secret" not in " ".join(messages)
+    assert plugin._LANGFUSE_CLIENT is plugin._INIT_FAILED
+    assert not _FakeSdk.instances
+
+
 def test_missing_sdk_with_credentials_warns_once_and_disables_tracing(monkeypatch, caplog):
     _clear_langfuse_env(monkeypatch)
     monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)

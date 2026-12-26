@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -237,7 +238,7 @@ CLAUDE_HOOK_EVENTS: dict[str, str] = {
     "PreToolUse": "pre_tool_call", "PostToolUse": "post_tool_call",
     "UserPromptSubmit": "pre_llm_call", "Stop": "pre_verify",
     "SubagentStart": "subagent_start", "SubagentStop": "subagent_stop",
-    "SessionStart": "on_session_start", "SessionEnd": "on_session_end",
+    "SessionStart": "on_session_start", "SessionEnd": "on_session_finalize",  # on_session_end fires every turn
 }
 # Claude tool name -> Hermes tool name inside a ``matcher``; ``mcp__<server>__<tool>`` is shared as is.
 CLAUDE_TOOL_NAMES: dict[str, str] = {
@@ -246,7 +247,8 @@ CLAUDE_TOOL_NAMES: dict[str, str] = {
     "WebFetch": "web_extract", "WebSearch": "web_search", "TodoWrite": "todo_list",
 }
 _MATCHER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
-_CLAUDE_TOOL_WORD_RE = re.compile(r"\b(?:" + "|".join(map(re.escape, CLAUDE_TOOL_NAMES)) + r")\b")
+# Whole-word Claude tool names in a regex matcher; an MCP name (with its group) is matched first and kept.
+_CLAUDE_TOOL_WORD_RE = re.compile(r"mcp__\w*(?:\([^)]*\))?|\b(?:" + "|".join(map(re.escape, CLAUDE_TOOL_NAMES)) + r")\b")
 
 
 def claude_hook_matcher(matcher: Any) -> tuple[Optional[str], list[str]]:
@@ -254,21 +256,45 @@ def claude_hook_matcher(matcher: Any) -> tuple[Optional[str], list[str]]:
     plain tool names with no Hermes counterpart (such a matcher alternative can never match)."""
     if not isinstance(matcher, str) or matcher.strip() in ("", "*", ".*"):
         return None, []
-    mapped: list[str] = []
-    unmapped: list[str] = []
-    for token in filter(None, (t.strip() for t in matcher.split("|"))):
-        if _MATCHER_TOKEN_RE.match(token):
-            mapped.append(CLAUDE_TOOL_NAMES.get(token, token))
-            if token not in CLAUDE_TOOL_NAMES and not token.startswith("mcp__"):
-                unmapped.append(token)
-        else:  # a regex fragment keeps its syntax; only whole-word tool names are renamed
-            mapped.append(_CLAUDE_TOOL_WORD_RE.sub(lambda m: CLAUDE_TOOL_NAMES[m.group(0)], token))
-    return "|".join(dict.fromkeys(mapped)) or None, unmapped
+    tokens = [t for t in (part.strip() for part in matcher.split("|")) if t]
+    # ``a|b`` inside a group is not a list of tool names, so a grouped regex reports none as unknown.
+    unmapped = [t for t in tokens if "(" not in matcher and _MATCHER_TOKEN_RE.match(t)
+                and t not in CLAUDE_TOOL_NAMES and not t.startswith("mcp__")]
+    if all(_MATCHER_TOKEN_RE.match(t) for t in tokens):
+        return "|".join(dict.fromkeys(CLAUDE_TOOL_NAMES.get(t, t) for t in tokens)) or None, unmapped
+    # A regex is renamed in place: splitting or deduplicating it could cut a group in half.
+    return _CLAUDE_TOOL_WORD_RE.sub(lambda m: CLAUDE_TOOL_NAMES.get(m.group(0), m.group(0)), matcher.strip()), unmapped
+
+
+# Claude Code runs a hook command through a shell; Hermes splits it into argv and expands only a leading ``~``.
+_NEEDS_SHELL_RE = re.compile(r"[$`|&;<>(){}*?\[\n]|\s~|^\w+=")
+
+
+def _hermes_hook_command(command: str) -> str:
+    """``command``, wrapped in ``bash -c`` when it relies on shell syntax (POSIX only)."""
+    if os.name == "nt" or not _NEEDS_SHELL_RE.search(command):
+        return command
+    prefix = 'export CLAUDE_PROJECT_DIR="$PWD"; ' if "CLAUDE_PROJECT_DIR" in command else ""
+    return "bash -c " + shlex.quote(prefix + command)
 
 
 # The only Claude events whose ``matcher`` filters on a tool; Hermes honours ``matcher`` only on their
 # counterparts, so any other event's matcher (SessionStart ``startup|resume``) cannot be carried over.
 _CLAUDE_TOOL_HOOK_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
+
+
+# How a hook's answer is read differently per event. Core honours exit code 2 for ``pre_tool_call`` only.
+_CLAUDE_EVENT_NOTES: dict[str, tuple[str, ...]] = {
+    "PreToolUse": ("to block, exit 2 or print {\"decision\": \"block\", \"reason\": \"...\"}; some Hermes versions ignore "
+                   "`hookSpecificOutput.permissionDecision` (check with `hermes hooks test pre_tool_call`)",),
+    "PostToolUse": ("runs for its side effects only: the agent does not see its output or exit code",),
+    "UserPromptSubmit": ("exit code 2 does not block here; print {\"decision\": \"block\", \"reason\": \"...\"}",
+                         "plain text output is not added to the chat; print {\"context\": \"...\"}"),
+    "Stop": ("runs only on turns that edited files (Hermes pre_verify)",
+             "exit code 2 does not keep the agent going; print {\"decision\": \"block\", \"reason\": \"...\"}"),
+    "SubagentStop": ("cannot keep a subagent going: Hermes ignores its output and exit code",),
+    "SessionStart": ("runs for its side effects only: its output is not added to the chat",),
+}
 
 
 def _hook_notes(claude_event: str, command: str, unmapped: list[str], dropped: Optional[str]) -> list[str]:
@@ -282,10 +308,12 @@ def _hook_notes(claude_event: str, command: str, unmapped: list[str], dropped: O
     if unmapped:
         notes.append(f"matcher names {', '.join(unmapped)}, which Hermes has no tool for; that part never matches")
     if "CLAUDE_PROJECT_DIR" in command:
-        notes.append("$CLAUDE_PROJECT_DIR is not set by Hermes; read the stdin `cwd` field instead")
-    if claude_event == "Stop":
-        notes.append("runs only on turns that edited files (Hermes pre_verify)")
-    return notes
+        notes.append("$CLAUDE_PROJECT_DIR is the folder Hermes runs in, which may not be your project; "
+                     "use an absolute path if the script is not found")
+    if os.name == "nt" and _NEEDS_SHELL_RE.search(command):
+        notes.append("uses shell syntax, which Hermes does not run through a shell on Windows; "
+                     "put it in a script and call that")
+    return notes + list(_CLAUDE_EVENT_NOTES.get(claude_event, ()))
 
 
 def detect_agents() -> list[str]:
@@ -645,7 +673,7 @@ class AgentImporter:
                         self.record(kind, source, None, "skipped",
                                     f"{hook.get('type')!r} hooks are not shell commands; Hermes shell hooks run commands only")
                         continue
-                    entry: dict[str, Any] = {"command": command.strip(), "event_name": str(claude_event)}
+                    entry: dict[str, Any] = {"command": _hermes_hook_command(command.strip()), "event_name": str(claude_event)}
                     if matcher:
                         entry["matcher"] = matcher
                     if isinstance(hook.get("timeout"), (int, float)) and hook["timeout"] > 0:
@@ -660,7 +688,7 @@ class AgentImporter:
                     added.append((event, entry))
                     self.record(kind, source, f"config.yaml hooks.{event}", "imported",
                                 "" if self.execute else "Would add shell hook (consent prompt on first use)",
-                                notes=_hook_notes(str(claude_event), entry["command"], unmapped, dropped))
+                                notes=_hook_notes(str(claude_event), command, unmapped, dropped))
         if added and self.execute:
             for event, entry in added:
                 block[event] = [*(block.get(event) if isinstance(block.get(event), list) else []), entry]

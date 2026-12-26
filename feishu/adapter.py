@@ -151,8 +151,10 @@ _LINK_REFERENCE_DEF_RE = re.compile(r"^" + _CONTAINER_PREFIX + r"\[(?:[^\[\]\\]|
 _SEPARATOR_LIKE_RE = re.compile(r"[|:\-\s]*-[|:\-\s]*")
 # A lone CR: the guards split on \n only, so a bare CR hides every line after it.
 _LONE_CR_RE = re.compile(r"\r(?!\n)")
-# An inline code span (its content is shown verbatim, so ``<`` inside it is not markup).
-_INLINE_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)[^`]+?(?<!`)\1(?!`)")
+# A backslash escape, or an inline code span (its content is shown verbatim, so ``<`` inside it is
+# not markup).  Escapes are consumed first so ``\`` never opens a span, and a span never crosses a
+# line or a table cell: past those boundaries the client may not read a span at all.
+_INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!`)(`+)(?!`)[^`\n|]+?(?<!`)\1(?!`)")
 # A pipe not escaped by a backslash (an even run of backslashes before it).
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 
@@ -203,7 +205,8 @@ def _card_markup_unrenderable(text: str) -> bool:
         return False
     segments, is_code = split
     prose = "\n".join(seg for seg, code in zip(segments, is_code) if not code)
-    prose = _INLINE_CODE_SPAN_RE.sub("", prose).replace("<u>", "").replace("</u>", "")
+    prose = _INLINE_CODE_SPAN_RE.sub(lambda m: "" if m.group(1) else m.group(0), prose)
+    prose = prose.replace("<u>", "").replace("</u>", "")
     return "<" in prose or "![" in prose
 
 
@@ -603,6 +606,8 @@ def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
         if not is_fence and _FENCE_RUN_RE.match(line):
             return None
         if is_fence and not in_code_block:
+            if not re.fullmatch(r"[\w+#.-]*", line[3:].strip()):  # an info string never shows
+                return None
             _flush()
             in_code_block = True
             current.append(line)

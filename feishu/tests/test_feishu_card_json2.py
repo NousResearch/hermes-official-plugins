@@ -394,6 +394,11 @@ def test_raw_html_image_markdown_and_lone_cr_keep_the_plain_path():
         "# Report\n\n<details><summary>OVERDUE</summary></details>\n\n| a | b |\n|---|---|\n| 1 | 2 |",
         "# Report\n\n![OVERDUE](https://example.com/chart.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |",
         "# Report\n\nif a < b then\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        # Not code spans: an escaped backtick, a span across paragraphs, a span across table cells.
+        "# Report\n\n\\`<!-- OVERDUE -->`\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        "# Report\n\nrun `x\n\n<!-- OVERDUE -->\n\nthen ` done",
+        "# Report\n\n| a | b | c |\n|---|---|---|\n| `x | <!-- OVERDUE --> | y` |",
+        "# Report\n\n```py OVERDUE\nprint(1)\n```",
     ]
     for text in plain:
         on = _Chat()

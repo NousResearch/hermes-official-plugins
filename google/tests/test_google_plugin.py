@@ -1599,3 +1599,80 @@ def test_helium_uses_interactions_auto_on_older_core(monkeypatch):
 
     monkeypatch.setattr(client_mod, "_configured_api", lambda _m, _b: client_mod.API_GENERATE_CONTENT)
     assert client_mod.uses_interactions("gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is False
+
+
+def test_google_ai_ultra_declares_models_dev_id_and_native_vision_routing(tmp_path, monkeypatch):
+    import providers
+    from agent import models_dev as md
+    from agent.image_routing import _lookup_supports_vision, decide_image_input_mode
+    from hermes_cli import model_switch_providers as msp
+    from tools.vision_tools import _native_tool_result_images
+
+    ep = load_plugin_module("error_policy")
+    acct = load_plugin_module("account")
+    assert acct.google_ai_ultra.models_dev_id == "google"
+
+    home = tmp_path / "hermes-home"
+    installed = home / "plugins" / "google"
+    shutil.copytree(PLUGIN_ROOT, installed, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - google\n", encoding="utf-8")
+
+    catalog_models = {
+        model_id: {
+            "id": model_id,
+            "name": model_id,
+            "family": "gemini",
+            "reasoning": True,
+            "tool_call": True,
+            "attachment": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+            "limit": {"context": 1_048_576, "output": 65_536},
+        }
+        for model_id in ep.RELEASE_MODELS
+    }
+    (home / "models_dev_cache.json").write_text(
+        json.dumps(
+            {
+                "google": {
+                    "id": "google",
+                    "name": "Google",
+                    "env": ["GOOGLE_GENERATIVE_AI_API_KEY"],
+                    "api": "https://generativelanguage.googleapis.com/v1beta",
+                    "models": catalog_models,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for mod_name in tuple(sys.modules):
+        if mod_name.startswith("_hermes_user_provider_"):
+            monkeypatch.delitem(sys.modules, mod_name)
+    monkeypatch.setattr(providers, "_REGISTRY", {})
+    monkeypatch.setattr(providers, "_ALIASES", {})
+    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    monkeypatch.setattr(providers, "_discovered", False)
+    monkeypatch.setattr(md, "_models_dev_cache", {})
+    monkeypatch.setattr(md, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(md, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(md, "_MODELS_DEV_TO_PROVIDER", None)
+    providers._discover_providers()
+
+    assert md.models_dev_id_for("google-ai-ultra") == "google"
+    for model_id in ep.RELEASE_MODELS:
+        caps = md.get_model_capabilities("google-ai-ultra", model_id, allow_network=False)
+        assert caps is not None
+        assert caps.supports_vision is True
+        assert caps.context_window == 1_048_576
+        assert _lookup_supports_vision("google-ai-ultra", model_id, {}) is True
+        assert decide_image_input_mode("google-ai-ultra", model_id, {}) == "native"
+        assert _native_tool_result_images("google-ai-ultra", model_id, {}) is True
+
+    assert decide_image_input_mode("google-ai-ultra", "gemini-4-neon", {"model": {"supports_vision": False}}) == "text"
+
+    # OAuth external provider must not leak into the API-key built-in candidate list.
+    data = md.fetch_models_dev(allow_network=False)
+    builtin_ids = [hermes_id for hermes_id, *_ in msp._iter_builtin_candidates(data, set(), set())]
+    assert "google-ai-ultra" not in builtin_ids
+    assert "gemini" in builtin_ids

@@ -335,7 +335,11 @@ def content_blocks(content):
         elif kind == 'tool_result':
             copied = copy.deepcopy(block)
             if isinstance(copied.get('content'), list):
-                copied['content'] = content_blocks(copied['content'])
+                # Native tool results also allow search_result and tool_reference, which
+                # aren't top-level inputs. Only apply the image conversion to images.
+                for i, part in enumerate(copied['content']):
+                    if isinstance(part, dict) and part.get('type') in ('image', 'image_url'):
+                        copied['content'][i] = content_blocks([part])[0]
             result.append(copied)
         elif kind == 'document':
             result.append(copy.deepcopy(block))

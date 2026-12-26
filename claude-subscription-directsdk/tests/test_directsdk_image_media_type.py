@@ -165,3 +165,19 @@ def test_anthropic_image_and_nested_tool_result_blocks_are_normalized():
     assert 'image/bmp' in out[1]['text']
     assert out[1]['cache_control'] == {'type': 'ephemeral'}
     assert out[2]['content'][0]['source']['media_type'] == 'image/jpeg'
+
+
+@pytest.mark.parametrize('part', [
+    {'type': 'search_result', 'source': 'https://example.org', 'title': 'Forecast',
+     'content': [{'type': 'text', 'text': 'Clear'}]},
+    {'type': 'tool_reference', 'tool_name': 'forecast'},
+])
+def test_native_tool_result_preserves_non_image_parts_alongside_mislabeled_images(part):
+    image = {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': _b64(JPEG_BYTES)}}
+    block = {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': [part, image]}
+
+    out = content_blocks([block])[0]['content']
+
+    assert out[0] == part and out[0] is not part
+    assert out[1]['source']['media_type'] == 'image/jpeg'
+    assert image['source']['media_type'] == 'image/png'

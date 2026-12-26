@@ -17,7 +17,7 @@ import requests
 from camofox_plugin import camofox_client as client
 
 
-def _cold_then_warm(camofox):
+def _cold_then_warm(camofox, **extra):
     """Answer the first ``POST /tabs`` with the real cold-start 500 body; serve the rest normally."""
     real_route = camofox.route
     state = {"first": True}
@@ -25,7 +25,7 @@ def _cold_then_warm(camofox):
     def route(method, path, query, body):
         if method == "POST" and path == "/tabs" and state["first"]:
             state["first"] = False
-            return 500, {"error": "tab create timed out after 30000ms"}
+            return 500, {"error": "tab create timed out after 30000ms", **extra}
         return real_route(method, path, query, body)
 
     camofox.route = route
@@ -33,6 +33,27 @@ def _cold_then_warm(camofox):
 
 def _tab_creates(camofox):
     return camofox.calls("POST", "/tabs")
+
+
+def _warming_then_warm(monkeypatch, retry_after):
+    """Answer the first POST with camofox-browser 1.19's 503 ``tab_create_warming``; send the rest to
+    the server. Returns the list of posts and sleeps, in order."""
+    events: list = []
+    real_post = requests.post
+
+    def post(url, **kwargs):
+        events.append("POST")
+        if len(events) > 1:
+            return real_post(url, **kwargs)
+        reply = requests.Response()
+        reply.status_code = 503
+        reply.headers["Retry-After"] = retry_after
+        reply._content = b'{"error": "Browser is warming up", "code": "tab_create_warming", "retryable": true}'
+        return reply
+
+    monkeypatch.setattr(client.requests, "post", post)
+    monkeypatch.setattr(client.time, "sleep", events.append)
+    return events
 
 
 def test_cold_start_500_is_retried_once_and_tab_created(camofox):
@@ -55,6 +76,36 @@ def test_4xx_on_tab_create_is_not_retried(camofox):
     with pytest.raises(requests.HTTPError):
         client.ensure_tab("t1")
     assert len(_tab_creates(camofox)) == 1
+
+
+def test_explicit_refusal_is_not_retried(camofox):
+    camofox.overrides[("POST", "/tabs")] = (
+        503, {"error": "Camofox is at its memory cap", "code": "memory_cap_reached", "retryable": False})
+    with pytest.raises(requests.HTTPError, match="memory_cap_reached"):
+        client.ensure_tab("t1")
+    assert len(_tab_creates(camofox)) == 1
+
+
+def test_unclassified_500_is_retried_despite_retryable_false(camofox):
+    """camofox-browser 1.12-1.18 sends the cold-start timeout with a blanket ``retryable: false``."""
+    _cold_then_warm(camofox, retryable=False)
+    session, _created = client.ensure_tab("t1")
+    assert session["tab_id"]
+    assert len(_tab_creates(camofox)) == 2
+
+
+def test_retry_after_is_waited_out_before_the_retry(monkeypatch, camofox):
+    events = _warming_then_warm(monkeypatch, "5")
+    session, _created = client.ensure_tab("t1")
+    assert session["tab_id"]
+    assert events == ["POST", 5, "POST"]
+
+
+def test_long_retry_after_is_left_to_the_caller(monkeypatch, camofox):
+    events = _warming_then_warm(monkeypatch, "120")
+    with pytest.raises(requests.HTTPError, match="tab_create_warming"):
+        client.ensure_tab("t1")
+    assert events == ["POST"]
 
 
 def test_warm_create_unchanged_single_post(camofox):

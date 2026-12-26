@@ -10,6 +10,7 @@ nothing touches the real home.
 """
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -342,10 +343,12 @@ def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree,
     (claude_tree / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     report = run_import("claude-code", claude_tree, hermes_home, execute=True)
 
-    from agent.shell_hooks import _parse_hooks_block
+    from agent.shell_hooks import iter_configured_hooks
     config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
-    specs = {(s.event, s.command): s for s in _parse_hooks_block(config["hooks"])}
-    gate = specs[("pre_tool_call", "$CLAUDE_PROJECT_DIR/gate.sh")]
+    specs = {(s.event, s.command): s for s in iter_configured_hooks(config)}
+    raw = "$CLAUDE_PROJECT_DIR/gate.sh"
+    command = raw if os.name == "nt" else f"""bash -c 'export CLAUDE_PROJECT_DIR="$PWD"; {raw}'"""
+    gate = specs[("pre_tool_call", command)]
     assert (gate.matcher, gate.timeout, getattr(gate, "event_name", "PreToolUse")) == (
         "terminal|patch|NotebookEdit", 5, "PreToolUse")
     assert config["hooks"]["pre_verify"] == [{"command": "run-tests.sh", "event_name": "Stop"}]
@@ -356,11 +359,48 @@ def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree,
     from agent_importers_plugin.cli import print_import_report
     print_import_report(report, dry_run=False)
     out = capsys.readouterr().out
-    assert "NotebookEdit" in out and "$CLAUDE_PROJECT_DIR is not set" in out and "edited files" in out
+    assert "NotebookEdit" in out and "$CLAUDE_PROJECT_DIR is the folder" in out and "edited files" in out
     assert "never matches" in out and "matcher 'startup' dropped" in out and "startup, which" not in out
 
     again = run_import("claude-code", claude_tree, hermes_home, execute=True)
     assert all(i["status"] != "imported" for i in again["items"] if i["kind"] == "hooks")
+
+
+@pytest.mark.parametrize("matcher, matches, misses, unmapped", [
+    ("Edit|MultiEdit|Write", ["patch", "write_file"], ["terminal"], []),
+    ("^(Bash|Read)$|^(Bash|Write)$", ["terminal", "read_file", "write_file"], ["patch"], []),
+    ("mcp__a__(get|set)|mcp__b__(get|set)", ["mcp__a__get", "mcp__a__set", "mcp__b__get", "mcp__b__set"], ["terminal"], []),
+    ("mcp__fs__(Read|Write)|Bash", ["mcp__fs__Read", "terminal"], ["mcp__fs__read_file"], []),
+    ("NotebookEdit|mcp__x__.*", ["mcp__x__y"], ["patch"], ["NotebookEdit"]),
+])
+def test_claude_hook_matcher_still_matches_the_same_tools(matcher, matches, misses, unmapped):
+    """A matcher that no longer compiles falls back to literal equality in core, so a gate never fires."""
+    from agent.shell_hooks import ShellHookSpec
+    from agent_importers_plugin.importer import claude_hook_matcher
+    mapped, unknown = claude_hook_matcher(matcher)
+    spec = ShellHookSpec(event="pre_tool_call", command="x", matcher=mapped)
+    assert [spec.matches_tool(t) for t in matches + misses] == [True] * len(matches) + [False] * len(misses)
+    assert unknown == unmapped
+
+
+@pytest.mark.skipif(os.name == "nt", reason="commands are wrapped in bash on POSIX only")
+def test_imported_shell_syntax_runs_through_core_as_under_a_shell(tmp_path, monkeypatch):
+    """Core runs hooks without a shell: a ``~`` argument, a redirect, a variable or ``&&`` used to reach the
+    program as literal text, so a gate either blocked every call or never started."""
+    from agent.shell_hooks import ShellHookSpec, run_once
+    from agent_importers_plugin.importer import _hermes_hook_command
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "gate.sh").write_text("echo denied >&2; exit 2\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    blocked = {"action": "block", "message": "denied"}
+    for command, expected in (("bash ~/gate.sh", blocked), ('bash "$CLAUDE_PROJECT_DIR"/gate.sh', blocked),
+                              ("cat >> ~/log && true", None)):
+        spec = ShellHookSpec(event="pre_tool_call", command=_hermes_hook_command(command))
+        result = run_once(spec, {"tool_name": "terminal", "args": {}})
+        assert (result["error"], result["parsed"]) == (None, expected), command
+    assert json.loads((home / "log").read_text(encoding="utf-8"))["tool_name"] == "terminal"
 
 
 # ---------------------------------------------------------------------------

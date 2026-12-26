@@ -388,6 +388,15 @@ def _build_client() -> Optional[Langfuse]:
         )
         return None
 
+    # Keep missing-SDK handling ahead of URL parsing and key diagnostics: malformed
+    # configuration must still fail open, and key previews must never reach this path.
+    if not _import_sdk():
+        logger.warning(
+            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
+            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
+        )
+        return None
+
     # The SDK does not validate keys at construction; placeholder keys
     # would fail silently at flush time (#23823). Warn once here instead.
     # Only Langfuse Cloud guarantees the pk-lf-/sk-lf- format: a custom endpoint may issue
@@ -415,13 +424,6 @@ def _build_client() -> Optional[Langfuse]:
             "rejected at flush: check for template values or swapped public/secret keys.",
             "; ".join(prefix_issues),
         )
-
-    if not _import_sdk():
-        logger.warning(
-            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
-            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
-        )
-        return None
 
     kwargs: dict[str, Any] = {"public_key": public_key, "secret_key": secret_key}
     # Any explicit environment, the SDK's own LANGFUSE_TRACING_ENVIRONMENT included, beats the profile default.

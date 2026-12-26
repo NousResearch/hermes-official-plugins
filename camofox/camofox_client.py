@@ -25,6 +25,7 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import requests
 
+from agent.retry_utils import parse_retry_after_seconds
 from agent.secret_scope import get_secret
 from hermes_cli.config import cfg_get, read_raw_config
 from hermes_constants import get_hermes_home, hermes_home_key
@@ -296,14 +297,18 @@ def get_vnc_url() -> Optional[str]:
 
 # ---- HTTP helpers ----
 
-def _error_detail(resp: requests.Response) -> str:
-    """The server's own explanation (``error`` / ``code`` / ``recovery``), e.g. ``stale_refs``."""
+def _error_body(resp: requests.Response) -> dict[str, Any]:
+    """The server's JSON error object, or ``{}``."""
     try:
         body = resp.json()
     except ValueError:
-        return ""
-    if not isinstance(body, dict):
-        return ""
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _error_detail(resp: requests.Response) -> str:
+    """The server's own explanation (``error`` / ``code`` / ``recovery``), e.g. ``stale_refs``."""
+    body = _error_body(resp)
     return "; ".join(f"{k}: {body[k]}" for k in ("error", "code", "recovery") if body.get(k))
 
 
@@ -342,15 +347,22 @@ def delete(path: str, body: Optional[dict] = None, timeout: Optional[int] = None
 # Cold-start retry budget (seconds) for the first tab create of an idle server: the retry must
 # outlast the server's own in-flight context build even when browser.command_timeout is small.
 _TAB_CREATE_RETRY_TIMEOUT_S = 60
+# Longest ``Retry-After`` slept through inside the call; a longer one is left to the caller.
+_TAB_CREATE_MAX_RETRY_AFTER_S = 30
 
 
 def _is_cold_start_tab_create_error(exc: requests.RequestException) -> bool:
     """True for the cold-start failure signatures on ``POST /tabs``: a 5xx answer, or a client-side
     timeout while the server is still building the browser session. 4xx is a request error and is
-    never retried."""
+    never retried, nor is a 5xx the server marks ``retryable: false`` (``memory_cap_reached``)."""
     if isinstance(exc, requests.HTTPError):
         status = getattr(exc.response, "status_code", None)
-        return status is not None and status >= 500
+        if status is None or status < 500:
+            return False
+        body = _error_body(exc.response)
+        # camofox-browser 1.12-1.18 puts ``retryable: false`` on every 500 it did not classify, the
+        # cold-start timeout included. Those carry no ``code``; a deliberate refusal does.
+        return body.get("retryable") is not False or (status == 500 and not body.get("code"))
     return isinstance(exc, requests.Timeout)
 
 
@@ -362,15 +374,22 @@ def create_tab(body: dict) -> dict:
     30 s tab-create route budget (camofox-browser ``tabCreateRequestTimeoutMs``), so it answers
     500 ``tab create timed out after 30000ms`` *while the coalesced build is still finishing*.
     The build completes just after the 500, so a single retry lands on the warm path (~1 s
-    measured). Other routes are unaffected; a second failure keeps the original raise-for-status
-    semantics.
+    measured). Newer servers answer 503 ``tab_create_warming`` with a ``Retry-After`` instead, which
+    is waited out first. Other routes are unaffected; a second failure keeps the original
+    raise-for-status semantics.
     """
     try:
         return post("/tabs", body)
     except requests.RequestException as exc:
         if not _is_cold_start_tab_create_error(exc):
             raise
-        logger.info("camofox tab create failed cold (%s); retrying once", exc)
+        # Compare with None: a ``Response`` is falsy for an error status.
+        wait = parse_retry_after_seconds(exc.response.headers) if exc.response is not None else None
+        if wait and wait > _TAB_CREATE_MAX_RETRY_AFTER_S:
+            raise
+        logger.info("camofox tab create failed cold (%s); retrying once in %.0fs", exc, wait or 0)
+        if wait:
+            time.sleep(wait)
         return post("/tabs", body, timeout=max(get_command_timeout(), _TAB_CREATE_RETRY_TIMEOUT_S))
 
 

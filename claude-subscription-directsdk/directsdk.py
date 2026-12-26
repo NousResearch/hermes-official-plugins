@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
+import binascii
 import copy
 from collections import OrderedDict, deque
 from contextlib import suppress
@@ -221,6 +223,91 @@ def projection(message):
     return {'content': (message.get('content') or '').strip(), 'tool_calls': calls}
 
 
+_ANTHROPIC_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/gif', 'image/webp'})
+_DATA_BASE64_URL_RE = re.compile(r'^data:([^,]*?);base64,(.*)$', re.IGNORECASE | re.DOTALL)
+_IMAGE_MAGIC = (
+    (((0, b'\x89PNG\r\n\x1a\n'),), 'image/png'),
+    (((0, b'\xff\xd8\xff'),), 'image/jpeg'),
+    (((0, b'GIF87a'),), 'image/gif'),
+    (((0, b'GIF89a'),), 'image/gif'),
+    (((0, b'RIFF'), (8, b'WEBP')), 'image/webp'),
+    (((0, b'BM'),), 'image/bmp'),
+    (((0, b'II*\x00'),), 'image/tiff'),
+    (((0, b'MM\x00*'),), 'image/tiff'),
+    (((0, b'\x00\x00\x01\x00'),), 'image/x-icon'),
+)
+_AVIF_BRANDS = frozenset({b'avif', b'avis', b'av01'})
+_HEIC_BRANDS = frozenset({b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'heim', b'heis'})
+
+
+def _decode_base64_prefix(data):
+    """Decode only the leading bytes needed for magic-byte sniffing; None if empty or invalid."""
+    if not isinstance(data, str):
+        return None
+    stripped = data.lstrip()
+    sliced = len(stripped) > 1024
+    head = ''.join(stripped[:1024].split())
+    if sliced:
+        head = head[:(min(len(head), 768) // 4) * 4]
+    if not head:
+        return None
+    try:
+        return base64.b64decode(head, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _sniff_image_media_type(raw):
+    """Detect image MIME from magic bytes; None when unrecognised."""
+    if not raw:
+        return None
+    for conditions, mime in _IMAGE_MAGIC:
+        if all(raw[off:off + len(sig)] == sig for off, sig in conditions):
+            return mime
+    if len(raw) >= 12 and raw[4:8] == b'ftyp':
+        box_size = int.from_bytes(raw[:4], 'big')
+        limit = 16 if box_size < 16 else min(box_size, len(raw))
+        brands = {raw[8:12]} | {raw[i:i + 4] for i in range(16, limit - 3, 4)}
+        if brands & _AVIF_BRANDS:
+            return 'image/avif'
+        if brands & _HEIC_BRANDS:
+            return 'image/heic'
+    head = raw[:512].lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+    if head.startswith((b'<?xml', b'<svg')) and b'<svg' in head:
+        return 'image/svg+xml'
+    return None
+
+
+def _normalize_declared_media_type(media):
+    if not isinstance(media, str):
+        return ''
+    cleaned = media.split(';', 1)[0].strip().lower()
+    return 'image/jpeg' if cleaned == 'image/jpg' else cleaned
+
+
+def _normalize_base64_image(media, data, *, template=None):
+    """Match base64 image media_type to actual bytes, or degrade unsendable images to a text hint
+    so one mislabeled/unsupported image in history does not hard-400 every later turn."""
+    declared = _normalize_declared_media_type(media)
+    raw = _decode_base64_prefix(data)
+    if raw is None:
+        hint = {'type': 'text', 'text': '[Image not attached: invalid base64 image data.]'}
+        if template and 'cache_control' in template:
+            hint['cache_control'] = copy.deepcopy(template['cache_control'])
+        return hint
+    effective = _sniff_image_media_type(raw) or declared
+    if effective not in _ANTHROPIC_IMAGE_MEDIA_TYPES:
+        hint = {'type': 'text', 'text': f'[Image not attached: unsupported image format ({effective or "unknown"}).]'}
+        if template and 'cache_control' in template:
+            hint['cache_control'] = copy.deepcopy(template['cache_control'])
+        return hint
+    if template is not None:
+        out = copy.deepcopy(template)
+        out['source']['media_type'] = effective
+        return out
+    return {'type': 'image', 'source': {'type': 'base64', 'media_type': effective, 'data': data}}
+
+
 def content_blocks(content):
     if content is None:
         return []
@@ -243,11 +330,26 @@ def content_blocks(content):
                 result.append({'type': 'text', 'text': f'[Image not attached: remote URL {url}. '
                                'Call vision_analyze with this URL to see it.]'})
                 continue
-            if not url.startswith('data:') or ';base64,' not in url:
+            match = _DATA_BASE64_URL_RE.match(url)
+            if not match:
                 raise RequestRejected('Only base64 data image_url inputs are supported')
-            media, data = url[5:].split(';base64,', 1)
-            result.append({'type': 'image', 'source': {'type': 'base64', 'media_type': media, 'data': data}})
-        elif kind in ('image', 'document', 'tool_result'):
+            result.append(_normalize_base64_image(match.group(1), match.group(2)))
+        elif kind == 'image':
+            source = block.get('source')
+            if isinstance(source, dict) and source.get('type') == 'base64':
+                result.append(_normalize_base64_image(source.get('media_type'), source.get('data'), template=block))
+            else:
+                result.append(copy.deepcopy(block))
+        elif kind == 'tool_result':
+            copied = copy.deepcopy(block)
+            if isinstance(copied.get('content'), list):
+                # Native tool results also allow search_result and tool_reference, which
+                # aren't top-level inputs. Only apply the image conversion to images.
+                for i, part in enumerate(copied['content']):
+                    if isinstance(part, dict) and part.get('type') in ('image', 'image_url'):
+                        copied['content'][i] = content_blocks([part])[0]
+            result.append(copied)
+        elif kind == 'document':
             result.append(copy.deepcopy(block))
         else:
             raise RequestRejected(f'Unsupported content block: {kind}')

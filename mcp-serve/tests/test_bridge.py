@@ -325,6 +325,26 @@ class TestContentExtraction:
         assert _extract_message_content({"content": None}) == ""
 
 class TestAttachmentExtraction:
+    def test_messages_read_exposes_image_only_id_for_attachments_fetch(self, monkeypatch):
+        from mcp_serve_plugin import bridge
+
+        url = "https://example.org/photo.jpg"
+        image = [{"type": "image_url", "image_url": {"url": url}}]
+        rows = [
+            {"id": 1, "role": "assistant", "content": "Earlier"},
+            {"id": 2, "role": "user", "content": image},
+            {"id": 3, "role": "tool", "content": image},
+            {"id": 4, "role": "assistant", "content": ""},
+        ]
+        monkeypatch.setattr(bridge, "_conversation_messages", lambda key: (rows, None))
+        tools = bridge._ToolHandlers(bridge.EventBridge())
+        history = json.loads(tools.messages_read("chat", limit=1))
+        assert history["total_in_session"] == 2
+        message, = history["messages"]
+        assert message["id"] == "2" and message["content"] == ""
+        result = json.loads(tools.attachments_fetch("chat", message["id"]))
+        assert result["attachments"] == [{"type": "image", "url": url}]
+
     def test_image_url_block(self):
         from mcp_serve_plugin.bridge import _extract_attachments
         msg = {"content": [

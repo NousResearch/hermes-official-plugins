@@ -48,6 +48,13 @@ def test_climate_temperature_attribute_changes(field):
     assert "HVAC mode: 'heat'" in message
 
 
+def test_sensor_unit_conversion_preserves_previous_unit():
+    message = HomeAssistantAdapter._format_state_change(
+        "sensor.outdoor", {"state": "20", "attributes": {"unit_of_measurement": "°C"}},
+        {"state": "68", "attributes": {"unit_of_measurement": "°F"}})
+    assert "changed from 20°C to 68°F" in message
+
+
 def test_measured_climate_temperature_alone_is_not_an_event():
     assert HomeAssistantAdapter._format_state_change(
         "climate.example", {"state": "heat", "attributes": {"current_temperature": 20}},

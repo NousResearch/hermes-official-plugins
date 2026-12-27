@@ -1,12 +1,35 @@
 """Weixin media GETs recover from a truncated CDN response without hiding permanent failures."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
 from weixin_plugin import adapter as weixin
 
 aiohttp = pytest.importorskip("aiohttp")
+
+
+@pytest.mark.parametrize(("data", "ext", "mime"), [
+    (b"\x89PNG\r\n\x1a\n", ".png", "image/png"),
+    (b"GIF89a", ".gif", "image/gif"),
+    (b"RIFF\x10\x00\x00\x00WEBP", ".webp", "image/webp"),
+    (b"BM\x00\x00", ".bmp", "image/bmp"),
+    (b"\xff\xd8\xff\xe0", ".jpg", "image/jpeg"),
+])
+@pytest.mark.asyncio
+async def test_inbound_image_keeps_format(monkeypatch, data, ext, mime):
+    adapter = weixin.WeixinAdapter(
+        weixin.PlatformConfig(enabled=True, token="test-token", extra={"account_id": "test-account"})
+    )
+    adapter._poll_session = object()
+    monkeypatch.setattr(weixin, "_download_and_decrypt_media", AsyncMock(return_value=data))
+    cache = AsyncMock(return_value="cached")
+    monkeypatch.setattr(weixin, "cache_image_from_bytes_async", cache)
+    paths, types = [], []
+    await adapter._collect_media({"type": weixin.ITEM_IMAGE, "image_item": {"media": {}}}, paths, types)
+    cache.assert_awaited_once_with(data, ext)
+    assert types == [mime]
 
 
 class _Content:

@@ -971,7 +971,8 @@ class XChatAdapter(BasePlatformAdapter):
 
         text = message_text(event) or ""
         for url in self._shared_post_urls(event):
-            if url not in text:
+            # A longer numeric post ID can start with the entire shared URL.
+            if not re.search(re.escape(url) + r"(?![0-9])", text):
                 text = f"{text}\n{url}".strip()
         if not text and not media_urls:
             return False

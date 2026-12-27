@@ -290,7 +290,7 @@ _handle_spotify_playback = _dispatcher("spotify_playback", "get_state", {
     "previous": _pb_device_cmd("POST", "/me/player/previous"),
     "seek": _pb_required_param("/me/player/seek", "position_ms", int),
     "set_repeat": lambda c, a, act: _pb_cmd(c, a, act, "PUT", "/me/player/repeat", state=_pb_repeat_state(a)),
-    "set_shuffle": lambda c, a, act: _pb_cmd(c, a, act, "PUT", "/me/player/shuffle", state=str(_coerce_bool(a.get("state"))).lower()),
+    "set_shuffle": _pb_required_param("/me/player/shuffle", "state", lambda v: str(_coerce_bool(v)).lower()),
     "set_volume": _pb_required_param("/me/player/volume", "volume_percent", lambda v: max(0, min(100, int(v)))),
     "recently_played": _pb_recently_played,
 }, prepare_with_client=_prepare_default_device("spotify_playback"))

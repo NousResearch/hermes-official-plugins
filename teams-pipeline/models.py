@@ -12,8 +12,10 @@ ArtifactType = Literal["transcript", "recording", "call_record"]
 
 def _parse_datetime(value: Any) -> datetime | None:
     """Parse ISO-8601 (``Z`` accepted); naive values are assumed UTC, aware values keep their offset."""
-    if value is None or isinstance(value, datetime):
-        return value
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.utcoffset() is None else value
     text = str(value).strip()
     if not text:
         return None

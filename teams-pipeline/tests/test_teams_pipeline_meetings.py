@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,21 @@ from teams_pipeline_plugin.meetings import (
     download_transcript_text,
     resolve_meeting_reference,
 )
-from teams_pipeline_plugin.models import MeetingArtifact, TeamsMeetingRef
+from teams_pipeline_plugin.models import MeetingArtifact, TeamsMeetingRef, TeamsMeetingSummaryPayload
+
+
+def test_summary_treats_naive_meeting_times_as_utc():
+    end = datetime(2026, 3, 5, 15, 30, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    summary = TeamsMeetingSummaryPayload(
+        meeting_ref=TeamsMeetingRef(meeting_id="meeting-1"),
+        start_time=datetime(2026, 3, 5, 9),
+        end_time=end,
+    )
+
+    assert summary.end_time - summary.start_time == timedelta(hours=1)
+    assert summary.end_time.utcoffset() == end.utcoffset()
+    assert summary.to_dict()["start_time"] == "2026-03-05T09:00:00Z"
+    assert summary.to_dict()["end_time"] == "2026-03-05T10:00:00Z"
 
 
 class FakeGraphClient:

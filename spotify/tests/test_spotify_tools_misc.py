@@ -94,6 +94,12 @@ def test_repeat_validates_state(client):
     assert client.calls == [("PUT", "/me/player/repeat", {"state": "track", "device_id": None}, None)]
 
 
+def test_missing_shuffle_state_does_not_disable_shuffle(client):
+    result = spotify_tools._handle_spotify_playback({"action": "set_shuffle", "device_id": "dev"})
+    assert client.calls == []
+    assert _error(result) == "state is required for action='set_shuffle'"
+
+
 def test_shuffle_accepts_boolean_like_state(client):
     spotify_tools._handle_spotify_playback({"action": "set_shuffle", "state": "on"})
     spotify_tools._handle_spotify_playback({"action": "set_shuffle", "state": False})

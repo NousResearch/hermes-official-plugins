@@ -1526,6 +1526,22 @@ class TestApiRequestErrorHook:
         mod._TRACE_STATE[task_key] = state
         return gen, root
 
+    def test_turn_response_ends_root_after_tool_generation(self, monkeypatch):
+        mod = self._fresh_plugin()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
+        turn = dict(task_id="t", session_id="s", turn_id="s:t:turn1")
+        key = mod._trace_key(**turn)
+        gen, root = self._seed_state(mod, key)
+
+        mod.on_post_llm_call(**turn, api_call_count=1, api_request_id="req",
+                             assistant_tool_call_count=1)
+        assert gen.ended and not root.ended
+
+        # The turn finalizer supplies a response, not another API call number.
+        mod.on_post_llm_call(**turn, assistant_response="Stopped at the iteration limit")
+        assert root.ended
+        assert key not in mod._TRACE_STATE
+
     def test_retryable_error_closes_generation_keeps_turn(self, monkeypatch):
         mod = self._fresh_plugin()
         monkeypatch.setattr(mod, "_get_langfuse", lambda: object())

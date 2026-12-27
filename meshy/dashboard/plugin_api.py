@@ -591,8 +591,10 @@ _VARIANT = re.compile(r"[a-z0-9_]{1,40}")
 def _result_urls(row: dict) -> dict[str, str]:
     """``{format or format:clip: url}`` for any task: ``model_urls`` as-is, else its ``result`` files."""
     urls = row.get("model_urls")
-    if isinstance(urls, dict) and urls:
-        return {k: v for k, v in urls.items() if isinstance(v, str) and v}
+    if isinstance(urls, dict):
+        models = {k: v for k, v in urls.items() if isinstance(v, str) and v}
+        if models:
+            return models
     result = row.get("result")
     out: dict[str, str] = {}
     if not isinstance(result, dict):

@@ -258,6 +258,17 @@ def test_gallery_hides_expired_unsaved_assets_and_deduplicates_tasks(api, monkey
     assert result[0]["task_type"] == "image-to-image"
 
 
+def test_task_card_uses_rig_result_when_model_urls_are_empty(api, monkeypatch):
+    monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
+    row = {"type": "rig", "status": "SUCCEEDED", "model_urls": {"glb": "", "fbx": None},
+           "result": {"rigged_character_glb_url": "https://assets.meshy.ai/rig.glb"}}
+    monkeypatch.setattr(api, "_task", lambda task, key: row)
+
+    card = api.task_state(_TASK)
+    assert card["view_format"] == "glb"
+    assert card["has_files"] is True
+
+
 def test_gallery_dedup_prefers_owning_endpoint_animation_outputs(api, monkeypatch):
     monkeypatch.setattr(api, "_api_key", lambda: "offline-test-key")
     generic = {"id": _TASK, "type": "rig", "status": "SUCCEEDED", "created_at": 100,

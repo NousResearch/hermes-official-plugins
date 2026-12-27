@@ -899,6 +899,27 @@ class TestAdapterBehavior(unittest.TestCase):
         )
 
     @_clean_env()
+    def test_voice_note_keeps_audio_type_on_file_retry(self):
+        from io import BytesIO
+        from gateway.config import PlatformConfig
+        from feishu_plugin import adapter as feishu
+
+        adapter = feishu.FeishuAdapter(PlatformConfig())
+        adapter._client = Mock()
+        adapter._fetch_message_resource = AsyncMock(side_effect=[
+            SimpleNamespace(success=lambda: False),
+            SimpleNamespace(success=lambda: True, file=BytesIO(b"voice"),
+                            raw=SimpleNamespace(headers={"Content-Type": "application/octet-stream"})),
+        ])
+        with patch.object(feishu, "cache_audio_from_bytes_async", return_value="voice.ogg") as audio, \
+             patch.object(feishu, "cache_document_from_bytes_async", return_value="document"):
+            result = asyncio.run(adapter._download_feishu_message_resource(
+                message_id="om_voice", file_key="key", resource_type="audio", fallback_filename="",
+            ))
+        assert result == ("voice.ogg", "audio/ogg")
+        audio.assert_awaited_once_with(b"voice", ext=".ogg")
+
+    @_clean_env()
     def test_extract_post_message_downloads_embedded_resources(self):
         from gateway.config import PlatformConfig
         from feishu_plugin.adapter import FeishuAdapter

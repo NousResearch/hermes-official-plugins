@@ -114,8 +114,12 @@ if nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
     # ── 5. Verify MCP endpoint responds ──
     # GET /mcp reports the hub and its connected TouchDesigner instances.
     curl_rc=0
-    resp=$(curl -fs --max-time 3 --max-filesize 1048576 "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
-    if [[ "$curl_rc" -eq 0 ]]; then
+    # curl -f accepts redirects. Only trust a successful response from /mcp itself.
+    resp=$(curl -fs --max-time 3 --max-filesize 1048576 -w '\n%{http_code}' "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
+    if [[ "$curl_rc" -eq 0 && "${resp##*$'\n'}" != 2[0-9][0-9] ]]; then
+        hub_status=3
+    elif [[ "$curl_rc" -eq 0 ]]; then
+        resp=${resp%$'\n'*}
         hub_status=0
         python3 -I -c '
 import json, sys

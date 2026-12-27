@@ -98,6 +98,7 @@ def test_setup_active_hub_ready(tmp_path, td_running):
 @pytest.mark.parametrize(
     "status,body",
     [
+        (302, HUB),
         (404, b"Not Found"),
         (500, HUB),
         (200, b"unrelated page"),

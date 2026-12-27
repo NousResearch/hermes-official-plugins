@@ -18,7 +18,7 @@
 - With `extra_usage: ask` or `stop`, a refusal stands until the limit resets (#1115), and a changed mode or `extra_usage_reserve_percent` applies to the next message instead of up to 15 minutes later (#1084 by @vadimcomanescu).
 - An upstream that never finishes connecting fails after 30 s instead of holding a slot for the whole request timeout; on Windows the folder holding the system prompt is deleted once Claude Code has exited, and Claude Code is ended even when `taskkill` fails (#1115).
 - Windows: the background Claude Code update leaves an npm copy (`claude.cmd`) alone and logs the command that updates it safely. Before, it could take `claude.exe` away for good; a copy broken that way is repaired by its package's own installer the first time this version runs (#1099).
-- A picture whose label does not match its contents (a JPEG marked PNG) is sent with its real type, and one Claude cannot read becomes a short note. Before, one such picture failed every later message in the chat (#1024 by @Pybsama, #1020).
+- A picture whose label does not match its contents (a JPEG screenshot marked PNG) is sent with its real type, and one Claude cannot read becomes a short note. Before, one such picture in a tool result failed every later message in the chat (#1024 by @Pybsama, #1020).
 - A `CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND` that points at a removed Claude Code falls back to the installed `claude` for messages too, as setup already did (#1083 by @vadimcomanescu).
 - `/usage` no longer tells a working `claude setup-token` login to log in (#1095 by @0sahil).
 - The `claude --version` check no longer inherits Hermes' credentials (#1053 by @xxxkjing, #1046).

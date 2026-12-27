@@ -336,6 +336,19 @@ class TestCodexImport:
         return run_import("codex", codex_tree, hermes_home, execute=True)
 
 
+    def test_remote_http_headers(self, codex_tree, hermes_home):
+        (codex_tree / "config.toml").write_text(
+            '[mcp_servers.remote]\n'
+            'url = "https://example.org/mcp"\n'
+            'http_headers = { X-Region = "eu", Authorization = "Bearer private" }\n',
+            encoding="utf-8",
+        )
+        report = run_import("codex", codex_tree, hermes_home, execute=True)
+        config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+        assert config["mcp_servers"]["remote"]["headers"] == {"X-Region": "eu"}
+        assert "mcp_servers.remote.headers.Authorization" in json.dumps(report)
+        assert "Bearer private" not in json.dumps(report)
+
     def test_mcp_servers_from_config_toml(self, report, hermes_home):
         config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
         docs = config["mcp_servers"]["docs"]

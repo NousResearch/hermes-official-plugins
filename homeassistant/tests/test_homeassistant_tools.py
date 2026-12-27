@@ -705,6 +705,12 @@ ZOMBY_STATES = [
 
 
 class TestTargetedEntityIdFilter:
+    def test_empty_entity_ids_selects_nothing(self, monkeypatch):
+        _reset_filter_mirrors(monkeypatch)
+        result = _filter_and_summarize(ZOMBY_STATES, entity_ids=[])
+        assert result["count"] == 0
+        assert result["entities"] == []
+
     def test_entity_ids_returns_only_requested(self, monkeypatch):
         _reset_filter_mirrors(monkeypatch)
         result = _filter_and_summarize(ZOMBY_STATES, entity_ids=["climate.office", "sensor.kitchen_temp"])

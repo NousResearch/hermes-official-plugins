@@ -498,8 +498,8 @@ def _filter_and_summarize(
     allow, deny = _get_entity_filter_config()
     states = _apply_operator_filters(states, allow, deny)
 
-    id_filter = _normalize_id_list(entity_ids)
-    if id_filter:
+    if entity_ids is not None:
+        id_filter = _normalize_id_list(entity_ids)
         # An explicit entity list is the caller's precise intent — it supersedes
         # the broader domain/area/name filters.
         states = [s for s in states if s.get("entity_id", "") in id_filter]

@@ -388,6 +388,11 @@ class AgentImporter:
                                            tomllib.loads, Exception, record_missing=True)
         self.import_context_file(self.source_root / "AGENTS.md", "agents-md")
         mcp = config.get("mcp_servers")
+        if isinstance(mcp, dict):
+            for server in mcp.values():
+                if isinstance(server, dict) and "http_headers" in server:
+                    # Route Codex static headers through the shared secret filter.
+                    server["headers"] = server["http_headers"]
         self.import_mcp_servers(mcp if isinstance(mcp, dict) else {}, kind="mcp-servers")
         memories_dir = self.source_root / "memories"
         self._import_markdown_files(

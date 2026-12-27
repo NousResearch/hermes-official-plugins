@@ -938,10 +938,23 @@ def _transcode_silk_to_wav_bytes(silk_data: bytes, sample_rate: int = 24000) -> 
         return None
 
 
+def _inbound_image_format(data: bytes) -> tuple[str, str]:
+    # Native image items have no reliable filename. Match the cache's raster signatures.
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if data.startswith(b"BM"):
+        return ".bmp", "image/bmp"
+    return ".jpg", "image/jpeg"
+
+
 # Inbound media dispatch: item type -> (item key, download timeout, cache fn, mime or None (= guess from
 # file_name), log label). Cache fns are lambdas so monkeypatching the module names takes effect at call time.
 _INBOUND_MEDIA: dict[int, tuple[str, float, Callable[[bytes, str], Awaitable[str]], Optional[str], str]] = {
-    ITEM_IMAGE: ("image_item", 30.0, lambda data, _name: cache_image_from_bytes_async(data, ".jpg"), "image/jpeg", "image"),
+    ITEM_IMAGE: ("image_item", 30.0, lambda data, ext: cache_image_from_bytes_async(data, ext), "image/jpeg", "image"),
     ITEM_VIDEO: ("video_item", 120.0, lambda data, _name: cache_document_from_bytes_async(data, "video.mp4"), "video/mp4", "video"),
     ITEM_FILE: ("file_item", 60.0, lambda data, name: cache_document_from_bytes_async(data, name), None, "file"),
     ITEM_VOICE: ("voice_item", 60.0, lambda data, _name: cache_audio_from_bytes_async(data, ".silk"), "audio/silk", "voice"),
@@ -1335,6 +1348,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             data = await _download_and_decrypt_media(
                 self._poll_session, cdn_base_url=self._cdn_base_url, encrypted_query_param=media.get("encrypt_query_param"),
                 aes_key_b64=aes_key_b64, full_url=media.get("full_url"), timeout_seconds=timeout_seconds)
+            if item_key == "image_item":
+                ext, mime = _inbound_image_format(data)
+                return await cache_fn(data, ext), mime
             if item_key == "voice_item":
                 wav_data = await asyncio.to_thread(_transcode_silk_to_wav_bytes, data)
                 if wav_data is not None:

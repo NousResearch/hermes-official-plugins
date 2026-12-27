@@ -28,7 +28,7 @@ import json
 import logging
 import os
 import re
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 logger = logging.getLogger("hermes.mcp_serve.tools")
 
@@ -62,8 +62,9 @@ _JSON_TO_PY = {"string": str, "integer": int, "number": float, "boolean": bool, 
 def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict[str, type]]:
     """KEYWORD_ONLY signature + annotations from a JSON schema (optional params default to None).
 
-    The MCP SDK derives each tool's input schema from the handler's signature, so this is what makes
-    clients see the same parameters the Hermes model does."""
+    The SDK validates calls against this signature, not the schema published by list_tools."""
+    from pydantic import Field
+
     props = (schema or {}).get("properties") or {}
     required = set((schema or {}).get("required") or [])
     params, annots = [], {}
@@ -71,6 +72,8 @@ def _signature_from_schema(schema: dict | None) -> tuple[inspect.Signature, dict
         if pname.startswith("_"):
             continue
         py = _JSON_TO_PY.get((pspec or {}).get("type"), Any)
+        if py in (int, float) and ("minimum" in pspec or "maximum" in pspec):
+            py = Annotated[py, Field(ge=pspec.get("minimum"), le=pspec.get("maximum"))]
         ann, default = (py, inspect.Parameter.empty) if pname in required else (Optional[py], None)
         annots[pname] = ann
         params.append(inspect.Parameter(pname, inspect.Parameter.KEYWORD_ONLY, annotation=ann, default=default))

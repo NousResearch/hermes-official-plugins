@@ -24,7 +24,8 @@ def real_tools(monkeypatch, require_mcp_2_sdk):
 
     params = {"type": "object", "properties": {
         "query": {"type": "string", "description": "what to look for"},
-        "limit": {"type": "integer"}, "url": {"type": "string"}, "image_url": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        "url": {"type": "string"}, "image_url": {"type": "string"},
         "output_path": {"type": "string"}}, "required": ["query"]}
     defs = [{"type": "function", "function": {"name": n, "description": f"{n} desc", "parameters": params}}
             for n in ("web_search", "skills_list", "web_extract", "vision_analyze", "text_to_speech",
@@ -50,6 +51,21 @@ def test_tools_mode_adds_only_allowlisted_available_tools(real_tools):
     schema = listed["web_search"].input_schema  # Hermes' own schema, descriptions included
     assert schema["required"] == ["query"] and schema["properties"]["query"]["description"] == "what to look for"
     assert "output_path" not in listed["text_to_speech"].input_schema["properties"]
+
+
+def test_search_enforces_advertised_limit_bounds(real_tools):
+    from mcp.client import Client
+
+    server = bridge.create_mcp_server(tools_only=True)
+
+    async def check_limits():
+        async with Client(server) as client:
+            for limit in (0, 101, 1, 100):
+                result = await client.call_tool("web_search", {"query": "hermes", "limit": limit})
+                assert result.is_error == (limit in (0, 101))
+
+    asyncio.run(check_limits())
+    assert real_tools == [("web_search", {"query": "hermes", "limit": n}) for n in (1, 100)]
 
 
 def test_tools_mode_dispatches_through_handle_function_call(real_tools):

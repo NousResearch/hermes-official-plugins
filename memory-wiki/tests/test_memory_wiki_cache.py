@@ -519,7 +519,7 @@ def test_default_cache_bounds_cover_daily_window(memory_wiki_core, memory_wiki_c
     """Default unit cap covers _DAILY_SESSION_CAP so daily scans do not thrash by default (#678)."""
 
     assert memory_wiki_cache._DEFAULT_MAX_UNITS >= memory_wiki_core._DAILY_SESSION_CAP
-    assert memory_wiki_cache.CACHE_FILENAME == "session_units-v4.json"
+    assert memory_wiki_cache.CACHE_FILENAME == "session_units-v5.json"
 
 
 def test_concurrent_flush_does_not_overwrite_newer_sidecar_with_stale_snapshot(

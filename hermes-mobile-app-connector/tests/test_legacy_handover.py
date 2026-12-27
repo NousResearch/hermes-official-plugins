@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -100,8 +101,13 @@ class Profile:
         self.monkeypatch.setattr(self.adapter, "_post_notify",
                                  lambda relay_url, install_key, payload: self.sent.append(payload) or (200, "{}"))
         # Every Live Activity post of this plugin, whichever reporter makes it.
-        self.monkeypatch.setattr(module(".activity").Tracker, "_post_http",
-                                 lambda tracker, relay, snapshot: self.activity.append(snapshot))
+        self.activity_posted = threading.Event()
+
+        def record_activity(tracker, relay, snapshot):
+            self.activity.append(snapshot)
+            self.activity_posted.set()
+
+        self.monkeypatch.setattr(module(".activity").Tracker, "_post_http", record_activity)
         return self
 
     def registered(self, plugin=CONNECTOR):
@@ -182,6 +188,8 @@ def test_without_a_legacy_plugin_this_plugin_sends(hermes):
     assert registered.get("platform") == ["push"] and len(_device_tools(hermes)) == DEVICE_TOOLS
     assert hermes.push_owner() == CONNECTOR
     assert hermes.finish_turn() == CONNECTOR_SENDS
+    # finish_turn joins notification delivery, not the separate Live Activity worker.
+    assert hermes.activity_posted.wait(timeout=10)
     assert hermes.activity  # and it shows the turn on the Live Activity
 
 

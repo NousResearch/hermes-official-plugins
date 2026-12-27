@@ -133,6 +133,24 @@ class TestTabTools:
             assert result["success"] is False and "browser_navigate" in result["error"]
         assert camofox.calls("POST", "/tabs") == []
 
+    def test_snapshot_continues_server_window_from_navigation(self, camofox, monkeypatch):
+        route = camofox.route
+
+        def window(method, path, query, body):
+            if path == "/tabs/tab-1/snapshot":
+                if query.get("offset") == ["17800"]:
+                    return 200, {"snapshot": '- link "More" [e9]', "hasMore": False, "nextOffset": None}
+                return 200, {"snapshot": "first window", "hasMore": True, "nextOffset": 17800}
+            return route(method, path, query, body)
+
+        monkeypatch.setattr(camofox, "route", window)
+        nav = _j(t.browser_navigate("https://example.com", task_id="t1"))
+        assert nav["next_offset"] == 17800
+        assert _j(t.handle_snapshot({}, task_id="t1"))["next_offset"] == 17800
+        page = _j(t.handle_snapshot({"offset": nav["next_offset"]}, task_id="t1"))
+        assert "[e9]" in page["snapshot"]
+        assert "next_offset" not in page
+
     def test_snapshot(self, camofox):
         t.browser_navigate("https://example.com", task_id="t1")
         result = _j(t.browser_snapshot(task_id="t1"))

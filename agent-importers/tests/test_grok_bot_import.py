@@ -348,6 +348,24 @@ def test_imported_routine_delivers_to_the_configured_home_channel(tmp_path, monk
     assert _delivery_target(other) == "slack"
 
 
+def test_grok_bot_ignores_transcript_from_another_account(tmp_path, capsys):
+    cache = tmp_path / "AppData" / "Roaming" / "Grok Bot" / "sand-client-persistence"
+    cache.mkdir(parents=True)
+    prefix = "sand.client.slice.account"
+    _cache_blob(cache, f"{prefix}.u1.roster.last-roster", {
+        "rows": [{"id": "b1", "name": "Account Health"}]})
+    _cache_blob(cache, f"{prefix}.u2.transcript.replicas.b1", {"entries": [
+        {"event": {"type": "automation-changed", "action": "created",
+                   "automationId": "r1", "automationName": "Other account routine"}}]})
+
+    reply = tmp_path / "reply.json"
+    reply.write_text(json.dumps(EXPORT), encoding="utf-8")
+    _run(["grok-bot", "--source", str(reply), "-y"])
+    out = capsys.readouterr().out
+    assert "Account Health" in out
+    assert "Other account routine" not in out
+
+
 def test_the_grok_bot_apps_local_cache_flags_bots_and_routines_the_export_missed(tmp_path, capsys):
     """With the Grok Bot app installed, its cache (the app's own slice files: the Bot roster and a chat
     that created a routine) lists the Bots to export, and after the import names a routine the

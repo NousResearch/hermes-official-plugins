@@ -73,6 +73,8 @@ def _gate(name):
 
 RELAY_URL_RULE = pairing.RELAY_URL_RULE
 _refused_relay_urls = set()
+_unpaired_profiles_checked = set()
+_unpaired_profiles_lock = threading.Lock()
 
 
 def _relay_url_allowed(relay_url):
@@ -2158,6 +2160,29 @@ def _drain_deliveries():
             _delivery_queue.task_done()
 
 
+def _warn_if_only_another_profile_is_paired():
+    """Once per profile and process: say a dropped notification's profile is unpaired while another
+    profile of this install is paired. Never raises, never logs a key, URL, path or text."""
+    try:
+        home = pairing.active_home()
+        name = home.name if home.parent.name == "profiles" else "default"
+        if name in _unpaired_profiles_checked:
+            return
+        if pairing.resolve_relay_settings().url_refused or not pairing.other_profile_paired(home):
+            return  # a refused URL has its own warning; with no other pairing push was never set up
+        # Pairing changes nothing for a profile whose platforms.push is already set.
+        configured = all(pairing.relay_settings(pairing.configured_extra()))
+        with _unpaired_profiles_lock:
+            if name in _unpaired_profiles_checked:
+                return
+            _unpaired_profiles_checked.add(name)
+        if not configured:
+            logger.warning("Push notifications for profile '%s' are not delivered: it is not paired, "
+                           "though another profile is. Pair it from the app (Settings > Notifications).", name)
+    except Exception as error:
+        logger.debug("Could not check for an unpaired profile: %s", type(error).__name__)
+
+
 def _deliver_in_background(payload, relay=None):
     """POST from a daemon thread. Hooks fire inside the agent's own code path
     — an approval prompt, the end of a turn — and a slow relay must never
@@ -2166,6 +2191,8 @@ def _deliver_in_background(payload, relay=None):
     """
     relay_url, install_key = relay or _relay_settings()
     if not relay_url or not install_key:
+        if relay is None:  # Settings noted earlier can be another profile's (``_on_session_prompt``).
+            _warn_if_only_another_profile_is_paired()
         return
 
     global _delivery_worker

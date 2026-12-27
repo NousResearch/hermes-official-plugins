@@ -333,7 +333,8 @@ async def test_new_message_dispatched_after_backlog(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shared_post_url_appended_to_text(monkeypatch):
+@pytest.mark.parametrize("comment", ["thoughts?", "Compare https://x.com/someone/status/1234"])
+async def test_shared_post_url_appended_to_text(monkeypatch, comment):
     """A post shared into the chat arrives as an attachment the media path
     ignores (no media_hash_key). Its URL must reach the agent, or the typed
     comment arrives with no referent."""
@@ -349,7 +350,7 @@ async def test_shared_post_url_appended_to_text(monkeypatch):
         "sender_id": "111",
         "conversation_id": "111:999",
         "content": {
-            "text": "thoughts?",
+            "text": comment,
             "content_type": "Text",
             "sent_from": "SHARE_SHEET",
             "attachments": [{"post": {
@@ -362,7 +363,7 @@ async def test_shared_post_url_appended_to_text(monkeypatch):
     await adapter._poll_conversation("111-999")
 
     assert len(captured) == 1
-    assert captured[0].text == f"thoughts?\n{url}"
+    assert captured[0].text == f"{comment}\n{url}"
 
 
 @pytest.mark.asyncio

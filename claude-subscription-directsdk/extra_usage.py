@@ -208,6 +208,16 @@ def reserve_percent(setting):
     return percent
 
 
+def _any_limit_full(limits):
+    """Whether any limit in a ``get_usage`` body is full, one model's own included, in each place Claude Code reports
+    them: ``limits``, ``model_scoped`` (0-100 percents) and the legacy per-window keys."""
+    rows = lambda name: [r for r in (limits.get(name) if isinstance(limits.get(name), list) else ()) if isinstance(r, dict)]
+    used = [usage_percent(row.get("percent")) for row in rows("limits")]
+    used += [usage_percent(row.get("utilization")) for row in rows("model_scoped")]
+    used += [window_percent(limits.get(name)) for name in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")]
+    return any(percent is not None and percent >= 100 for percent in used)
+
+
 def observe_usage(key, limits, threshold=100.0):
     """Feed a ``get_usage`` ``rate_limits`` body and return ``(using_overage, resets_at)``: spilling means extra
     usage is on and an account-wide plan window is full. ``threshold`` below 100 stops before the wall (#398)."""
@@ -224,8 +234,7 @@ def observe_usage(key, limits, threshold=100.0):
     # The full window that reopens last is the one that holds the account.
     using, resets_at, window = _spilling_window(windows, overage_allowed, threshold)
     known = _standing(key) if overage_allowed and not using else None
-    if known and any(isinstance(entry, dict) and (usage_percent(entry.get("percent")) or 0) >= 100
-                     for entry in (limits.get("limits") if isinstance(limits.get("limits"), list) else ())):
+    if known and _any_limit_full(limits):
         return True, known["resets_at"]  # spilling on one model's own limit, which the account-wide windows do not show
     _record(key, using, resets_at, window=window, raw_using=False,
             overage_allowed=overage_allowed, windows=windows, full_snapshot=True, threshold=threshold)

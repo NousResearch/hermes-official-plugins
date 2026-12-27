@@ -44,9 +44,19 @@ def test_a_turn_that_began_under_the_limit_does_not_lift_the_refusal(mode):
     assert not sends(policy)
 
 
-def test_looking_at_usage_does_not_lift_a_refusal_for_one_models_own_limit():
+ROOM = answer(("session", 20), ("weekly_all", 50))
+
+
+@pytest.mark.parametrize("body", [
+    answer(("session", 20), ("weekly_all", 50), ("weekly_scoped", 100)),
+    {**ROOM, "model_scoped": [{"display_name": "Fable", "utilization": 100, "resets_at": eu._iso(RESET)}]},
+    {"extra_usage": {"is_enabled": True}, "five_hour": {"utilization": .2}, "seven_day_opus": {"utilization": 1.0}},
+], ids=["limits", "model_scoped", "legacy"])
+def test_looking_at_usage_does_not_lift_a_refusal_for_one_models_own_limit(body):
+    eu.observe_usage("account", body)
+    assert sends(STOP)  # a full model limit alone never starts a refusal
     eu.observe("account", {**OVER, "window": "seven_day_opus"}, STOP)
-    eu.observe_usage("account", answer(("session", 20), ("weekly_all", 50), ("weekly_scoped", 100)))
+    eu.observe_usage("account", body)
     assert not sends(STOP)
 
 

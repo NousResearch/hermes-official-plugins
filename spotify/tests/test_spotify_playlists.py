@@ -73,6 +73,12 @@ def test_get_is_unchanged(monkeypatch):
     assert client.calls == [("GET", "/playlists/3lK9HyA9p04GNo4UcjuKvP", {"market": None}, None)]
 
 
+def test_add_items_preserves_repeated_tracks_in_order(monkeypatch):
+    uris = ["spotify:track:first", "spotify:track:second", "spotify:track:first"]
+    client, _ = _playlists(monkeypatch, action="add_items", playlist_id="mix", uris=uris, position=3)
+    assert client.calls == [("POST", "/playlists/mix/items", None, {"uris": uris, "position": 3})]
+
+
 def test_items_is_in_the_schema():
     props = spotify_tools.SPOTIFY_PLAYLISTS_SCHEMA["parameters"]["properties"]
     assert "items" in props["action"]["enum"]

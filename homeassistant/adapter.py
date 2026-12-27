@@ -175,7 +175,7 @@ _DOMAIN_TEMPLATES = {
         "[Home Assistant] {name}: HVAC mode changed from "
         "'{old}' to '{new}' (current: {temp}, target: {target})"
     ),
-    "sensor": "[Home Assistant] {name}: changed from {old}{unit} to {new}{unit}",
+    "sensor": "[Home Assistant] {name}: changed from {old}{old_unit} to {new}{unit}",
     "binary_sensor": "[Home Assistant] {name}: {new_trig} (was {old_trig})",
     "light": _TURNED,
     "switch": _TURNED,
@@ -807,10 +807,12 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         if domain in {"switch", "light", "fan", "binary_sensor"} and (
                 old_val not in {"on", "off"} or new_val not in {"on", "off"}):
             template = _DEFAULT_TEMPLATE
+        unit = attrs.get("unit_of_measurement", "")
+        old_unit = ((old_state or {}).get("attributes") or {}).get("unit_of_measurement", unit)
         return template.format(
             name=attrs.get("friendly_name", entity_id), entity_id=entity_id, old=old_val, new=new_val,
             temp=attrs.get("current_temperature", "?"), target=attrs.get("temperature", "?"),
-            unit=attrs.get("unit_of_measurement", ""), on_off="on" if new_val == "on" else "off",
+            old_unit=old_unit, unit=unit, on_off="on" if new_val == "on" else "off",
             new_trig=_TRIGGERED[new_val == "on"], old_trig=_TRIGGERED[old_val == "on"])
 
     # -- Outbound messaging -------------------------------------------------

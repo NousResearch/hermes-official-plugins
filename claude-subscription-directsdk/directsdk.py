@@ -1242,8 +1242,10 @@ class Client:
         # rebuilds this client with the next row after a usage limit, so one client keeps one login.
         self._login = pool_login(api_key)
         self._rejected_console_key = is_console_api_key(api_key)
-        # Hermes snapshots routing metadata from client-shaped objects; this is not a credential.
-        self.api_key = 'external-process'
+        # Keep the pooled row's key on ``api_key`` so core's auxiliary failure recovery (`_failure_pool` ->
+        # `mark_exhausted_and_rotate(api_key_hint=...)`) benches the login that actually hit a limit; unpooled
+        # clients and rejected Console keys keep the non-credential placeholder.
+        self.api_key = api_key.strip() if self._login is not None else 'external-process'
         self.base_url = 'process://claude-subscription-directsdk-experimental'
         self.env = dict(env) if env is not None else None
         source_env = self.env if self.env is not None else os.environ

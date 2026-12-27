@@ -471,11 +471,11 @@ def pool_login(api_key):
     """``("token", value)`` or ``("config_dir", path)`` for a pooled login, else None (no pool row)."""
     if not isinstance(api_key, str):
         return None
-    if api_key.startswith(CONFIG_DIR_KEY_PREFIX) and api_key[len(CONFIG_DIR_KEY_PREFIX):].strip():
-        return "config_dir", api_key[len(CONFIG_DIR_KEY_PREFIX):].strip()
-    token = api_key.strip()
-    if token.startswith(TOKEN_KEY_PREFIX) and not token.startswith(CONSOLE_API_KEY_PREFIX):
-        return "token", token
+    raw = api_key.strip()
+    if raw.startswith(CONFIG_DIR_KEY_PREFIX) and raw[len(CONFIG_DIR_KEY_PREFIX):].strip():
+        return "config_dir", raw[len(CONFIG_DIR_KEY_PREFIX):].strip()
+    if raw.startswith(TOKEN_KEY_PREFIX) and not raw.startswith(CONSOLE_API_KEY_PREFIX):
+        return "token", raw
     return None
 
 

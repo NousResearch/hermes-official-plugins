@@ -42,7 +42,7 @@ def test_a_pooled_login_is_the_only_login_the_child_sees(profile, tmp_path, kind
         client.close()
     expected = {NATIVE_DIR: work} if kind == "config_dir" else {TOKEN_ENV: "sk-ant-oat01-pooled"}
     assert [json.loads(line) for line in capture.read_text().splitlines()] == [expected]
-    assert client.api_key == "external-process"  # the row never becomes a routing attribute core snapshots
+    assert client.api_key == row  # core's auxiliary failure recovery matches this against pool entries
 
 
 FAKE_STATUS = r"""
@@ -491,3 +491,175 @@ def test_a_folder_signed_in_to_the_default_login_account_is_refused(profile, tmp
         add(tmp_path / "account-2")
     assert "same Claude account (default@example.invalid) as login #1" in str(same.value)
     assert len(load_pool(PLUGIN_NAME).entries()) == 2
+
+
+def test_client_api_key_keeps_pooled_login_and_hides_unpooled_or_console_key(profile, tmp_path):
+    # #1113: pooled rows stay on client.api_key (trimmed) so core's auxiliary failure recovery can attribute
+    # 429/401/billing failures to the row that ran; unpooled placeholders and rejected Console API keys never
+    # replace the 'external-process' placeholder. Core snapshots/caches/repr stay secret-free.
+    import directsdk
+    from agent.aux_accounting import ServingCredential
+    from agent.auxiliary_client import _client_cache_key
+
+    work = str(tmp_path / "claude-work")
+    token = "sk-ant-oat01-" + "p" * 24
+    dir_row = "claude-config-dir:" + work
+    console_key = "sk-ant-api03-" + "c" * 24
+
+    for raw, expected in (
+        (token, token),
+        (f"  {token}  ", token),
+        (dir_row, dir_row),
+        (f"  {dir_row}  ", dir_row),
+        (None, "external-process"),
+        ("", "external-process"),
+        ("   ", "external-process"),
+        ("external-process", "external-process"),
+        (PLUGIN_NAME, "external-process"),
+        (console_key, "external-process"),
+        (f"  {console_key}  ", "external-process"),
+    ):
+        client = directsdk.Client(api_key=raw)
+        try:
+            assert client.api_key == expected, raw
+            assert token not in repr(client)
+            assert console_key not in repr(client)
+        finally:
+            client.close()
+
+    pooled_client = directsdk.Client(api_key=token)
+    try:
+        serving = ServingCredential.of(pooled_client)
+        assert serving is not None
+        assert token not in repr(serving)
+        cache_key = _client_cache_key(PLUGIN_NAME, async_mode=False, api_key=token, model="sonnet")
+        assert token not in repr(cache_key)
+    finally:
+        pooled_client.close()
+
+
+AUX_POOL_FAKE = r"""
+import json, os, sys
+first_login = os.environ['FIRST_LOGIN']
+kind = os.environ['LOGIN_KIND']
+reset = int(os.environ['LIMIT_RESET'])
+seen = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '') if kind == 'token' else os.environ.get('CLAUDE_CONFIG_DIR', '')
+with open(os.environ['ATTEMPTS_FILE'], 'a', encoding='utf-8') as fh:
+    fh.write(seen + '\n')
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('shouldQuery') is False:
+        print(json.dumps({'type': 'result', 'num_turns': 0}), flush=True)
+        continue
+    break
+is_first = (seen == first_login if kind == 'token'
+            else os.path.normcase(os.path.abspath(seen)) == os.path.normcase(os.path.abspath(first_login)))
+if is_first:
+    print(json.dumps({'type': 'rate_limit_event',
+                      'rate_limit_info': {'status': 'rejected', 'rateLimitType': 'five_hour', 'resetsAt': reset}}),
+          flush=True)
+    print(json.dumps({'type': 'assistant', 'error': 'rate_limit',
+                      'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': "You've hit your session limit"}]}}),
+          flush=True)
+    print(json.dumps({'type': 'stream_event', 'event': {'type': 'message_stop'}}), flush=True)
+    print(json.dumps({'type': 'result', 'subtype': 'error', 'is_error': True, 'num_turns': 1,
+                      'usage': {'input_tokens': 0, 'output_tokens': 0}}), flush=True)
+    sys.exit(0)
+print(json.dumps({'type': 'assistant',
+                  'message': {'id': 'msg-2', 'role': 'assistant',
+                              'content': [{'type': 'text', 'text': 'second-login-ok'}]}}), flush=True)
+print(json.dumps({'type': 'stream_event', 'event': {'type': 'message_stop'}}), flush=True)
+print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1,
+                  'usage': {'input_tokens': 5, 'output_tokens': 3}}), flush=True)
+"""
+
+
+@pytest.mark.parametrize("kind", ["config_dir", "token"])
+def test_auxiliary_plan_limit_429_benches_failed_pooled_login_and_rotates(profile, tmp_path, monkeypatch, caplog, kind):
+    # #1113: when an auxiliary call hits a plan-limit 429 on a pooled Claude login, core's _failure_pool reads
+    # client.api_key to bench that row and rotate to the next login. Previously client.api_key was 'external-process',
+    # so core logged "matched no ... entry; rotating without marking any credential exhausted" and left the spent
+    # login selectable.
+    import logging
+    import time
+    from agent import auxiliary_client as aux
+    from agent.credential_pool import AUTH_TYPE_OAUTH, STATUS_EXHAUSTED, PooledCredential, load_pool
+
+    login_pool = sys.modules[profile.auth_handler.__module__]
+    if not login_pool.pool_supported():
+        pytest.skip("core without the external-process pool seam refuses every add")
+
+    if kind == "config_dir":
+        first_val, second_val = str(tmp_path / "login-first"), str(tmp_path / "login-second")
+        for folder in (first_val, second_val):
+            os.makedirs(folder, exist_ok=True)
+        first_key, second_key = "claude-config-dir:" + first_val, "claude-config-dir:" + second_val
+        source = "manual:claude_config_dir"
+    else:
+        first_val = first_key = "sk-ant-oat01-" + "a" * 24
+        second_val = second_key = "sk-ant-oat01-" + "b" * 24
+        source = "manual:claude_setup_token"
+
+    pool = load_pool(PLUGIN_NAME)
+    pool.add_entry(PooledCredential(
+        provider=PLUGIN_NAME, id="row-first", label="first", auth_type=AUTH_TYPE_OAUTH, priority=0,
+        source=source, access_token=first_key, base_url=f"process://{PLUGIN_NAME}"))
+    pool.add_entry(PooledCredential(
+        provider=PLUGIN_NAME, id="row-second", label="second", auth_type=AUTH_TYPE_OAUTH, priority=1,
+        source=source, access_token=second_key, base_url=f"process://{PLUGIN_NAME}"))
+
+    reset = int(time.time()) + 3 * 3600
+    attempts = tmp_path / "attempts.txt"
+    script = tmp_path / "aux_native.py"
+    script.write_text(AUX_POOL_FAKE, encoding="utf-8")
+
+    monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", sys.executable)
+    monkeypatch.setenv("FIRST_LOGIN", first_val)
+    monkeypatch.setenv("LOGIN_KIND", kind)
+    monkeypatch.setenv("LIMIT_RESET", str(reset))
+    monkeypatch.setenv("ATTEMPTS_FILE", str(attempts))
+    monkeypatch.setattr(profile, "process_args", (str(script),))
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    for var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        monkeypatch.delenv(var, raising=False)
+
+    main_runtime = {
+        "provider": PLUGIN_NAME,
+        "model": "sonnet",
+        "base_url": f"process://{PLUGIN_NAME}",
+        "api_key": first_key,
+    }
+    caplog.set_level(logging.INFO, logger="agent.credential_pool")
+    aux._evict_cached_clients(PLUGIN_NAME)
+    try:
+        response = aux.call_llm(
+            provider=PLUGIN_NAME,
+            model="sonnet",
+            main_runtime=main_runtime,
+            messages=[{"role": "user", "content": "approve?"}],
+            timeout=20,
+        )
+    finally:
+        aux._evict_cached_clients(PLUGIN_NAME)
+
+    assert response.choices[0].message.content == "second-login-ok"
+    tried = attempts.read_text(encoding="utf-8").splitlines()
+    if kind == "config_dir":
+        norm = lambda p: os.path.normcase(os.path.abspath(p))
+        tried = [norm(p) for p in tried]
+        expected_first, expected_second = norm(first_val), norm(second_val)
+    else:
+        expected_first, expected_second = first_val, second_val
+    assert len(tried) >= 2
+    assert set(tried[:-1]) == {expected_first}
+    assert tried[-1] == expected_second
+
+    reloaded = load_pool(PLUGIN_NAME)
+    rows = {row.label: row for row in reloaded.entries()}
+    assert rows["first"].last_status == STATUS_EXHAUSTED
+    assert rows["first"].last_error_code == 429
+    assert rows["first"].last_error_reset_at == pytest.approx(reset, abs=5)
+    assert rows["second"].last_status != STATUS_EXHAUSTED
+    assert reloaded.peek().label == "second"
+    assert "matched no" not in caplog.text
+    assert "marking first exhausted" in caplog.text

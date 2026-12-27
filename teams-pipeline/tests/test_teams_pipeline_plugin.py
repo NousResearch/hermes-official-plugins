@@ -74,6 +74,38 @@ def test_runtime_config_uses_existing_teams_platform_settings():
     }
 
 
+def test_runtime_config_keeps_pipeline_teams_delivery_overrides():
+    from teams_pipeline_plugin.runtime import build_pipeline_runtime_config
+
+    gateway_config = GatewayConfig(
+        platforms={
+            Platform("teams"): PlatformConfig(
+                enabled=True,
+                extra={
+                    "delivery_mode": "graph",
+                    "chat_id": "platform-chat",
+                    "team_id": "team-1",
+                    "meeting_pipeline": {
+                        "teams_delivery": {
+                            "mode": "incoming_webhook",
+                            "incoming_webhook_url": "https://hook.example/pipeline",
+                            "chat_id": "summary-chat",
+                        },
+                    },
+                },
+            )
+        }
+    )
+
+    teams_delivery = build_pipeline_runtime_config(gateway_config)["teams_delivery"]
+
+    assert teams_delivery["mode"] == "incoming_webhook"
+    assert teams_delivery["incoming_webhook_url"] == "https://hook.example/pipeline"
+    assert teams_delivery["chat_id"] == "summary-chat"
+    assert teams_delivery["team_id"] == "team-1"
+    assert teams_delivery["enabled"] is True
+
+
 @pytest.mark.anyio
 async def test_bind_adapter_attaches_scheduler(monkeypatch, tmp_path):
     from teams_pipeline_plugin import runtime as runtime_module

@@ -38,14 +38,14 @@ try:
     from . import cli_facts, extra_usage, selftest
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from .process_tree import kill_process_tree, own_process_group
+    from .process_tree import kill_process_tree, own_process_group, unreaped
 except ImportError:
     import cli_facts
     import extra_usage
     import selftest
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from process_tree import kill_process_tree, own_process_group
+    from process_tree import kill_process_tree, own_process_group, unreaped
 try:
     from agent.secret_scope import UnscopedSecretError
 except ImportError:  # a core without per-profile secret scopes never raises it
@@ -72,12 +72,15 @@ OVERRIDE_ENV = "CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND"
 def missing_hint(command, env):
     """Why no Claude Code resolves: a pinned CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND that points nowhere is named (the CLI
     moved between installs, #164760; the pin is never second-guessed while it resolves), with the install step."""
-    pinned = (env.get(OVERRIDE_ENV) or "").strip() if not command else ""
+    pinned = (env.get(OVERRIDE_ENV) or "").strip()
+    if command and list(command)[0] != pinned:  # the request path hands over the pin itself as its command
+        pinned = ""
     if pinned:
         # Only reached when `claude` does not resolve either (``_resolve`` falls back to it past a dead pin).
-        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. Claude Code is not installed where Hermes "
-                f"runs either: remove it from {_hermes_env_file()} (or point it at the new path), or "
-                f"{INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
+        # A request hands the pin over as its command and never looks for that other `claude`.
+        lead = "Remove" if command else "Claude Code is not installed where Hermes runs either: remove"
+        return (f"{OVERRIDE_ENV} points at {pinned}, which isn't there. {lead} it from {_hermes_env_file()} "
+                f"(or point it at the new path), or {INSTALL_STEP[0].lower()}{INSTALL_STEP[1:]}")
     return INSTALL_HINT
 
 
@@ -199,6 +202,15 @@ def _cached_cli_version(exe, env=None):
     return _cli_versions.get((os.path.realpath(exe), stat.st_mtime_ns, stat.st_size))
 
 
+def _version_env(env):
+    """The env for the ``--version`` probe: PATH/HOME, proxies and the CA settings, none of Hermes' credentials.
+
+    The probe only needs to start the binary, not a login or a backend override, so it gets a scrubbed copy of
+    ``env``; the caller's mapping is left as it was (#1046).
+    """
+    return scrub_hermes_internal_env(drop_api_credentials(dict(env)))
+
+
 def _cli_version(exe, env):
     """``(major, minor, patch)`` from ``<exe> --version``, or None when it cannot be read. Cached per binary
     (path, mtime, size), since every turn resolves the CLI and `claude update` replaces the file."""
@@ -210,7 +222,7 @@ def _cli_version(exe, env):
     if key not in _cli_versions:
         try:
             out = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=5, env=env, **no_window_kwargs()).stdout
+                                 errors="replace", timeout=5, env=_version_env(env), **no_window_kwargs()).stdout
         except (OSError, subprocess.SubprocessError):
             return None  # not cached: a transient failure is asked again next time
         match = re.search(r"(\d+)\.(\d+)\.(\d+)", out or "")
@@ -289,10 +301,16 @@ BACKEND_SWITCHES = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE
 API_CREDENTIAL_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY")
 # A secret source's bootstrap token (`secrets.onepassword` reads `OP_SERVICE_ACCOUNT_TOKEN`, `secrets.bitwarden`
 # `BWS_ACCESS_TOKEN`) unlocks every other secret in the vault. Core keeps it out of every child it spawns
-# (Tier 1 in `tools/environments/local_env_policy.py`); this plugin builds its child env from `os.environ`
+# (Tier 1 in `terminal_backends/local_env_policy.py`); this plugin builds its child env from `os.environ`
 # itself, so it drops the same names. Claude Code never reads them. The names stay listed for a core
 # without the secret-source registry.
 SECRET_SOURCE_BOOTSTRAP_ENV = ("OP_SERVICE_ACCOUNT_TOKEN", "BWS_ACCESS_TOKEN")
+# 1Password's other ways into the vault: the Connect server login and the session tokens `op signin` exports
+# (`OP_SESSION`, `OP_SESSION_<account>`; the account part is open-ended, so the prefix is matched). Core strips
+# them from every child as Tier 1 (`_is_op_vault_auth` in `local_env_policy.py`), but the scrub below checks only
+# `_ALWAYS_STRIP_FOLDED`, which does not list them. Claude Code never reads them.
+OP_VAULT_AUTH_ENV = ("OP_CONNECT_HOST", "OP_CONNECT_TOKEN", "OP_SESSION")
+OP_VAULT_AUTH_ENV_PREFIX = "OP_SESSION_"
 
 
 def secret_source_bootstrap_env():
@@ -307,9 +325,14 @@ def secret_source_bootstrap_env():
 
 
 def drop_api_credentials(env):
-    """Drop, in place, what Claude Code must not inherit from Hermes: API keys and secret-source bootstrap tokens."""
+    """Drop, in place, what Claude Code must not inherit from Hermes: API keys, secret-source bootstrap tokens
+    and 1Password's Connect and `op signin` logins."""
     for key in (*API_CREDENTIAL_ENV, *secret_source_bootstrap_env()):
         env.pop(key, None)
+    for key in list(env):
+        upper = key.upper()
+        if upper in OP_VAULT_AUTH_ENV or upper.startswith(OP_VAULT_AUTH_ENV_PREFIX):
+            del env[key]
     return env
 
 
@@ -322,17 +345,23 @@ def scrub_hermes_internal_env(env, keep=()):
     Hermes loads the launch profile's ``.env`` into ``os.environ``, and a multiplexed gateway serves
     every profile from that one process, so any other credential in it - a custom endpoint's
     ``key_env``, ``HERMES_CUSTOM_*``/``HERMES_PROVIDER_*`` keys, ``GATEWAY_RELAY_*`` auth, Tier-1
-    infrastructure and other-provider credentials - would reach every child this plugin spawns.
+    infrastructure and other-provider credentials - would reach a child spawned with that environment.
     The child needs none of it: its login, PATH/HOME, proxy and CA settings and the plugin's own
-    flags all pass. The rules are core's spawn policy (``tools/environments/local_env_policy.py``);
-    on a core without that module the environment passes unchanged. ``keep`` names (case-folded)
+    flags all pass. The rules are core's spawn policy (``terminal_backends/local_env_policy.py``);
+    older cores have the module at ``tools/environments``, and on a core without it (or without the names
+    imported below) the environment passes unchanged. ``keep`` names (case-folded)
     survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
     overrides off the child, so a probe keeps those and the relay replaces the base URL.
     """
     try:
-        from tools.environments.local_env_policy import (
-            _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
-            _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
+        try:  # terminal_backends.local_env_policy since Hermes 0.23.6
+            from terminal_backends.local_env_policy import (
+                _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
+                _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
+        except ModuleNotFoundError:
+            from tools.environments.local_env_policy import (
+                _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
+                _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
     except ImportError as error:
         # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
         global _scrub_unavailable_logged
@@ -1024,15 +1053,27 @@ def _refresh_in_flight(env):
         return False
 
 
-_probes = set()
+def refresh_in_flight(env):
+    return env is not None and _refresh_in_flight(env)
+
+
+def wait_out_refresh(env, running):
+    """Wait while ``running()`` and a live Claude Code holds the refresh lock, for at most the lock's stale window."""
+    settle = time.monotonic() + _REFRESH_LOCK_STALE_S
+    while running() and _refresh_in_flight(env) and time.monotonic() < settle:
+        time.sleep(0.1)
+
+
+_probes = {}  # process -> the env it runs with
 _probes_lock = threading.Lock()
 _reaper_registered = False
 
 
 def _reap_probes():
     with _probes_lock:
-        live = tuple(_probes)
-    for process in live:
+        live = tuple(_probes.items())
+    for process, env in live:
+        wait_out_refresh(env, lambda: unreaped(process))  # as _probe does before it kills
         kill_process_tree(process)
         try:
             process.wait(timeout=5)
@@ -1061,7 +1102,7 @@ def _probe(argv, *, input, env, timeout, prefix):
                                    text=True, encoding="utf-8", errors="replace", cwd=scratch.name, env=env,
                                    **own_process_group())
         with _probes_lock:
-            _probes.add(process)
+            _probes[process] = env
         # Not communicate(): it reaps the leader, and once reaped its group id no longer proves the group is ours,
         # so a launcher that exited first would leave the real CLI running.
         try:
@@ -1095,7 +1136,7 @@ def _probe(argv, *, input, env, timeout, prefix):
             except subprocess.TimeoutExpired:
                 pass
             with _probes_lock:
-                _probes.discard(process)
+                _probes.pop(process, None)
         scratch.cleanup()
 
 
@@ -1407,8 +1448,17 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
         return None, str(error)
     limits, reason = _ask_usage(resolved, child, env, upstream, timeout)
     if limits is not None:
-        extra_usage.observe_usage(extra_usage.account_key(child), limits)
+        extra_usage.observe_usage(extra_usage.account_key(child), limits, threshold=extra_usage.reserve_percent(_setting))
     return limits, reason
+
+
+def last_reported_windows(login=None):
+    """The plan windows this process last saw on a reply for the login ``/usage`` asks about (``extra_usage.last_windows``)."""
+    try:
+        child = _child_env(dict(os.environ), login=login)
+    except (UnscopedSecretError, ClaudeCodeLoggedOut):
+        return None
+    return extra_usage.last_windows(extra_usage.account_key(child))
 
 
 def _ask_usage(resolved, child, exported, upstream, timeout):
@@ -1443,7 +1493,7 @@ def _ask_usage(resolved, child, exported, upstream, timeout):
     if isinstance(limits, dict):
         return limits, None
     if not body.get("rate_limits_available"):
-        return None, NO_LOGIN_USAGE
+        return None, TOKEN_LOGIN_USAGE if child.get(OAUTH_TOKEN_ENV) else NO_LOGIN_USAGE
     if child.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         # Measured on 2.1.302: with nonessential traffic off the CLI answers rate_limits: null.
         return None, "Claude Code skips the usage fetch with nonessential traffic off (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is exported)"
@@ -1601,8 +1651,11 @@ def relay(upstream, timeout, **kwargs):
     return Admission(upstream.url, timeout, proxy=upstream.proxy, context=upstream.context, **kwargs)
 
 
-# What the usage probe says when Claude Code reports no plan limits for the login; a token login answers the same.
+# What the usage probe says when Claude Code reports no plan limits for the login. It answers the same for no login
+# and for a working token login (#1062), so the child's env tells the two apart.
 NO_LOGIN_USAGE = "no Claude subscription login found (run `claude` and log in)"
+TOKEN_LOGIN_USAGE = ("Claude Code reports no plan limits for a `claude setup-token` login (CLAUDE_CODE_OAUTH_TOKEN); "
+                     "see them at https://claude.ai/settings/usage")
 
 
 def check_extra_usage(resolved, env, upstream, timeout=8):

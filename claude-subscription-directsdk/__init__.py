@@ -139,6 +139,13 @@ def usage_windows(payload):
     return windows, _usage_details(payload, windows)
 
 
+def reported_windows(windows):
+    """``extra_usage.last_windows`` rows as /usage windows, labelled and scoped like ``get_usage``'s."""
+    return [_window(name in LEGACY_MODEL_WINDOWS, label=label, used_percent=windows[name][0],
+                    reset_at=datetime.fromtimestamp(windows[name][1], timezone.utc))
+            for name, label in LEGACY_WINDOWS if name in windows]
+
+
 def _client_command(kwargs):
     """The command a client built from ``kwargs`` runs (``directsdk.Client``: command + args), or None for its default."""
     command = kwargs.get('command')
@@ -242,9 +249,19 @@ class ClaudeOAuthDirectSDKProfile(ProviderProfile):
         """`/usage` plan limits, asked of Claude Code itself; every failure is an `Unavailable:` line, never a raise."""
         from agent.account_usage import AccountUsageSnapshot
         # The pooled login core is on for this profile (`api_key`), so /usage shows that account's windows.
-        limits, reason = _directsdk_setup.fetch_usage(login=_directsdk_setup.pool_login(api_key))
+        login = _directsdk_setup.pool_login(api_key)
+        limits, reason = _directsdk_setup.fetch_usage(login=login)
+        source, fetched_at = 'claude_code_get_usage', datetime.now(timezone.utc)
         windows, details = usage_windows(limits) if limits is not None else ((), ())
-        return AccountUsageSnapshot(provider=self.name, source='claude_code_get_usage', fetched_at=datetime.now(timezone.utc),
+        if limits is None and reason == _directsdk_setup.TOKEN_LOGIN_USAGE:
+            # Claude Code withholds a token login's limits here but reports them with every reply (#1096).
+            last = _directsdk_setup.last_reported_windows(login)
+            if last is None:
+                reason += '. In a chat, /usage shows the limits that came with the last reply'
+            else:
+                source, reason, fetched_at = 'claude_code_rate_limit_event', None, datetime.fromtimestamp(last[0], timezone.utc)
+                windows, details = reported_windows(last[1]), (f'As of {fetched_at.astimezone():%Y-%m-%d %H:%M}, from the last reply',)
+        return AccountUsageSnapshot(provider=self.name, source=source, fetched_at=fetched_at,
                                     title='Claude plan limits', windows=tuple(windows), details=tuple(details),
                                     unavailable_reason=reason)
 

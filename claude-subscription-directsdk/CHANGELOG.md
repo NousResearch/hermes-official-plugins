@@ -158,6 +158,34 @@
   runs it, a Console API key, an isolated profile on the shared login, or `extra_usage`'s usage check finding no
   login) end the process kept between steps, as per-call keeps none. Before, one parked on a tool call (which runs
   no idle timer) stayed on the signed-out login until its client went.
+- Session mode: a cancelled step lets Claude Code finish saving a login it is refreshing before it is ended, as main's
+  0.5.11 does for per-call (#1115): the kept process serving the step, and the one-shot that builds per-call's request
+  for a kept process's first resumed step. Before, both were killed at once, which can cost the login.
+
+## [0.5.11] - 2026-12-26
+
+### Added
+
+- `/usage` shows a `claude setup-token` login's 5-hour and weekly limits. Claude Code reports none for a token when asked, so they come from that login's last reply in this process, with their time; a window is hidden once its reset has passed (#1096).
+
+### Fixed
+
+- A connection cut during the TLS handshake, or a server that hangs up without answering, is reported to Hermes as a connection failure, so its automatic wait and retry applies. Before, it was an unknown "provider failure": without a fallback provider, a short network drop could end the turn (#1115 by @jakerist).
+- A cancelled request no longer costs the login: Claude Code is stopped only once it has saved a login it is refreshing (#1115).
+- A turn that starts while an update replaces Claude Code waits for it, up to 60 s, instead of failing with "not installed" (#1115).
+- A complete answer is kept when Claude Code exits or hangs before its closing line, when it comes back unstreamed, or when it holds a Unicode line separator. Before, the turn failed and the same answer was paid for again (#1115).
+- An overload, limit or server error sent inside a started stream keeps its status, and a network failure names the host it could not reach instead of advising you to check `ANTHROPIC_BASE_URL` (#1115).
+- With `extra_usage: ask` or `stop`, a refusal stands until the limit resets (#1115), and a changed mode or `extra_usage_reserve_percent` applies to the next message instead of up to 15 minutes later (#1084 by @vadimcomanescu).
+- An upstream that never finishes connecting fails after 30 s instead of holding a slot for the whole request timeout; on Windows the folder holding the system prompt is deleted once Claude Code has exited, and Claude Code is ended even when `taskkill` fails (#1115).
+- Windows: the background Claude Code update leaves an npm copy (`claude.cmd`) alone and logs the command that updates it safely. Before, it could take `claude.exe` away for good; a copy broken that way is repaired by its package's own installer the first time this version runs (#1099).
+- A picture whose label does not match its contents (a JPEG screenshot marked PNG) is sent with its real type, and one Claude cannot read becomes a short note. Before, one such picture in a tool result failed every later message in the chat (#1024 by @Pybsama, #1020).
+- A `CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND` that points at a removed Claude Code falls back to the installed `claude` for messages too, as setup already did (#1083 by @vadimcomanescu).
+- `/usage` no longer tells a working `claude setup-token` login to log in (#1095 by @0sahil).
+- The `claude --version` check no longer inherits Hermes' credentials (#1053 by @xxxkjing, #1046).
+- The credential scrub for Claude Code children (#514) now imports core's child-environment policy from `terminal_backends.local_env_policy`, where it lives since Hermes 0.23.6. Newer Hermes resolves the old `tools.environments` path only through a temporary alias; without it, the plugin would log one warning, and the spawns that rely on this scrub would keep the credential variables it strips. If the new path is missing, the plugin falls back to the old one.
+- Raising `max_concurrent` now reaches the calls already waiting. A waiting call kept the limit it was queued with, so once later calls filled the new places, every one of them overtook it and it sat until its own request timeout (30 minutes with Hermes' default) behind nothing but a spinner. A waiting call now reads the setting again about once a second.
+- A reply names the model that answered. A turn requested as `opus` reported `opus` as its response model, so a trace could not show whether 5.5 or 5.6 ran. The reply and its last stream chunk now carry the model Claude's message names, or the requested one when it names none.
+- 1Password's Connect login (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and `op signin` sessions (`OP_SESSION`, `OP_SESSION_<account>`) no longer reach Claude Code. Like the service-account token, each opens the vault, and core keeps them out of every child it spawns (Tier 1), but the child-env scrub checks only core's always-strip name list, which does not hold them, so every `claude -p` turn and setup probe inherited them. Both paths now drop them, matched as core matches them (case-folded, `OP_SESSION_` by prefix). An explicit `Client(env=...)` fixture is unchanged.
 
 ## [0.5.10] - 2026-12-22
 

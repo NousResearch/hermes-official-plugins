@@ -244,8 +244,12 @@ def update_command(resolved, env, before=None):
     Claude Code's own ``claude update``, except for npm copies outside npm's global folder, which it misses (it
     updates npm's global folder instead; measured on 2.1.346). Of those, only npm's link to a user-owned
     global-layout copy (``npm_global_prefix``) is updated, by npm, in that prefix, to the exact newest version;
-    any other (a ``--prefix`` folder, a project's node_modules) is skipped."""
+    any other (a ``--prefix`` folder, a project's node_modules) is skipped. So is every copy behind npm's Windows shim
+    (``claude.cmd``): there ``claude update`` moves the working claude.exe aside, then runs whichever npm is on PATH,
+    which may install into another folder or skip the script that fetches the new one, and nothing puts it back (#1099)."""
     exe = resolved[0]
+    if cli_facts.shim_modules(exe) is not None:
+        return None
     modules = cli_facts.npm_modules(exe)
     if modules is None:
         return resolved + ['update']
@@ -267,11 +271,20 @@ def update_command(resolved, env, before=None):
     return [npm, 'install', '--global', ALLOW_SCRIPTS, '--prefix', str(prefix), f'{PACKAGE}@{latest}']
 
 
+def update_hint(exe):
+    """The update to run by hand. On a Windows npm copy `claude update` leaves npm without permission for the install
+    script, and npm 12 then takes the binary away without fetching the new one."""
+    modules = (cli_facts.npm_modules(exe) or cli_facts.shim_modules(exe)) if os.name == 'nt' and exe else None
+    if modules is None or not (modules.parent / 'claude.cmd').is_file():
+        return 'claude update'
+    return _shell(['npm', 'install', '--global', ALLOW_SCRIPTS, '--prefix', str(modules.parent), f'{PACKAGE}@latest'])
+
+
 def _postinstall(resolved, command, env, output):
     """Run the npm package's own postinstall (``node -e "require('./install.cjs')"`` in the package, as npm does)
     for a copy whose binary does not answer; the node next to the npm that installed it, else PATH's. Returns the
     record fields, or {} when the copy is not an npm package with install.cjs."""
-    modules = cli_facts.npm_modules(resolved[0])
+    modules = cli_facts.npm_modules(resolved[0]) or cli_facts.shim_modules(resolved[0])
     package = modules.joinpath(*cli_facts.PACKAGE_PARTS) if modules else None
     if package is None or not (package / 'install.cjs').is_file():
         return {}
@@ -303,7 +316,7 @@ def _shell(argv):
 def _repair_hint(resolved, command):
     """The command that repairs a Claude Code that does not start: its package's own postinstall, else the install
     the plugin ran, else Claude Code's own reinstall instructions."""
-    modules = cli_facts.npm_modules(resolved[0])
+    modules = cli_facts.npm_modules(resolved[0]) or cli_facts.shim_modules(resolved[0])
     package = modules.joinpath(*cli_facts.PACKAGE_PARTS) if modules else None
     if package is not None and (package / 'install.cjs').is_file():
         return _shell(['node', str(package / 'install.cjs')])
@@ -366,9 +379,17 @@ def _update_locked(folder, command, env, version):
             record.update(outcome='current', after=before, last_line='already the newest version; no install')
         elif command is NO_REGISTRY:
             record.update(outcome='failed', last_line='npm could not name the newest Claude Code (offline?)')
+        elif command is None and before is None and cli_facts.shim_modules(resolved[0]) is not None:
+            # An update by plugin 0.5.8 to 0.5.10 took this copy's claude.exe away (#1099): put it back.
+            record.update(_postinstall(resolved, None, child, folder / OUTPUT))
+            record['after'] = _version(resolved, child)
+            record.update({'outcome': 'updated'} if record['after'] else
+                          {'outcome': 'failed', 'repair': _repair_hint(resolved, None)})
         elif command is None:
             record['outcome'] = ('skipped: an npm copy that `claude update` would miss and that is not npm\'s link '
                                  'to a global prefix you own; update it yourself')
+            if cli_facts.shim_modules(resolved[0]) is not None:
+                record['outcome'] += f' with: {update_hint(resolved[0])}'
         else:
             record.update(_run(command, child, folder / OUTPUT))
             record['after'] = _version(resolved, child)
@@ -399,7 +420,7 @@ def _update_locked(folder, command, env, version):
         before, after = record.get('before'), record.get('after')
         if record['outcome'] == 'updated':
             _logger.info('claude-subscription-directsdk: updated Claude Code %s -> %s for plugin %s (%s)',
-                         before, after, version, ' '.join(command))
+                         before, after, version, ' '.join(command or ['its own installer']))
         elif record['outcome'] == 'current':
             _logger.info('claude-subscription-directsdk: Claude Code %s is current for plugin %s (%s)', before, version,
                          record.get('last_line') or 'no output')

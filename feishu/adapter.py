@@ -3561,10 +3561,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     ext = self._guess_extension(filename, content_type, ".jpg", allowed=_IMAGE_EXTENSIONS)
                     kind, cached_path = "image", await cache_image_from_bytes_async(raw_bytes, ext=ext)
                     media_type = media_type or self._default_image_media_type(ext)
-                elif request_type == "audio" or media_type.startswith("audio/"):
+                elif resource_type == "audio" or media_type.startswith("audio/"):
                     ext = self._guess_extension(filename, content_type, ".ogg", allowed=_AUDIO_EXTENSIONS)
                     kind, cached_path = "audio", await cache_audio_from_bytes_async(raw_bytes, ext=ext)
-                    media_type = media_type or f"audio/{ext.lstrip('.') or 'ogg'}"
+                    if not media_type.startswith("audio/"):
+                        media_type = f"audio/{ext.lstrip('.') or 'ogg'}"
                 elif media_type.startswith("video/"):
                     if not Path(filename).suffix:
                         filename = f"{filename}.mp4"

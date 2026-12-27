@@ -77,7 +77,7 @@ PLATFORM_NAME = "weixin"
 _LIVE_ADAPTERS: dict[str, Any] = {}
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
-_FENCE_RE = re.compile(r"^```([^\n`]*)\s*$")
+_FENCE_RE = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
 
 
 def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Optional[str]) -> bool:
@@ -583,13 +583,21 @@ async def _download_and_decrypt_media(
 
 def _walk_markdown_lines(content: str):
     """Yield ``(rstripped line, is_fence, in_code_block)`` per line; ``in_code_block`` is the state *before* a fence toggles it."""
-    in_code_block = False
+    fence = ""
     for raw_line in content.splitlines():
         line = raw_line.rstrip()
-        is_fence = bool(_FENCE_RE.match(line.strip()))
-        yield line, is_fence, in_code_block
-        if is_fence:
-            in_code_block = not in_code_block
+        stripped = line.lstrip()
+        if fence:
+            # Only a bare run of the same marker, at least as long, closes the block.
+            closing = stripped.startswith(fence) and not stripped.strip(fence[0])
+            yield line, closing, True
+            if closing:
+                fence = ""
+        else:
+            opening = _FENCE_RE.match(stripped)
+            yield line, bool(opening), False
+            if opening:
+                fence = opening.group(1)
 
 
 def _image_tag_patterns(url: str) -> tuple[re.Pattern[str], re.Pattern[str]]:

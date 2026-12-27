@@ -93,6 +93,15 @@ class TestWeixinChunking:
         assert all(chunk.count("```") % 2 == 0 for chunk in chunks)
 
 
+    @pytest.mark.parametrize("marker", ["````", "~~~"])
+    def test_split_preserves_fenced_markdown_examples(self, marker):
+        example = f"{marker}markdown\nExample:\n```python\nprint(1)\n```\n{marker}"
+        content = _make_adapter().format_message(f"Intro\n{example}\nTail")
+
+        assert weixin._split_text_for_weixin_delivery(content, 200, split_per_line=True) == [
+            "Intro", example, "Tail"
+        ]
+
     def test_split_text_can_restore_legacy_multiline_splitting_via_config(self):
         adapter = WeixinAdapter(
             PlatformConfig(

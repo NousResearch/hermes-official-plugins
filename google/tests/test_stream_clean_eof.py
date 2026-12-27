@@ -193,3 +193,21 @@ def test_stuck_checkpoint_clean_eof_raises_after_retry_limit():
     with pytest.raises(GeminiAPIError) as exc_info:
         list(client.chat.completions.create(model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True))
     assert exc_info.value.code == "gemini_stream_error"
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-4-neon"])
+@pytest.mark.parametrize("fence", ["```", "~~~~"])
+def test_split_blank_turn_stops_only_outside_code(model, fence, caplog):
+    answer = f"{fence}text\nblank_turn:true\n{fence}\nblank_turn:true story\n"
+    pieces = [*answer, *"blank_turn:true", "\n[kanban] fabricated", "more"]
+    if model == "gemini-4-neon":
+        events = [{"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": s}} for s in pieces]
+        events.append({"event_type": "interaction.completed", "interaction": {"status": "completed"}})
+    else:
+        events = [{"candidates": [{"content": {"parts": [{"text": s}]}}]} for s in pieces]
+        events.append({"candidates": [{"finishReason": "STOP"}]})
+    client = _client_for_streams([_sse_bytes(events)])
+    chunks = list(client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert "".join(c.choices[0].delta.content or "" for c in chunks) == answer
+    assert [c.choices[0].finish_reason for c in chunks if c.choices[0].finish_reason] == ["stop"]
+    assert "blank_turn:true" in caplog.text

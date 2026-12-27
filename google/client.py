@@ -11,6 +11,7 @@ so a Vertex express or proxy base always stays on ``generateContent``.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Iterator, Optional
 
 import httpx
@@ -26,6 +27,7 @@ from .native_adapter import (
     GeminiAPIError,
     GeminiNativeClient,
     _iter_sse_events,
+    _make_stream_chunk,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,54 @@ def uses_interactions(model: str, base_url: str) -> bool:
     )
 
 
+def _guard_turn_boundary(chunks: Iterator[Any], model: str) -> Iterator[Any]:
+    """Hold only a possible control line, never an ordinary line of streamed text."""
+    marker = "blank_turn:true"
+    fence = pending = ""
+    line: list[str] = []
+    for chunk in chunks:
+        choice = chunk.choices[0]
+        text = choice.delta.content
+        if not text:
+            if choice.finish_reason and pending:
+                if pending.rstrip("\r") == marker:
+                    logger.warning("Gemini stream ended with blank_turn:true (model=%s)", model)
+                else:
+                    yield _make_stream_chunk(model=model, content=pending)
+                pending = ""
+            yield chunk
+            continue
+
+        output = []
+        for part in (pending + text).splitlines(keepends=True):
+            pending = ""
+            if not fence and not line:
+                if part in (marker + "\n", marker + "\r\n"):
+                    logger.warning("Stopping Gemini stream at blank_turn:true (model=%s)", model)
+                    if output:
+                        yield _make_stream_chunk(model=model, content="".join(output))
+                    yield _make_stream_chunk(model=model, finish_reason="stop")
+                    return
+                if marker.startswith(part) or part == marker + "\r":
+                    pending = part
+                    continue
+            output.append(part)
+            line.append(part)
+            if part.endswith("\n"):
+                complete = "".join(line).rstrip("\r\n")
+                line.clear()
+                match = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", complete)
+                if match:
+                    run, rest = match.groups()
+                    if fence and run.startswith(fence) and not rest.strip():
+                        fence = ""
+                    elif not fence and (run.startswith("~") or "`" not in rest):
+                        fence = run
+        if output:
+            choice.delta.content = "".join(output)
+            yield chunk
+
+
 class GeminiClient(GeminiNativeClient):
     """``GeminiNativeClient`` (generateContent) plus the Interactions wire, chosen per call by model."""
 
@@ -77,9 +127,11 @@ class GeminiClient(GeminiNativeClient):
         return super()._http_error(response, body_text)
 
     def _create_chat_completion(self, *, model: str = "gemini-3.8-flash", **kwargs: Any) -> Any:
-        if not uses_interactions(model, self.base_url):
-            return super()._create_chat_completion(model=model, **kwargs)
-        return self._interactions_completion(model=model, **kwargs)
+        if uses_interactions(model, self.base_url):
+            result = self._interactions_completion(model=model, **kwargs)
+        else:
+            result = super()._create_chat_completion(model=model, **kwargs)
+        return _guard_turn_boundary(result, model) if kwargs.get("stream") else result
 
     def _interactions_completion(
         self, *, model: str, messages: Optional[list[dict[str, Any]]] = None, stream: bool = False, tools: Any = None,

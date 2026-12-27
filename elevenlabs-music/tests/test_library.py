@@ -32,6 +32,21 @@ def _track(prov, audio: bytes, track_id: str, **extra) -> str:
     return name
 
 
+def test_library_keeps_first_complete_record_in_tail(client, monkeypatch):
+    http, prov = client
+    prov.record({"id": "000000000001"})
+    index = prov.data_dir() / prov.FILE_NAME
+    start = index.stat().st_size
+    _track(prov, b"fixture", "000000000002")
+    window = index.stat().st_size - start
+
+    monkeypatch.setattr(prov, "_TAIL_BYTES", window)
+    assert [row["id"] for row in http.get("/tracks").json()["tracks"]] == ["000000000002"]
+
+    monkeypatch.setattr(prov, "_TAIL_BYTES", window - 1)
+    assert prov.read_all() == []
+
+
 def test_library_card_and_audio_routes(client, audio):
     http, prov = client
     data = audio.mp3(30)

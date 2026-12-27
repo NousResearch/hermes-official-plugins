@@ -157,7 +157,8 @@ or share a hosted link instead.
 - **Bot disconnects immediately:** wrong App ID / Secret, missing intents, or a sandbox-only bot.
 - **Voice not transcribed:** check for `asr_refer_text`, then `QQ_STT_API_KEY` / `extra.stt`, then the gateway log.
 - **Messages not delivered:** intents enabled at q.qq.com, `QQ_ALLOWED_USERS` / group policy, the bot
-  @-mentioned in groups, `QQBOT_HOME_CHANNEL` for cron.
+  @-mentioned in groups (not needed with the 获取群内全部消息 scope, where Hermes processes every
+  non-bot message in allowed groups), `QQBOT_HOME_CHANNEL` for cron.
 - **Connection errors:** reachability of `api.sgroup.qq.com` and the WebSocket gateway; proxy env vars
   (`WSS_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`) are honoured.
 

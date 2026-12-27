@@ -881,8 +881,18 @@ def _store_delivery(content, metadata):
         store.sessions.create(NewSession(session_id=session_id, source=source))
         store.messages.append(session_id, NewMessage(role="assistant", content=str(content)))
         title = _first_string(metadata, ("subtitle", "job_name", "job", "name"))
+        title = title or ("Scheduled delivery" if is_cron else "Push delivery")
         try:
-            store.sessions.set_title(session_id, title or ("Scheduled delivery" if is_cron else "Push delivery"))
+            try:
+                store.sessions.set_title(session_id, title)
+            except ValueError:
+                # Titles are unique across sessions, so a repeated delivery (the same
+                # job name, or the constant fallback) takes the next numbered title
+                # ("Push delivery #2") rather than being left untitled.
+                deduped = store.sessions.next_title_in_lineage(title)
+                if not deduped or deduped == title:
+                    raise
+                store.sessions.set_title(session_id, deduped)
         except Exception:
             # Duplicate/invalid titles (e.g. TitleConflict) must not discard a saved route.
             logger.debug("Push delivery title unavailable", exc_info=True)

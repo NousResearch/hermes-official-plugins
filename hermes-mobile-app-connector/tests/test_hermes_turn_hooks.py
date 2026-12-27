@@ -308,10 +308,21 @@ class HermesTurnHookTests(unittest.TestCase):
 
         with open_persistence_reader(profile_scope().profile_dir) as reader:
             rec1 = reader.sessions.get(first["session_id"])
+            rec2 = reader.sessions.get(second["session_id"])
             self.assertIsNotNone(rec1)
             self.assertEqual((rec1.source, rec1.title), ("cron", "Daily brief"))
             rows1 = reader.messages.read_transcript(first["session_id"])
             self.assertEqual([(r.role, r.content) for r in rows1], [("assistant", "First report body")])
+            # The second delivery takes the next numbered title instead of staying untitled.
+            self.assertIsNotNone(rec2)
+            self.assertEqual((rec2.source, rec2.title), ("cron", "Daily brief #2"))
+
+        # Deliveries with no metadata title number the constant fallback the same way.
+        third = self.adapter._store_delivery("Third notice", {})
+        fourth = self.adapter._store_delivery("Fourth notice", {})
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            self.assertEqual(reader.sessions.get(third["session_id"]).title, "Push delivery")
+            self.assertEqual(reader.sessions.get(fourth["session_id"]).title, "Push delivery #2")
 
         # _origin_metadata reads a session's stored source read-only when the hook omits one.
         with open_persistence(profile_scope()) as store:

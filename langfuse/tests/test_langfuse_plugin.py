@@ -1252,6 +1252,27 @@ class TestCostTotal:
         sys.modules.pop("langfuse_plugin", None)
         return importlib.import_module("langfuse_plugin")
 
+    def test_mixed_cache_write_tiers_match_total(self):
+        from types import SimpleNamespace
+
+        from agent.usage_pricing import CostResult
+
+        if not hasattr(CostResult, "breakdown"):
+            pytest.skip("core predates per-kind usage charges")
+        usage = SimpleNamespace(
+            input_tokens=1000, output_tokens=500, cache_creation_input_tokens=3000,
+            cache_creation={"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000},
+        )
+        details, costs = self._fresh_plugin()._usage_and_cost(
+            SimpleNamespace(usage=usage), provider="anthropic", api_mode="anthropic_messages",
+            model="claude-sonnet-4-6", base_url="",
+        )
+
+        assert details["cache_creation_input_tokens"] == 3000
+        assert costs["cache_creation_input_tokens"] == pytest.approx(
+            costs["total"] - costs["input"] - costs["output"]
+        )
+
     def test_response_path_totals_the_breakdown(self):
         mod = self._fresh_plugin()
 

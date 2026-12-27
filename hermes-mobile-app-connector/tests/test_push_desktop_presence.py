@@ -397,6 +397,30 @@ class DesktopActiveTests(PresenceTestCase):
         self.client = None
         self.assertIs(self.active(), False)
 
+    def test_terminal_restart_does_not_signal_user_input(self):
+        self.origin = "restart_resume"
+        self.client = None
+        self.policy = types.SimpleNamespace(source="cli", platform="cli")
+        self.adapter._on_api_request(session_id="local-1", turn_id="turn-1", platform="cli")
+        self.assertEqual(self.reply(platform="cli")["hermes"]["source"], "cli")
+
+    def test_terminal_replies_use_desktop_filter_and_first_request_age(self):
+        for platform, client in [("cli", None), ("tui", {"kind": "tui"})]:
+            self.client = client
+            self.policy = types.SimpleNamespace(source=platform, platform=platform)
+            for age in (10, 300):
+                with self.subTest(platform=platform, age=age):
+                    request = dict(session_id="local-1", turn_id="turn-1", platform=platform)
+                    with patch.object(self.adapter, "time") as clock:
+                        clock.monotonic.return_value = 100
+                        self.adapter._on_api_request(**request)
+                        clock.monotonic.return_value = 100 + age
+                        self.adapter._on_api_request(**request)  # tool follow-up, not new input
+                        reply = self.reply(platform=platform)["hermes"]
+                    self.assertEqual(reply["source"], "desktop")
+                    self.assertEqual(reply["platform"], platform)
+                    self.assertIs(reply["desktop_active"], age < 300)
+
     def test_only_a_reply_labelled_desktop_carries_it(self):
         """The relay reads ``desktop_active`` only beside ``source: desktop``: a phone, CLI or messaging
         turn's reply carries none, to the delivery queue or the relay."""

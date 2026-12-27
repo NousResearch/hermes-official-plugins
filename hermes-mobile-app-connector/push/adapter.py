@@ -294,6 +294,8 @@ def _cron_delivery_platforms(job_id="", *, from_execution=False):
 # follows it in the same turn finalization and says whether the turn completed:
 # session id -> (turn id, reply). Bounded, for a turn whose end never came.
 _replies = {}
+_terminal_starts = {}
+_TERMINALS = frozenset({"cli", "tui"})
 _replies_lock = threading.Lock()
 
 
@@ -1245,6 +1247,15 @@ def _on_api_request(*args, **kwargs):
     """``pre_api_request``: an LLM call starts. Show the turn on the Live Activity
     and note a gateway session for the prompts it may put to the user."""
     fields = _hook_fields(args, kwargs)
+    # Terminals have no idle heartbeat. Approximate submission by the first
+    # request only: retries and tool calls aren't evidence of fresh input.
+    if (str(fields.get("platform")).lower() in _TERMINALS and fields.get("turn_id")
+            and fields.get("session_id") and _plugin_session_fact("turn_origin") is None):
+        key = _activity_turn(args, kwargs)
+        with _replies_lock:
+            _terminal_starts.setdefault(key, time.monotonic())
+            while len(_terminal_starts) > 256:
+                _terminal_starts.pop(next(iter(_terminal_starts)))
     try:
         _activity_begin(fields)
     except Exception:
@@ -1346,6 +1357,8 @@ def _on_unload():
     global _platform_settings_gen
     _prompt_watches.clear()
     _open_prompts.clear()
+    with _replies_lock:
+        _terminal_starts.clear()
     with _platform_settings_lock:
         _platform_settings_gen += 1
         _platform_settings.clear()
@@ -1388,6 +1401,7 @@ def _on_session_end(*args, **kwargs):
         return
     _report_activity("end", session_id, str(fields.get("turn_id") or ""))
     with _replies_lock:
+        started = _terminal_starts.pop((session_id, str(fields.get("turn_id") or "")), None)
         turn_id, body = _replies.pop(session_id, (None, ""))
     if not body or turn_id != fields.get("turn_id"):
         return
@@ -1486,6 +1500,15 @@ def _on_session_end(*args, **kwargs):
     # reported as present, so each device's choice for Desktop replies applies to it too.
     present, turn_origin = _unattributed_turn_presence(platform, facts, active_seconds)
     source = "desktop" if present else _turn_source(fields, platform, facts)
+    if (started is not None and platform in _TERMINALS and source in _TERMINALS
+            and facts is not _UNKNOWN and turn_origin is None
+            and (facts[0] is None or _normalized_kind(facts[0].get("kind")) in _TERMINALS)):
+        # Even after a long turn, keep Desktop as the relay's filter category
+        # (including Never), without changing the actual platform.
+        source = "desktop"
+        present = time.monotonic() - started < active_seconds or any(
+            _active_at_computer(viewer, active_seconds) for viewer in facts[1]
+        )
     hermes = {
         **_origin_metadata({**fields, "platform": platform, "source": source}),
         "kind": "agent_end",

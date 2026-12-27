@@ -655,8 +655,12 @@ class Request:
 
     def cancel(self):
         self.cancelled.set()
-        if self.admission is not None:
-            self.admission.abort()
+        self.stop_attempt()
+
+    def stop_attempt(self):
+        admission = self.admission
+        if admission is not None:
+            admission.abort()
         with self.lock:
             if self.process is None or self.settling is not None:
                 return
@@ -1361,6 +1365,19 @@ class Client:
             stream.close()
 
     def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
+        try:
+            for first in (True, False):
+                retry = yield from self._attempt(request, kwargs, body, manifest, names, system, frames, facts, first)
+                if not retry:
+                    return
+                if request.cancelled.is_set():
+                    raise RuntimeError('Claude request cancelled')
+        finally:
+            with self._lock:
+                self._requests.discard(request)
+
+    def _attempt(self, request, kwargs, body, manifest, names, system, frames, facts, first):
+        retry_refresh = False
         hermes_names = {native: hermes for hermes, native in names.items()}
         p = None
         reader = None
@@ -1578,7 +1595,7 @@ class Client:
                 rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
-                fast = unfinished = False
+                streamed = fast = unfinished = False
                 while True:
                     if not results and _answered(request.admission, stopped, native_error):
                         deadline = min(deadline, time.monotonic() + RESULT_GRACE_S)
@@ -1616,6 +1633,8 @@ class Client:
                             rejected_reset, rejected_window = reset, window_headers
                     elif kind == 'stream_event':
                         native = event['event']
+                        if native['type'] != 'ping':
+                            streamed = True
                         if native['type'] == 'message_stop':
                             stopped = True
                         delta = native.get('delta', {})
@@ -1687,10 +1706,14 @@ class Client:
                         # The child's own HOME, not Hermes': that is where native looked for ~/.claude.
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
-                        # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
-                        # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
-                        if (self._login and pool_has_another_login(self._login)
-                                and login_confirmed_signed_in(resolved, env)):
+                        # A concurrent process may have won the OAuth refresh. Retry locally once before
+                        # any output or upstream use: offline status can be stale, so keep the final login hint.
+                        rotate = self._login and pool_has_another_login(self._login)
+                        refresh = 'oauth session expired and could not be refreshed' in native_error.lower()
+                        if (rotate or (first and refresh and not streamed and not assistants)) and login_confirmed_signed_in(resolved, env):
+                            if not rotate:
+                                retry_refresh = True
+                                return True
                             raise ClaudeAPIError(
                                 f'Native authentication error (login verified signed in; native: {native_error}; '
                                 f'cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', 401)
@@ -1793,7 +1816,10 @@ class Client:
             try:
                 if watch is not None:
                     watch.stop()
-                request.cancel()
+                if retry_refresh:
+                    request.stop_attempt()
+                else:
+                    request.cancel()
                 if p is not None and request.settling is not None and unreaped(p):
                     # The caller has its cancel error now; the slot frees when this native has exited.
                     _hand_off(p, request.admission, reader, err_drain, slot, tmp, request.settling)
@@ -1812,8 +1838,9 @@ class Client:
             finally:
                 if slot is not None:
                     slot.release()
-                with self._lock:
-                    self._requests.discard(request)
+                if retry_refresh:
+                    with request.lock:
+                        request.process = request.admission = None
 
     @staticmethod
     def _chunk(model, delta, finish=None, usage=None):

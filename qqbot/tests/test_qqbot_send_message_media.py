@@ -29,6 +29,24 @@ def _pconfig():
     )
 
 
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://cdn.example/photo.PNG?signature=abc", MEDIA_TYPE_IMAGE),
+    ("https://cdn.example/movie.mp4#t=10", MEDIA_TYPE_VIDEO),
+    ("https://cdn.example/report.pdf?preview=cover.jpg", MEDIA_TYPE_FILE),
+])
+async def test_url_upload_uses_path_for_type_and_preserves_url(url, expected):
+    from qqbot_plugin.send import _qqbot_deliver_one_media
+
+    with (
+        patch("qqbot_plugin.send._qqbot_upload_url", return_value={"file_info": "ref"}) as upload,
+        patch("qqbot_plugin.send._qqbot_send_media_message", return_value={"id": "m1"}),
+    ):
+        result = await _qqbot_deliver_one_media(None, {}, "chat", url, False)
+
+    assert result["success"]
+    assert upload.await_args.args[4:] == (url, expected)
+
+
 class TestQqbotMediaFileType:
     def test_image_ext(self):
         assert _qqbot_media_file_type("/tmp/a.PNG", False) == MEDIA_TYPE_IMAGE

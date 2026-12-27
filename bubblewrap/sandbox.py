@@ -1510,18 +1510,20 @@ class BubblewrapEnvironment(LocalEnvironment):
         # Read-only and outside the state dir: nothing in a sandbox can
         # write to what shows at the hidden file paths.
         self._empty_file = empty_file_path(self._state_dir)
-        os.close(os.open(self._empty_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400))
         try:
-            self._make_private_scratch()
+            fd = os.open(self._empty_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o400)
         except BaseException:
-            self._remove_state()
+            # Exclusive creation failed: only the state directory is ours.
+            shutil.rmtree(self._state_dir, ignore_errors=True)
             raise
-        start = self._initial_cwd
-        if root and cwd:
-            candidate = os.path.realpath(_resolve_local_initial_cwd(cwd))
-            if os.path.isdir(candidate) and not masked_inside(self._bwrap_prefix(candidate), candidate):
-                start = candidate
         try:
+            os.close(fd)
+            self._make_private_scratch()
+            start = self._initial_cwd
+            if root and cwd:
+                candidate = os.path.realpath(_resolve_local_initial_cwd(cwd))
+                if os.path.isdir(candidate) and not masked_inside(self._bwrap_prefix(candidate), candidate):
+                    start = candidate
             super().__init__(cwd=start, timeout=timeout, env=env)
         except BaseException:
             self._remove_state()

@@ -337,6 +337,40 @@ class TestTeamsMeetingPipeline:
         assert job.error_info["retryable"] is True
         assert "Recording unavailable" in job.error_info["message"]
 
+    async def test_successful_rerun_clears_retry_error(self, tmp_path, monkeypatch):
+        from teams_pipeline_plugin import pipeline as pipeline_module
+
+        async def fetch_transcript(client, meeting_ref):
+            return MeetingArtifact(artifact_type="transcript", artifact_id="tx-1"), "Decision: Ship today."
+
+        async def summarize(**kwargs):
+            return pipeline_module.TeamsMeetingSummaryPayload(
+                meeting_ref=kwargs["resolved_meeting"], title="Sync",
+                transcript_text=kwargs["transcript_text"], summary="Ship today.",
+            )
+
+        monkeypatch.setattr(pipeline_module, "resolve_meeting_reference", _transcript_meeting_resolver)
+        monkeypatch.setattr(pipeline_module, "fetch_preferred_transcript_text", fetch_transcript)
+        monkeypatch.setattr(pipeline_module, "enrich_meeting_with_call_record", _no_call_record)
+        store = TeamsPipelineStore(tmp_path / "teams-store.json")
+        pipeline = TeamsMeetingPipeline(
+            graph_client=FakeGraphClient(), store=store,
+            config={"transcript_min_chars": 10}, summarize_fn=summarize,
+        )
+        job = pipeline.create_job_from_notification({
+            "id": "notif-retry", "resource": "communications/onlineMeetings/meeting-123",
+            "resourceData": {"id": "meeting-123"},
+        })
+        store.upsert_job(job.job_id, {
+            "status": "retry_scheduled", "error_info": {"message": "Transcript unavailable", "retryable": True},
+        })
+
+        completed = await pipeline.run_job(job.job_id)
+
+        assert completed.status == "completed", completed.error_info
+        assert completed.error_info == {}
+        assert not store.get_job(job.job_id).get("error_info")
+
     async def test_duplicate_notification_reuses_completed_job(self, tmp_path, monkeypatch):
         from teams_pipeline_plugin import pipeline as pipeline_module
 

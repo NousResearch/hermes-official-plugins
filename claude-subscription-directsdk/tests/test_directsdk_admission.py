@@ -681,6 +681,60 @@ def test_silent_upstream_fails_fast_instead_of_hanging(tmp_path, monkeypatch):
         release.set(); client.close(); peer.shutdown(); thread.join(); peer.server_close()
 
 
+TEXT = {'type':'text','text':''}
+CALL = {'type':'tool_use','id':'toolu_1','name':'mcp__hermes__probe','input':{}}
+THINKING = {'type':'thinking','thinking':'','signature':''}
+
+
+LETTER = {'type':'text_delta','text':'a'}
+LETTERS = {'type':'input_json_delta','partial_json':'a'}
+
+
+@pytest.mark.parametrize('parts, then, eager, host, dead', [
+    ([(TEXT, False)], None, True, '127.0.0.1', True),                      # in the middle of a text
+    ([(TEXT, True), (CALL, False)], None, True, '127.0.0.1', True),        # in the middle of a call's arguments
+    ([(TEXT, True), (CALL, True)], None, True, '127.0.0.1', True),         # after a finished call
+    ([(TEXT, False)], LETTER, True, '127.0.0.1', False),                   # a long text that goes on
+    ([(TEXT, True), (CALL, False)], LETTERS, True, '127.0.0.1', False),    # a large argument that goes on
+    ([(TEXT, True), (CALL, False)], None, False, '127.0.0.1', False),      # arguments that are not streamed come in one piece
+    ([(TEXT, True), (CALL, False)], None, True, 'api.anthropic.com', False),  # this peer is a gateway: it may not stream them
+    ([(TEXT, True), (THINKING, False)], None, True, '127.0.0.1', False),   # Claude is thinking
+    ([(THINKING, True)], None, True, '127.0.0.1', False),                  # thinking just ended; nothing shown yet
+    ([], None, True, '127.0.0.1', False)])                                 # nothing has come yet
+def test_an_answer_that_stops_while_pings_go_on_is_dead_only_where_events_must_flow(monkeypatch, parts, then, eager, host, dead):
+    """27 December 2026: an answer stopped after a text and two begun calls, pings kept coming, and Hermes waited 900 s."""
+    import http.client, time
+    from urllib.parse import urlsplit
+    import admission
+    monkeypatch.setattr(admission, 'UPSTREAM_IDLE_SECONDS', 1)
+    monkeypatch.setattr(admission, 'STREAMING_HOSTS', (host,))
+    usage = {'input_tokens':0, 'output_tokens':0}
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
+            send = lambda e: (self.wfile.write(('data: '+json.dumps(e)+'\n\n').encode()), self.wfile.flush())
+            send({'type':'message_start','message':{'id':'m','role':'assistant','model':'sonnet','content':[],'usage':usage}})
+            for index, (block, ended) in enumerate(parts):
+                send({'type':'content_block_start','index':index,'content_block':block})
+                if ended: send({'type':'content_block_stop','index':index})
+            try:
+                for _ in range(25):  # 2.5 s, more than twice the patched bound
+                    time.sleep(.1); send({'type':'content_block_delta','index':len(parts)-1,'delta':then} if then else {'type':'ping'})
+            except OSError: pass
+    peer=ThreadingHTTPServer(('127.0.0.1',0),Peer)
+    thread=threading.Thread(target=peer.serve_forever,daemon=True); thread.start()
+    gate=admission.Admission(f'http://127.0.0.1:{peer.server_port}',20,queried='fixture'); gate.eager=eager
+    url=urlsplit(gate.url); conn=http.client.HTTPConnection(url.hostname,url.port,timeout=10)
+    try:
+        body={'model':'sonnet','max_tokens':1,'stream':True,'messages':[{'role':'user','content':'fixture'}]}
+        conn.request('POST',url.path+'/v1/messages',json.dumps(body),{'Content-Type':'application/json'}); conn.getresponse().read()
+        assert (gate.failure or '').startswith('UpstreamIdle') is dead
+    finally:
+        conn.close(); gate.close(); peer.shutdown(); thread.join(); peer.server_close()
+
+
 def test_pings_keep_a_slow_upstream_alive(tmp_path, monkeypatch):
     """Long thinking streams only pings for a while; bytes inside the idle bound must never fail it."""
     import time

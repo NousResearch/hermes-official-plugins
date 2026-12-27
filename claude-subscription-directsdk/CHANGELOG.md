@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An answer that came back unstreamed is also kept when Claude Code exits or hangs before its closing line. No `message_stop` follows such an answer, so the request failed and the same answer was paid for again.
+
 ## [0.5.11] - 2026-12-26
 
 ### Added

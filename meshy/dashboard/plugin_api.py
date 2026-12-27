@@ -743,11 +743,15 @@ def _whose_refusal(exc: HTTPException, route: str, task_id: str, key: str) -> HT
 _PROBE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 
+def _task_slot(task_id: str, key: str) -> tuple[str, str]:
+    return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16], task_id
+
+
 def _task(task_id: str, key: str) -> dict:
     """The task record (signed ``model_urls`` / ``result`` / ``image_urls``) from the route that owns it."""
     if not _TASK_ID.fullmatch(task_id or ""):
         raise HTTPException(status_code=400, detail="not a Meshy task id")
-    slot = (hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16], task_id)
+    slot = _task_slot(task_id, key)
     with _ROUTE_LOCK:
         lock = _PROBE_LOCKS.setdefault(slot, threading.Lock())
         while len(_PROBE_LOCKS) > _ROUTE_CACHE_CAP:
@@ -1173,6 +1177,10 @@ def _active_read(kind: str, task_id: str, key: str) -> dict | None:
                     raise
                 row = None  # a plan-gated product route, or the wrong one: the lookup decides
             if row is not None:
+                # A named poll can see a new task before the card's cached 404 expires.
+                # Don't cache this route: generic endpoints can return another kind's task.
+                with _ROUTE_LOCK:
+                    _MISS_CACHE.pop(_task_slot(task_id, key), None)
                 return row
         try:
             return _task(task_id, key)

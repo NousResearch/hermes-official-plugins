@@ -24,6 +24,8 @@
 - The `claude --version` check no longer inherits Hermes' credentials (#1053 by @xxxkjing, #1046).
 - The credential scrub for Claude Code children (#514) now imports core's child-environment policy from `terminal_backends.local_env_policy`, where it lives since Hermes 0.23.6. Newer Hermes resolves the old `tools.environments` path only through a temporary alias; without it, the plugin would log one warning, and the spawns that rely on this scrub would keep the credential variables it strips. If the new path is missing, the plugin falls back to the old one.
 - Raising `max_concurrent` now reaches the calls already waiting. A waiting call kept the limit it was queued with, so once later calls filled the new places, every one of them overtook it and it sat until its own request timeout (30 minutes with Hermes' default) behind nothing but a spinner. A waiting call now reads the setting again about once a second.
+- A reply names the model that answered. A turn requested as `opus` reported `opus` as its response model, so a trace could not show whether 5.5 or 5.6 ran. The reply and its last stream chunk now carry the model Claude's message names, or the requested one when it names none.
+- 1Password's Connect login (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and `op signin` sessions (`OP_SESSION`, `OP_SESSION_<account>`) no longer reach Claude Code. Like the service-account token, each opens the vault, and core keeps them out of every child it spawns (Tier 1), but the child-env scrub checks only core's always-strip name list, which does not hold them, so every `claude -p` turn and setup probe inherited them. Both paths now drop them, matched as core matches them (case-folded, `OP_SESSION_` by prefix). An explicit `Client(env=...)` fixture is unchanged.
 
 ## [0.5.10] - 2026-12-22
 
@@ -43,12 +45,6 @@
 
 - The installed Claude Code now decides which models exist. The plugin records what Claude Code itself says about its models (its zero-inference `initialize` answer, per installed binary), and the `opus`, `sonnet`, `haiku` and `fable` aliases (never onto an organization-gated model) and effort levels follow it, as do thinking-off and adaptive-thinking support for models the plugin does not pin (for pinned ones its own policy wins). A new model therefore works after `claude update` and a Hermes restart, and an older Claude Code never receives a model it predates (on Claude Code 2.1.346 `opus` is Opus 5.5 again, not 5.6). A process reads the answer once, when it loads the plugin, and keeps it for its life, so its context window, `/model` and every request always agree. The pinned table is the fallback until Claude Code has answered, and still supplies each pinned model's 1M window; a model only Claude Code knows runs at its 200K default until it is pinned.
 - Updating the plugin updates Claude Code: the first time a process uses the provider under a new plugin version, Claude Code's own `claude update` runs once in the background. A copy `claude update` would miss is updated by npm only when it is npm's link into a global prefix you own; any other npm copy is left alone. An exported `DISABLE_AUTOUPDATER` skips it. A model refused because Claude Code is too old now says to run `claude update`.
-### Fixed
-
-- A reply names the model that answered. A turn requested as `opus` reported `opus` as its response model, so a trace could not show whether 5.5 or 5.6 ran. The reply and its last stream chunk now carry the model Claude's message names, or the requested one when it names none.
-### Fixed
-
-- 1Password's Connect login (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and `op signin` sessions (`OP_SESSION`, `OP_SESSION_<account>`) no longer reach Claude Code. Like the service-account token, each opens the vault, and core keeps them out of every child it spawns (Tier 1), but the child-env scrub checks only core's always-strip name list, which does not hold them, so every `claude -p` turn and setup probe inherited them. Both paths now drop them, matched as core matches them (case-folded, `OP_SESSION_` by prefix). An explicit `Client(env=...)` fixture is unchanged.
 
 ## [0.5.7] - 2026-12-21
 

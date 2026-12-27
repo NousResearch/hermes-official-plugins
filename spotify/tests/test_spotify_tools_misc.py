@@ -153,7 +153,7 @@ def test_search_validates_query_and_types(client):
 def test_search_builds_params_and_clamps(client):
     spotify_tools._handle_spotify_search({"query": " miles davis ", "types": ["TRACK", "artist"], "limit": 99})
     assert client.calls[-1] == ("GET", "/search", {
-        "q": "miles davis", "type": "track,artist", "limit": 50, "offset": 0,
+        "q": "miles davis", "type": "track,artist", "limit": 10, "offset": 0,
         "market": None, "include_external": None}, None)
 
 

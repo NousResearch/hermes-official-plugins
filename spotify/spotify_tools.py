@@ -331,7 +331,7 @@ def _handle_spotify_search(args: dict, **kw) -> str:
     search_types = [value.lower() for value in raw_types if value.lower() in _SEARCH_TYPES]
     if not search_types:
         return tool_error("types must contain one or more of: album, artist, playlist, track, show, episode, audiobook")
-    params = {"q": query, "type": ",".join(search_types), "limit": _limit(args, 10), "offset": _offset(args),
+    params = {"q": query, "type": ",".join(search_types), "limit": min(10, _limit(args, 10)), "offset": _offset(args),
               "market": args.get("market"), "include_external": args.get("include_external")}
     try:
         return tool_result(client.request("GET", "/search", params=params))
@@ -436,7 +436,9 @@ SPOTIFY_DEVICES_SCHEMA = _schema("spotify_devices", "List Spotify Connect device
 SPOTIFY_QUEUE_SCHEMA = _schema("spotify_queue", "Inspect the user's Spotify queue or add an item to it.", {"action": _enum("get", "add"), **_strs("uri", "device_id")})
 SPOTIFY_SEARCH_SCHEMA = _schema(
     "spotify_search", "Search the Spotify catalog for tracks, albums, artists, playlists, shows, or episodes.",
-    {"query": COMMON_STRING, "types": _STR_ARRAY, "type": COMMON_STRING, "limit": _INT, "offset": _INT, **_strs("market", "include_external")}, ("query",),
+    {"query": COMMON_STRING, "types": _STR_ARRAY, "type": COMMON_STRING,
+     "limit": _idesc("Results per type (1-10). Use offset for the next page."),
+     "offset": _INT, **_strs("market", "include_external")}, ("query",),
 )
 SPOTIFY_PLAYLISTS_SCHEMA = _schema("spotify_playlists", "List, inspect, create, update, and modify Spotify playlists.", {
     "action": _enum("list", "get", "items", "create", "add_items", "remove_items", "update_details", "upload_cover"),

@@ -601,6 +601,7 @@ class Capture:
         self.decoder = codecs.getincrementaldecoder('utf-8')()
         self.arguments = {}
         self.unparsed = []
+        self.unstreamed = False  # the answer came as one JSON body, so native sends no message_stop for it
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
         # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
@@ -677,7 +678,7 @@ class Capture:
         except ValueError:
             return
         if isinstance(message, dict) and message.get('stop_reason') and isinstance(message.get('content'), list):
-            self.message, self.complete = message, True
+            self.message, self.complete, self.unstreamed = message, True, True
 
     def _stop(self, event):
         for index in sorted(self.unparsed, reverse=True):

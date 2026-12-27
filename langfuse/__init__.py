@@ -775,6 +775,23 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
     try:
         from decimal import Decimal
 
+        # Core already priced the served tier and each cache-write TTL. A fresh
+        # catalog lookup only sees the base rates, not those request details.
+        charges = dict(getattr(cost, "breakdown", ()))
+        if charges:
+            for key, attr, _ in _USAGE_FIELDS:
+                kind = attr.removesuffix("_tokens")
+                tokens = buckets[key]
+                if not tokens:
+                    continue
+                if kind in ("output", "reasoning"):
+                    # Core bills reasoning as part of output; Langfuse splits it.
+                    cost_details[key] = float(charges["output"] * tokens / canonical.output_tokens)
+                elif kind in charges:
+                    cost_details[key] = float(charges[kind])
+            return usage_details, cost_details
+
+        # Older cores do not expose a per-kind breakdown.
         from agent.usage_pricing import get_pricing_entry
 
         entry = (get_pricing_entry(model, provider=provider, base_url=base_url, api_key=api_key) if api_key

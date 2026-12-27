@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.
+
 ## [0.5.11] - 2026-12-26
 
 ### Added

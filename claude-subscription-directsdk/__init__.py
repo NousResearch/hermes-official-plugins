@@ -31,7 +31,9 @@ logger = logging.getLogger(__name__)
 
 # Core checks `process_command` with a PATH-only `shutil.which` before this plugin is asked, so a CLI found only in
 # an install prefix is handed over as its absolute path; a PATH hit keeps the bare name and follows PATH.
-_found = _resolve(None, os.environ)
+# No `--version` probe here: Hermes loads plugins while it is starting, and the probe's scrub would import its child-env
+# rules before the providers are known, which leaves their keys unblocked for the whole process.
+_found = _resolve(None, os.environ, probe=False)
 _process_command = 'claude' if _found is None or shutil.which('claude') else _found[0]
 # The first read: this freezes the process's one snapshot (installed_facts), the pinned table when no CLI resolves now.
 # The requests, the context window, the /model aliases and the capabilities below all read it.

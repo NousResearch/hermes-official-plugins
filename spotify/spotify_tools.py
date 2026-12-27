@@ -354,7 +354,7 @@ _handle_spotify_playlists = _dispatcher("spotify_playlists", "list", {
         "name": _nonblank(a.get("name"), "name is required for action='create'"), "public": _coerce_bool(a.get("public")),
         "collaborative": _coerce_bool(a.get("collaborative")), "description": a.get("description")})),
     "add_items": lambda c, a, act: tool_result(c.request("POST", _playlist_path(a, "/items"), json_body={
-        "uris": normalize_spotify_uris(_as_list(a.get("uris"))), "position": a.get("position")})),
+        "uris": normalize_spotify_uris(_as_list(a.get("uris")), deduplicate=False), "position": a.get("position")})),
     "remove_items": lambda c, a, act: tool_result(c.request("DELETE", _playlist_path(a, "/items"), json_body={
         "items": [{"uri": u} for u in normalize_spotify_uris(_as_list(a.get("uris")))], "snapshot_id": a.get("snapshot_id")})),
     "update_details": lambda c, a, act: tool_result(c.request("PUT", _playlist_path(a), json_body={

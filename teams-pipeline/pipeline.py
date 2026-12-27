@@ -246,7 +246,7 @@ class TeamsMeetingPipeline:
             job.summary_payload = summary_payload
             job = self._persist_job(job, summary_payload=summary_payload.to_dict())
             await self._write_sinks(job, summary_payload)
-            return self._persist_job(job, status="completed")
+            return self._persist_job(job, status="completed", error_info={})
         except TeamsPipelineRetryableError as exc:
             return self._persist_job(job, status="retry_scheduled", error_info={"message": str(exc), "retryable": True})
         except Exception as exc:

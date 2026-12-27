@@ -24,9 +24,17 @@ def test_failed_empty_file_creation_removes_state(tmp_path, monkeypatch):
         return str(tmp_path)
 
     monkeypatch.setattr(BubblewrapEnvironment, "_resolve_and_check", resolve)
-    with patch.object(os, "open", side_effect=OSError("disk full")):
-        with pytest.raises(OSError, match="disk full"):
-            BubblewrapEnvironment()
+    real_open = os.open
+
+    def fail_creation(path, flags, *args, **kwargs):
+        # Linux rmtree also uses os.open to access the directory during cleanup.
+        if flags & os.O_CREAT:
+            raise OSError("disk full")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_creation)
+    with pytest.raises(OSError, match="disk full"):
+        BubblewrapEnvironment()
 
     assert not list(tmp_path.glob("bwrap-*"))
 

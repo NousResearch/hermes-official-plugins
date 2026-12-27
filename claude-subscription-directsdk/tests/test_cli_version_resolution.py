@@ -76,3 +76,34 @@ def test_version_is_asked_once_per_installed_binary(tmp_path):
         exe.write_text("#!/bin/sh\n# updated\n")
         d._cli_version(str(exe), {})
         assert len(calls) == 2
+
+
+def test_version_probe_scrubs_hermes_credentials(tmp_path):
+    """#1046: the --version child inherits none of Hermes' credentials and keeps the user's own env."""
+    exe = tmp_path / "claude"
+    exe.write_text("#!/bin/sh\n")
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen.update(kwargs.get("env") or {})
+        return type("Done", (), {"stdout": "2.1.322 (Claude Code)"})()
+
+    env = {
+        "PATH": str(tmp_path),
+        "HOME": str(tmp_path),
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "ANTHROPIC_API_KEY": "sk-ant-test",
+        "OPENAI_API_KEY": "sk-test",
+        "GITHUB_TOKEN": "ghp-test",
+        "OP_SERVICE_ACCOUNT_TOKEN": "ops-test",
+        "HERMES_CUSTOM_RELAY_API_KEY": "hk-test",
+    }
+    d._cli_versions.clear()
+    with patch.object(d.subprocess, "run", side_effect=run):
+        assert d._cli_version(str(exe), env) == (2, 1, 322)
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN",
+                "HERMES_CUSTOM_RELAY_API_KEY"):
+        assert key not in seen
+    assert seen["PATH"] == str(tmp_path) and seen["HOME"] == str(tmp_path)
+    assert seen["HTTP_PROXY"] == "http://127.0.0.1:9"
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-test"  # the caller's env is not mutated

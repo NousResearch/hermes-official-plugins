@@ -270,7 +270,7 @@ def test_the_windows_workspace_is_shared_per_user_and_refused_outside_their_prof
 def test_launch_files_a_killed_process_left_are_swept_and_a_live_ones_kept(tmp_path, monkeypatch):
     # The launch files hold the whole system prompt and tool schemas; a hard kill must not leave them behind.
     monkeypatch.setattr(native.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(native, "_swept", [])
+    monkeypatch.setattr(native, "_launch_swept", [])
     dead = native.subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
     stale = tmp_path / f"claude-directsdk-launch-{dead.pid}-x"

@@ -205,7 +205,7 @@ def test_a_new_plugin_version_updates_claude_code_once(tmp_path, monkeypatch):
     assert len(_calls(log, "update")) == 2
 
 
-@pytest.mark.skipif(os.name == "nt", reason="npm links are symlinks on POSIX; Windows shims go to `claude update`")
+@pytest.mark.skipif(os.name == "nt", reason="npm links are symlinks on POSIX; Windows shims are left alone (next test)")
 def test_npm_runs_only_for_npms_link_into_a_user_owned_global_prefix(tmp_path, monkeypatch):
     """`claude update` on an npm copy outside npm's global folder updates npm's GLOBAL folder instead (measured on
     2.1.346). npm updates such a copy only when the CLI is npm's link into a global prefix the user owns, with install
@@ -329,6 +329,52 @@ if not os.environ.get('FAKE_DOWNLOAD_FAILS') and download.exists():
     _settle()
     assert len(_calls(npm_log, "install")) == 10  # the updates above (eight for the broken copy), none for this one
     assert _calls(claude_log, "update") == []
+
+
+@pytest.mark.parametrize("pinned", [True, pytest.param(False, marks=pytest.mark.skipif(
+    os.name != "nt", reason="only Windows finds claude.cmd on PATH as `claude`"))], ids=["pinned", "on-path"])
+def test_npms_windows_shim_is_never_updated_and_a_copy_an_update_broke_is_repaired(tmp_path, monkeypatch, pinned):
+    """#1099: behind `claude.cmd`, `claude update` took claude.exe away and nothing put it back. The shim's copy is left
+    alone; one that no longer starts gets its package's own installer, once, and works again."""
+    folder = tmp_path / "node"
+    package = folder / "node_modules" / "@anthropic-ai" / "claude-code"
+    (package / "bin").mkdir(parents=True)
+    (package / "install.cjs").write_text("// puts the native binary in place")
+    native, log = package / "bin" / "claude.exe", folder / "claude.log"
+    shim = _executable(folder, "claude", f"""import pathlib, sys
+with open({str(log)!r}, 'a') as log:
+    log.write(' '.join(sys.argv[1:]) + '\\n')
+native = pathlib.Path({str(native)!r})
+if sys.argv[1:] == ['update']:
+    native.unlink()
+if not native.exists():
+    sys.exit(1)
+print('2.1.333 (Claude Code)')
+""")
+    if os.name != "nt":
+        shim = shim.rename(folder / "claude.cmd")
+    _executable(tmp_path / "node-bin", "node", f"import pathlib; pathlib.Path({str(native)!r}).write_text('native')\n")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "node-bin"), str(folder), os.environ.get("PATH", os.defpath)]))
+    monkeypatch.delenv("_CLAUDE_DIRECTSDK_NO_BACKGROUND", raising=False)
+    monkeypatch.delenv("DISABLE_AUTOUPDATER", raising=False)
+    if pinned:
+        monkeypatch.setenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", str(shim))
+    else:
+        monkeypatch.delenv("CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND", raising=False)
+
+    def start(name):
+        _load_plugin(tmp_path / name, monkeypatch).create_client()
+        _settle()
+        return json.loads((tmp_path / name / "plugin-data" / "claude-subscription-directsdk"
+                           / "claude-code-update.json").read_text())
+
+    native.write_text("native")
+    stamp = start("home-a")
+    assert _calls(log, "update") == [] and native.exists()
+    assert stamp["outcome"].startswith("skipped") and stamp["plugin_version"]
+    native.unlink()  # what 0.5.8 to 0.5.10 left behind
+    stamp = start("home-b")
+    assert (stamp["before"], stamp["after"], stamp["outcome"]) == (None, "2.1.333", "updated") and stamp["plugin_version"]
 
 
 NEW_MODELS = [

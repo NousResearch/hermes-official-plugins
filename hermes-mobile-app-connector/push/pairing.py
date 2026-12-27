@@ -216,6 +216,31 @@ def pairing_path(home=None) -> Path:
     return base / "plugin-data" / LEGACY_DATA_DIR_NAME / PAIRING_FILENAME
 
 
+def other_profile_paired(home) -> bool:
+    """Whether a live profile of this install other than *home* has a stored pairing it can send with.
+
+    The install key makes a pairing: with an operator's relay URL, pairing.json holds the key alone.
+    Reads files only, and skips a profile it cannot read."""
+    try:
+        from hermes_constants import PROFILE_ID_RE, get_default_hermes_root, named_profile_is_live
+    except ImportError:
+        return False
+    root = Path(get_default_hermes_root())
+    profiles = root / "profiles"
+    named = [path for path in profiles.iterdir() if PROFILE_ID_RE.match(path.name)] if profiles.is_dir() else []
+    for other in (root, *named):
+        try:
+            if other.resolve() == Path(home).resolve() or not (other == root or named_profile_is_live(other)):
+                continue
+            stored = read_stored_pairing(other)
+        except OSError:
+            continue
+        url = stored.get("relay_url")
+        if stored.get("install_key") and (url is None or relay_url_allowed(url)):
+            return True
+    return False
+
+
 def _scoped_secret(name: str):
     """A credential from the active profile's secret scope, as Hermes' platform adapters read it.
 

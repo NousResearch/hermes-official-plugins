@@ -117,6 +117,25 @@ def loaded(_hermes_home, plugin_root, stand_ins, monkeypatch):
         manager.unload()
 
 
+def test_failed_save_removes_partial_output_and_warns_about_billing(monkeypatch, _hermes_home):
+    from elevenlabs_sfx_plugin import sound_effects as plugin
+
+    monkeypatch.setattr(plugin, "get_secret", lambda *_: "xi-test-key")
+    monkeypatch.setattr(plugin, "_download", lambda *_: (200, AUDIO, "OK", {"character-cost": "120"}))
+    write = Path.write_bytes
+
+    def disk_full(path, data):
+        write(path, data[:4])
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", disk_full)
+    result = json.loads(plugin.generate({"prompt": "click"}, {"output_format": "wav_48000"}.get))
+    assert "No space left" in result["error"]
+    assert "120" in result["error"] and plugin._NO_RETRY in result["error"]
+    assert not list((_hermes_home / "cache" / "generated" / "audio").iterdir())
+    assert not plugin._provenance.read_all()
+
+
 def test_generates_a_sound_effect_with_the_users_settings(loaded, stand_ins, monkeypatch, _hermes_home):
     entry, call = loaded
     assert entry.toolset == "elevenlabs_sound_effects"

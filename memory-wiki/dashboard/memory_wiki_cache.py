@@ -55,6 +55,7 @@ def session_fingerprint(session: dict) -> str:
 
     payload = json.dumps(
         (
+            "work-kinds-v2",  # Older units classified substrings like "latest" as coding.
             str(session.get("id")),
             str(session.get("title")),
             str(session.get("preview")),

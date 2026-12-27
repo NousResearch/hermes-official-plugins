@@ -954,11 +954,15 @@ def _work_item(session: dict, message: dict, kind: str, text: str) -> dict:
 
 
 def _classify_work(text: str) -> str:
+    # Match English words and their inflections, not e.g. the "test" in "latest".
     lowered = text.lower()
-    if any(word in lowered for word in ("test", "fix", "debug", "implement", "code", ".py", ".tsx")):
+    if re.search(
+        r"\b(?:(?:py|unit)?test(?:s|ed|ing)?|(?:bug|hot)?fix(?:es|ed|ing)?|debug(?:s|ged|ging)?|"
+        r"implement(?:s|ed|ing|ation|ations)?|code[sd]?)\b|\.(?:py|tsx)\b", lowered,
+    ):
         return "coding"
-    if any(word in lowered for word in ("research", "investigate", "review", "search")):
+    if re.search(r"\b(?:(?:re)?search(?:es|ed|ing)?|investigat(?:e[sd]?|ing)|review(?:s|ed|ing)?)\b", lowered):
         return "research"
-    if any(word in lowered for word in ("plan", "roadmap", "design")):
+    if re.search(r"\b(?:plan(?:s|ned|ning)?|roadmaps?|design(?:s|ed|ing)?)\b", lowered):
         return "planning"
     return "conversation"

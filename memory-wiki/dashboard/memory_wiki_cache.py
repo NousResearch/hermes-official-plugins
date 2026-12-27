@@ -29,7 +29,7 @@ import threading
 import uuid
 
 CACHE_DIRNAME = "memory-wiki"
-CACHE_FILENAME = "session_units-v4.json"
+CACHE_FILENAME = "session_units-v5.json"
 _DEFAULT_MAX_UNITS = 20_000
 _DEFAULT_MAX_BYTES = 128 * 1024 * 1024
 

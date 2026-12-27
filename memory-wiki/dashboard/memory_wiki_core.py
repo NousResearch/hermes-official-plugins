@@ -810,6 +810,13 @@ def _matching_candidates(text: str, candidates: list[SubjectCandidate]) -> Itera
                 for phrase_text in texts
                 if (phrase := _keyword_phrase(phrase_text))
             }
+            # Follow-up turns and quotes also yield English-only subjects
+            # even when Han characters separate their keywords.
+            for phrase_text in texts:
+                if _HAN_RE.search(phrase_text[:_CHINESE_TEXT_LIMIT]):
+                    english = _keyword_phrase(phrase_text, allow_chinese=False)
+                    if english:
+                        phrase_slugs.add(slugify_subject(english))
         if candidate.slug in phrase_slugs:
             yield candidate
 

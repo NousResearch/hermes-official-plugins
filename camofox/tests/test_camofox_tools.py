@@ -345,6 +345,19 @@ class TestNavigateReliability:
     """The two false-success regressions fixed locally: never report a navigation as succeeded
     when the server did not confirm it, and name the cause when the server answers ok:false."""
 
+    def test_create_without_tab_id_does_not_report_success(self, camofox):
+        url = "https://example.com"
+        camofox.overrides[("POST", "/tabs")] = (200, {"url": url})
+        result = _j(t.browser_navigate(url, task_id="t1"))
+        assert result["success"] is False
+        assert "tabId" in result["error"]
+        assert len(camofox.calls("POST", "/tabs")) == 1
+        assert not any("/tabs/None/" in call["path"] for call in camofox.calls("GET"))
+
+        del camofox.overrides[("POST", "/tabs")]
+        assert _j(t.browser_navigate(url, task_id="t1"))["success"] is True
+        assert _j(t.browser_snapshot(task_id="t1"))["success"] is True
+
     def test_new_tab_landing_on_blank_url_is_not_success(self, camofox):
         camofox.overrides[("POST", "/tabs")] = (200, {"tabId": "tab-9", "url": ""})
         result = _j(t.browser_navigate("https://example.com", task_id="t1"))

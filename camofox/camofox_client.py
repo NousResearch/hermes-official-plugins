@@ -498,7 +498,15 @@ def ensure_tab(task_id: Optional[str], url: str = "about:blank") -> tuple[dict[s
         session = get_session(task_id)
         if not session["tab_id"]:
             data = create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
-            session["tab_id"] = data.get("tabId")
+            tab_id = data.get("tabId") if isinstance(data, dict) else None
+            if not isinstance(tab_id, str) or not tab_id.strip():
+                if isinstance(data, dict) and data.get("ok") is False:
+                    reason = "Camofox reported ok:false for tab creation"
+                    if data.get("googleBlocked"):
+                        reason += " (googleBlocked: the search engine served a block/captcha page)"
+                    raise RuntimeError(reason)
+                raise RuntimeError("Camofox POST /tabs returned no usable tabId")
+            session["tab_id"] = tab_id
             return session, data
         return session, {}
 

@@ -18,6 +18,19 @@ from bubblewrap_plugin.sandbox import BubblewrapEnvironment
 FAKE_BASH = "/opt/fake/bash"
 
 
+def test_failed_empty_file_creation_removes_state(tmp_path, monkeypatch):
+    def resolve(self, config, start, *, record):
+        self._hidden_paths = []
+        return str(tmp_path)
+
+    monkeypatch.setattr(BubblewrapEnvironment, "_resolve_and_check", resolve)
+    with patch.object(os, "open", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            BubblewrapEnvironment()
+
+    assert not list(tmp_path.glob("bwrap-*"))
+
+
 @pytest.fixture
 def env_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(tmp_path / "sandboxes"))

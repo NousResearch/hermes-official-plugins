@@ -39,10 +39,11 @@ def build_pipeline_runtime_config(gateway_config: Any) -> dict[str, Any]:
     if teams_config and teams_config.enabled:
         teams_delivery = dict(pipeline_config.get("teams_delivery") or {})
         if delivery_mode := str(teams_extra.get("delivery_mode") or "").strip():
-            teams_delivery["mode"] = delivery_mode
+            if not (teams_delivery.get("mode") or teams_delivery.get("delivery_mode")):
+                teams_delivery["mode"] = delivery_mode
         for key in _DELIVERY_KEYS:
             value = teams_extra.get(key)
-            if value is not None and value != "":
+            if value is not None and value != "" and not teams_delivery.get(key):
                 teams_delivery[key] = value
         if teams_delivery:
             teams_delivery["enabled"] = _teams_delivery_is_configured(teams_extra, teams_delivery)

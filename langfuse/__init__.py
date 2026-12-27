@@ -249,6 +249,91 @@ def _end_user_attribution() -> bool:
     return False
 
 
+# Strict egress pass for Langfuse export (hermes-official-plugins#1122): core's
+# redact_sensitive_text skips lowercase/dotted/anchored/spaced/YAML rules when "://" appears
+# anywhere in the text and leaves mid-line bare assignments (``password=…``, ``token=…``)
+# unmasked so tool output stays usable for the agent. Exported traces do not need that carve-out.
+_URL_STASH_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*+://[^\s\"'<>)\]}]*+")
+_BARE_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])"
+    r"(?P<key>password|passwd|pwd|passphrase|secret|token|apikey|auth|credential|key)"
+    r"(?P<sep>[ \t]*+=(?![=>~])[ \t]*+)"
+    r"(?!https?://)"
+    r'(?:"(?P<dq>(?:\\[^\r\n]|[^"\\\r\n])*+)"'
+    r"|'(?P<sq>(?:''|\\[^\r\n]|[^'\\\r\n])*+)'"
+    r'|\\"(?P<eq>[^"\\\r\n]*+)\\"'
+    r"|(?P<uq>[^\s\"'`\\&;,)\]}<>|]++))",
+    re.IGNORECASE,
+)
+_BARE_SKIP_VALS = frozenset({
+    "true", "false", "yes", "no", "on", "off", "null", "none", "nil", "default", "lambda",
+})
+_AUTH_MODE_VALS = frozenset({"basic", "bearer", "oauth", "oauth2", "jwt", "tls", "mtls", "iam", "auto", "anonymous"})
+_PLACEHOLDER_VAL_RE = re.compile(
+    r"^(?:<[^<>]{1,64}>|\$\{[^}]{1,128}\}|\$[A-Z_][A-Z0-9_]*|\{[A-Za-z_][\w.]*\}|\$?\{\{[^}]{1,128}\}\}"
+    r"|\*{3,}|\[redacted[^\]]*\]|\[redaction-unavailable\]|«redacted[^»]*»|\S{4,6}\.\.\.\S{4}"
+    r"|(?:os\.(?:getenv|environ)|process\.env|\$ENV\{).*)$",
+    re.IGNORECASE,
+)
+
+
+def _looks_opaque(value: str) -> bool:
+    """Gate bare ``key=`` so Python callables (``key=len``, ``key=getSortOrder``) stay readable."""
+    if len(value) < 12 or re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|\d{4}-\d{2}-\d{2}.*", value):
+        return False
+    has_digit = any(c.isdigit() for c in value)
+    has_alpha = any(c.isalpha() for c in value)
+    return (has_digit and has_alpha) or (len(value) >= 16 and value.isdigit()) or bool(
+        re.fullmatch(r"[A-Za-z0-9+/]{19,}={1,2}", value)
+    )
+
+
+def _redact_bare_match(m: re.Match[str]) -> str:
+    key, sep = m.group("key"), m.group("sep")
+    dq, sq, eq, uq = m.group("dq"), m.group("sq"), m.group("eq"), m.group("uq")
+    if dq is not None or sq is not None:
+        quote, val, quoted = ('"', dq, True) if dq is not None else ("'", sq, True)
+        if m.start("key") > 0 and m.string[m.start("key") - 1] == quote:
+            return m.group(0)
+    elif eq is not None:
+        quote, val, quoted = '\\"', eq, True
+    else:
+        quote, val, quoted = "", uq, False
+    lo = val.lower()
+    if (not val.strip() or lo in _BARE_SKIP_VALS or lo.startswith(("http://", "https://"))
+            or _PLACEHOLDER_VAL_RE.fullmatch(val)):
+        return m.group(0)
+    if key.lower() == "auth" and lo in _AUTH_MODE_VALS:
+        return m.group(0)
+    if key == "PWD" and (val.startswith(("/", "~")) or (len(val) == 2 and val[1] == ":" and m.string[m.end():m.end() + 1] == "\\")):
+        return m.group(0)
+    if not quoted and (any(c in val for c in "([{") or (val.startswith("{{") and "}}" in m.string[m.start("uq"):m.start("uq") + 128])):
+        return m.group(0)
+    if key.lower() == "key" and not _looks_opaque(val):
+        return m.group(0)
+    return f"{key}{sep}{quote}***{quote}"
+
+
+def _redact_egress_assignments(text: str, redact_core) -> str:
+    if not text:
+        return text
+    if "://" in text:
+        # Core already scrubbed URL credentials in pass 1; stash URLs so core's own lowercase,
+        # dotted, anchored, spaced and YAML assignment rules still run on the rest of the text.
+        urls: list[str] = []
+        sentinel = "\x00LFURL"
+        while sentinel in text:
+            sentinel += "_"
+        stashed = _URL_STASH_RE.sub(lambda m: (urls.append(m.group(0)) or f"{sentinel}{len(urls) - 1}\x00"), text)
+        low = stashed.lower()
+        if ("=" in stashed or ":" in stashed) and any(k in low for k in ("pass", "pwd", "secret", "token", "key", "auth", "cred")):
+            rescrubbed = redact_core(stashed, force=True)
+            text = re.sub(re.escape(sentinel) + r"(\d+)\x00", lambda m: urls[int(m.group(1))], rescrubbed)
+    if "=" in text:
+        text = _BARE_ASSIGN_RE.sub(_redact_bare_match, text)
+    return text
+
+
 def _redact_secrets(value: str) -> str:
     # Core's telemetry-egress scrub: force=True (ignores security.redact_secrets:
     # false, this content leaves the machine), sweeps opaque ``Bearer <token>``
@@ -256,7 +341,11 @@ def _redact_secrets(value: str) -> str:
     # redact_url_credentials: core keeps user:pass@ / ?api_key= so OAuth callbacks
     # survive tool flows; an upload to Langfuse has no such need (hermes-agent#88608).
     from agent.redact import redact_for_egress, redact_sensitive_text
-    return redact_for_egress(redact_sensitive_text(value, force=True, redact_url_credentials=True))
+    try:
+        scrubbed = redact_for_egress(redact_sensitive_text(value, force=True, redact_url_credentials=True))
+        return _redact_egress_assignments(scrubbed, redact_sensitive_text)
+    except Exception:
+        return "[redaction-unavailable]"
 
 
 # (types, shape builder) for _describe_content; first match wins (bool handled before).

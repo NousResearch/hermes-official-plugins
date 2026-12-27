@@ -1512,6 +1512,90 @@ class TestCaptureModes:
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert self._exported_tool_output(mod, monkeypatch, json.dumps({"output": json.dumps(inner)}))["output"] == inner
 
+    @pytest.mark.parametrize(("text", "secret"), [
+        ("text password=MySecretPass99 more", "MySecretPass99"),
+        ("text passwd=MySecretPass99 more", "MySecretPass99"),
+        ("text pwd=MySecretPass99 more", "MySecretPass99"),
+        ("text secret=MySecretVal99 more", "MySecretVal99"),
+        ("text token=MySecretTok99 more", "MySecretTok99"),
+        ("text key=Zq7Fake9Value3Xy more", "Zq7Fake9Value3Xy"),
+        ("text apikey=MyApiKeyVal99 more", "MyApiKeyVal99"),
+        ('text password="my secret pass 99" more', "my secret pass 99"),
+        ("text password='my secret pass 99' more", "my secret pass 99"),
+        ('{"command": "password=MySecretPass99 ./run.sh"}', "MySecretPass99"),
+        ('{"msg": "password=\\"MySecretPass99\\""}', "MySecretPass99"),
+    ])
+    def test_sanitized_mode_masks_midline_bare_secret_assignments(self, monkeypatch, text, secret):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        out = mod._capture_content(text)
+        assert secret not in out and "***" in out, out
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        assert mod._capture_content(text) == text
+
+    @pytest.mark.parametrize(("text", "secret"), [
+        ("see https://example.com api_key=UrlCoexistVal99 more", "UrlCoexistVal99"),
+        ("https://example.com\npassword=UrlCoexistPass99", "UrlCoexistPass99"),
+        ("https://example.com\ndb_password=UrlCoexistDb99", "UrlCoexistDb99"),
+        ("https://example.com\nclient_secret=UrlCoexistSec99", "UrlCoexistSec99"),
+        ("https://example.com\naccess_token=UrlCoexistTok99", "UrlCoexistTok99"),
+        ("https://example.com\nspring.datasource.password=UrlCoexistSpring99", "UrlCoexistSpring99"),
+        ('https://example.com\npassword = "UrlCoexistSpaced99"', "UrlCoexistSpaced99"),
+        ("https://example.com\npassword: UrlCoexistYaml99", "UrlCoexistYaml99"),
+        ("https://example.com\n12|  password: UrlCoexistGutter99", "UrlCoexistGutter99"),
+        ("see https://example.com/v1?api_key=UrlQuerySecret99&page=2 api_key=InlineSecret88", "InlineSecret88"),
+    ])
+    def test_sanitized_mode_masks_secret_assignments_alongside_urls(self, monkeypatch, text, secret):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        out = mod._capture_content(text)
+        assert secret not in out and "UrlQuerySecret99" not in out and "https://example.com" in out, out
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        assert mod._capture_content(text) == text
+
+    @pytest.mark.parametrize("text", [
+        "sorted(items, key=len)",
+        "sorted(items, key=str)",
+        "sorted(items, key=lambda x: x[1])",
+        "sorted(items, key=itemgetter(0))",
+        "sorted(items, key=operator.itemgetter)",
+        "sorted(items, key=getSortOrder)",
+        "max_tokens=4096",
+        "token_url=https://auth.example.com/token",
+        "app.token.url=https://auth.example.com/token",
+        "text password=true more",
+        "text password=none more",
+        'text password="" more',
+        "text password=$PASSWORD more",
+        "text password=<your-key> more",
+        'text api_key=os.getenv("API_KEY") more',
+        "text auth=oauth more",
+        "PWD=/home/alice/project",
+        'The fields "password=" and "token=" are required.',
+        "https://example.com/docs",
+    ])
+    def test_sanitized_mode_preserves_benign_assignments_and_code(self, monkeypatch, text):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        assert mod._capture_content(text) == text
+
+    def test_redact_secrets_is_idempotent_fails_closed_and_stays_linear(self, monkeypatch):
+        import time
+
+        mod = self._fresh_plugin()
+        sample = "see https://example.com api_key=OpaqueSecret99\npassword: MyYamlSecret88"
+        once = mod._redact_secrets(sample)
+        assert mod._redact_secrets(once) == once
+
+        b64_50kb = "AbCdEf0123456789+/" * 2778 + "=="
+        start = time.monotonic()
+        assert mod._redact_secrets("https://example.com " + b64_50kb) == "https://example.com " + b64_50kb
+        mod._redact_secrets("https://example.com\npassword=" + "x" * 50_000)
+        assert time.monotonic() - start < 1.0
+
+        monkeypatch.setattr(mod, "_redact_egress_assignments", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert mod._redact_secrets(sample) == "[redaction-unavailable]"
+
 
 # ---------------------------------------------------------------------------
 # api_request_error hook

@@ -1151,7 +1151,14 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     served_model = response_model if isinstance(response_model, str) and response_model else None
 
     state, generation, start_model = _pop_generation(task_key, api_call_count)
-    if state is None or generation is None:
+    if state is None:
+        return
+    if generation is None:
+        # A tool-only last API call leaves the root open. The turn finalizer
+        # reports the final response without opening another generation.
+        if turn_id and not api_request_id and assistant_response is not None:
+            _finish_trace(task_key, output={"role": "assistant", "content": _capture_content(assistant_response),
+                                            "reasoning": None, "tool_calls": []})
         return
     # Compare against what the generation was started with (the dispatched request-body
     # model), not the hook's ``model`` (agent.model): the two differ without any reroute,

@@ -419,7 +419,7 @@ def _build_gemini_contents(
             system_text_parts.append(_coerce_content_to_text(msg.get("content")))
             continue
         if role in {"tool", "function"}:
-            part = _translate_tool_result_to_gemini(msg, tool_name_by_call_id, include_tool_call_ids, is_gemini3=is_gemini3)
+            part = _translate_tool_result_to_gemini(msg, tool_name_by_call_id, include_ids=True, is_gemini3=is_gemini3)
             contents.append({"role": "user", "parts": [part]})
             continue
         parts = _extract_multimodal_parts(msg.get("content"))
@@ -428,7 +428,7 @@ def _build_gemini_contents(
             tool_name = str((tool_call.get("function") or {}).get("name") or "")
             if (call_id := _tool_call_id(tool_call)) and tool_name:
                 tool_name_by_call_id[call_id] = tool_name
-            parts.append(_translate_tool_call_to_gemini(tool_call, include_ids=include_tool_call_ids))
+            parts.append(_translate_tool_call_to_gemini(tool_call, include_ids=True))
         # Text-turn signature goes back on the last part, where it was received (a functionCall part
         # keeps its own signature).
         if role == "assistant" and parts and "functionCall" not in parts[-1] and (
@@ -437,7 +437,26 @@ def _build_gemini_contents(
         if parts:
             contents.append({"role": "model" if role == "assistant" else "user", "parts": parts})
     joined_system = "\n".join(part for part in system_text_parts if part).strip()
-    return _merge_alternating(contents), ({"role": "system", "parts": [{"text": joined_system}]} if joined_system else None)
+    merged = _merge_alternating(contents)
+    if not include_tool_call_ids:
+        _pair_and_strip_call_ids(merged)
+    return merged, ({"role": "system", "parts": [{"text": joined_system}]} if joined_system else None)
+
+
+def _pair_and_strip_call_ids(contents: list[dict[str, Any]]) -> None:
+    # Gemini 2.5 pairs parallel replies by position. Keep transcript IDs until
+    # after merging so even calls to the same tool can be matched unambiguously.
+    call_ids = []
+    for content in contents:
+        parts = content["parts"]
+        if content["role"] == "model":
+            call_ids = [p["functionCall"].pop("id", None) for p in parts if "functionCall" in p]
+        elif _has_function_response(content):
+            replies = {p["functionResponse"].pop("id", None): p for p in parts}
+            if (len(parts) == len(replies) == len(call_ids) and None not in replies
+                    and set(call_ids) == replies.keys()):
+                content["parts"] = [replies[key] for key in call_ids]
+            call_ids = []
 
 
 def _function_declaration(tool: Any, *, json_schema: bool = False) -> Optional[dict[str, Any]]:

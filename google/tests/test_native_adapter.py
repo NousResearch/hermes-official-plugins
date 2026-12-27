@@ -5,6 +5,25 @@ from __future__ import annotations
 from conftest import load_plugin_module
 
 
+def test_parallel_results_follow_call_order_without_wire_ids():
+    adapter = load_plugin_module("native_adapter")
+    calls = [
+        {"id": city, "function": {"name": "weather", "arguments": '{"city":"%s"}' % city}}
+        for city in ("Rome", "Paris")
+    ]
+    messages = [
+        {"role": "user", "content": "Compare Rome and Paris"},
+        {"role": "assistant", "tool_calls": calls},
+        {"role": "tool", "tool_call_id": "Paris", "content": "rain"},
+        {"role": "tool", "tool_call_id": "Rome", "content": "sun"},
+    ]
+
+    contents, _ = adapter._build_gemini_contents(messages)
+    replies = [part["functionResponse"] for part in contents[-1]["parts"]]
+    assert [reply["response"]["output"] for reply in replies] == ["sun", "rain"]
+    assert all("id" not in reply for reply in replies)
+
+
 def _function_call_order_ok(contents):
     """Gemini's turn-order rule: a model functionCall content must come
     immediately after a user content (text or functionResponse)."""

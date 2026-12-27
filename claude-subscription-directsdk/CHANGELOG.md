@@ -150,6 +150,9 @@
   runs it, a Console API key, an isolated profile on the shared login, or `extra_usage`'s usage check finding no
   login) end the process kept between steps, as per-call keeps none. Before, one parked on a tool call (which runs
   no idle timer) stayed on the signed-out login until its client went.
+- Session mode: a cancelled step lets Claude Code finish saving a login it is refreshing before it is ended, as main's
+  0.5.11 does for per-call (#1115): the kept process serving the step, and the one-shot that builds per-call's request
+  for a kept process's first resumed step. Before, both were killed at once, which can cost the login.
 
 ## [0.5.11] - 2026-12-26
 

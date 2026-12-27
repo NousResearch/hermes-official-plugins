@@ -1021,6 +1021,7 @@ class Native:
         self.serving = True  # serving a step, as opposed to kept between steps by its client
         self.doubt_ended = False  # its doubt has been acted on (logged, the process ended): once only
         self.cost, self.slot = 0, None
+        self.env = env  # its login directory: a cancel waits out a refresh saving there (Request.cancel)
         self.process = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding='utf-8', cwd=workdir, env=env)
         # Native's stderr is diagnosis, not noise: a gateway-only failure (issue #44) vanished into DEVNULL.
@@ -2127,7 +2128,7 @@ class Client:
                     with request.lock:
                         if request.cancelled.is_set():
                             raise RuntimeError('Claude request cancelled')
-                        request.process, request.admission = native.process, native.admission
+                        request.process, request.admission, request.env = native.process, native.admission, native.env
                     native.slot = slot
                     native.admission.rearm(timeout, frames[-1]['message']['content'], frames, expected)
                     native.proven = True
@@ -2183,7 +2184,7 @@ class Client:
                     native.stop_watch()  # a kept process between steps holds no watchdog thread
                 request.cancel()
                 if native is not None and outcome not in ('kept', 'handed_off'):
-                    if request.settling is not None and unreaped(native.process):
+                    if request.settling is not None and request.process is native.process and unreaped(native.process):
                         # The caller has its cancel error now; the slot frees when this native has exited.
                         native.slot, outcome = slot, 'handed_off'
                         _hand_off(native, request.settling)
@@ -2215,8 +2216,11 @@ class Client:
             if request.cancelled.is_set():
                 raise
         finally:
-            probe.kill()
-            probe.release()
+            if request.settling is not None and request.process is probe.process and unreaped(probe.process):
+                _hand_off(probe, request.settling)  # cancelled while it saved a refreshed login: it ends after the save
+            else:
+                probe.kill()
+                probe.release()
         return probe.admission.probed
 
     def _launch(self, request, env, resolved, upstream, kwargs, body, tools, system, frames, timeout, session_id, session, reservation=None,

@@ -244,7 +244,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         self._watch_domains: Set[str] = set()
         self._watch_entities: Set[str] = set()
         self._ignore_entities: Set[str] = set(extra.get("ignore_entities", []))
-        self._watch_all: bool = bool(extra.get("watch_all", False))
+        self._watch_all: bool = self._read_watch_all(extra.get("watch_all", False))
         self._cooldown_seconds: int = self._read_cooldown(extra.get("cooldown_seconds"))
         self._ws_heartbeat: Optional[float] = self._read_heartbeat(extra.get("ws_heartbeat_seconds"))
         # A stable ID updates one HA notification instead of accumulating routine replies.
@@ -401,6 +401,17 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         """``(deliver_chat_id, deliver_thread_id)`` of one config level; YAML may read an id as an int."""
         chat, thread = (str(cfg[key]).strip() if cfg.get(key) else "" for key in ("deliver_chat_id", "deliver_thread_id"))
         return chat, thread
+
+    @staticmethod
+    def _read_watch_all(raw: Any) -> bool:
+        """Parse watch_all safely so quoted false values fail closed."""
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, int):
+            return raw != 0
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+        return False
 
     @staticmethod
     def _read_cooldown(raw: Any) -> int:
@@ -761,9 +772,11 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         """Closed by default: requires watch_domains, watch_entities, or watch_all."""
         if entity_id in self._ignore_entities:
             return False
+        if self._watch_all:
+            return True
         if self._watch_domains or self._watch_entities:
             return _domain_of(entity_id) in self._watch_domains or entity_id in self._watch_entities
-        return self._watch_all
+        return False
 
     def _reports_unavailable(self, entity_id: str) -> bool:
         """Whether going offline and coming back are events for this entity (entry, domain, top level)."""

@@ -292,16 +292,21 @@ class TeamsMeetingPipeline:
         if transcript_text:
             return self._persist_job(job, selected_artifact_strategy="transcript_first"), transcript_text
         try:
-            return await self._transcript_from_recording(job, resolved_meeting, artifacts)
-        except TeamsPipelineRetryableError:
+            short_artifact = artifacts[-1] if short_text else None
+            return await self._transcript_from_recording(job, resolved_meeting, artifacts, instead_of=short_artifact)
+        except Exception as exc:
             if not short_text:
                 raise
-            # A brief meeting with no usable recording: its few words are all there is.
+            # A brief meeting with no usable recording (none, no permission, STT failed): its few words are all there is.
+            logger.info("Keeping the short transcript of meeting %s: %s", resolved_meeting.meeting_id, exc)
             return self._persist_job(job, selected_artifact_strategy="transcript_first"), short_text
 
     async def _transcript_from_recording(
-        self, job: TeamsMeetingPipelineJob, resolved_meeting: TeamsMeetingRef, artifacts: list[MeetingArtifact]
+        self, job: TeamsMeetingPipelineJob, resolved_meeting: TeamsMeetingRef, artifacts: list[MeetingArtifact],
+        *, instead_of: MeetingArtifact | None = None,
     ) -> tuple[TeamsMeetingPipelineJob, str]:
+        """``instead_of``: the short transcript a recording would replace. A recurring meeting lists the recordings
+        of every occurrence, so only one from the same call may."""
         if self.config.transcript_required:
             raise TeamsPipelineRetryableError(f"Transcript unavailable for meeting {resolved_meeting.meeting_id}.")
         if not self.config.transcription_fallback:
@@ -309,10 +314,13 @@ class TeamsMeetingPipeline:
                 f"No transcript available and transcription fallback disabled for {resolved_meeting.meeting_id}.")
         job = self._persist_job(job, status="downloading_recording")
         recordings = await list_recording_artifacts(self.graph_client, resolved_meeting)
+        if instead_of is not None:
+            call_id = str(instead_of.metadata.get("callId") or "").strip()
+            recordings = [r for r in recordings if call_id and str(r.metadata.get("callId") or "").strip() == call_id]
         if not recordings:
             raise TeamsPipelineRetryableError(f"Recording unavailable for meeting {resolved_meeting.meeting_id}.")
-        artifacts.append(recordings[0])
         transcript_text = await self._transcribe_recording(job, resolved_meeting, recordings[0])
+        artifacts.append(recordings[0])
         return self._persist_job(job, selected_artifact_strategy="recording_stt_fallback"), transcript_text
 
     def _coerce_job(self, job_or_id: TeamsMeetingPipelineJob | str) -> TeamsMeetingPipelineJob:

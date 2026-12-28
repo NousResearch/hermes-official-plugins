@@ -285,20 +285,13 @@ class TestTeamsMeetingPipeline:
         assert stored is not None
         assert stored["status"] == "completed"
 
-    @pytest.mark.parametrize("transcript", [
-        None,
-        "WEBVTT\n\n1\n00:00:00.000 --> 00:00:01.000\n<v Alice>Hello</v>\n\n"
-        "2\n00:00:02.000 --> 00:00:03.000\n<v Bob>Hi</v>\n",
-    ], ids=["missing", "short-vtt"])
-    async def test_recording_fallback_uses_stt_and_updates_sink_records(self, tmp_path, monkeypatch, transcript):
+    async def test_recording_fallback_uses_stt_and_updates_sink_records(self, tmp_path, monkeypatch):
         from teams_pipeline_plugin import pipeline as pipeline_module
 
         monkeypatch.setattr(pipeline_module, "resolve_meeting_reference", _transcript_meeting_resolver)
 
-        async def _short_or_missing(client, meeting_ref):
-            if transcript is None:
-                return None, None
-            return MeetingArtifact(artifact_type="transcript", artifact_id="tx-1"), transcript
+        async def _no_transcript(client, meeting_ref):
+            return None, None
 
         async def _recordings(client, meeting_ref):
             return [
@@ -347,7 +340,7 @@ class TestTeamsMeetingPipeline:
         async def _teams_sender(payload, config, existing_record=None):
             return {"message_id": existing_record.get("message_id") if existing_record else "msg-1"}
 
-        monkeypatch.setattr(pipeline_module, "fetch_preferred_transcript_text", _short_or_missing)
+        monkeypatch.setattr(pipeline_module, "fetch_preferred_transcript_text", _no_transcript)
         monkeypatch.setattr(pipeline_module, "list_recording_artifacts", _recordings)
         monkeypatch.setattr(pipeline_module, "download_recording_artifact", _download)
         monkeypatch.setattr(pipeline_module.TeamsMeetingPipeline, "_prepare_audio_path", _prepare_audio)

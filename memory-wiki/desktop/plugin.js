@@ -20,7 +20,7 @@ const locales = {
     readError: 'Could not read this profile’s memory history. Check the gateway connection and retry.',
     openError: 'Could not open session.',
     noSubjects: 'No subjects yet — start a session first.', noMatches: 'No subjects match your search.',
-    noDays: 'No daily logs yet.', noSessions: 'No sessions yet.', noSnippets: 'No snippets.', noActivity: 'No activity items.',
+    noDays: 'No daily logs yet.', noSessions: 'No sessions yet.', noSnippets: 'No snippets.', noActivity: 'No activity items.', partialDay: 'Partial results: some activity was not loaded.',
     snippets: 'Session snippets', activity: 'Activity from session history', related: 'Related sessions',
     notesHelp: 'Read-only entries from MEMORY.md / USER.md. Edit through the agent’s memory tool.',
     agentNotes: 'Agent notes', userProfile: 'User profile', noAgentNotes: 'No agent notes entries.', noUserProfile: 'No user profile entries.',
@@ -43,7 +43,7 @@ const locales = {
     readError: '无法读取当前配置的记忆历史，请检查网关连接后重试。',
     openError: '无法打开会话。',
     noSubjects: '暂无主题，请先开始一个会话。', noMatches: '没有匹配搜索条件的主题。',
-    noDays: '暂无每日记录。', noSessions: '暂无会话。', noSnippets: '暂无片段。', noActivity: '暂无活动条目。',
+    noDays: '暂无每日记录。', noSessions: '暂无会话。', noSnippets: '暂无片段。', noActivity: '暂无活动条目。', partialDay: '结果不完整：部分活动未加载。',
     snippets: '会话片段', activity: '会话历史中的活动', related: '相关会话',
     notesHelp: '这里只读展示 MEMORY.md / USER.md 中的条目，请通过智能体的记忆工具修改。',
     agentNotes: '智能体笔记', userProfile: '用户资料', noAgentNotes: '暂无智能体笔记。', noUserProfile: '暂无用户资料。',
@@ -115,6 +115,7 @@ function Detail({ kind, id, useRead, go, current, translateNow }) {
       : !item ? jsx(EmptyState, { title: t('notFound') })
       : jsxs('div', { className: 'space-y-5', children: [
         jsx('h2', { className: 'text-xl font-semibold', children: item.name || item.date }),
+        kind === 'days' && item.truncated ? jsx('p', { role: 'status', children: t('partialDay') }) : null,
         jsx('p', { children: t('counts', item.session_count, item.message_count) }),
         kind === 'subjects'
           ? jsxs(Section, { title: t('snippets'), children: [

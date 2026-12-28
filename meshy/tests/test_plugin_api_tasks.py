@@ -414,6 +414,14 @@ def test_a_plan_gated_route_never_turns_an_unknown_task_into_a_refusal(api, mesh
     assert meshy.meshy_hits() == []
 
 
+def test_named_progress_poll_clears_an_early_task_card_miss(api, meshy):
+    task = _tid(30)
+    assert _status(api.task_state, task).status_code == 404
+    meshy.add("text-to-3d-preview", 30, status="IN_PROGRESS", progress=40)
+    assert api.active(tasks=f"text-to-3d:{task}")["tasks"][0]["progress"] == 40
+    assert api.task_state(task)["progress"] == 40
+
+
 def test_progress_chip_reads_only_the_tasks_it_names(api, meshy):
     """One Meshy read per named task on its own route, none when the chip watches nothing (was 17 list calls)."""
     running = meshy.add("text-to-3d-preview", 30, status="IN_PROGRESS", progress=40, prompt="duck")

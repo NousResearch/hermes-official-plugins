@@ -167,8 +167,9 @@ def test_interactions_hop_ceiling_yields_length_finish():
             },
         ])
 
-    # Single-request budget -> max_hops == 2 (long_decode_hops + 1); hop 2 hits the ceiling.
-    client = _client_for_streams([_cont_hop("int_1", "cut1", "tok_1"), _cont_hop("int_2", "cut2", "tok_2")])
+    # Gemini 3+ always thinks, so the 1024 cap is raised to the 65535 ceiling:
+    # max_hops == 3 (long_decode_hops + 1); hop 3 hits the ceiling.
+    client = _client_for_streams([_cont_hop(f"int_{i}", f"cut{i}", f"tok_{i}") for i in (1, 2, 3)])
     chunks = list(
         client.chat.completions.create(
             model="gemini-3.8-flash",
@@ -178,7 +179,7 @@ def test_interactions_hop_ceiling_yields_length_finish():
         )
     )
     text = "".join(c.choices[0].delta.content or "" for c in chunks)
-    assert text == "cut1cut2"
+    assert text == "cut1cut2cut3"
     assert chunks[-1].choices[0].finish_reason == "length"
 
 
@@ -193,3 +194,24 @@ def test_stuck_checkpoint_clean_eof_raises_after_retry_limit():
     with pytest.raises(GeminiAPIError) as exc_info:
         list(client.chat.completions.create(model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True))
     assert exc_info.value.code == "gemini_stream_error"
+
+
+@pytest.mark.parametrize("bare", [False, True], ids=["sse-frame", "bare-trailing-json"])
+@pytest.mark.parametrize("code,rpc", [(400, "INVALID_ARGUMENT"), (429, "RESOURCE_EXHAUSTED"), (503, "UNAVAILABLE")])
+def test_error_inside_a_200_stream_keeps_its_status_and_message(code: int, rpc: str, bare: bool):
+    text = _sse_bytes([{"candidates": [{"content": {"parts": [{"text": "partial"}]}}]}])
+    error = {"error": {"code": code, "message": f"reason {code}", "status": rpc}}
+    payload = text + (json.dumps(error).encode() if bare else _sse_bytes([error]))
+    stream = _client_for_streams([payload]).chat.completions.create(
+        model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True)
+    with pytest.raises(GeminiAPIError, match=f"reason {code}") as raised:
+        list(stream)
+    assert raised.value.status_code == code
+
+
+def test_error_after_the_finish_reason_does_not_fail_the_reply():
+    done = {"candidates": [{"content": {"parts": [{"text": "answer"}]}, "finishReason": "STOP"}]}
+    payload = _sse_bytes([done, {"error": {"code": 503, "message": "late", "status": "UNAVAILABLE"}}])
+    chunks = list(_client_for_streams([payload]).chat.completions.create(
+        model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert chunks[-1].choices[0].finish_reason == "stop"

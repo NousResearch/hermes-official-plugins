@@ -1,6 +1,6 @@
 name: claude-subscription-directsdk-experimental
 kind: model-provider
-version: 0.5.6
+version: 0.5.12
 manifest_version: 2
 description: Claude Subscription DirectSDK (Experimental) — drive your Claude Pro/Max subscription through the official Claude Code CLI; Hermes owns tools, approvals and compaction
 author: Nous Research
@@ -60,7 +60,8 @@ config_schema:
       notify: carry on and log one warning per limit window. ask: refuse each request until you allow the
       current window (extra_usage_allowed_until). stop: refuse every request until the plan limit resets.
       The request that crosses the limit is already billed; the setting acts on the next one. In ask and stop,
-      a request is also refused when Claude Code cannot say whether the account is drawing extra usage.
+      a request is also refused when Claude Code cannot say whether the account is drawing extra usage, which is
+      always so in a new process for a `claude setup-token` login.
   extra_usage_allowed_until:
     type: string
     default: ""
@@ -86,6 +87,15 @@ config_schema:
       api.anthropic.com, through upstream_proxy when set. The Claude login's bearer token goes to this host. https:// only
       (http:// only for a loopback host), no user:password, query or fragment. Empty means Anthropic directly. An invalid value refuses every
       request rather than falling back.
+  gateway_handles_login:
+    type: bool
+    default: false
+    label: The gateway handles the Claude login
+    description: >-
+      For a gateway in upstream_url that supplies the Claude credential itself, so this machine has no Claude login.
+      On, the Desktop model picker keeps listing Claude's models without one. It only changes what is listed: no
+      login is checked, and a request without a usable credential still fails with the sign-in message. No effect
+      without upstream_url.
   upstream_proxy:
     type: string
     default: ""

@@ -20,10 +20,12 @@ from agent.output_budget_timeout import (
     output_budget_hops as long_decode_hops,
     output_budget_stale_multiplier as long_decode_stale_multiplier,
 )
+from agent.reasoning_effort import bare_gemini_model_id
 
 # Effort above ``high`` (Gemini 4's top thinkingLevel) buys a larger total thinking+output budget.
 # 262,144 is Google's starting point for hard reasoning; the API caps 1,048,576 at the window minus input.
 _LONG_DECODE_BUDGETS = {"xhigh": 262_144, "max": 1_048_576, "ultra": 1_048_576}
+_LONG_DECODE_PREFIXES = ("gemini-4", "gemini-helium")
 _USAGE_COUNT_KEYS = (
     "promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
     "toolUsePromptTokenCount", "totalTokenCount",
@@ -31,9 +33,9 @@ _USAGE_COUNT_KEYS = (
 
 
 def long_decode_max_output_tokens(model: str, reasoning_config: Any) -> Optional[int]:
-    """Total output budget a Gemini 4 request gets for its reasoning effort, or None (per-request cap)."""
-    name = (model or "").strip().lower().removeprefix("google/")
-    if not name.startswith("gemini-4") or not isinstance(reasoning_config, dict) or reasoning_config.get("enabled") is False:
+    """Total output budget a Gemini 4 or Helium request gets for its reasoning effort, or None (per-request cap)."""
+    name = bare_gemini_model_id((model or "").strip().lower())
+    if not name.startswith(_LONG_DECODE_PREFIXES) or not isinstance(reasoning_config, dict) or reasoning_config.get("enabled") is False:
         return None
     return _LONG_DECODE_BUDGETS.get(str(reasoning_config.get("effort") or "").strip().lower())
 

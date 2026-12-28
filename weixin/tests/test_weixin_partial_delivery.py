@@ -12,7 +12,7 @@ from aiohttp.client_reqrep import ConnectionKey
 import pytest
 
 from gateway.config import PlatformConfig
-from weixin_plugin.adapter import WeixinAdapter
+from weixin_plugin.adapter import SendResult, WeixinAdapter
 
 CHAT = "wxid_test123"
 CONTENT = "first\n\nsecond\n\nthird"  # three chunks at MAX_MESSAGE_LENGTH = 12
@@ -61,11 +61,34 @@ def test_refused_later_chunk_reports_partial_delivery(send_message_mock, fail_at
     assert result.success is False and "ret=-1" in (result.error or "")
     assert raw.get("partial_overflow") is True
     assert (raw.get("delivered_chunks"), raw.get("total_chunks")) == (fail_at, 3)
-    assert raw.get("delivered_message_ids") == tuple(client_id for _, client_id in sent[:fail_at])
-    assert raw.get("last_message_id") == sent[fail_at - 1][1]
+    assert raw["delivered_message_ids"] == ()
+    assert raw.get("last_message_id") is None
     assert raw.get("undelivered_chunks") == undelivered
     assert raw["undelivered_client_ids"][0] == sent[fail_at][1]  # the refused chunk keeps its id
     assert "delivery_uncertain" not in raw
+
+
+@pytest.mark.parametrize("image_id", [None, "10"])
+@patch("weixin_plugin.adapter._record_message", new_callable=AsyncMock)
+@patch("weixin_plugin.adapter._send_message", new_callable=AsyncMock)
+def test_image_delivery_survives_repeated_text_failures(send_message_mock, _record, image_id):
+    adapter = _connected_adapter()
+    adapter.send_image = AsyncMock(return_value=SendResult(success=True, message_id=image_id))
+    send_message_mock.side_effect = [RATE_LIMITED, OK, {"message_id": 12}, REFUSED]
+    first = asyncio.run(adapter.send(CHAT, f"![photo](https://example.com/photo.png)\n\n{CONTENT}"))
+    raw = first.raw_response
+    assert raw["partial_overflow"] is True
+    assert (raw["delivered_chunks"], raw["total_chunks"]) == (1, 4)
+    assert raw["delivered_message_ids"] == ((image_id,) if image_id else ())
+
+    resumed = asyncio.run(adapter._resume_partial_send(CHAT, first, reply_to=None, metadata=None))
+    raw = resumed.raw_response
+    assert raw["partial_overflow"] is True
+    assert (raw["delivered_chunks"], raw["total_chunks"]) == (3, 4)
+    assert raw["delivered_message_ids"] == ((image_id, "12") if image_id else ("12",))
+    assert raw["undelivered_chunks"] == ("third",)
+    adapter.send_image.assert_awaited_once()
+    assert [text for text, _ in _sent(send_message_mock)] == ["first", "first", "second", "third"]
 
 
 @patch("weixin_plugin.adapter._send_message", new_callable=AsyncMock)
@@ -91,7 +114,7 @@ def test_uncertain_chunk_is_never_resent_only_the_unattempted_tail_resumes(send_
 def test_core_retry_resumes_from_the_failed_chunk_without_resending_the_head(send_message_mock, _sleep):
     """End to end through core's ``_send_with_retry``: a transient (rate-limited) refusal of chunk 2 is retried
     from chunk 2, under its original client_id, in order; chunk 1 is never sent twice."""
-    send_message_mock.side_effect = [OK, RATE_LIMITED, OK, OK]
+    send_message_mock.side_effect = [{"message_id": 11}, RATE_LIMITED, OK, {"message_id": 13}]
 
     result = asyncio.run(_connected_adapter()._send_with_retry(CHAT, CONTENT, max_retries=2, base_delay=0))
 
@@ -99,7 +122,8 @@ def test_core_retry_resumes_from_the_failed_chunk_without_resending_the_head(sen
     assert result.success is True
     assert [text for text, _ in sent] == ["first", "second", "second", "third"]
     assert sent[1][1] == sent[2][1]
-    assert result.message_id == sent[3][1]
+    assert result.message_id == "13"
+    assert result.continuation_message_ids == ("11",)
 
 
 @patch("weixin_plugin.adapter.asyncio.sleep", new_callable=AsyncMock)
@@ -131,4 +155,5 @@ def test_core_retry_resumes_after_real_client_connector_error(send_message_mock,
     assert result.success is True
     assert [text for text, _ in sent] == ["first", "second", "second", "third"]
     assert sent[1][1] == sent[2][1]
-    assert result.message_id == sent[3][1]
+    assert result.message_id is None
+    assert result.continuation_message_ids == ()

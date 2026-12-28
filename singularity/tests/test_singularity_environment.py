@@ -54,6 +54,28 @@ def test_nonpersistent_instance_uses_tmpfs_and_no_limits_when_zero(started):
     assert env._overlay_dir is None
 
 
+def test_interrupted_session_setup_stops_started_instance(monkeypatch, started):
+    calls = []
+
+    def capture(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def interrupt(self, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(singularity_env, "run_capture", capture)
+    cls = singularity_env.SingularityEnvironment
+    monkeypatch.setattr(cls, "init_session", singularity_env.BaseEnvironment.init_session)
+    monkeypatch.setattr(cls, "_run_bash", interrupt)
+    # A caller retaining the traceback keeps the unfinished environment alive.
+    with pytest.raises(KeyboardInterrupt) as _exc_info:
+        started()
+
+    start = calls[0]
+    assert calls[1:] == [[start[0], "instance", "stop", start[-1]]]
+
+
 def test_failed_start_raises_with_stderr(monkeypatch, started):
     monkeypatch.setattr(singularity_env, "run_capture",
                         lambda cmd, **kw: SimpleNamespace(returncode=255, stderr="FATAL: no image"))

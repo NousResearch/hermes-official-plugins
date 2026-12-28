@@ -53,28 +53,41 @@ WeChat groups usually cannot invite it, so DMs are the reliable channel.
 
 ## Quoted replies
 
-When someone replies to an earlier message, iLink delivers the reply-to as `ref_msg` and the adapter
-prefixes the inbound message text so the agent can tell the message was a reply:
+A quote is put in front of the message text, for example `[引用: 「<excerpt>」]`, so it also reaches the
+agent when the message arrives during a running turn. The quote is the body, title, or indexed
+excerpt (up to 200 characters). A quoted cron report is marked as a past report, not a new
+instruction. Only the first text item is read.
 
-| `ref_msg` contents | prefix |
+A slash command has to start the text, so its quote goes in `MessageEvent.reply_to_text` and
+`reply_to_message_id` instead. That needs a single iLink `ref_msg` with a server-side reference ID
+and usable text. `reply_to_is_own_message` is true only when the quoted author explicitly matches
+the bot account. Without an ID, or on a core missing any of the three fields, the quote stays inline.
+
+| `ref_msg` without usable text | inline fallback |
 |---|---|
-| quoted body inline, as text | `[引用: <title \| body>]` |
-| quoted media | `[引用媒体: <title>]` |
-| `title` only, no body | `[引用: <title>]` |
-| an id only (`message_item.msg_id` or `ref_msg.svr_id`) | `[引用: msg <id>]` |
-| a `ref_msg` with nothing usable | `[引用: 内容不可用]` |
+| quoted media without a title | `[引用媒体]` |
+| an id only, indexed local attachment | `[引用媒体: 图片 photo.jpg]` |
+| an id only (`message_item.msg_id` or `ref_msg.svr_id`), no match | `[引用: msg <id>]` |
+| an unrecognized nonempty `message_item` without an ID or title | `[引用: 内容不可用]` |
 
-The id-only rows are a deliberate degradation, not a missing feature: iLink exposes no endpoint
-(`getupdates`, `sendmessage`, `sendtyping`) that resolves a `msg_id` back to the quoted body, so the
-marker names the quote instead of restating it. Only the first `ITEM_TEXT` item's `ref_msg` is
-inspected. The degraded path never logs the quoted title or body — one debug line records the shape
-(`item_type`, whether an id and a title exist) and nothing else.
+Inline content takes precedence. For id-only replies, the adapter checks the gateway's shared
+`rich_sent_store` under `weixin:<account_id>:<chat_id>` without requesting chat history. It stores accepted inbound
+bodies, successful outbound chunks, and local attachment paths and MIME types on disk in
+`rich_sent_index.json`, keyed by bot account, chat and server ID, so an account never sees text
+another one stored. Inbound pairing DMs require gateway authorization. Outbound DMs skip indexing
+when explicitly denied. Standalone senders without an authorization callback can still index cron
+reports. If neither text nor a local file is available, the adapter keeps the ID marker.
+
+For successful chunked text, explicit file sends, and standalone sends,
+`message_id` is the last chunk's server ID or `None` if the server omitted a valid ID.
+`continuation_message_ids` contains earlier server IDs in send order so cron can tag each chunk.
+The adapter never indexes text or media by client ID.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---------|-----|
-| Scheduled/cron message never arrived, and the log shows `iLink sendmessage session not ready` | The iLink peer session went stale: the peer's `context_token` only refreshes when they message the bot. The adapter retries once without the token, and this error means iLink refused that too (typically `ret=-2`, `errmsg=prepare failed`). Have the recipient send the bot any message (or re-pair) to re-establish the session. |
+| Scheduled/cron message, or the reply to a long-running turn, never arrived, and the log shows `iLink sendmessage session not ready` | iLink accepts a send only for a while after the peer last messaged the bot. Tencent documents no length for that window; users report anything from about 2 to 24 minutes, so a reply that takes several minutes can miss it too. The iLink peer session went stale: the peer's `context_token` only refreshes when they message the bot. The adapter retries once without the token, and this error means iLink refused that too (typically `ret=-2`, `errmsg=prepare failed`). Have the recipient send the bot any message (or re-pair) to re-establish the session. |
 
 ## Tests
 

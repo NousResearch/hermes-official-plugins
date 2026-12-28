@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Dict, Optional
 
 from . import process_manager as pm
@@ -145,6 +146,16 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     mode = (args.get("mode") or "transcribe").strip().lower()
     if mode not in {"transcribe", "realtime"}:
         return _err(f"mode must be 'transcribe' or 'realtime' (got {mode!r})")
+    duration = args.get("duration")
+    if duration == "":  # models fill an unused optional string with ""
+        duration = None
+    if duration is not None:
+        from .meet_bot import _parse_duration
+
+        duration = str(duration)
+        seconds = _parse_duration(duration)
+        if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+            return _err("duration must be positive and finite (e.g. '30m', '2h', '90s'); omit it for no limit")
     use_saved_auth = args.get("use_saved_auth", False)
     if not isinstance(use_saved_auth, bool):
         return _err("use_saved_auth must be a boolean")
@@ -154,7 +165,7 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     guest_name = str(args.get("guest_name") or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"
     common: dict[str, Any] = dict(
         url=url, guest_name=guest_name,
-        duration=str(args.get("duration")) if args.get("duration") else None,
+        duration=duration,
         headed=bool(args.get("headed", False)), mode=mode)
 
     def _local():

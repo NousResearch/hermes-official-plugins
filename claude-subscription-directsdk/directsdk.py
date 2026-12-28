@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
+import binascii
 import copy
 from collections import OrderedDict, deque
 from contextlib import suppress
@@ -28,22 +30,28 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
-    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from .cli_facts import npm_modules
+    from .cli_update import update_hint
+    from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wait_out_refresh)
 except ImportError:
     import concurrency
-    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supports_adaptive_thinking
+    from cli_facts import npm_modules
+    from cli_update import update_hint
+    from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
-        pool_has_another_login, reap_orphaned_refresh_lock, relay, resolve_upstream, scrub_hermes_internal_env, Upstream)
+        pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
+        wait_out_refresh)
 
 
 logger = logging.getLogger(__name__)
@@ -78,10 +86,18 @@ def cache_write_tiers(usage):
     return {key: n for key in CACHE_WRITE_TIERS if type(n := creation.get(key)) is int and n >= 0}
 
 
+# Anthropic's 400 when a model needs a newer Claude Code than the one that sent the request.
+CLI_TOO_OLD = re.compile(r'version\s+\S+\s+or\s+(?:newer|later|higher)\s+is\s+required'
+                         r'|claude code\b.{0,80}\bdoes not support this model', re.IGNORECASE)
+CLI_TOO_OLD_HINT = 'This model needs a newer Claude Code: run `%s`, then send your message again.'
+
+
 class ClaudeAPIError(RuntimeError):
     """A failed upstream or native-answered request; status_code is None when there is no HTTP equivalent."""
 
-    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None):
+    def __init__(self, message, status_code=None, *, request_id=None, resets_at=None, plan_window=None, cli=None):
+        if status_code == 400 and CLI_TOO_OLD.search(message):
+            message = CLI_TOO_OLD_HINT % update_hint(cli) + ' ' + message
         request_id = _request_id(request_id)
         if request_id:
             message += f' (request_id={request_id})'
@@ -109,6 +125,7 @@ _TRANSPORT_PHRASES = {
     "UpstreamIdle": "response ended prematurely",
     "ConnectionResetError": "connection reset",
     "ConnectionAbortedError": "connection reset",
+    "RemoteDisconnected": "connection reset",  # hung up without answering
     "BrokenPipeError": "connection reset",
     "RemoteProtocolError": "response ended prematurely",
     "LocalProtocolError": "response ended prematurely",
@@ -122,6 +139,9 @@ _TRANSPORT_PHRASES = {
     "EHOSTDOWN": "no route to host",
     "ENETRESET": "connection reset",
     "gaierror": "getaddrinfo failed",
+    "SSLError": "connection reset",
+    "SSLEOFError": "connection reset",
+    "SSLZeroReturnError": "connection reset",
     "TimeoutError": "timed out",
     "socket.timeout": "timed out",
 }
@@ -159,6 +179,9 @@ NATIVE_ERROR_STATUS = {
     'overloaded': 529,
     'server_error': 503,  # native's code for capacity, 5xx and OAuth-refresh races: transient
 }
+
+# An error Anthropic sends inside a 200 stream, by the status it gives the same error before the headers.
+STREAM_ERROR_STATUS = {'rate_limit_error': 429, 'overloaded_error': 529, 'api_error': 500, 'timeout_error': 504}
 
 
 CARRIER = 'claude-subscription-directsdk-experimental.native_assistant'
@@ -213,6 +236,91 @@ def projection(message):
     return {'content': (message.get('content') or '').strip(), 'tool_calls': calls}
 
 
+_ANTHROPIC_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/gif', 'image/webp'})
+_DATA_BASE64_URL_RE = re.compile(r'^data:([^,]*?);base64,(.*)$', re.IGNORECASE | re.DOTALL)
+_IMAGE_MAGIC = (
+    (((0, b'\x89PNG\r\n\x1a\n'),), 'image/png'),
+    (((0, b'\xff\xd8\xff'),), 'image/jpeg'),
+    (((0, b'GIF87a'),), 'image/gif'),
+    (((0, b'GIF89a'),), 'image/gif'),
+    (((0, b'RIFF'), (8, b'WEBP')), 'image/webp'),
+    (((0, b'BM'),), 'image/bmp'),
+    (((0, b'II*\x00'),), 'image/tiff'),
+    (((0, b'MM\x00*'),), 'image/tiff'),
+    (((0, b'\x00\x00\x01\x00'),), 'image/x-icon'),
+)
+_AVIF_BRANDS = frozenset({b'avif', b'avis', b'av01'})
+_HEIC_BRANDS = frozenset({b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'heim', b'heis'})
+
+
+def _decode_base64_prefix(data):
+    """Decode only the leading bytes needed for magic-byte sniffing; None if empty or invalid."""
+    if not isinstance(data, str):
+        return None
+    stripped = data.lstrip()
+    sliced = len(stripped) > 1024
+    head = ''.join(stripped[:1024].split())
+    if sliced:
+        head = head[:(min(len(head), 768) // 4) * 4]
+    if not head:
+        return None
+    try:
+        return base64.b64decode(head, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _sniff_image_media_type(raw):
+    """Detect image MIME from magic bytes; None when unrecognised."""
+    if not raw:
+        return None
+    for conditions, mime in _IMAGE_MAGIC:
+        if all(raw[off:off + len(sig)] == sig for off, sig in conditions):
+            return mime
+    if len(raw) >= 12 and raw[4:8] == b'ftyp':
+        box_size = int.from_bytes(raw[:4], 'big')
+        limit = 16 if box_size < 16 else min(box_size, len(raw))
+        brands = {raw[8:12]} | {raw[i:i + 4] for i in range(16, limit - 3, 4)}
+        if brands & _AVIF_BRANDS:
+            return 'image/avif'
+        if brands & _HEIC_BRANDS:
+            return 'image/heic'
+    head = raw[:512].lstrip(b'\xef\xbb\xbf \t\r\n').lower()
+    if head.startswith((b'<?xml', b'<svg')) and b'<svg' in head:
+        return 'image/svg+xml'
+    return None
+
+
+def _normalize_declared_media_type(media):
+    if not isinstance(media, str):
+        return ''
+    cleaned = media.split(';', 1)[0].strip().lower()
+    return 'image/jpeg' if cleaned == 'image/jpg' else cleaned
+
+
+def _normalize_base64_image(media, data, *, template=None):
+    """Match base64 image media_type to actual bytes, or degrade unsendable images to a text hint
+    so one mislabeled/unsupported image in history does not hard-400 every later turn."""
+    declared = _normalize_declared_media_type(media)
+    raw = _decode_base64_prefix(data)
+    if raw is None:
+        hint = {'type': 'text', 'text': '[Image not attached: invalid base64 image data.]'}
+        if template and 'cache_control' in template:
+            hint['cache_control'] = copy.deepcopy(template['cache_control'])
+        return hint
+    effective = _sniff_image_media_type(raw) or declared
+    if effective not in _ANTHROPIC_IMAGE_MEDIA_TYPES:
+        hint = {'type': 'text', 'text': f'[Image not attached: unsupported image format ({effective or "unknown"}).]'}
+        if template and 'cache_control' in template:
+            hint['cache_control'] = copy.deepcopy(template['cache_control'])
+        return hint
+    if template is not None:
+        out = copy.deepcopy(template)
+        out['source']['media_type'] = effective
+        return out
+    return {'type': 'image', 'source': {'type': 'base64', 'media_type': effective, 'data': data}}
+
+
 def content_blocks(content):
     if content is None:
         return []
@@ -235,11 +343,26 @@ def content_blocks(content):
                 result.append({'type': 'text', 'text': f'[Image not attached: remote URL {url}. '
                                'Call vision_analyze with this URL to see it.]'})
                 continue
-            if not url.startswith('data:') or ';base64,' not in url:
+            match = _DATA_BASE64_URL_RE.match(url)
+            if not match:
                 raise RequestRejected('Only base64 data image_url inputs are supported')
-            media, data = url[5:].split(';base64,', 1)
-            result.append({'type': 'image', 'source': {'type': 'base64', 'media_type': media, 'data': data}})
-        elif kind in ('image', 'document', 'tool_result'):
+            result.append(_normalize_base64_image(match.group(1), match.group(2)))
+        elif kind == 'image':
+            source = block.get('source')
+            if isinstance(source, dict) and source.get('type') == 'base64':
+                result.append(_normalize_base64_image(source.get('media_type'), source.get('data'), template=block))
+            else:
+                result.append(copy.deepcopy(block))
+        elif kind == 'tool_result':
+            copied = copy.deepcopy(block)
+            if isinstance(copied.get('content'), list):
+                # Native tool results also allow search_result and tool_reference, which
+                # aren't top-level inputs. Only apply the image conversion to images.
+                for i, part in enumerate(copied['content']):
+                    if isinstance(part, dict) and part.get('type') in ('image', 'image_url'):
+                        copied['content'][i] = content_blocks([part])[0]
+            result.append(copied)
+        elif kind == 'document':
             result.append(copy.deepcopy(block))
         else:
             raise RequestRejected(f'Unsupported content block: {kind}')
@@ -400,7 +523,9 @@ def native_format_schema(node):
     return out
 
 
-def request_body(kwargs):
+def request_body(kwargs, facts=None):
+    """``facts``: the installed Claude Code's model facts (cli_facts), which decide the thinking policy for the
+    models it answered for."""
     allowed = {'model', 'messages', 'tools', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
                'temperature', 'top_p', 'stop', 'extra_body', 'extra_headers', 'timeout', 'tool_choice', 'parallel_tool_calls', 'n', 'response_format',
                'hermes_auxiliary', 'hermes_cache_ttl'}
@@ -440,7 +565,7 @@ def request_body(kwargs):
         if effort not in (None, 'none', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise RequestRejected('Unsupported native reasoning effort')
         if reasoning.get('enabled') is False or effort == 'none':
-            if accepts_thinking_disable(kwargs.get('model')):
+            if accepts_thinking_disable(kwargs.get('model'), facts):
                 body['thinking'] = {'type': 'disabled'}
                 # Native clear-thinking context edits are invalid when thinking is disabled.
                 body['context_management'] = {'edits': []}
@@ -448,16 +573,16 @@ def request_body(kwargs):
                 # The disable is impossible here, and with no effort native thinks at its default
                 # (hundreds to ~1k reasoning tokens on a short structured answer, 2x the latency).
                 # The lowest effort is the nearest "off": it reaches --effort below.
-                body['output_config'] = {'effort': 'low'}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), 'low', facts)}
         else:
             # Routes without adaptive thinking (Haiku 4.5) 400 on the block; their own
             # default thinking plus the effort signal below stand in for it.
-            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model')):
+            if reasoning.get('enabled') is True and supports_adaptive_thinking(kwargs.get('model'), facts):
                 # 4.7+ defaults thinking.display to "omitted" (empty thinking + signature only),
                 # which leaves Hermes' reasoning panel blank. Mirror core's anthropic_adapter.
                 body['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
             if effort:
-                body['output_config'] = {'effort': effort}
+                body['output_config'] = {'effort': supported_effort(kwargs.get('model'), effort, facts)}
     # Pop the extra_body contract first, then prefer an explicit non-None response_format.
     # kwargs.get('response_format', body.pop(...)) evaluated the default eagerly and dropped
     # the schema when a caller passed response_format=None (a common SDK default).
@@ -525,34 +650,66 @@ class Request:
         self.cancelled = threading.Event()
         self.admission = None
         self.lock = threading.Lock()
-
+        self.env = None
+        self.settling = None
 
     def cancel(self):
         self.cancelled.set()
-        if self.admission is not None:
-            self.admission.abort()
+        self.stop_attempt()
+
+    def stop_attempt(self):
+        admission = self.admission
+        if admission is not None:
+            admission.abort()
         with self.lock:
-            if self.process is not None:
-                kill_process_tree(self.process)
+            if self.process is None or self.settling is not None:
+                return
+            if refresh_in_flight(self.env) and unreaped(self.process):
+                # Killed between the server rotating its refresh token and the new login reaching disk, Claude Code
+                # loses the login (#864). The relay is already closed, so let it save, then kill it off this thread.
+                self.settling = threading.Thread(target=self._kill_after_refresh, args=(self.process,), daemon=True,
+                                                 name='directsdk-refresh-settle')
+                self.settling.start()
+                return
+            kill_process_tree(self.process)
+
+    def _kill_after_refresh(self, process):
+        wait_out_refresh(self.env, lambda: unreaped(process))
+        kill_process_tree(process)
 
     def spawn(self, command, *, stdin=subprocess.DEVNULL, **kwargs):
         with self.lock:
             if self.cancelled.is_set():
                 raise RuntimeError('Claude request cancelled')
+            self.env = kwargs.get('env')
             self.process = subprocess.Popen(command, stdin=stdin, **kwargs, **own_process_group())
         return self.process
 
 
 DRAIN_GRACE_S = 10.0
+# How long a finished answer waits for native's own result line, which normally follows within milliseconds.
+RESULT_GRACE_S = 15.0
 _draining = set()
 
 
 def _kill_draining():
+    for thread in threading.enumerate():
+        if thread.name == 'directsdk-refresh-settle':
+            # A cancelled native still saving its refreshed login; the wait has its own limit (_kill_after_refresh).
+            logger.warning('Waiting for Claude Code to finish refreshing its login before Hermes exits')
+            thread.join()
     for process in list(_draining):
         kill_process_tree(process)
 
 
 atexit.register(_kill_draining)
+
+
+def _answered(admission, stopped, native_error):
+    """The relay holds the whole answer and native has passed all of it on. If native now hangs or dies without its
+    result line, the answer still stands: failing it would make Hermes pay for, and show, the same reply twice."""
+    return bool(stopped and native_error is None and admission.used and admission.status == 200
+                and admission.capture.complete and admission.denied == 0)
 
 
 def _fast_eligible(result, admission, stopped, native_error):
@@ -663,11 +820,24 @@ class _ToolStream:
         return out
 
 
-def _hand_off(process, admission, reader, err_drain, slot):
+def _close_pipes(process, reader, *names):
+    for name in names:
+        pipe = getattr(process, name)
+        if not pipe or pipe.closed or (name == 'stdout' and reader is not None and reader.is_alive()):
+            continue  # A helper that outlived native holds stdout open: close() would wait for the reader's lock.
+        # Closing stdin re-flushes bytes a dead child never read; that BrokenPipe must not replace the cancellation
+        # or timeout already raised.
+        with suppress(OSError):
+            pipe.close()
+
+
+def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
     _draining.add(process)
 
     def drain():
         try:
+            if settling is not None:
+                settling.join()  # a cancelled native still saving its refreshed login (Request.cancel)
             try:
                 # Kanban may reap native first; its exit code is irrelevant after result.
                 process.wait(timeout=DRAIN_GRACE_S)
@@ -675,19 +845,18 @@ def _hand_off(process, admission, reader, err_drain, slot):
                 kill_process_tree(process)
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=5)
-            reader.join(timeout=5)
-            err_drain.join(timeout=5)
         finally:
+            # The answer returned long ago; the slot frees only now that this native has exited.
+            slot.release()
             try:
                 # Keep late native requests behind the consumed admission until it exits.
                 admission.close()
             finally:
-                for pipe in (process.stdin, process.stdout, process.stderr):
-                    if pipe and not pipe.closed:
-                        pipe.close()
                 _draining.discard(process)
-                # The answer returned long ago; the slot frees only now that this native has exited.
-                slot.release()
+                shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
+                reader.join(timeout=5)
+                err_drain.join(timeout=5)
+                _close_pipes(process, reader, 'stdin', 'stdout')
 
     threading.Thread(target=drain, daemon=True, name='directsdk-drain').start()
 
@@ -759,6 +928,11 @@ def _rate_limit_summary(event) -> "dict | None":
     used = [u for u in used if isinstance(u, (int, float)) and not isinstance(u, bool)]
     if used:
         summary['utilization'] = max(used)
+    # Each window on its own, for a /usage that get_usage cannot answer (a token login, #1096).
+    kept = {name: {'utilization': w.get('utilization'), 'resets_at': w.get('resetsAt')}
+            for name, w in windows.items() if isinstance(w, dict)}
+    if kept:
+        summary['windows'] = kept
     return summary
 
 
@@ -975,6 +1149,23 @@ def shared_workdir():
     return str(path)
 
 
+_REQUEST_FILES = {'system.md', 'settings.json', 'tools.json', 'inert_mcp.py'}
+_swept = False
+
+
+def _sweep_dead_requests():
+    """Once per process: delete request folders (they hold the system prompt) that a killed Hermes process left more
+    than a day ago. Only a folder with our name and nothing but our own files in it goes."""
+    with suppress(OSError):
+        for entry in os.scandir(tempfile.gettempdir()):
+            if not re.fullmatch(r'claude-directsdk-[a-z0-9_]{8}', entry.name):
+                continue
+            with suppress(OSError):
+                if time.time() - entry.stat(follow_symlinks=False).st_mtime > 86400 and entry.is_dir(follow_symlinks=False) \
+                        and set(os.listdir(entry.path)) <= _REQUEST_FILES:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+
+
 _process_cwd = None
 _process_cwd_lock = threading.Lock()
 
@@ -1005,6 +1196,47 @@ def process_workdir():
         return _process_cwd
 
 
+# An update takes the Claude Code binary away and puts a new one in its place within seconds. A process that has already
+# run this binary waits for it, counted once per disappearance; one it never saw is missing at once. Kept short: when
+# the update itself failed, the chat this turn falls back to may be what repairs it.
+UPDATE_GAP_S = 60
+_seen_cli, _gone_since = set(), {}
+
+
+def _resolve_program(command, env):
+    """``resolve_claude``, but None for the ~1 KB placeholder npm unpacks before its install script fetches the program."""
+    resolved = resolve_claude(command, env)
+    with suppress(OSError):
+        if resolved and npm_modules(resolved[0]) and os.path.getsize(resolved[0]) < 100_000:
+            return None
+    return resolved
+
+
+def _resolve_through_update(command, env, cancelled, timeout, beat):
+    """A generator returning ``resolve_claude(command, env)``; while it waits it yields ``beat()`` about once a second,
+    as ``concurrency.acquire`` does, so Hermes' stale timer sees a live call."""
+    key = (*(command or ()), env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND'))
+    resolved = _resolve_program(command, env)
+    if resolved is None and key in _seen_cli:
+        now = time.monotonic()
+        end = min(_gone_since.setdefault(key, now) + UPDATE_GAP_S, now + timeout)
+        if now < end:
+            logger.warning('Claude Code at %s is gone, probably being updated; waiting up to %.0f s for it',
+                           (command or [key[-1] or 'claude'])[0], end - now)
+        next_beat = now + 1
+        while resolved is None and time.monotonic() < end:
+            if cancelled.wait(.2):
+                raise RuntimeError('Claude request cancelled')
+            if time.monotonic() >= next_beat:
+                next_beat = time.monotonic() + 1
+                yield beat()
+            resolved = _resolve_program(command, env)
+    if resolved is not None:
+        _seen_cli.add(key)
+        _gone_since.pop(key, None)
+    return resolved or resolve_claude(command, env)
+
+
 class Client:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
@@ -1019,8 +1251,11 @@ class Client:
         self.base_url = 'process://claude-subscription-directsdk-experimental'
         self.env = dict(env) if env is not None else None
         source_env = self.env if self.env is not None else os.environ
-        command = command or source_env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND') or 'claude'
-        self.command = ([command] if isinstance(command, str) else list(command)) + list(args or [])
+        self._explicit_command = ([command] if isinstance(command, str) else list(command)) if command else None
+        self._args = list(args or [])
+        resolved_cmd = command or (source_env.get('CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND') or '').strip() or 'claude'
+        self.command = ([resolved_cmd] if isinstance(resolved_cmd, str) else list(resolved_cmd)) + list(self._args)
+        self._initial_command = list(self.command)
         self.timeout = timeout if isinstance(timeout, (int, float)) else 180
         self._lock, self._requests = threading.Lock(), set()
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -1105,7 +1340,10 @@ class Client:
         # Register before preparing, so a cancel during a slow history build reaches this call.
         request = request or self._register()
         try:
-            body, manifest, names = request_body(kwargs)
+            # What the installed Claude Code says about its models: this process's one frozen snapshot (the one the
+            # profile sized the context window from), a stat-only read, never a spawn.
+            facts = installed_facts(self.command, self.env)
+            body, manifest, names = request_body(kwargs, facts)
             system, frames = prepare_history(kwargs.get('messages', []), names)
             if not isinstance(kwargs.get('model'), str) or not kwargs['model']:
                 raise RequestRejected('model is required')
@@ -1115,7 +1353,7 @@ class Client:
             with self._lock:
                 self._requests.discard(request)
             raise
-        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames), request)
+        stream = Stream(self._run(request, kwargs, body, manifest, names, system, frames, facts), request)
         if kwargs.get('stream'):
             return stream
         try:
@@ -1126,19 +1364,37 @@ class Client:
         finally:
             stream.close()
 
-    def _run(self, request, kwargs, body, manifest, names, system, frames):
+    def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
+        try:
+            for first in (True, False):
+                retry = yield from self._attempt(request, kwargs, body, manifest, names, system, frames, facts, first)
+                if not retry:
+                    return
+                if request.cancelled.is_set():
+                    raise RuntimeError('Claude request cancelled')
+        finally:
+            with self._lock:
+                self._requests.discard(request)
+
+    def _attempt(self, request, kwargs, body, manifest, names, system, frames, facts, first):
+        retry_refresh = False
         hermes_names = {native: hermes for hermes, native in names.items()}
         p = None
         reader = None
         err_drain = None
         slot = None
         watch = None
+        tmp = None
         native_stderr = deque(maxlen=40)
         try:
             timeout = kwargs.get('timeout', self.timeout)
             timeout = getattr(timeout, 'read', timeout)
             if not isinstance(timeout, (int, float)) or timeout <= 0:
                 raise RequestRejected('timeout must be positive seconds')
+            global _swept
+            if not _swept:
+                _swept = True
+                threading.Thread(target=_sweep_dead_requests, daemon=True, name='directsdk-sweep').start()
             # Per-request files only; native runs in the stable cwd from _workdir. Windows stragglers
             # can still hold these open for a moment, and cleanup must not fail the request.
             with tempfile.TemporaryDirectory(prefix='claude-directsdk-', ignore_cleanup_errors=True) as tmp:
@@ -1164,9 +1420,14 @@ class Client:
                     # Tier-1 infrastructure and other-provider credentials.
                     scrub_hermes_internal_env(env)
                 # Fail with the install hint, not a Popen FileNotFoundError, when Claude Code is absent.
-                resolved = resolve_claude(self.command, env)
+                # Keep inherited CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND on the same stale-pin recovery path as setup_status.
+                explicit_cmd = self.command if (self._explicit_command is not None or self.command != self._initial_command) else None
+                resolved = yield from _resolve_through_update(explicit_cmd, env, request.cancelled, timeout,
+                                                              lambda: self._chunk(kwargs['model'], {}))
                 if resolved is None:
-                    raise ClaudeCodeMissing(missing_hint(self.command, env))
+                    raise ClaudeCodeMissing(missing_hint(explicit_cmd, env))
+                if explicit_cmd is None and self._args:
+                    resolved = resolved + self._args
                 if self._rejected_console_key:
                     raise ClaudeCodeLoggedOut(CONSOLE_KEY_HINT)
                 apply_config_dir(env)
@@ -1181,7 +1442,7 @@ class Client:
                 upstream = (Upstream(env['ANTHROPIC_BASE_URL'], None, None, False) if env.get('ANTHROPIC_BASE_URL')
                             else resolve_upstream())
                 # Wait for a free slot (#329), then check extra usage: calls that ran meanwhile may have crossed the limit.
-                slot = yield from concurrency.acquire(max_concurrent(), request.cancelled, timeout,
+                slot = yield from concurrency.acquire(max_concurrent, request.cancelled, timeout,
                                                       lambda: self._chunk(kwargs['model'], {}))
                 # The extra_usage setting refuses here, before anything is billed (#43).
                 check_extra_usage(resolved, dict(env), upstream)
@@ -1219,7 +1480,7 @@ class Client:
                 if 'max_tokens' in parsed:
                     env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(parsed['max_tokens'])
                 # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
-                command = resolved + ['-p', '--model', native_model(kwargs['model']), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--max-turns', '1', '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
+                command = resolved + ['-p', '--model', native_model(kwargs['model'], facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--max-turns', '1', '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps(mcp)]
                 # Native appends a per-turn effort message at its own level (the CLI default unless
                 # --effort is given), which overrides the top-level output_config.effort from the extra body.
                 effort = parsed.get('output_config', {}).get('effort')
@@ -1334,10 +1595,19 @@ class Client:
                 rate_limit = rejected_reset = rejected_window = None
                 tool_stream = _ToolStream(hermes_names)
                 native_error = native_error_code = None
-                fast = False
+                streamed = fast = unfinished = False
                 while True:
-                    event = receive()
+                    if not results and _answered(request.admission, stopped, native_error):
+                        deadline = min(deadline, time.monotonic() + RESULT_GRACE_S)
+                    try:
+                        event = receive()
+                    except (RuntimeError, TimeoutError):
+                        if request.cancelled.is_set() or results or not _answered(request.admission, stopped, native_error):
+                            raise
+                        fast = unfinished = True  # the drain ends a native that hangs
+                        break
                     if event is None:
+                        unfinished = not results and _answered(request.admission, stopped, native_error)
                         break
                     kind = event.get('type')
                     if kind == 'assistant':
@@ -1346,6 +1616,7 @@ class Client:
                             native_error, native_error_code = detail, event.get('error')
                         else:
                             assistants.append(event['message'])
+                            stopped = stopped or request.admission.capture.unstreamed
                     elif kind == 'result':
                         results.append(event)
                         if _fast_eligible(event, request.admission, stopped, native_error):
@@ -1363,6 +1634,8 @@ class Client:
                             rejected_reset, rejected_window = reset, window_headers
                     elif kind == 'stream_event':
                         native = event['event']
+                        if native['type'] != 'ping':
+                            streamed = True
                         if native['type'] == 'message_stop':
                             stopped = True
                         delta = native.get('delta', {})
@@ -1385,7 +1658,7 @@ class Client:
                         admission = request.admission
                         request.process = None
                         request.admission = None
-                    _hand_off(p, admission, reader, err_drain, slot)
+                    _hand_off(p, admission, reader, err_drain, slot, tmp)
                     p = slot = None
                 else:
                     p.wait(timeout=max(.1, deadline-time.monotonic()))
@@ -1407,14 +1680,23 @@ class Client:
                         if admission.error_text():
                             first += ', upstream said: ' + admission.error_text()[:500]
                         # The first attempt's real HTTP status; a 200 cut short or a relay failure has none.
-                        status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else None
-                        message = f'Incomplete upstream response ({first})' + (': ' + native_error if native_error else '')
-                        phrase = transport_phrase(admission.failure)
+                        status = admission.status if isinstance(admission.status, int) and admission.status >= 400 else \
+                            STREAM_ERROR_STATUS.get(str(admission.capture.error.get('type')))
+                        said, failed = native_error, admission.failure
+                        if failed and said and 'ANTHROPIC_BASE_URL' in said:
+                            # Native saw only this relay hang up and blames "the gateway", which is this relay.
+                            said = ('Could not reach ' if admission.failure_source == 'upstream_connect' else 'Lost the connection to ') + str(admission.upstream.hostname)
+                        elif not failed and not said and status is None:
+                            said = f'Claude Code exited ({proc_returncode}) before the answer was complete{_stderr_tail(native_stderr)}'
+                        elif not failed and admission.status == 200 and not admission.capture.error:
+                            failed = 'IncompleteRead'  # the stream just stopped, with no fault to name
+                        message = f'Incomplete upstream response ({first})' + (': ' + said if said else '')
+                        phrase = transport_phrase(failed)
                         if phrase and phrase not in message.lower():
                             # Keep the transport class visible to core's message-based classifier.
                             message += f' [{phrase}]'
                         raise ClaudeAPIError(message, status, request_id=admission.request_id, resets_at=admission.reset_at,
-                                             plan_window=admission.plan_window)
+                                             plan_window=admission.plan_window, cli=resolved[0])
                     assistants = [admission.capture.message]
                     stopped = True
                 native_failure_handled = admission.denied or (admission.used and assistants[0].get('stop_reason') == 'refusal')
@@ -1425,10 +1707,13 @@ class Client:
                         # The child's own HOME, not Hermes': that is where native looked for ~/.claude.
                         home = env.get('HOME') or env.get('USERPROFILE')
                         login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
-                        # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
-                        # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
-                        if (self._login and pool_has_another_login(self._login)
-                                and login_confirmed_signed_in(resolved, env)):
+                        # A concurrent process may have won the OAuth refresh. Retry locally once before
+                        # any output or upstream use: offline status can be stale, so keep the final login hint.
+                        rotate = self._login and pool_has_another_login(self._login)
+                        if (rotate or (first and not streamed and not assistants)) and login_confirmed_signed_in(resolved, env):
+                            if not rotate:
+                                retry_refresh = True
+                                return True
                             raise ClaudeAPIError(
                                 f'Native authentication error (login verified signed in; native: {native_error}; '
                                 f'cli: {resolved[0]}; login: {login}){_stderr_tail(native_stderr)}', 401)
@@ -1438,7 +1723,11 @@ class Client:
                     if native_error_code == 'rate_limit' and rejected_reset is not None:
                         raise ClaudeAPIError('Native API error: ' + native_error, native_status,
                                              resets_at=rejected_reset, plan_window=rejected_window)
-                    raise ClaudeAPIError('Native API error: ' + native_error, native_status)
+                    raise ClaudeAPIError('Native API error: ' + native_error, native_status, cli=resolved[0])
+                if unfinished:
+                    logger.warning('Claude Code %s after a complete answer, without its result line; the answer is kept%s',
+                                   'hung' if fast else f'exited ({proc_returncode})', _stderr_tail(native_stderr))
+                    results = [{'subtype': 'success'}]
                 if len(results) != 1 or not assistants or not stopped:
                     raise RuntimeError('Incomplete native response: assistant, message_stop and one result required')
                 final = results[0]
@@ -1463,7 +1752,7 @@ class Client:
                 # (error_max_turns, exit 1): the same boundary as a kept call.
                 turn_with_calls = bool(calls) or bool(admission.capture.unparsed)
                 boundary = turn_with_calls and final.get('subtype') == 'error_max_turns' and (fast or proc_returncode == 1)
-                if not boundary and not native_failure_handled and ((not fast and proc_returncode != 0) or final.get('is_error') or final.get('subtype') != 'success'):
+                if not boundary and not unfinished and not native_failure_handled and ((not fast and proc_returncode != 0) or final.get('is_error') or final.get('subtype') != 'success'):
                     raise RuntimeError('Native request failed: ' + str(final.get('subtype')) + _stderr_tail(native_stderr))
                 usage = assistants[0]['usage'] if admission.used else final.get('usage')
                 if not isinstance(usage, dict) or not all(isinstance(usage.get(k), (int, float)) for k in ('input_tokens', 'output_tokens')):
@@ -1512,11 +1801,13 @@ class Client:
                 if admission.unrestored:
                     normalized_usage['native_admission']['unrestored'] = admission.unrestored
                 finish = 'content_filter' if refused else 'length' if unparsed else 'tool_calls' if calls else ('length' if any(a.get('stop_reason') in ('max_tokens', 'model_context_window_exceeded') for a in assistants) else 'stop')
-                response = obj({'id': assistants[-1].get('id', 'claude-native'), 'model': kwargs['model'], 'object': 'chat.completion', 'choices': [{'index': 0, 'finish_reason': finish, 'message': message}], 'usage': normalized_usage})
+                # Claude's message names the model an alias (`opus`) resolved to; core reads a stream's from its last chunk.
+                answered = assistants[-1].get('model') or kwargs['model']
+                response = obj({'id': assistants[-1].get('id', 'claude-native'), 'model': answered, 'object': 'chat.completion', 'choices': [{'index': 0, 'finish_reason': finish, 'message': message}], 'usage': normalized_usage})
                 # Calls already streamed are not repeated; a refused one gets only what makes its arguments parse.
                 late = tool_stream.close_refused() if refused else [
                     dict(tc, index=len(tool_stream.slots) + i) for i, tc in enumerate(c for c in calls if not tool_stream.streamed(c['id']))]
-                chunk = self._chunk(kwargs['model'], {'content': None, 'tool_calls': late or None, 'reasoning_details': [carrier], **({'refusal': message['refusal']} if refused else {})}, finish, normalized_usage)
+                chunk = self._chunk(answered, {'content': None, 'tool_calls': late or None, 'reasoning_details': [carrier], **({'refusal': message['refusal']} if refused else {})}, finish, normalized_usage)
                 chunk._response = response
                 # Fast return removes these per-request files while native drains: safe on POSIX;
                 # ignore_cleanup_errors already tolerates files still held open on Windows.
@@ -1525,26 +1816,31 @@ class Client:
             try:
                 if watch is not None:
                     watch.stop()
-                request.cancel()
+                if retry_refresh:
+                    request.stop_attempt()
+                else:
+                    request.cancel()
+                if p is not None and request.settling is not None and unreaped(p):
+                    # The caller has its cancel error now; the slot frees when this native has exited.
+                    _hand_off(p, request.admission, reader, err_drain, slot, tmp, request.settling)
+                    p = slot = request.admission = None
                 if request.admission is not None:
                     request.admission.close()
                 if p is not None:
-                    p.wait(timeout=5)
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:  # must not replace the error already raised
+                        logger.warning('Claude Code (pid %s) is still running after it was stopped', p.pid)
+                    shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
                     if reader is not None:
                         reader.join(timeout=5)
-                    for pipe in (p.stdin, p.stdout):
-                        if pipe and not pipe.closed:
-                            # Closing stdin re-flushes bytes a dead child never read; that BrokenPipe must
-                            # not replace the cancellation or timeout already raised.
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
+                    _close_pipes(p, reader, 'stdin', 'stdout')
             finally:
                 if slot is not None:
                     slot.release()
-                with self._lock:
-                    self._requests.discard(request)
+                if retry_refresh:
+                    with request.lock:
+                        request.process = request.admission = None
 
     @staticmethod
     def _chunk(model, delta, finish=None, usage=None):

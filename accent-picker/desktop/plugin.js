@@ -261,6 +261,16 @@ var plugin = {
     let persisted = false;
     let fileTimer;
     let pendingDiskValue;
+    let lastWrite;
+    const writeDisk = (text) => {
+      const write = () => ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, text);
+      const current = lastWrite ? lastWrite.then(write, write) : write();
+      lastWrite = current;
+      const clear = () => {
+        if (lastWrite === current) lastWrite = void 0;
+      };
+      void current.then(clear, clear);
+    };
     const restore = (value) => {
       const hex = typeof value === "string" ? normalizeHex(value) : null;
       if (hex) {
@@ -291,7 +301,7 @@ var plugin = {
       fileTimer = void 0;
       if (hex === null) {
         pendingDiskValue = void 0;
-        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, "");
+        writeDisk("");
         return;
       }
       pendingDiskValue = hex;
@@ -300,7 +310,7 @@ var plugin = {
         const next = pendingDiskValue;
         pendingDiskValue = void 0;
         if (next !== void 0) {
-          void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next);
+          writeDisk(next);
         }
       }, 400);
     };
@@ -311,7 +321,7 @@ var plugin = {
       if (pendingDiskValue !== void 0) {
         const next = pendingDiskValue;
         pendingDiskValue = void 0;
-        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next);
+        writeDisk(next);
       }
       setAccentOverride(null);
     });

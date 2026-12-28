@@ -19,6 +19,20 @@ class _ReadOnlyDB:
         return self.messages.get(session_id, [])
 
 
+def test_mixed_language_followup_keeps_english_subject_snippet(memory_wiki_core):
+    followup = "请比较 alpha 和 beta"
+    db = _ReadOnlyDB(
+        [{"id": "synthetic", "started_at": 1}],
+        {"synthetic": [
+            {"role": "user", "content": "你好"},
+            {"role": "user", "content": followup},
+        ]},
+    )
+    subject = memory_wiki_core.get_memory_subject(db, "alpha-beta")
+    assert subject is not None
+    assert [item["text"] for item in subject["snippets"]] == [followup]
+
+
 # Session previews are unverified (they can be tool or system text), so they supply no subjects (#48).
 @pytest.mark.parametrize("source", ["title", "user"])
 @pytest.mark.parametrize(

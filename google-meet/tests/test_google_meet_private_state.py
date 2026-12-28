@@ -148,6 +148,21 @@ def _spawn(monkeypatch, tmp_path, **kwargs) -> dict[str, Any]:
     return captured["env"]
 
 
+def test_realtime_rejoin_drops_pending_speech_from_previous_session(monkeypatch, tmp_path):
+    import json
+
+    from google_meet_plugin import process_manager as pm
+
+    queue = tmp_path / "meeting" / "say_queue.jsonl"
+    queue.parent.mkdir()
+    queue.write_text('{"id":"old","text":"previous call"}\n', encoding="utf-8")
+
+    _spawn(monkeypatch, tmp_path, mode="realtime")
+    assert pm.enqueue_say("current call")["ok"]
+    entries = [json.loads(line) for line in queue.read_text(encoding="utf-8").splitlines()]
+    assert [entry["text"] for entry in entries] == ["current call"]
+
+
 def test_child_env_carries_the_scoped_key_not_the_process_env(multiplex_scope, monkeypatch, tmp_path):
     """The process env holds another profile's key; the bot gets the active profile's, explicitly."""
     monkeypatch.setenv("OPENAI_API_KEY", "env-other-profile")

@@ -61,7 +61,10 @@ def uses_interactions(model: str, base_url: str) -> bool:
     bare = bare_gemini_model_id(model)
     choice = _configured_api((model or "").strip(), bare)
     # ``auto``: the models that take ``thinking_level`` (Gemini 3+ and the ``-latest`` aliases).
-    return choice == API_INTERACTIONS or (choice == API_AUTO and gemini_uses_thinking_level(bare))
+    # Match ``gemini-helium`` directly too so older cores (gemini_version == (0, 0)) stay on Interactions.
+    return choice == API_INTERACTIONS or (
+        choice == API_AUTO and (gemini_uses_thinking_level(bare) or bare.lower().startswith("gemini-helium"))
+    )
 
 
 class GeminiClient(GeminiNativeClient):

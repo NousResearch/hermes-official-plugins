@@ -18,6 +18,27 @@ from bubblewrap_plugin.sandbox import BubblewrapEnvironment
 FAKE_BASH = "/opt/fake/bash"
 
 
+def test_failed_empty_file_creation_removes_state(tmp_path, monkeypatch):
+    def resolve(self, config, start, *, record):
+        self._hidden_paths = []
+        return str(tmp_path)
+
+    monkeypatch.setattr(BubblewrapEnvironment, "_resolve_and_check", resolve)
+    real_open = os.open
+
+    def fail_creation(path, flags, *args, **kwargs):
+        # Linux rmtree also uses os.open to access the directory during cleanup.
+        if flags & os.O_CREAT:
+            raise OSError("disk full")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_creation)
+    with pytest.raises(OSError, match="disk full"):
+        BubblewrapEnvironment()
+
+    assert not list(tmp_path.glob("bwrap-*"))
+
+
 @pytest.fixture
 def env_factory(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_SANDBOX_DIR", str(tmp_path / "sandboxes"))

@@ -305,3 +305,16 @@ test('locale switching keeps pending detail requests and translates asynchronous
     assert.equal(notice.message, '无法打开会话。');
   } finally { host.openSession = oldOpen; host.notify = oldNotify; await page.close(); }
 });
+
+test('partial daily detail remains visible and is labeled', async () => {
+  const page = await mount(async path => path.startsWith('/days/')
+    ? { daily_log: { ...day, truncated: true, session_count: 0, message_count: 0,
+        subjects: [], sessions: [], work_items: [] } }
+    : response(path));
+  try {
+    await click('Daily logs');
+    await click('2026-10-21 · 1 sessions');
+    assert.match(rootNode.querySelector('[role="status"]').textContent, /Partial results/);
+    assert.match(text(), /0 sessions/);
+  } finally { await page.close(); }
+});

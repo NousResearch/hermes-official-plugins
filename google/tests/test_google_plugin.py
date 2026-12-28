@@ -190,6 +190,30 @@ def test_zero_limit_rpm_and_400_403_branches():
     d_client = ep.classify_google_error(403, {"error": {"message": "OAuth client is not authorized."}})
     assert d_client.kind == "client_or_api_disabled"
 
+    # Account verification (Google "unusual activity" device check): plan is fine, never send to upgrade.
+    verify_body = {"error": {
+        "code": "permission_denied",
+        "message": (
+            "Your account must be verified before it can continue using the Gemini API. "
+            "Verify your account at https://aistudio.google.com/verify-account. "
+            "Learn more at https://aistudio.google.com/docs/verification#verify-account."
+        ),
+    }}
+    d_verify = ep.classify_google_error(403, verify_body, model="gemini-helium")
+    assert d_verify.kind == "account_verification_required"
+    assert d_verify.code == "google_account_verification_required"
+    assert d_verify.upgrade_url is None
+    assert "https://aistudio.google.com/verify-account" in d_verify.user_message
+    assert "doesn't have an active Google AI Ultra plan" not in d_verify.user_message
+    assert d_verify.retryable is False and d_verify.failover_reason == "auth_permanent"
+
+    # Unrecognized 403 keeps the plan guidance but surfaces Google's own text.
+    d_other = ep.classify_google_error(403, {"error": {"code": "permission_denied", "message": "Something new"}})
+    assert d_other.kind == "not_entitled"
+    assert d_other.user_message.endswith("Google said: Something new")
+    d_empty = ep.classify_google_error(403, {"error": {"code": "permission_denied"}})
+    assert "Google said" not in d_empty.user_message
+
 
 def test_account_level_monthly_cooldown_pauses_all_models_for_account():
     ep = load_plugin_module("error_policy")
@@ -803,6 +827,33 @@ def account_store(tmp_path, monkeypatch):
     store = load_plugin_module("account_store")
     path = tmp_path / "credentials" / "google_accounts.json"
     return store.GoogleAccountStore(store_path=path, auto_detect_keychain=False)
+
+
+@pytest.mark.parametrize(
+    ("grant_seconds_left", "prompt"),
+    [(-60, "consent"), (3_600, "consent"), (6 * 86_400, None)],
+    ids=["expired", "expires-in-an-hour", "fresh"],
+)
+def test_sign_in_again_asks_for_consent_when_the_grant_needs_renewal(account_store, grant_seconds_left, prompt):
+    """Without ``prompt=consent`` Google returns no refresh token, so the old 7-day deadline would stay."""
+    import time
+
+    auth = load_plugin_module("account_auth")
+    store = load_plugin_module("account_store")
+    account_store.save_account(
+        store.GoogleAccountRecord(
+            sub="100000000000000000003",
+            email="renew@example.com",
+            access_token="ya29.old",
+            refresh_token="1//old",
+            refresh_token_expires_at=int(time.time()) + grant_seconds_left,
+        ),
+        set_active=True,
+    )
+
+    cfg = auth.google_oauth_config(client_id="test-client", store=account_store)
+
+    assert cfg.extra_authorize_params.get("prompt") == prompt
 
 
 def test_google_account_status_empty_store_and_pool(account_store):
@@ -1507,3 +1558,172 @@ def test_interactions_function_result_preserves_audio_blocks():
             ],
         }
     ]
+
+
+def test_helium_release_models_display_names_and_static_models():
+    ep = load_plugin_module("error_policy")
+    acct = load_plugin_module("account")
+    api_key = load_plugin_module("api_key")
+
+    assert ep.RELEASE_MODELS[0] == "gemini-4-hydrogen"
+    assert ep.RELEASE_MODELS[1] == "gemini-helium"
+    assert "gemini-4-helium" not in ep.RELEASE_MODELS
+    assert acct.FALLBACK_MODELS == ep.RELEASE_MODELS
+
+    assert ep.MODEL_DISPLAY_NAMES["gemini-helium"] == "Gemini Helium"
+    assert ep.MODEL_DISPLAY_NAMES["gemini-4-helium"] == "Gemini Helium"
+    for model_id in ("gemini-helium", "gemini-4-helium", "google/gemini-helium", "gemini/gemini-4-helium"):
+        assert ep.model_display_name(model_id) == "Gemini Helium"
+
+    assert api_key.gemini.static_models[0] == "gemini-3.8-flash"
+    hydrogen_idx = api_key.gemini.static_models.index("gemini-4-hydrogen")
+    assert api_key.gemini.static_models[hydrogen_idx + 1] == "gemini-helium"
+    assert "gemini-4-helium" not in api_key.gemini.static_models
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gemini-helium", "gemini-4-helium", "google/gemini-helium", "gemini/gemini-4-helium"],
+)
+def test_helium_thinking_levels_and_config(model):
+    acct = load_plugin_module("account")
+    wire = load_plugin_module("interactions")
+
+    expected_levels = ("minimal", "low", "medium", "high", "xhigh")
+    assert acct.current_model_id(model) is None
+    assert acct._thinking_levels(model) == (expected_levels, "high")
+    assert acct._setup_efforts(model) == expected_levels
+    assert "minimal" in wire._THINKING_LEVELS
+    assert "xhigh" in wire._THINKING_LEVELS
+
+    for unset in (None, {}, {"enabled": True}):
+        assert acct._thinking_config(model, unset) == {"includeThoughts": True, "thinkingLevel": "high"}
+    for disabled in ({"enabled": False}, {"enabled": False, "effort": "high"}, {"effort": "none"}, {"effort": "disabled"}):
+        assert acct._thinking_config(model, disabled) == {"includeThoughts": False, "thinkingLevel": "minimal"}
+    for level in expected_levels:
+        assert acct._thinking_config(model, {"effort": level}) == {"includeThoughts": True, "thinkingLevel": level}
+    assert acct._thinking_config(model, {"effort": "max"}) == {"includeThoughts": True, "thinkingLevel": "xhigh"}
+
+    assert acct.google_ai_ultra.build_extra_body(model=model, reasoning_config={"effort": "minimal"}) == {
+        "thinking_config": {"includeThoughts": True, "thinkingLevel": "minimal"}
+    }
+    assert acct.google_ai_ultra.build_extra_body(model=model, reasoning_config=None) == {
+        "thinking_config": {"includeThoughts": True, "thinkingLevel": "high"}
+    }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-helium",
+        "gemini-4-helium",
+        "google/gemini-helium",
+        "gemini/gemini-helium",
+        "google/gemini-4-helium",
+        "gemini/gemini-4-helium",
+        "GOOGLE/gemini-helium",
+        "gemini-4-hydrogen",
+    ],
+)
+def test_helium_long_decode_max_output_tokens(model):
+    ld = load_plugin_module("long_decode")
+
+    assert ld.long_decode_max_output_tokens(model, {"effort": "xhigh"}) == 262_144
+    assert ld.long_decode_max_output_tokens(model, {"effort": "max"}) == 1_048_576
+    assert ld.long_decode_max_output_tokens(model, {"effort": "ultra"}) == 1_048_576
+    assert ld.long_decode_max_output_tokens(model, {"effort": "high"}) is None
+    assert ld.long_decode_max_output_tokens(model, {"effort": "minimal"}) is None
+    assert ld.long_decode_max_output_tokens(model, {"enabled": False, "effort": "xhigh"}) is None
+    assert ld.long_decode_max_output_tokens(model, None) is None
+    assert ld.long_decode_max_output_tokens("gemini-3.8-flash", {"effort": "xhigh"}) is None
+
+
+def test_helium_uses_interactions_auto_on_older_core(monkeypatch):
+    client_mod = load_plugin_module("client")
+
+    monkeypatch.setattr(client_mod, "_configured_api", lambda _m, _b: client_mod.API_AUTO)
+    monkeypatch.setattr(client_mod, "gemini_uses_thinking_level", lambda _b: False)
+    assert client_mod.uses_interactions("gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is True
+    assert client_mod.uses_interactions("google/gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is True
+    assert client_mod.uses_interactions("gemini-helium", "https://aiplatform.googleapis.com/v1beta1") is False
+    assert client_mod.uses_interactions("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta") is False
+
+    monkeypatch.setattr(client_mod, "_configured_api", lambda _m, _b: client_mod.API_GENERATE_CONTENT)
+    assert client_mod.uses_interactions("gemini-helium", "https://generativelanguage.googleapis.com/v1beta") is False
+
+
+def test_google_ai_ultra_declares_models_dev_id_and_native_vision_routing(tmp_path, monkeypatch):
+    import providers
+    from agent import models_dev as md
+    from agent.image_routing import _lookup_supports_vision, decide_image_input_mode
+    from hermes_cli import model_switch_providers as msp
+    from tools.vision_tools import _native_tool_result_images
+
+    ep = load_plugin_module("error_policy")
+    acct = load_plugin_module("account")
+    assert acct.google_ai_ultra.models_dev_id == "google"
+
+    home = tmp_path / "hermes-home"
+    installed = home / "plugins" / "google"
+    shutil.copytree(PLUGIN_ROOT, installed, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - google\n", encoding="utf-8")
+
+    catalog_models = {
+        model_id: {
+            "id": model_id,
+            "name": model_id,
+            "family": "gemini",
+            "reasoning": True,
+            "tool_call": True,
+            "attachment": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+            "limit": {"context": 1_048_576, "output": 65_536},
+        }
+        for model_id in ep.RELEASE_MODELS
+    }
+    (home / "models_dev_cache.json").write_text(
+        json.dumps(
+            {
+                "google": {
+                    "id": "google",
+                    "name": "Google",
+                    "env": ["GOOGLE_GENERATIVE_AI_API_KEY"],
+                    "api": "https://generativelanguage.googleapis.com/v1beta",
+                    "models": catalog_models,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for mod_name in tuple(sys.modules):
+        if mod_name.startswith("_hermes_user_provider_"):
+            monkeypatch.delitem(sys.modules, mod_name)
+    monkeypatch.setattr(providers, "_REGISTRY", {})
+    monkeypatch.setattr(providers, "_ALIASES", {})
+    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    monkeypatch.setattr(providers, "_discovered", False)
+    monkeypatch.setattr(md, "_models_dev_cache", {})
+    monkeypatch.setattr(md, "_models_dev_cache_time", 0)
+    monkeypatch.setattr(md, "_models_dev_retry_after", 0)
+    monkeypatch.setattr(md, "_MODELS_DEV_TO_PROVIDER", None)
+    providers._discover_providers()
+
+    assert md.models_dev_id_for("google-ai-ultra") == "google"
+    for model_id in ep.RELEASE_MODELS:
+        caps = md.get_model_capabilities("google-ai-ultra", model_id, allow_network=False)
+        assert caps is not None
+        assert caps.supports_vision is True
+        assert caps.context_window == 1_048_576
+        assert _lookup_supports_vision("google-ai-ultra", model_id, {}) is True
+        assert decide_image_input_mode("google-ai-ultra", model_id, {}) == "native"
+        assert _native_tool_result_images("google-ai-ultra", model_id, {}) is True
+
+    assert decide_image_input_mode("google-ai-ultra", "gemini-4-neon", {"model": {"supports_vision": False}}) == "text"
+
+    # OAuth external provider must not leak into the API-key built-in candidate list.
+    data = md.fetch_models_dev(allow_network=False)
+    builtin_ids = [hermes_id for hermes_id, *_ in msp._iter_builtin_candidates(data, set(), set())]
+    assert "google-ai-ultra" not in builtin_ids
+    assert "gemini" in builtin_ids

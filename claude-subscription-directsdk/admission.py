@@ -19,6 +19,7 @@ import socketserver
 import ssl
 import sys
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 import urllib.request
 
@@ -32,10 +33,16 @@ MAX_BREAKPOINTS = 4
 # cadence ("any number of ping events"); this is native's own byte-level watchdog against api.anthropic.com
 # (180 s, native 2.1.263-2.1.286). Behind this relay native widens its watchdog to 300 s, the same as Hermes'
 # compression floor and stall detector, so a silent upstream surfaced as a stall instead of this error.
+# Pings alone do not count while a text or a tool call must be flowing (Capture.must_flow): an answer stopped there
+# on 27 December 2026 and Hermes waited its 900 s. On live answers the longest pause inside those parts was 0.5 s.
 UPSTREAM_IDLE_SECONDS = 180
+# Longest wait for the upstream to accept the connection and finish TLS. A cancel cannot interrupt this stage (the
+# socket is not ours to close yet), and the request's own timeout can be half an hour.
+CONNECT_SECONDS = 30
 # Probe a quiet upstream socket so a dead path fails in ~30 s instead of waiting on TCP retransmits.
 KEEPALIVE = (('TCP_KEEPIDLE', 15), ('TCP_KEEPALIVE', 15), ('TCP_KEEPINTVL', 5), ('TCP_KEEPCNT', 3))
 GZIP_HOSTS = ('api.anthropic.com',)
+STREAMING_HOSTS = ('api.anthropic.com',)
 _gzip_latched = None
 _GZIP_CA_ENV = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS')
 # Claude Code 2.1.302's origin-400 test. JavaScript's `$` never matches before a trailing newline, hence `\Z`;
@@ -112,7 +119,7 @@ def rejected_window_headers(response):
 
 
 class UpstreamIdle(OSError):
-    """The upstream sent headers, then nothing for UPSTREAM_IDLE_SECONDS."""
+    """The upstream sent headers, then nothing (or only pings in the middle of an answer) for UPSTREAM_IDLE_SECONDS."""
 
 
 # A plain OSError names no failure by its class: an unreachable network raises one with only an errno
@@ -598,18 +605,30 @@ class Capture:
         self.decoder = codecs.getincrementaldecoder('utf-8')()
         self.arguments = {}
         self.unparsed = []
+        self.unstreamed = False  # the answer came as one JSON body, so native sends no message_stop for it
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
+        # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
+        self.error = {}
+        self.events = 0  # all but pings
+        self.part = None  # the type of the content block that is open now
+
+    def must_flow(self):
+        """Whether the answer is where events follow each other closely: inside a text or a tool call.
+
+        Not before, between or after the parts: Claude may be thinking there before its thinking block opens."""
+        return self.part in ('text', 'tool_use')
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
         while match := re.search(r'\r?\n\r?\n', self.pending):
             frame, self.pending = self.pending[:match.start()], self.pending[match.end():]
-            data = '\n'.join(line[5:].lstrip(' ') for line in frame.splitlines() if line.startswith('data:'))
+            data = '\n'.join(line[5:].lstrip(' ') for line in frame.split('\n') if line.startswith('data:'))
             if data:
                 self.event(json.loads(data))
 
     def event(self, event):
+        self.events += event['type'] != 'ping'
         handler = {
             'message_start': self._start,
             'content_block_start': self._block_start,
@@ -617,6 +636,7 @@ class Capture:
             'content_block_stop': self._block_stop,
             'message_delta': self._delta,
             'message_stop': self._stop,
+            'error': self._error,
         }.get(event['type'])
         if handler:
             handler(event)
@@ -626,6 +646,7 @@ class Capture:
 
     def _block_start(self, event):
         self.message['content'].append(copy.deepcopy(event['content_block']))
+        self.part = event['content_block'].get('type')
 
     def _block_delta(self, event):
         delta = event['delta']
@@ -641,6 +662,7 @@ class Capture:
 
     def _block_stop(self, event):
         index = event['index']
+        self.part = None
         if index in self.arguments:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
@@ -659,6 +681,19 @@ class Capture:
     def _delta(self, event):
         self.message.update(event.get('delta', {}))
         self.message['usage'].update(event.get('usage', {}))
+
+    def _error(self, event):
+        if isinstance(event.get('error'), dict):
+            self.error = event['error']
+
+    def whole(self, body):
+        """An unstreamed answer: how native asks again when a stream broke before its first byte."""
+        try:
+            message = json.loads(body)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get('stop_reason') and isinstance(message.get('content'), list):
+            self.message, self.complete, self.unstreamed = message, True, True
 
     def _stop(self, event):
         for index in sorted(self.unparsed, reverse=True):
@@ -800,6 +835,8 @@ class Admission:
 
     def error_text(self):
         """The upstream's own message for a non-200 answer, '' when none was captured."""
+        if self.capture.error:
+            return str(self.capture.error.get('message') or self.capture.error.get('type') or '')
         text = self.error_body.decode('utf-8', errors='replace')
         try:
             message = json.loads(text)['error']['message']
@@ -864,18 +901,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _connect_upstream(self):
         gate, target = self.server.admission, self.server.admission.upstream
+        timeout = min(gate.timeout, CONNECT_SECONDS)
         if target.scheme == 'https':
             if gate.proxy:
                 proxy_host, proxy_port, tunnel_headers = gate.proxy
-                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout, context=gate.context or ssl.create_default_context())
                 conn.set_tunnel(target.hostname, target.port or 443, headers=tunnel_headers)
             else:
-                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=timeout, context=gate.context or ssl.create_default_context())
         else:
-            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=gate.timeout)
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
         try:
             conn.connect()
             sock = conn.sock
+            sock.settimeout(gate.timeout)
             keepalive(sock)
             with gate.lock:
                 if gate.cancelled:
@@ -907,7 +946,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(error, dict) or error.get('type') != 'authentication_error':
             return False
         gate.auth_retry_used = True
-        gate.error_body = b''  # The retry's own answer is the one Hermes reports.
+        gate.error_body = b''  # The retry's own answer is the one Hermes reports, or none if it never gets one.
+        gate.status = gate.request_id = None
         gate.failure_source = None
         return True
 
@@ -1027,13 +1067,28 @@ class Handler(BaseHTTPRequestHandler):
             idle = min(gate.timeout, UPSTREAM_IDLE_SECONDS)
             if not response.isclosed():
                 upstream_socket.settimeout(idle)
+            if response.status == 200 and (response.getheader('Content-Type') or '').startswith('application/json'):
+                stage = 'upstream_read'
+                prefix = response.read()
+                gate.capture.whole(prefix)
+            # Only where tool arguments are known to stream: a gateway (``upstream_url``) may ignore that wish, and
+            # without it a large call arrives in one piece after nothing but pings.
+            streams = gate.eager and target.hostname in STREAMING_HOSTS
+            events, moved = 0, time.monotonic()
             while True:
                 stage = 'upstream_read'
+                if gate.capture.events != events:
+                    events, moved = gate.capture.events, time.monotonic()
+                left = moved + idle - time.monotonic() if streams and gate.capture.must_flow() else idle
+                if left <= 0:
+                    raise UpstreamIdle(f'only pings in the middle of an answer for {idle:g} s')
+                if not response.isclosed():
+                    upstream_socket.settimeout(left)
                 try:
                     chunk = prefix or response.read1(65536)
                     prefix = b''
                 except TimeoutError as exc:  # socket.timeout is TimeoutError since 3.10.
-                    raise UpstreamIdle(f'no upstream bytes for {idle:g} s') from exc
+                    raise UpstreamIdle(f'nothing new from upstream for {idle:g} s') from exc
                 if not chunk:
                     break
                 stage = 'response'

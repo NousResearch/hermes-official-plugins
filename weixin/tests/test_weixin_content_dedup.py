@@ -372,3 +372,24 @@ async def test_same_attachment_redelivered_under_new_message_id_is_deduplicated(
     await adapter._process_message({**base, "message_id": "redeliver-2"})
     assert [call.args[0].message_id for call in adapter.handle_message.await_args_list] == ["redeliver-1"]
     adapter._download_media.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dm_rejected_before_pairing_does_not_content_dedup_the_same_text_after_approval():
+    adapter = _make_adapter()
+    adapter._poll_session = object()
+    adapter._is_dm_intake_allowed = lambda _sender_id: True
+    approved = False
+    adapter.set_authorization_check(lambda *_args, **_kwargs: approved)
+    delivered = []
+    adapter._enqueue_text_event = delivered.append
+    message = {
+        "from_user_id": "wxid-pending",
+        "item_list": [{"type": weixin.ITEM_TEXT, "text_item": {"text": "hello"}}],
+    }
+
+    await adapter._process_message({**message, "message_id": "pending-1"})
+    approved = True
+    await adapter._process_message({**message, "message_id": "pending-2"})
+
+    assert [event.message_id for event in delivered] == ["pending-1", "pending-2"]

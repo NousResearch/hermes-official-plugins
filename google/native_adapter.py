@@ -22,7 +22,7 @@ import httpx
 
 from agent.gemini_model_family import (
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    effective_gemini_max_output_tokens as _effective_gemini_max_output_tokens,
+    effective_gemini_max_output_tokens as _core_max_output_tokens,
     gemini_requires_tool_call_ids,
     gemini_sampling_deprecated,
     gemini_uses_thinking_level,
@@ -470,6 +470,15 @@ def _translate_tool_choice_to_gemini(tool_choice: Any) -> Optional[dict[str, Any
     return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}} if isinstance(name, str) and name else None
 
 
+def _effective_gemini_max_output_tokens(max_tokens: Optional[int], thinking_config: Any, model: str) -> int:
+    """Core's output cap, plus the models that think unasked: Gemini 3+ thinks when no config is sent, and
+    thoughts bill against the cap, so a small one ends in an empty ``MAX_TOKENS`` reply. A config that hides
+    thoughts keeps the caller's cap, as core decided for titles (hermes-agent#91927)."""
+    if _normalize_thinking_config(thinking_config) is None and gemini_uses_thinking_level(model):
+        thinking_config = {"includeThoughts": True}
+    return _core_max_output_tokens(max_tokens, thinking_config)
+
+
 def _long_decode_cap(max_tokens: Optional[int], extra_body: dict[str, Any]) -> Optional[int]:
     """Long-decode budget (Gemini 4, effort above high) raises the total cap; an explicit larger cap still wins."""
     budget = extra_body.get("max_output_tokens")
@@ -509,7 +518,7 @@ def build_gemini_request(
     request: dict[str, Any] = {"contents": contents, **{k: v for k, v in optional if v}}
     # Key order is part of the wire format (prompt-cache parity): temperature, maxOutputTokens, topP, stop, thinking.
     generation = (
-        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config)),
+        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config, model)),
         ("topP", top_p), ("stopSequences", (stop if isinstance(stop, list) else [str(stop)]) if stop else None),
         ("thinkingConfig", _normalize_thinking_config(thinking_config)),
     )
@@ -687,6 +696,8 @@ _SSE_DONE = object()  # sentinel: terminal [DONE] frame
 def _parse_sse_line(line: str) -> Any:
     """One SSE line → payload dict, ``_SSE_DONE`` for the terminal frame, or None."""
     line = line.rstrip("\r")
+    if line.startswith('{"error"'):  # Google can end a stream with a bare JSON error, no ``data:`` prefix
+        line = f"data: {line}"
     if not line.startswith("data: "):
         return None
     if (data := line[6:]) == "[DONE]":
@@ -864,7 +875,9 @@ class GeminiNativeClient:
         self._request_timeout = (
             httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0) if timeout is None else timeout
         )
-        self._http = http_client or httpx.Client(timeout=self._request_timeout)
+        # ``_client`` is where Hermes looks for a client's sockets: without it ``/stop`` and the stale-stream
+        # kill find nothing to shut down, and a silent request holds its worker until the read timeout.
+        self._http = self._client = http_client or httpx.Client(timeout=self._request_timeout)
 
     def close(self) -> None:
         self.is_closed = True
@@ -895,13 +908,13 @@ class GeminiNativeClient:
 
     @staticmethod
     def effective_output_cap(*, max_tokens: Optional[int] = None, extra_body: Optional[dict[str, Any]] = None,
-                             **_: Any) -> int:
+                             model: str = "", **_: Any) -> int:
         """The ``maxOutputTokens`` a ``chat.completions.create(**kwargs)`` call would really send: the
         long-decode budget and thinking headroom can raise ``max_tokens`` (the prompt-cache warmer sends
         a keep-alive only when the cap it asked for stands)."""
         extra = extra_body if isinstance(extra_body, dict) else {}
         return _effective_gemini_max_output_tokens(
-            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"))
+            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"), model)
 
     def _create_chat_completion(
         self, *, model: str = "gemini-3.7-flash", messages: Optional[list[dict[str, Any]]] = None, stream: bool = False,
@@ -941,6 +954,13 @@ class GeminiNativeClient:
                 f"Invalid JSON from Gemini native API: {exc}", code="gemini_invalid_json", status_code=response.status_code, response=response,
             ) from exc
 
+    def _stream_error(self, response: httpx.Response, err: dict[str, Any]) -> GeminiAPIError:
+        """An error Google sent inside a 200 stream, mapped like the same error sent as an HTTP status."""
+        code = err.get("code")
+        status = code if type(code) is int and 400 <= code <= 599 else 500
+        wire = httpx.Response(status, headers=response.headers, request=response.request)
+        return self._http_error(wire, json.dumps({"error": err}))
+
     def _stream_completion(self, model: str, url: str, request: dict[str, Any], timeout: Any) -> Iterator[_GeminiStreamChunk]:
         tool_call_indices: dict[str, dict[str, Any]] = {}  # shared across hops: they form one model turn
         hop_usage: list[dict[str, Any]] = []
@@ -958,6 +978,12 @@ class GeminiNativeClient:
                     if response.status_code != 200:
                         raise self._http_error(response, read_streaming_error_body(response))
                     for event in _iter_sse_events(response):
+                        if isinstance(event.get("error"), dict) and not finished:
+                            error = self._stream_error(response, event["error"])
+                            if resume and sends < _MAX_TOKEN_SENDS and error.status_code >= 500:
+                                logger.warning("Gemini stream failed (%s); resuming from its last checkpoint", error)
+                                break
+                            raise error
                         hops_done = len(hop_usage)
                         event, token = split_stream_continuation(event, hop_usage)
                         if token and len(hop_usage) > hops_done and len(hop_usage) >= max_hops:

@@ -160,8 +160,9 @@ async def _qqbot_deliver_one_media(client, headers, chat_id, media_path, is_voic
     from pathlib import Path as _Path
     from urllib.parse import urlparse
 
-    file_type = _qqbot_media_file_type(media_path, is_voice)
-    is_url = urlparse(str(media_path)).scheme in {"http", "https"}
+    parsed = urlparse(str(media_path))
+    is_url = parsed.scheme in {"http", "https"}
+    file_type = _qqbot_media_file_type(parsed.path if is_url else media_path, is_voice)
     errors: list[str] = []
 
     for chat_type in ("c2c", "group"):
@@ -169,7 +170,7 @@ async def _qqbot_deliver_one_media(client, headers, chat_id, media_path, is_voic
             if is_url:
                 upload = await _qqbot_upload_url(
                     client, headers, chat_type, chat_id, media_path, file_type,
-                    file_name=_Path(urlparse(media_path).path).name or "media")
+                    file_name=_Path(parsed.path).name or "media")
             else:
                 upload = await _qqbot_upload_local_file(
                     client, headers, chat_type, chat_id, media_path, file_type)

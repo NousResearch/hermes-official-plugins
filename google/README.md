@@ -6,7 +6,7 @@
 
 Official Google model-provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent). Run Gemini models from Google using either:
 
-- **Google AI Ultra plan (`google-ai-ultra`)** — Sign in directly with your personal Google Account via system browser (`Sign in with Google (AI Ultra)`). Includes a separate monthly bonus allowance across all supported release models (`Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 3.5 Flash-Lite`, `Gemini Flash-Lite (Latest)`) with cached input tokens discounted.
+- **Google AI Ultra plan (`google-ai-ultra`)** — Sign in directly with your personal Google Account via system browser (`Sign in with Google (AI Ultra)`). Includes a separate monthly bonus allowance across all supported release models (`Gemini 4 Hydrogen`, `Gemini Helium`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 3.5 Flash-Lite`, `Gemini Flash-Lite (Latest)`) with cached input tokens discounted.
 - **Gemini API key (`gemini`)** — Pay-as-you-go inference via `GOOGLE_API_KEY` or `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey) or Vertex Express.
 
 Zero extra Python packages are required — this plugin installs with zero virtualenv rebuilds.

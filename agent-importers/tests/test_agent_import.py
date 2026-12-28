@@ -10,6 +10,7 @@ nothing touches the real home.
 """
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -326,6 +327,160 @@ class TestClaudeCodeImport:
         assert items["slash-commands"]["status"] == "skipped"
 
 
+def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree, hermes_home, capsys):
+    """settings.json hooks land as config.yaml shell hooks the core parser accepts, each carrying the
+    Claude event as ``event_name`` (what the script reads on stdin); prompt hooks and events with no
+    Hermes counterpart are skipped, a re-import adds nothing, and the printed report shows each caveat."""
+    settings = json.loads((claude_tree / "settings.json").read_text(encoding="utf-8"))
+    settings["hooks"] = {
+        "PreToolUse": [{"matcher": "Bash|Edit|NotebookEdit", "hooks": [
+            {"type": "command", "command": "$CLAUDE_PROJECT_DIR/gate.sh", "timeout": 5},
+            {"type": "prompt", "prompt": "is this safe?"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "run-tests.sh"}]}],
+        "PreCompact": [{"hooks": [{"type": "command", "command": "x.sh"}]}],
+        "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "warm.sh"}]}],
+    }
+    (claude_tree / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    report = run_import("claude-code", claude_tree, hermes_home, execute=True)
+
+    from agent.shell_hooks import iter_configured_hooks
+    config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+    specs = {(s.event, s.command): s for s in iter_configured_hooks(config)}
+    raw = "$CLAUDE_PROJECT_DIR/gate.sh"
+    command = raw if os.name == "nt" else f"""bash -c 'export CLAUDE_PROJECT_DIR="$PWD"; {raw}'"""
+    gate = specs[("pre_tool_call", command)]
+    assert (gate.matcher, gate.timeout) == ("terminal|patch|NotebookEdit", 5)
+    assert config["hooks"]["pre_tool_call"][0]["event_name"] == "PreToolUse"
+    assert config["hooks"]["pre_verify"] == [{"command": "run-tests.sh", "event_name": "Stop"}]
+    hooks = [i for i in report["items"] if i["kind"] == "hooks"]
+    assert config["hooks"]["on_session_start"] == [{"command": "warm.sh", "event_name": "SessionStart"}]
+    assert sorted(i["status"] for i in hooks) == ["imported", "imported", "imported", "skipped", "skipped"]
+
+    from agent_importers_plugin.cli import print_import_report
+    print_import_report(report, dry_run=False)
+    out = capsys.readouterr().out
+    assert "NotebookEdit" in out and "$CLAUDE_PROJECT_DIR is the folder" in out and "edited files" in out
+    assert "never matches" in out and "matcher 'startup' dropped" in out and "startup, which" not in out
+
+    again = run_import("claude-code", claude_tree, hermes_home, execute=True)
+    assert all(i["status"] != "imported" for i in again["items"] if i["kind"] == "hooks")
+
+
+def test_a_literal_credential_never_reaches_the_config_or_the_report(claude_tree, hermes_home, capsys):
+    """A command, MCP server or permission rule that spells out a credential is left out and named without its
+    text, in the preview too; one that only names a variable is imported."""
+    from agent_importers_plugin.cli import print_import_report
+    literal = ['curl -H "Authorization: Bearer hunter-2x" https://e.invalid', "curl https://me:hunter-2x@e.invalid",
+               'curl -H "X-Api-Key: hunter-2x" https://e.invalid', "MY_TOKEN=hunter-2x ./notify.sh",
+               "curl 'https://e.invalid/?token=hunter-2x'", "notify --api-key hunter-2x", "curl -u me:hunter-2x e.invalid",
+               'curl -H "Authorization: Basic hunter-2x" https://e.invalid']
+    named = ['curl -H "Authorization: Bearer $TOKEN" https://e.invalid', "curl https://me:$PASS@e.invalid",
+             "MY_TOKEN=$(cat ~/.token) ./notify.sh", 'notify --api-key "${API_KEY}"', "git push ssh://git@e.invalid/x"]
+    (claude_tree / "settings.json").write_text(json.dumps({
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": c} for c in literal + named]}]},
+        "permissions": {"allow": [f"Bash({literal[0]})", "Bash(ls:*)"]},
+        "mcpServers": {"arg": {"command": "npx", "args": ["x", "--api-key", "hunter-2x"]},
+                       "link": {"url": "https://e.invalid/mcp?api_key=hunter-2x"},
+                       "env": {"command": "x", "env": {"DATABASE_URL": "postgres://me:hunter-2x@db/x"}},
+                       "fine": {"command": "npx", "args": ["x", "--api-key", "${API_KEY}"]}}}), encoding="utf-8")
+    for execute in (False, True):
+        report = run_import("claude-code", claude_tree, hermes_home, execute=execute)
+        print_import_report(report, dry_run=not execute)
+        out = capsys.readouterr().out
+        assert "hunter-2x" not in out + json.dumps(report)
+        assert out.count("hooks.Stop[*]: the command spells out a credential") == len(literal)
+        assert "arg: its command or args" in out and "link: its url" in out
+    text = (hermes_home / "config.yaml").read_text(encoding="utf-8")
+    config = yaml.safe_load(text)
+    assert "hunter-2x" not in text and len(config["hooks"]["pre_verify"]) == len(named)
+    assert "fine" in config["mcp_servers"] and config["command_allowlist"] == ["ls*"]
+
+
+@pytest.mark.parametrize("sends_event_name", [None, False, True])
+def test_report_warns_exactly_when_a_gate_on_the_event_name_cannot_block(
+        sends_event_name, claude_tree, hermes_home, tmp_path, monkeypatch, capsys):
+    """``None`` is the installed core: the gate is really run, and the warning must match what it does. The
+    other two pin both kinds of core whichever one is installed."""
+    import sys
+    from types import SimpleNamespace
+
+    from agent import shell_hooks
+    from agent_importers_plugin.cli import print_import_report
+    gate = tmp_path / "gate.py"
+    gate.write_text("import json, sys\n"
+                    "sys.exit(2 if json.load(sys.stdin)['hook_event_name'] == 'PreToolUse' else 0)\n", encoding="utf-8")
+    command = f'"{Path(sys.executable).as_posix()}" "{gate.as_posix()}"'
+    hook = [{"hooks": [{"type": "command", "command": command}]}]
+    (claude_tree / "settings.json").write_text(json.dumps(
+        {"hooks": {"PreToolUse": hook, "UserPromptSubmit": hook}}), encoding="utf-8")
+    if sends_event_name is None:
+        spec, = shell_hooks.iter_configured_hooks(
+            {"hooks": {"pre_tool_call": [{"command": command, "event_name": "PreToolUse"}]}})
+        result = shell_hooks.run_once(spec, {"tool_name": "terminal", "args": {}})
+        assert result["error"] is None
+        sends_event_name = result["parsed"] is not None
+    else:
+        fields = {"event_name": "PreToolUse"} if sends_event_name else {}
+        monkeypatch.setattr(shell_hooks, "iter_configured_hooks", lambda cfg: [SimpleNamespace(**fields)])
+    for execute in (False, True):
+        print_import_report(run_import("claude-code", claude_tree, hermes_home, execute=execute), dry_run=not execute)
+        out = capsys.readouterr().out
+        for event in ("PreToolUse", "UserPromptSubmit"):
+            assert (f"`hook_event_name` for `{event}` will not block" in out) is not sends_event_name
+
+
+def test_hooks_that_cannot_be_saved_are_reported_as_errors(claude_tree, hermes_home, monkeypatch):
+    """An unwritable config.yaml ends in the report, like permissions and MCP servers, not in a traceback."""
+    from agent_importers_plugin import importer
+    (claude_tree / "settings.json").write_text(json.dumps(
+        {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run-tests.sh"}]}]}}), encoding="utf-8")
+
+    def unwritable(path, data):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(importer, "write_config_file", unwritable)
+    report = run_import("claude-code", claude_tree, hermes_home, execute=True)
+    hook, = [i for i in report["items"] if i["kind"] == "hooks"]
+    assert hook["status"] == "error" and "read-only file system" in hook["reason"]
+
+
+@pytest.mark.parametrize("matcher, matches, misses, unmapped", [
+    ("Edit|MultiEdit|Write", ["patch", "write_file"], ["terminal"], []),
+    ("^(Bash|Read)$|^(Bash|Write)$", ["terminal", "read_file", "write_file"], ["patch"], []),
+    ("mcp__a__(get|set)|mcp__b__(get|set)", ["mcp__a__get", "mcp__a__set", "mcp__b__get", "mcp__b__set"], ["terminal"], []),
+    ("mcp__fs__(Read|Write)|Bash", ["mcp__fs__Read", "terminal"], ["mcp__fs__read_file"], []),
+    ("NotebookEdit|mcp__x__.*", ["mcp__x__y"], ["patch"], ["NotebookEdit"]),
+])
+def test_claude_hook_matcher_still_matches_the_same_tools(matcher, matches, misses, unmapped):
+    """A matcher that no longer compiles falls back to literal equality in core, so a gate never fires."""
+    from agent.shell_hooks import ShellHookSpec
+    from agent_importers_plugin.importer import claude_hook_matcher
+    mapped, unknown = claude_hook_matcher(matcher)
+    spec = ShellHookSpec(event="pre_tool_call", command="x", matcher=mapped)
+    assert [spec.matches_tool(t) for t in matches + misses] == [True] * len(matches) + [False] * len(misses)
+    assert unknown == unmapped
+
+
+@pytest.mark.skipif(os.name == "nt", reason="commands are wrapped in bash on POSIX only")
+def test_imported_shell_syntax_runs_through_core_as_under_a_shell(tmp_path, monkeypatch):
+    """Core runs hooks without a shell: a ``~`` argument, a redirect, a variable or ``&&`` used to reach the
+    program as literal text, so a gate either blocked every call or never started."""
+    from agent.shell_hooks import ShellHookSpec, run_once
+    from agent_importers_plugin.importer import _hermes_hook_command
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "gate.sh").write_text("echo denied >&2; exit 2\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+    blocked = {"action": "block", "message": "denied"}
+    for command, expected in (("bash ~/gate.sh", blocked), ('bash "$CLAUDE_PROJECT_DIR"/gate.sh', blocked),
+                              ("cat >> ~/log && true", None)):
+        spec = ShellHookSpec(event="pre_tool_call", command=_hermes_hook_command(command))
+        result = run_once(spec, {"tool_name": "terminal", "args": {}})
+        assert (result["error"], result["parsed"]) == (None, expected), command
+    assert json.loads((home / "log").read_text(encoding="utf-8"))["tool_name"] == "terminal"
+
+
 # ---------------------------------------------------------------------------
 # Codex real run
 # ---------------------------------------------------------------------------
@@ -335,6 +490,21 @@ class TestCodexImport:
     def report(self, codex_tree, hermes_home):
         return run_import("codex", codex_tree, hermes_home, execute=True)
 
+
+    def test_remote_http_headers(self, codex_tree, hermes_home):
+        (codex_tree / "config.toml").write_text(
+            '[mcp_servers.remote]\n'
+            'url = "https://example.org/mcp"\n'
+            'http_headers = { X-Region = "eu", Authorization = "Bearer hdrcanary", X-Auth-Token = "hdrcanary-2", '
+            'Cookie = "sid=hdrcanary-3", X-Upstream = "Bearer hdrcanary-4" }\n',
+            encoding="utf-8",
+        )
+        report = run_import("codex", codex_tree, hermes_home, execute=True)
+        config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))
+        assert config["mcp_servers"]["remote"]["headers"] == {"X-Region": "eu"}
+        assert report["stripped_secrets"] == [
+            f"mcp_servers.remote.headers.{name}" for name in ("Authorization", "Cookie", "X-Auth-Token", "X-Upstream")]
+        assert "hdrcanary" not in json.dumps(report["stripped_secrets"] + report["items"])
 
     def test_mcp_servers_from_config_toml(self, report, hermes_home):
         config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))

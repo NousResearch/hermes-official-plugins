@@ -208,17 +208,18 @@ def normalize_spotify_uri(value: str, expected_type: Optional[str] = None) -> st
     cleaned = (value or "").strip()
     if not cleaned:
         raise SpotifyError("Spotify URI/url/id is required.")
-    if cleaned.startswith("spotify:"):
-        item_id = normalize_spotify_id(cleaned, expected_type)
-        item_type = cleaned.split(":")[1]
-        return f"spotify:{item_type}:{item_id}"
     item_id = normalize_spotify_id(cleaned, expected_type)
-    return f"spotify:{expected_type}:{item_id}" if expected_type else cleaned
+    item_type = expected_type or spotify_uri_type(cleaned)
+    return f"spotify:{item_type}:{item_id}" if item_type else cleaned
 
 
-def normalize_spotify_uris(values: Iterable[str], expected_type: Optional[str] = None) -> list[str]:
-    """Normalize each value, dropping duplicates while keeping first-seen order."""
-    uris = list(dict.fromkeys(normalize_spotify_uri(str(value), expected_type) for value in values))
+def normalize_spotify_uris(
+    values: Iterable[str], expected_type: Optional[str] = None, *, deduplicate: bool = True
+) -> list[str]:
+    """Normalize each value in order; a playlist or play list keeps its repeats with ``deduplicate=False``."""
+    uris = [normalize_spotify_uri(str(value), expected_type) for value in values]
+    if deduplicate:
+        uris = list(dict.fromkeys(uris))
     if not uris:
         raise SpotifyError("At least one Spotify item is required.")
     return uris

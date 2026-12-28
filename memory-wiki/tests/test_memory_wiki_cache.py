@@ -93,6 +93,27 @@ def test_fingerprint_tracks_every_field_the_extractors_read(tmp_path, memory_wik
         db.close()
 
 
+def test_daily_work_kinds_ignore_keywords_inside_unrelated_words(tmp_path, memory_wiki_core, memory_wiki_cache):
+    cases = {
+        "Research the latest headlines": "research",
+        "Plan a photography contest": "planning",
+        "Tell me about Saturn and other planets": "conversation",
+        "Review the pytest failures": "coding",
+        "Testing the new release": "coding",
+        "Review dashboard.tsx": "coding",
+        "请运行test并检查": "coding",
+        "Review test_login in the codebase": "coding",
+    }
+    db = _seed_db(tmp_path / "state.db", {"s-one": [("user", text) for text in cases]})
+    try:
+        cache = memory_wiki_cache.SessionUnitCache()
+        for _ in range(2):
+            days = memory_wiki_core.build_daily_logs(db, cache=cache)
+            assert {item["text"]: item["kind"] for day in days for item in day["work_items"]} == cases
+    finally:
+        db.close()
+
+
 def test_warm_request_reuses_units_without_rescanning(tmp_path, memory_wiki_core, memory_wiki_cache):
     db = _three_sessions(tmp_path / "state.db")
     try:
@@ -519,7 +540,7 @@ def test_default_cache_bounds_cover_daily_window(memory_wiki_core, memory_wiki_c
     """Default unit cap covers _DAILY_SESSION_CAP so daily scans do not thrash by default (#678)."""
 
     assert memory_wiki_cache._DEFAULT_MAX_UNITS >= memory_wiki_core._DAILY_SESSION_CAP
-    assert memory_wiki_cache.CACHE_FILENAME == "session_units-v4.json"
+    assert memory_wiki_cache.CACHE_FILENAME == "session_units-v5.json"
 
 
 def test_concurrent_flush_does_not_overwrite_newer_sidecar_with_stale_snapshot(

@@ -2,6 +2,73 @@
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-27
+
+### Added
+
+- `gateway_handles_login` (off by default): with an `upstream_url` gateway that supplies the Claude credential itself, the Desktop model picker lists Claude's models although this machine has no Claude login. Since 0.5.5 the provider disappeared there (#1048).
+
+### Changed
+
+- The README and the setting's description say that `extra_usage: ask` and `stop` refuse a `claude setup-token` login, because Claude Code reports no plan limits for a token when asked (#1062).
+
+### Fixed
+
+- Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.
+- An answer that came back unstreamed is also kept when Claude Code exits or hangs before its closing line. No `message_stop` follows such an answer, so the request failed and the same answer was paid for again.
+- An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before, between and after those parts and while Claude thinks nothing changes, nor behind `upstream_url`.
+- With one Claude login, a sign-in refresh that lost a race with another Claude Code process no longer ends the turn at once: when Claude Code still reports the login as signed in and nothing was sent or shown yet, the request is tried once more. A second failure shows the sign-in message as before (#1089).
+
+## [0.5.11] - 2026-12-26
+
+### Added
+
+- `/usage` shows a `claude setup-token` login's 5-hour and weekly limits. Claude Code reports none for a token when asked, so they come from that login's last reply in this process, with their time; a window is hidden once its reset has passed (#1096).
+
+### Fixed
+
+- A connection cut during the TLS handshake, or a server that hangs up without answering, is reported to Hermes as a connection failure, so its automatic wait and retry applies. Before, it was an unknown "provider failure": without a fallback provider, a short network drop could end the turn (#1115 by @jakerist).
+- A cancelled request no longer costs the login: Claude Code is stopped only once it has saved a login it is refreshing (#1115).
+- A turn that starts while an update replaces Claude Code waits for it, up to 60 s, instead of failing with "not installed" (#1115).
+- A complete answer is kept when Claude Code exits or hangs before its closing line, when it comes back unstreamed, or when it holds a Unicode line separator. Before, the turn failed and the same answer was paid for again (#1115).
+- An overload, limit or server error sent inside a started stream keeps its status, and a network failure names the host it could not reach instead of advising you to check `ANTHROPIC_BASE_URL` (#1115).
+- With `extra_usage: ask` or `stop`, a refusal stands until the limit resets (#1115), and a changed mode or `extra_usage_reserve_percent` applies to the next message instead of up to 15 minutes later (#1084 by @vadimcomanescu).
+- An upstream that never finishes connecting fails after 30 s instead of holding a slot for the whole request timeout; on Windows the folder holding the system prompt is deleted once Claude Code has exited, and Claude Code is ended even when `taskkill` fails (#1115).
+- Windows: the background Claude Code update leaves an npm copy (`claude.cmd`) alone and logs the command that updates it safely. Before, it could take `claude.exe` away for good; a copy broken that way is repaired by its package's own installer the first time this version runs (#1099).
+- A picture whose label does not match its contents (a JPEG screenshot marked PNG) is sent with its real type, and one Claude cannot read becomes a short note. Before, one such picture in a tool result failed every later message in the chat (#1024 by @Pybsama, #1020).
+- A `CLAUDE_SUBSCRIPTION_DIRECTSDK_COMMAND` that points at a removed Claude Code falls back to the installed `claude` for messages too, as setup already did (#1083 by @vadimcomanescu).
+- `/usage` no longer tells a working `claude setup-token` login to log in (#1095 by @0sahil).
+- The `claude --version` check no longer inherits Hermes' credentials (#1053 by @xxxkjing, #1046).
+- The credential scrub for Claude Code children (#514) now imports core's child-environment policy from `terminal_backends.local_env_policy`, where it lives since Hermes 0.23.6. Newer Hermes resolves the old `tools.environments` path only through a temporary alias; without it, the plugin would log one warning, and the spawns that rely on this scrub would keep the credential variables it strips. If the new path is missing, the plugin falls back to the old one.
+- Raising `max_concurrent` now reaches the calls already waiting. A waiting call kept the limit it was queued with, so once later calls filled the new places, every one of them overtook it and it sat until its own request timeout (30 minutes with Hermes' default) behind nothing but a spinner. A waiting call now reads the setting again about once a second.
+- A reply names the model that answered. A turn requested as `opus` reported `opus` as its response model, so a trace could not show whether 5.5 or 5.6 ran. The reply and its last stream chunk now carry the model Claude's message names, or the requested one when it names none.
+- 1Password's Connect login (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and `op signin` sessions (`OP_SESSION`, `OP_SESSION_<account>`) no longer reach Claude Code. Like the service-account token, each opens the vault, and core keeps them out of every child it spawns (Tier 1), but the child-env scrub checks only core's always-strip name list, which does not hold them, so every `claude -p` turn and setup probe inherited them. Both paths now drop them, matched as core matches them (case-folded, `OP_SESSION_` by prefix). An explicit `Client(env=...)` fixture is unchanged.
+
+## [0.5.10] - 2026-12-22
+
+### Added
+
+- A new model gets its 1M context window without a plugin pin: an unpinned model of a family whose newest pinned model is 1M (Opus, Sonnet, Fable, Mythos and Haiku today, read from the table), and at least that new, is offered twice in the model list, its `[1m]` row (1M route, window and capabilities) and its plain 200K row, and a family alias resolving to it runs at 1M; all from the same frozen per-process snapshot as every route and window. Older unpinned models keep the 200K default. If the API refuses the 1M window for such a model, the user sees the API's own error and picks the plain row; a plugin pin fixes the exception for everyone.
+
+## [0.5.9] - 2026-12-22
+
+### Fixed
+
+- The 0.5.8 Claude Code update could leave Claude Code unable to start. For an npm copy under a global prefix the user owns, the plugin ran `npm install --global --prefix <P> @anthropic-ai/claude-code@<newest>`; npm 12 (the npm Hermes bundles) blocks install scripts by default, so Claude Code's postinstall, which downloads the native binary, never ran and `claude` answered every call with "claude native binary not installed". The update recorded `unverified` and logged no error. Now npm gets `--allow-scripts=@anthropic-ai/claude-code` (npm 10.9 accepts it and installs as before); after any update the binary must answer `--version`, else the package's own `install.cjs` runs once with the node npm uses; still broken is `failed`, logged with a pasteable repair command (quoted for the platform). A plugin version is now marked done only on a verified outcome (updated, current, or a layout the plugin leaves alone); an offline registry, a failed or interrupted install or a binary that still does not start is retried after a backoff (6 h, doubling per consecutive failure, capped at a day), never on every start. There is no install when the installed copy is already the newest version.
+
+## [0.5.8] - 2026-12-22
+
+### Added
+
+- The installed Claude Code now decides which models exist. The plugin records what Claude Code itself says about its models (its zero-inference `initialize` answer, per installed binary), and the `opus`, `sonnet`, `haiku` and `fable` aliases (never onto an organization-gated model) and effort levels follow it, as do thinking-off and adaptive-thinking support for models the plugin does not pin (for pinned ones its own policy wins). A new model therefore works after `claude update` and a Hermes restart, and an older Claude Code never receives a model it predates (on Claude Code 2.1.346 `opus` is Opus 5.5 again, not 5.6). A process reads the answer once, when it loads the plugin, and keeps it for its life, so its context window, `/model` and every request always agree. The pinned table is the fallback until Claude Code has answered, and still supplies each pinned model's 1M window; a model only Claude Code knows runs at its 200K default until it is pinned.
+- Updating the plugin updates Claude Code: the first time a process uses the provider under a new plugin version, Claude Code's own `claude update` runs once in the background. A copy `claude update` would miss is updated by npm only when it is npm's link into a global prefix you own; any other npm copy is left alone. An exported `DISABLE_AUTOUPDATER` skips it. A model refused because Claude Code is too old now says to run `claude update`.
+
+## [0.5.7] - 2026-12-21
+
+### Added
+
+- Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`), pinned at their 1M window, and the `opus` and `sonnet` aliases moved to them as Claude Code 2.1.354 did. Both need Claude Code 2.1.354 or newer. Neither accepts a thinking-off setting (`disabled` or `between_tools`), so a reasoning-off request (title generation, `/reasoning none`) omits it and asks for the lowest effort instead. `claude-opus-5-5` and `claude-sonnet-5-5` stay pinned for anyone who keeps them.
+
 ## [0.5.6] - 2026-12-18
 
 ### Fixed

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import shutil
 import stat
 import sys
 import types
@@ -81,7 +82,7 @@ def _writers(home: Path, monkeypatch):
     node = NodeServer(token_path=home / "meetings" / "node_token.json")
     registry = NodeRegistry(path=home / "meetings" / "nodes.json")
     _fake_playwright(monkeypatch)
-    monkeypatch.setattr(meet_cli, "_sign_in_browser", lambda pw: "/bin/true")
+    monkeypatch.setattr(meet_cli, "_sign_in_browser", lambda pw: shutil.which("true"))
     monkeypatch.setattr(meet_cli, "_COOKIE_FLUSH_S", 0)
     monkeypatch.setattr("builtins.input", lambda *_: "")
     return [

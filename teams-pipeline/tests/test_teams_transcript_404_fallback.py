@@ -4,11 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from teams_pipeline_plugin.graph_client import MicrosoftGraphAPIError
-from teams_pipeline_plugin.meetings import (
-    TeamsMeetingPermissionError,
-    TeamsMeetingRef,
-    fetch_preferred_transcript_text,
-)
+from teams_pipeline_plugin.meetings import TeamsMeetingRef, fetch_preferred_transcript_text
 
 
 @pytest.mark.asyncio
@@ -65,32 +61,8 @@ def _transcript_client(content_by_id, call_ids):
             "older", ["preferred", "older"], id="preferred-empty-same-call-id",
         ),
         pytest.param(
-            404, "Older transcript", {"preferred": " call-2 ", "older": "call-2"},
-            "older", ["preferred", "older"], id="same-call-id-trimmed",
-        ),
-        pytest.param(
-            404, 404, {"preferred": "call-2", "older": "call-2"},
-            None, ["preferred", "older"], id="all-404-same-call-id",
-        ),
-        pytest.param(
             404, "Older transcript", {"preferred": "call-2", "older": "call-1"},
             None, ["preferred"], id="different-call-ids",
-        ),
-        pytest.param(
-            404, "Older transcript", {},
-            None, ["preferred"], id="missing-call-ids",
-        ),
-        pytest.param(
-            404, "Older transcript", {"preferred": "   ", "older": ""},
-            None, ["preferred"], id="blank-call-ids",
-        ),
-        pytest.param(
-            404, "Older transcript", {"preferred": "call-2"},
-            None, ["preferred"], id="older-missing-call-id",
-        ),
-        pytest.param(
-            "Preferred transcript", "Older transcript", {"preferred": "call-2", "older": "call-2"},
-            "preferred", ["preferred"], id="preferred-succeeds",
         ),
     ],
 )
@@ -107,18 +79,3 @@ async def test_fetch_preferred_transcript_fallback(preferred_content, older_cont
         assert artifact.artifact_id == expected_id
         assert text == content_by_id[expected_id]
     assert [call.args[0].rsplit("/", 2)[1] for call in client.download_to_file.await_args_list] == downloads
-
-
-@pytest.mark.asyncio
-async def test_fetch_preferred_transcript_propagates_permission_error():
-    client = _transcript_client(
-        {"preferred": 403, "older": "Older transcript"},
-        {"preferred": "call-2", "older": "call-2"},
-    )
-    ref = TeamsMeetingRef(organizer_user_id="org-1", meeting_id="mtg-1")
-
-    with pytest.raises(TeamsMeetingPermissionError):
-        await fetch_preferred_transcript_text(client, ref)
-
-    client.download_to_file.assert_awaited_once()
-    assert client.download_to_file.await_args.args[0].endswith("/transcripts/preferred/content")

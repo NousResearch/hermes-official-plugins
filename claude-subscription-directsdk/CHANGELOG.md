@@ -7,6 +7,7 @@
 - Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.
 - An answer that came back unstreamed is also kept when Claude Code exits or hangs before its closing line. No `message_stop` follows such an answer, so the request failed and the same answer was paid for again.
 - An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before, between and after those parts and while Claude thinks nothing changes, nor behind `upstream_url`.
+- With one Claude login, a sign-in refresh that lost a race with another Claude Code process no longer ends the turn at once: when Claude Code still reports the login as signed in and nothing was sent or shown yet, the request is tried once more. A second failure shows the sign-in message as before (#1089).
 
 ## [0.5.11] - 2026-12-26
 

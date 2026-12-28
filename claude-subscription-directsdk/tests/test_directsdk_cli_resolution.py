@@ -80,3 +80,14 @@ def test_a_profile_on_pooled_logins_reads_as_signed_in(monkeypatch, tmp_path):
     assert directsdk_setup.login_evidence() == (True, "pooled Claude login")
     monkeypatch.setattr(pool_seam, "external_process_pool_key", lambda provider: None)
     assert directsdk_setup.login_evidence()[0] is False
+
+
+@pytest.mark.parametrize("settings, listed", [
+    ({"upstream_url": "https://gateway.example.invalid", "gateway_handles_login": True}, True),
+    ({"upstream_url": "https://gateway.example.invalid"}, False),  # a URL alone is no login
+    ({"gateway_handles_login": True}, False)])                     # Anthropic itself always needs one
+def test_a_gateway_that_signs_in_keeps_the_provider_listed_only_when_the_user_says_so(monkeypatch, tmp_path, settings, listed):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    env = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PATH": os.defpath}
+    monkeypatch.setattr(directsdk_setup, "_setting", lambda key, default=None: settings.get(key, default))
+    assert directsdk_setup.login_evidence(env)[0] is listed

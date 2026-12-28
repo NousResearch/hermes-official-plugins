@@ -86,6 +86,15 @@ config_schema:
       api.anthropic.com, through upstream_proxy when set. The Claude login's bearer token goes to this host. https:// only
       (http:// only for a loopback host), no user:password, query or fragment. Empty means Anthropic directly. An invalid value refuses every
       request rather than falling back.
+  gateway_handles_login:
+    type: bool
+    default: false
+    label: The gateway handles the Claude login
+    description: >-
+      For a gateway in upstream_url that supplies the Claude credential itself, so this machine has no Claude login.
+      On, the Desktop model picker keeps listing Claude's models without one. It only changes what is listed: no
+      login is checked, and a request without a usable credential still fails with the sign-in message. No effect
+      without upstream_url.
   upstream_proxy:
     type: string
     default: ""

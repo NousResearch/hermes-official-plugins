@@ -145,12 +145,12 @@ def test_task_without_option_uses_the_configured_default(provider):
     assert route["label"] == "local" and route["model"] == "qwen3-coder"
 
 
-def test_default_outside_the_options_is_ignored_with_a_warning_naming_the_new_path(provider, caplog):
+def test_a_default_that_names_no_option_refuses_instead_of_using_the_parents_model(provider):
+    from agent.delegation_provider import DelegationRouteError
     config = {**_config(options=OPTIONS, default="huge"), "model": "m"}
-    with caplog.at_level(logging.WARNING):
-        assert provider.route_task({"goal": "g", "index": 0}, config) == {}
-    assert ("delegation.backends.model_map.default 'huge' is not an option in "
-            "delegation.backends.model_map.options") in caplog.text
+    with pytest.raises(DelegationRouteError, match=r"'huge' .*model_map\.default.*one of: fast, deep, local"):
+        provider.route_task({"goal": "g", "index": 0}, config)
+    assert provider.route_task({"goal": "g", "index": 0, "option": "local"}, config)["label"] == "local"
 
 
 def test_pickers_show_the_user_facing_name_and_one_line_summary(provider):

@@ -228,7 +228,9 @@ Route keys: `name` and `description` (required), `model` (required), `provider` 
 (at least one), and optionally `daybreak` (below), `reasoning_effort`, `service_tier`, `fallback_providers`, `api_key`
 and `api_mode`, the last five each meaning the same as the matching `delegation.*` key. Prefer `provider:` over `api_key:`: provider
 credentials stay in `.env` / `auth.json`, while an `api_key` here is stored in `config.yaml` in plain
-text. Malformed routes and repeated names are skipped with a warning in `hermes logs`.
+text. Malformed routes and repeated names are skipped with a warning in `hermes logs`. When `default`
+names a route that is missing or was skipped, tasks that pick none are refused with a message naming it;
+they never run on the parent's model instead. Leave `default` empty if that is what you want.
 
 `instructions` and `toolsets` turn a route into a named specialist. `instructions` goes into the system
 prompt of every subagent on the route, so its brief is written once instead of in every task.
@@ -278,7 +280,8 @@ delegation:
 ```
 
 The list is also the allowlist: profiles you do not list can never be picked. A listed name with no
-matching profile on disk is refused with a pointer to `hermes profile list`.
+matching profile on disk is refused with a pointer to `hermes profile list`. A `default` that is not in
+the list refuses the tasks that pick none, with a message naming it.
 
 > [!WARNING]
 > Listing a profile lets this profile's subagents use that profile's credentials, credential pool,

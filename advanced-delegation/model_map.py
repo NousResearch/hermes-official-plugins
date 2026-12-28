@@ -35,7 +35,8 @@ Settings live in ``delegation.backends.model_map`` of config.yaml::
           default: fast                     # optional: option for tasks that set none
 
 ``delegate_task`` gains a per-task ``option`` enum of those names. A task that sets one runs on that
-entry's route; a task without one runs on ``default`` when set, else on the parent's own route
+entry's route; a task without one runs on ``default`` when set (a ``default`` that names no option refuses
+the task), else on the parent's own route
 (in this mode ``delegation.model`` / ``delegation.provider`` are inactive). The raw
 provider/model/endpoint/key never become model-facing parameters.
 
@@ -255,15 +256,19 @@ class ModelMapDelegationProvider(DelegationProvider):
         if chosen and chosen not in options:
             # Core checks `option` against the live enum before calling us, so this only guards direct
             # callers. Treat a missing option as unset, so a valid default still applies.
-            _warn_once("%s.options has no %r any more; this task uses the default route.", SETTINGS_PATH, chosen)
+            _warn_once("%s.options has no %r any more; this task runs as if it had picked none.", SETTINGS_PATH, chosen)
             chosen = ""
         if not chosen:
             default = settings.get("default")
             chosen = default.strip() if isinstance(default, str) else ""
             if chosen and chosen not in options:
-                _warn_once("%s.default %r is not an option in %s.options; tasks without an option use the "
-                           "default route.", SETTINGS_PATH, chosen, SETTINGS_PATH)
-                chosen = ""
+                # Never the parent's route: it may be a different, pricier model than the one configured here.
+                from agent.delegation_provider import DelegationRouteError
+                usable = f"Set `option` to one of: {', '.join(options)}. " if options else ""
+                raise DelegationRouteError(
+                    f"The default route {chosen!r} ({SETTINGS_PATH}.default) is not one of the configured routes, so "
+                    f"this task was not started. {usable}The user can pick a new default, or none, with "
+                    f"`hermes delegation config`.")
         if not chosen:
             return {}  # the parent's route: delegation.model / delegation.provider are inactive in this mode
         route = _fit_route_to_core(chosen, options[chosen]["route"])

@@ -60,6 +60,18 @@ def _md_texts_from_post_payload(payload_str: str) -> list[str]:
     return texts
 
 
+def test_table_without_outer_pipes_preserves_alignment_in_post():
+    content = "Item | Count\n:--- | ---:\nApples | 12"
+    msg_type, payload = _call_build_outbound_payload(content)
+    assert msg_type == "post"
+    assert _md_texts_from_post_payload(payload) == [content]
+
+
+def test_piped_prose_without_a_table_separator_stays_plain_text():
+    msg_type, _ = _call_build_outbound_payload("Build | Deploy\nPending | Ready")
+    assert msg_type == "text"
+
+
 def test_markdown_table_uses_post_not_text():
     """Regression test for issue #52786 (and its older sibling #23938).
 

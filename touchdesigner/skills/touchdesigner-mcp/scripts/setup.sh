@@ -80,6 +80,10 @@ fi
 if [[ -f "$TOX_PATH" ]]; then
     # A file already there is the user's own copy (possibly a newer twozero); leave it alone.
     echo -e " ${OK} twozero.tox already exists at ${TOX_PATH}"
+elif [[ -d "$TOX_PATH" ]]; then
+    # mv would treat this as a destination directory, not the final filename.
+    printf ' %b Cannot install twozero.tox: %s is a directory\n' "$FAIL" "$TOX_PATH"
+    manual_steps+=("Move the directory at ${TOX_PATH} out of the way and rerun setup.sh")
 else
     echo -e " ${WARN} twozero.tox not found — downloading (${TWOZERO_VERSION})..."
     mkdir -p "$(dirname "$TOX_PATH")"

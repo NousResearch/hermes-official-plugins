@@ -101,6 +101,8 @@ def test_daily_work_kinds_ignore_keywords_inside_unrelated_words(tmp_path, memor
         "Review the pytest failures": "coding",
         "Testing the new release": "coding",
         "Review dashboard.tsx": "coding",
+        "请运行test并检查": "coding",
+        "Review test_login in the codebase": "coding",
     }
     db = _seed_db(tmp_path / "state.db", {"s-one": [("user", text) for text in cases]})
     try:

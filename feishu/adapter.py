@@ -42,7 +42,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, getproxies, urlopen
 
 # aiohttp/websockets are independent optional deps — import outside lark_oapi
 # so they remain available for tests and webhook mode even if lark_oapi is missing.
@@ -1235,15 +1235,31 @@ def _env_websocket_proxy(uri: str) -> "Optional[str]":
 
     ``lark_oapi`` 1.9 passes ``proxy=None`` to ``websockets>=15`` so the WS dial never uses a proxy,
     while its REST calls do. Behind a TUN/Fake-IP proxy the endpoint resolves to an address only the
-    proxy can route, so that direct dial times out in the handshake. None when no proxy applies, or
-    when ``websockets`` is older than 15 and has no proxy support.
+    proxy can route, so that direct dial times out in the handshake. None (the direct dial) when no
+    proxy applies, or when ``websockets`` cannot use the configured one: a SOCKS proxy needs the
+    optional ``python-socks``, and that setup connected directly before. The caller only asks when
+    the SDK passed ``proxy``, i.e. on ``websockets>=15``.
     """
-    try:
-        from websockets.uri import get_proxy, parse_uri
+    import importlib.util
+    from websockets.exceptions import InvalidProxy
+    from websockets.uri import get_proxy, parse_proxy, parse_uri
 
-        return get_proxy(parse_uri(uri))
-    except Exception:
-        return None
+    proxies = [get_proxy(parse_uri(uri))]
+    if proxies[0]:
+        proxies.append(getproxies().get("https"))  # macOS lists SOCKS first even next to an HTTPS proxy
+    for proxy in filter(None, proxies):
+        if "://" not in proxy:  # ``HTTPS_PROXY=127.0.0.1:7890``: requests accepts it too
+            proxy = f"http://{proxy}"
+        try:
+            scheme = parse_proxy(proxy).scheme
+        except InvalidProxy:
+            continue
+        if not scheme.startswith("socks") or importlib.util.find_spec("python_socks") is not None:
+            return proxy
+    if proxies[0]:
+        logger.warning(
+            "[Feishu] The configured proxy cannot carry the WebSocket (SOCKS needs python-socks); connecting directly")
+    return None
 
 
 async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:

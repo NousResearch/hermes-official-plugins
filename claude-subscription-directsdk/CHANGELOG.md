@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- With `extra_usage: ask` or `stop`, a plan limit that one Hermes process reaches (gateway, Desktop, CLI or cron) now stops the profile's other processes as well. Each learned it on its own before, so each could still send a request billed as extra usage (#398).
+- With `extra_usage: ask` or `stop`, a plan limit that one Hermes process reaches (gateway, Desktop, CLI or cron) now makes the profile's other processes check again before their next request. Each learned it on its own before, so each could still send a request billed as extra usage (#398).
 
 ## [0.5.12] - 2026-12-27
 

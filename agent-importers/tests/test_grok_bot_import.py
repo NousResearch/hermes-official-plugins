@@ -394,8 +394,27 @@ def test_the_grok_bot_apps_local_cache_flags_bots_and_routines_the_export_missed
     assert "export these Bots too to bring them over: Drew" in out
     assert "did not include: routine-healthcheck" in out and "Morning watch list." not in out
 
+def test_monthly_schedule_text_imports_a_paused_calendar_job(tmp_path, capsys):
+    home = tmp_path / ".hermes"
+    export = {"format": "grok-bot-export", "version": 1, "bots": [{
+        "name": "Account Health",
+        "routines": [{"name": "VAT reminder", "instruction": "File the VAT return.",
+                      "trigger": "schedule", "schedule_cron": "",
+                      "schedule_text": "Every month on the 15th at 9:00 AM",
+                      "timezone": "America/New_York"}],
+    }]}
+    reply = tmp_path / "reply.json"
+    reply.write_text(json.dumps(export), encoding="utf-8")
+
+    _run(["grok-bot", "--source", str(reply), "-y"])
+
+    assert [(job["schedule"]["kind"], job["schedule"]["expr"], job["enabled"])
+            for job in _jobs(home)] == [("cron", "0 9 15 * *", False)]
+    assert "need a schedule set" not in capsys.readouterr().out
+
+
 def test_schedule_text_only_routine_needs_a_schedule_and_import_is_recorded(tmp_path, capsys):
-    """#266: a scheduled routine whose time is only in words is counted as needing a schedule
+    """#266: a scheduled routine whose time cannot be parsed is counted as needing a schedule
     (not silently filed as an event routine), and the import leaves a memory record naming the
     paused jobs so the agent does not offer to recreate them."""
     from hermes_cli.default_soul import DEFAULT_SOUL_MD
@@ -407,7 +426,7 @@ def test_schedule_text_only_routine_needs_a_schedule_and_import_is_recorded(tmp_
             {"name": "Morning watch list", "instruction": "Run the review.",
              "trigger": "schedule", "schedule_cron": "0 8 * * 1-5"},
             {"name": "VAT reminder", "instruction": "File the VAT return.",
-             "trigger": "schedule", "schedule_cron": "", "schedule_text": "Every month on the 15th at 9:00 AM"},
+             "trigger": "schedule", "schedule_cron": "", "schedule_text": "Every month on the 15th in the morning"},
         ]}]}
     reply = tmp_path / "reply.md"
     reply.write_text("```json\n" + json.dumps(export) + "\n```\n", encoding="utf-8")

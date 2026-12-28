@@ -165,7 +165,15 @@ class ChunkedUploader:
             async with sem:
                 await self._upload_one_part(job, part)
 
-        await asyncio.gather(*(_run(p) for p in prepare.parts))
+        tasks = [asyncio.create_task(_run(p)) for p in prepare.parts]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # gather propagates the first failure but leaves sibling retries running.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         logger.info("[%s] All %d parts uploaded, completing…", self._log_tag, job.total_parts)
         return await self._complete(job)
 

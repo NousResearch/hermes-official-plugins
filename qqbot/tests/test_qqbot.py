@@ -658,6 +658,35 @@ class TestQQTimeoutErrorNormalization:
 
 class TestChunkedUploadHelpers:
 
+    @pytest.mark.asyncio
+    async def test_failed_part_stops_pending_finish_retry(self, tmp_path):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+        from qqbot_plugin.chunked_upload import ChunkedUploader
+
+        file = tmp_path / "parts.bin"
+        file.write_bytes(b"ab")
+        retrying = asyncio.Event()
+        retry_task = None
+
+        async def api_request(method, path, *, body, timeout):
+            nonlocal retry_task
+            if path.endswith("/upload_prepare"):
+                return {"upload_id": "u", "block_size": 1, "concurrency": 2,
+                        "parts": [{"index": i, "url": f"https://cos/{i}"} for i in (1, 2)]}
+            assert path.endswith("/upload_part_finish")
+            if body["part_index"] == 1:
+                retry_task = asyncio.current_task()
+                retrying.set()
+                raise RuntimeError("40093001")
+            await retrying.wait()
+            raise RuntimeError("part rejected")
+
+        uploader = ChunkedUploader(api_request, AsyncMock(return_value=Mock(status_code=200)))
+        with pytest.raises(RuntimeError, match="part rejected"):
+            await uploader.upload("c2c", "user", str(file), 4, file.name)
+        assert retry_task.cancelled()
+
     def test_read_chunk_short_read_raises(self, tmp_path):
         from qqbot_plugin.chunked_upload import _read_file_chunk
         f = tmp_path / "x.bin"

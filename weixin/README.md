@@ -71,10 +71,11 @@ the bot account. Without an ID, or on a core missing any of the three fields, th
 | an unrecognized nonempty `message_item` without an ID or title | `[引用: 内容不可用]` |
 
 Inline content takes precedence. For id-only replies, the adapter checks the gateway's shared
-`rich_sent_store` under `weixin:<chat_id>` without requesting chat history. It stores accepted inbound
+`rich_sent_store` under `weixin:<account_id>:<chat_id>` without requesting chat history. It stores accepted inbound
 bodies, successful outbound chunks, and local attachment paths and MIME types on disk in
-`rich_sent_index.json`, keyed by chat and server ID. Inbound pairing DMs require gateway authorization. Outbound DMs skip indexing when
-explicitly denied. Standalone senders without an authorization callback can still index cron
+`rich_sent_index.json`, keyed by bot account, chat and server ID, so an account never sees text
+another one stored. Inbound pairing DMs require gateway authorization. Outbound DMs skip indexing
+when explicitly denied. Standalone senders without an authorization callback can still index cron
 reports. If neither text nor a local file is available, the adapter keeps the ID marker.
 
 For successful chunked text, explicit file sends, and standalone sends,

@@ -67,7 +67,7 @@ from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_activation import (
     GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
-    detect_mentioned, history_limit, per_group_require_mention, resolve_require_mention,
+    detect_mentioned, has_mention_tag, history_limit, per_group_require_mention, resolve_require_mention,
     strip_bot_mention)
 from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
@@ -240,6 +240,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
         self._group_mode_runtime_overrides: dict[str, bool] = {}
         self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
+        self._own_group_openids: dict[str, str] = {}  # group_openid -> this bot's member_openid there
         self._group_context = GroupContextBuffer(limit=history_limit(extra.get("group_history_limit", 20)))
 
         self._session: Optional[aiohttp.ClientSession] = None
@@ -1052,8 +1053,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         mentioned = self._addresses_bot(event_type, d)
         if self._requires_mention(group_openid) and not mentioned:
+            if not d.get("mentions") and has_mention_tag(content):
+                await self._learn_own_openid(group_openid)
+                mentioned = self._addresses_bot(event_type, d)
             if msg_id not in self._gated_group_ids:
                 return  # its @-event already claimed it while this task was waiting
+            if mentioned:
+                del self._gated_group_ids[msg_id]  # answered here, so its @-event is a duplicate
+        if self._requires_mention(group_openid) and not mentioned:
             self._group_context.record(
                 group_openid, sender=member, text=content, msg_id=msg_id,
                 attachment_tag=summarize_attachments(d.get("attachments")))
@@ -1062,7 +1069,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._log_tag, group_openid, event_type)
             return
         self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
-        text = self._strip_at_mention(content, self._app_id, d) if mentioned else content
+        text = (self._strip_at_mention(content, self._app_id, d, self._own_group_openids.get(group_openid, ""))
+                if mentioned else content)
         # A slash command is answered by core without a model turn, so buffered lines
         # would be dropped with it. Keep them for the next @ that starts a turn.
         pending = [] if text.startswith("/") else self._group_context.drain(group_openid)
@@ -1081,7 +1089,21 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             runtime_overrides=self._group_mode_runtime_overrides)
 
     def _addresses_bot(self, event_type: str, d: dict[str, Any]) -> bool:
-        return detect_mentioned(event_type, d, str(d.get("content", "")), self._app_id)
+        own_openid = self._own_group_openids.get(str(d.get("group_openid", "")), "")
+        return detect_mentioned(event_type, d, str(d.get("content", "")), self._app_id, own_openid)
+
+    async def _learn_own_openid(self, group_openid: str) -> None:
+        """Ask QQ once per group for this bot's own ``member_openid``, the id an @ of it carries in ``content``."""
+        if group_openid in self._own_group_openids:
+            return
+        try:
+            state = await self._api_request("GET", self._rest_path("group", group_openid, "bot_state"))
+            own_openid = str(state.get("member_openid") or "")
+        except Exception as exc:
+            logger.warning("[%s] Group %s: cannot tell whether an @ is for this bot: %s", self._log_tag, group_openid, exc)
+            return
+        if own_openid:
+            self._own_group_openids[group_openid] = own_openid
 
     def _set_group_mode_override(self, group_openid: str, require_mention: bool) -> None:
         """In-memory mention gate for one group. Highest priority, not persisted."""
@@ -2250,9 +2272,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             pass
 
     @staticmethod
-    def _strip_at_mention(content: str, app_id: str = "", payload: Optional[dict[str, Any]] = None) -> str:
+    def _strip_at_mention(
+        content: str, app_id: str = "", payload: Optional[dict[str, Any]] = None, own_openid: str = "",
+    ) -> str:
         """Drop the ``<@!id>`` tags that address this bot, or else a leading ``@name`` prefix."""
-        return strip_bot_mention(content, bot_mention_ids(payload or {}, app_id))
+        return strip_bot_mention(content, bot_mention_ids(payload or {}, app_id, own_openid))
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
         normalized_target = str(target).strip().lower()

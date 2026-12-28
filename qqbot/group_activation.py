@@ -3,8 +3,9 @@
 Mention mode (the default) replies only when the bot is @-ed. Always mode
 replies to every group message the platform delivers. ``GROUP_AT_MESSAGE_CREATE``
 is itself proof of an @. Full-push ``GROUP_MESSAGE_CREATE`` is checked against
-``mentions[].is_you`` and an ``<@!app_id>`` tag for this bot only. Only the tags that
-address this bot are stripped from the text; @s of other members are kept.
+``mentions[].is_you`` and an ``<@id>`` tag whose id is our app id or the ``member_openid``
+QQ reports for this bot in that group. Only the tags that address this bot are stripped
+from the text; @s of other members are kept.
 """
 
 from __future__ import annotations
@@ -15,8 +16,8 @@ from typing import Any, Optional
 GROUP_AT_MESSAGE_CREATE = "GROUP_AT_MESSAGE_CREATE"
 GROUP_MESSAGE_CREATE = "GROUP_MESSAGE_CREATE"
 
-# An @ of some other member must not count. The captured id has to be our app id.
-_MENTION_TAG_RE = re.compile(r"<@!?(\d+)>")
+# An @ of some other member must not count. The captured id has to be one of ours.
+_MENTION_TAG_RE = re.compile(r"<@!?([^<>\s]+)>")
 
 
 def config_flag(value: Any, default: bool) -> bool:
@@ -46,11 +47,17 @@ def history_limit(value: Any, default: int = 20) -> int:
         return default
 
 
-def detect_mentioned(event_type: str, payload: dict[str, Any], content: str, app_id: str = "") -> bool:
+def has_mention_tag(content: str) -> bool:
+    return bool(_MENTION_TAG_RE.search(content))
+
+
+def detect_mentioned(
+    event_type: str, payload: dict[str, Any], content: str, app_id: str = "", own_openid: str = "",
+) -> bool:
     """True when this message addresses the bot.
 
     ``GROUP_AT_MESSAGE_CREATE`` always does. A full-push event does when a
-    mention entry has ``is_you is True``, or the raw text tags our app id.
+    mention entry has ``is_you is True``, or the raw text tags one of our own ids.
     """
     if event_type == GROUP_AT_MESSAGE_CREATE:
         return True
@@ -59,28 +66,22 @@ def detect_mentioned(event_type: str, payload: dict[str, Any], content: str, app
         for entry in mentions:
             if isinstance(entry, dict) and entry.get("is_you") is True:
                 return True
-    if app_id and content:
-        target = str(app_id)
-        for match in _MENTION_TAG_RE.finditer(content):
-            if match.group(1) == target:
-                return True
-    return False
+    own_ids = {str(i) for i in (app_id, own_openid) if i}
+    return any(tag_id in own_ids for tag_id in _MENTION_TAG_RE.findall(content))
 
 
-def bot_mention_ids(payload: dict[str, Any], app_id: str = "") -> list[str]:
-    """Tag ids that address this bot: our app id, then the ids of ``is_you`` mention entries.
+def bot_mention_ids(payload: dict[str, Any], app_id: str = "", own_openid: str = "") -> list[str]:
+    """Tag ids that address this bot: our app id, our openid in the group, then the ids of ``is_you`` mention entries.
 
     ``is_you`` is the platform's own answer, so its id is trusted even when it differs
     from the configured app id.
     """
-    ids = [str(app_id)] if app_id else []
+    ids = [str(i) for i in (app_id, own_openid) if i]
     mentions = payload.get("mentions")
     if isinstance(mentions, list):
         for entry in mentions:
             if isinstance(entry, dict) and entry.get("is_you") is True:
-                entry_id = str(entry.get("id") or "")
-                if entry_id and entry_id not in ids:
-                    ids.append(entry_id)
+                ids += [str(entry[key]) for key in ("id", "member_openid") if entry.get(key)]
     return ids
 
 

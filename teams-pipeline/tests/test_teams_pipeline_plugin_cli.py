@@ -121,6 +121,29 @@ def test_validate_accepts_msgraph_credentials_for_graph_delivery(monkeypatch, ca
     assert payload["issues"] == []
 
 
+@pytest.mark.parametrize("elapsed_us", [0, 500_000])
+def test_maintenance_skips_just_expired_subscription(monkeypatch, tmp_path, elapsed_us):
+    from teams_pipeline_plugin import subscriptions
+
+    expiry = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(subscriptions, "_utc_now", lambda: expiry + timedelta(microseconds=elapsed_us))
+    store = TeamsPipelineStore(tmp_path / "store.json")
+    store.upsert_subscription("sub-1", {"status": "active"})
+
+    class Graph:
+        async def collect_paginated(self, path):
+            return [{"id": "sub-1", "resource": "communications/callRecords", "changeType": "created",
+                     "notificationUrl": "https://example.org/hook", "expirationDateTime": expiry.isoformat()}]
+
+        async def patch_json(self, path, *, json_body):
+            pytest.fail("expired subscription must not be renewed")
+
+    monkeypatch.setattr(cli, "build_graph_client", Graph)
+    args = _make_args(teams_pipeline_action="maintain-subscriptions", store_path=str(store.path))
+    assert teams_pipeline_command(args) == 0
+    assert store.list_subscriptions()["sub-1"]["status"] == "expired"
+
+
 def test_only_an_explicit_renewal_puts_a_listed_subscription_under_maintenance(monkeypatch, tmp_path):
     """Listing used to store every subscription it saw, so maintenance then renewed ones Hermes never created."""
     expires = (datetime.now(UTC) + timedelta(hours=2)).isoformat()

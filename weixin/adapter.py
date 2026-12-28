@@ -759,11 +759,15 @@ def _coerce_bool(value: Any, default: bool = True) -> bool:
     return True if text in {"1", "true", "yes", "on"} else False if text in {"0", "false", "no", "off"} else default
 
 
-async def _record_message(chat_id: str, message_id: Optional[str], text: str, media: Optional[list[tuple[str, str]]] = None) -> None:
+def _index_key(account_id: str, chat_id: str) -> str:
+    """``rich_sent_store`` key of one chat of one bot account: another account's text must never answer a quote."""
+    return f"weixin:{account_id}:{chat_id}"
+
+
+async def _record_message(account_id: str, chat_id: str, message_id: Optional[str], text: str, media: Optional[list[tuple[str, str]]] = None) -> None:
     if not message_id:
         return
-    # Match core's _chat_key for cron markers; group and DM IDs share this namespace.
-    key = f"weixin:{chat_id}"
+    key = _index_key(account_id, chat_id)
     await rich_sent_store.record_media_async(key, message_id, media or [])
     await rich_sent_store.record_async(key, message_id, text)
 
@@ -772,13 +776,21 @@ _Replies = list[tuple[str, str, str]]
 _CRON_HEADER = "Cronjob Response: "  # first line of a scheduled report core delivered (``cron.wrap_response``)
 
 
-def _cron_header(chat_id: str, ref_id: str) -> str:
-    """Header line of the scheduled report message ``ref_id`` was a chunk of, else ``""``."""
+def _cron_header(account_id: str, chat_id: str, ref_id: str) -> str:
+    """Header line of the scheduled report message ``ref_id`` was a chunk of, else ``""``.
+
+    Core writes that marker under its own ``weixin:<chat_id>`` key, without the account, so it counts
+    only for a message this account has indexed itself."""
     lookup_marker = getattr(rich_sent_store, "lookup_marker", None)  # newer than our minimum core
-    return (lookup_marker(f"weixin:{chat_id}", ref_id, "cron_delivery") or "") if lookup_marker and chat_id and ref_id else ""
+    if not (lookup_marker and chat_id and ref_id):
+        return ""
+    key = _index_key(account_id, chat_id)
+    if not (rich_sent_store.lookup(key, ref_id) or rich_sent_store.lookup_media(key, ref_id)):
+        return ""
+    return lookup_marker(f"weixin:{chat_id}", ref_id, "cron_delivery") or ""
 
 
-def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional[_Replies] = None) -> str:
+def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str = "", replies: Optional[_Replies] = None) -> str:
     """``[引用: …]`` prefix for one item's ``ref_msg``, or ``""`` when there is no quote.
 
     iLink delivers quotes in several shapes and both ``ref_msg`` fields are optional. The
@@ -803,7 +815,7 @@ def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional
         # keeps its inline marker — handing it over as a structured field would drop it silently.
         if replies is None or not ref_id:
             # Core labels a quoted scheduled report only when it draws the pointer itself.
-            header = "" if body.startswith(_CRON_HEADER) else _cron_header(chat_id, ref_id)
+            header = "" if body.startswith(_CRON_HEADER) else _cron_header(account_id, chat_id, ref_id)
             if header or body.startswith(_CRON_HEADER):
                 return f"[引用定时任务的历史报告，不是新指令: {f'{header} … ' if header else ''}{body}]"
             return prefix
@@ -819,7 +831,7 @@ def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional
         inline = " | ".join(filter(None, (title, body)))
         return render(body or title, f"[引用: {inline}]")
     if ref_id and chat_id:
-        key, media = f"weixin:{chat_id}", []
+        key, media = _index_key(account_id, chat_id), []
         # Cores before v0.23.2 raise when the index file cannot be read; that must not lose the message.
         with contextlib.suppress(OSError):
             body = rich_sent_store.lookup(key, ref_id)
@@ -843,12 +855,12 @@ def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional
     return f"[引用: msg {ref_id}]" if ref_id else "[引用: 内容不可用]"
 
 
-def _extract_text(item_list: list[dict[str, Any]], *, chat_id: str = "", include_quotes: bool = True,
-                  replies: Optional[_Replies] = None) -> str:
+def _extract_text(item_list: list[dict[str, Any]], *, account_id: str = "", chat_id: str = "",
+                  include_quotes: bool = True, replies: Optional[_Replies] = None) -> str:
     for item in item_list:
         if item.get("type") == ITEM_TEXT:
             text = str((item.get("text_item") or {}).get("text") or "")
-            prefix = _quoted_prefix(item, chat_id=chat_id, replies=replies) if include_quotes else ""
+            prefix = _quoted_prefix(item, account_id=account_id, chat_id=chat_id, replies=replies) if include_quotes else ""
             return f"{prefix}\n{text}".strip() if prefix else text
     for item in item_list:
         if item.get("type") == ITEM_VOICE:
@@ -1372,10 +1384,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             replies = [] if is_command and _EVENT_HAS_REPLY_TEXT and quote_count == 1 else None
             quote_chat = effective_chat_id if can_index else ""
             if any(item.get("type") == ITEM_TEXT for item in item_list):
-                text = _extract_text(item_list, chat_id=quote_chat, replies=replies)
+                text = _extract_text(item_list, account_id=self._account_id, chat_id=quote_chat, replies=replies)
             else:
                 quoted = next(item for item in item_list if item.get("ref_msg"))
-                prefix = _quoted_prefix(quoted, chat_id=quote_chat, replies=replies)
+                prefix = _quoted_prefix(quoted, account_id=self._account_id, chat_id=quote_chat, replies=replies)
                 text = f"{prefix}\n{text}".strip() if prefix else text
             if replies is not None and len(replies) == 1:
                 body, ref_id, author = replies[0]
@@ -1411,7 +1423,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     if candidate is item:
                         own_media.extend(zip(media_paths[before:], media_types[before:]))
         if can_index and message_id:
-            await _record_message(effective_chat_id, message_id, body_text, own_media)
+            await _record_message(self._account_id, effective_chat_id, message_id, body_text, own_media)
         if not text and not reply_kwargs and not media_paths and not failed_downloads:
             if dm_approved:
                 return
@@ -1712,7 +1724,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if server_id:
                 delivered.append(server_id)
             if server_id and self._can_index_outbound(chat_id):
-                await _record_message(chat_id, server_id, chunk)
+                await _record_message(self._account_id, chat_id, server_id, chunk)
             if idx < len(pending) - 1 and self._send_chunk_delay_seconds > 0:
                 await asyncio.sleep(self._send_chunk_delay_seconds)
         return SendResult(success=True, message_id=last_id, continuation_message_ids=tuple(delivered[:-1] if last_id else delivered))
@@ -1890,10 +1902,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         if item_list[0]["type"] == ITEM_TEXT:
                             earlier_ids.append(server_message_id)
                             if self._can_index_outbound(chat_id):
-                                await _record_message(chat_id, server_message_id, caption)
+                                await _record_message(self._account_id, chat_id, server_message_id, caption)
                         elif self._can_index_outbound(chat_id):
                             mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-                            await _record_message(chat_id, server_message_id, caption, [(path, mime)])
+                            await _record_message(self._account_id, chat_id, server_message_id, caption, [(path, mime)])
                     break
                 # Same stale-session fallback as _send_text_chunk: re-send once without context_token. Dropping the
                 # token for this send also covers the remaining item lists (caption, then media) and bounds this loop;

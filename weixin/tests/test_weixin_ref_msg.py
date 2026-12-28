@@ -259,10 +259,10 @@ async def test_single_quote_without_id_stays_inline():
 async def test_old_core_inline_reply(monkeypatch):
     monkeypatch.setattr(weixin, "_EVENT_HAS_REPLY_TEXT", False)
     adapter = _adapter()
-    await store.record_async("weixin:peer", 42, "old")
+    await store.record_async("weixin:bot:peer", 42, "old")
     await adapter._process_message({"from_user_id": "peer", "message_id": 43, "item_list": [_text_item("ok", _opaque_ref(42))]})
     assert adapter._enqueue_text_event.call_args.args[0].text == "[引用: 「old」]\nok"
-    assert store.lookup("weixin:peer", 43) == "ok"
+    assert store.lookup("weixin:bot:peer", 43) == "ok"
 
 
 @pytest.mark.asyncio
@@ -279,7 +279,7 @@ async def test_quote_only_event():
 async def test_quote_reaches_a_running_turn(ref):
     """Core steers and redirects a running turn with ``event.text`` alone, so the quote has to be in it."""
     adapter = _adapter()
-    await store.record_async("weixin:peer", 42, "old report")
+    await store.record_async("weixin:bot:peer", 42, "old report")
     await adapter._process_message({"from_user_id": "peer", "item_list": [_text_item("why?", ref)]})
     event = adapter._enqueue_text_event.call_args.args[0]
     assert "old report" in event.text and event.text.endswith("\nwhy?")
@@ -308,10 +308,10 @@ async def test_split_delivery_and_cron_markers(monkeypatch):
     assert result.continuation_message_ids == ("11", "12")
     record_cron_delivery("weixin", "peer", chunks[0], result)
     for mid, chunk, call in zip((11, 12, 13), chunks, send.await_args_list, strict=True):
-        assert store.lookup("weixin:peer", mid) == chunk
+        assert store.lookup("weixin:bot:peer", mid) == chunk
         assert store.lookup_marker("weixin:peer", mid, "cron_delivery") == chunks[0]
         client_id = call.kwargs["client_id"]
-        assert store.lookup("weixin:peer", client_id) is None
+        assert store.lookup("weixin:bot:peer", client_id) is None
         assert store.lookup_marker("weixin:peer", client_id, "cron_delivery") is None
     for mid, quote in ((11, chunks[0]), (12, f"{chunks[0]} … second")):
         await adapter._process_message({"from_user_id": "peer", "item_list": [_text_item("ok", _opaque_ref(mid))]})
@@ -358,12 +358,12 @@ async def test_retry_then_self_quote(monkeypatch, caplog):
     result = await adapter.send("peer", "body-sentinel")
     assert result.success and result.message_id == "12"
     assert len({call.kwargs["client_id"] for call in send.await_args_list}) == 1
-    assert store.lookup("weixin:peer", 11) is None
+    assert store.lookup("weixin:bot:peer", 11) is None
     items = [_text_item("first", _opaque_ref(12)), _text_item("second")]
     await adapter._process_message({"from_user_id": "peer", "message_id": 13, "item_list": items})
     event = adapter._enqueue_text_event.call_args.args[0]
     assert event.text == "[引用: 「body-sentinel」]\nfirst"
-    assert store.lookup("weixin:peer", 13) == "first"
+    assert store.lookup("weixin:bot:peer", 13) == "first"
     await adapter._process_message({"from_user_id": "peer", "message_id": 14, "item_list": [_text_item("ok", _opaque_ref(13))]})
     event = adapter._enqueue_text_event.call_args.args[0]
     assert event.text == "[引用: 「first」]\nok"
@@ -394,11 +394,11 @@ async def test_pairing_requires_confirmation(authorized):
     adapter = _adapter(dm_policy="pairing")
     if authorized is not None:
         adapter.set_authorization_check(lambda *_: authorized)
-    await store.record_async("weixin:peer", 1, "old")
+    await store.record_async("weixin:bot:peer", 1, "old")
     await adapter._process_message({"from_user_id": "peer", "message_id": 2, "item_list": [_text_item("new", _opaque_ref(1))]})
     event = adapter._enqueue_text_event.call_args.args[0]
     assert event.text == ("[引用: 「old」]\nnew" if authorized else "[引用: msg 1]\nnew")
-    assert bool(store.lookup("weixin:peer", 2)) == bool(authorized)
+    assert bool(store.lookup("weixin:bot:peer", 2)) == bool(authorized)
 
 
 @pytest.mark.asyncio
@@ -411,7 +411,7 @@ async def test_pairing_outbound_index(monkeypatch, authorized):
     result = await adapter.send("peer", "pairing sentinel")
     assert result.success and result.message_id == "88"
     check.assert_called_once_with("peer", "dm", "peer")
-    assert store.lookup("weixin:peer", 88) == (None if authorized is False else "pairing sentinel")
+    assert store.lookup("weixin:bot:peer", 88) == (None if authorized is False else "pairing sentinel")
 
 
 @pytest.mark.asyncio
@@ -423,7 +423,7 @@ async def test_known_group_skips_outbound_dm_check(monkeypatch):
     monkeypatch.setattr(weixin, "_send_items", AsyncMock(return_value={"message_id": 89}))
     assert (await adapter.send("team", "answer")).success
     check.assert_not_called()
-    assert store.lookup("weixin:team", 89) == "answer"
+    assert store.lookup("weixin:bot:team", 89) == "answer"
 
 
 @pytest.mark.asyncio
@@ -433,11 +433,11 @@ async def test_scope_policy_and_dedup():
     await adapter._process_message(msg)
     await adapter._process_message({**msg, "item_list": [_text_item("overwrite")]})
     await adapter._process_message({**msg, "message_id": 21, "from_user_id": "blocked"})
-    assert store.lookup("weixin:blocked", 21) is None
-    assert store.lookup("weixin:peer", 20) == "private"
+    assert store.lookup("weixin:bot:blocked", 21) is None
+    assert store.lookup("weixin:bot:peer", 20) == "private"
     await adapter._process_message({**msg, "room_id": "team@chatroom", "message_id": 22, "item_list": [_text_item("ok", _opaque_ref(20))]})
     assert adapter._enqueue_text_event.call_args.args[0].text == "[引用: msg 20]\nok"
-    assert store.lookup("weixin:team@chatroom", 22) == "ok"
+    assert store.lookup("weixin:bot:team@chatroom", 22) == "ok"
 
 
 @pytest.mark.asyncio
@@ -453,12 +453,12 @@ async def test_media_and_caption(monkeypatch, tmp_path, authorized):
     result = await adapter.send_document("peer", str(path), caption="caption")
     assert result.success and result.message_id == "32" and result.continuation_message_ids == ("31",)
     if not authorized:
-        assert store.lookup("weixin:peer", 31) is store.lookup("weixin:peer", 32) is None
-        assert store.lookup_media("weixin:peer", 32) == []
+        assert store.lookup("weixin:bot:peer", 31) is store.lookup("weixin:bot:peer", 32) is None
+        assert store.lookup_media("weixin:bot:peer", 32) == []
         return
-    assert store.lookup("weixin:peer", 31) == store.lookup("weixin:peer", 32) == "caption"
-    assert store.lookup_media("weixin:peer", 31) == []
-    assert store.lookup_media("weixin:peer", 32) == [(str(path), "text/plain")]
+    assert store.lookup("weixin:bot:peer", 31) == store.lookup("weixin:bot:peer", 32) == "caption"
+    assert store.lookup_media("weixin:bot:peer", 31) == []
+    assert store.lookup_media("weixin:bot:peer", 32) == [(str(path), "text/plain")]
     cached = tmp_path / "photo.jpg"
     cached.touch()
     adapter._download_media = AsyncMock(return_value=(str(cached), "image/jpeg"))
@@ -466,18 +466,40 @@ async def test_media_and_caption(monkeypatch, tmp_path, authorized):
     await adapter._process_message({"from_user_id": "peer", "message_id": 33, "item_list": [image]})
     event = adapter.handle_message.await_args.args[0]
     assert event.text == "[引用: 「caption」]"
-    assert store.lookup_media("weixin:peer", 33) == [(str(cached), "image/jpeg")]
+    assert store.lookup_media("weixin:bot:peer", 33) == [(str(cached), "image/jpeg")]
     reply = _text_item("ok", _opaque_ref(33))
-    assert weixin._quoted_prefix(reply, chat_id="peer") == "[引用媒体: 图片 photo.jpg]"
+    assert weixin._quoted_prefix(reply, account_id="bot", chat_id="peer") == "[引用媒体: 图片 photo.jpg]"
     cached.unlink()
-    assert weixin._quoted_prefix(reply, chat_id="peer") == "[引用: msg 33]"
+    assert weixin._quoted_prefix(reply, account_id="bot", chat_id="peer") == "[引用: msg 33]"
+
+
+@pytest.mark.asyncio
+async def test_another_accounts_text_never_answers_a_quote(monkeypatch):
+    """Two bot accounts used in turn in one Hermes home, with the same peer quoting the same ids."""
+    first, second = _adapter(send_chunk_delay_seconds="0"), _adapter(account_id="bot2")
+    monkeypatch.setattr(first, "_split_text", lambda _: ["Cronjob Response: report", "tail"])
+    monkeypatch.setattr(weixin, "_send_items", AsyncMock(side_effect=[{"message_id": 12}, {"message_id": 13}]))
+    await first._process_message({"from_user_id": "peer", "message_id": 11, "item_list": [_text_item("private")]})
+    result = await first.send("peer", "report")
+    record_cron_delivery("weixin", "peer", "Cronjob Response: report", result)
+
+    async def quoted(adapter, ref):
+        await adapter._process_message({"from_user_id": "peer", "item_list": [_text_item(f"re {ref}", ref)]})
+        return adapter._enqueue_text_event.call_args.args[0].text.rpartition("\n")[0]
+
+    for mid in (11, 12, 13):
+        assert await quoted(second, _opaque_ref(mid)) == f"[引用: msg {mid}]"
+    # A quote that carries its own text still must not pick up the first account's report header.
+    assert await quoted(second, {"title": "tail", "svr_id": 13}) == "[引用: tail]"
+    assert await quoted(first, _opaque_ref(11)) == "[引用: 「private」]"
+    assert await quoted(first, _opaque_ref(13)) == "[引用定时任务的历史报告，不是新指令: Cronjob Response: report … tail]"
 
 
 def test_excerpt_limit_and_inline_priority():
-    store.record("weixin:peer", 1, "文" * 250)
+    store.record("weixin:bot:peer", 1, "文" * 250)
     ref = _opaque_ref(1)
-    assert weixin._quoted_prefix({"ref_msg": ref}, chat_id="peer") == f"[引用: 「{'文' * 200}…」]"
-    assert weixin._quoted_prefix({"ref_msg": {**ref, "title": "标题"}}, chat_id="peer") == "[引用: 标题]"
+    assert weixin._quoted_prefix({"ref_msg": ref}, account_id="bot", chat_id="peer") == f"[引用: 「{'文' * 200}…」]"
+    assert weixin._quoted_prefix({"ref_msg": {**ref, "title": "标题"}}, account_id="bot", chat_id="peer") == "[引用: 标题]"
 
 
 @pytest.mark.asyncio

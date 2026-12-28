@@ -1030,8 +1030,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             # looks broken, but the injected history is orphaned. Resolution order:
             # the persisted field (set by /sethome), then platform chat-id formats,
             # else fail closed to the source-session path.
-            home_chat_type = self._resolve_home_chat_type(home)
-            if home_chat_type is None:
+            chat_types = self._session_chat_types(home, explicit=bool(self.resolve_deliver_destination(entity_id)[0]))
+            if not chat_types:
                 logger.warning(
                     "[%s] Cannot resolve chat type for home %s@%s; "
                     "delivering via the source session",
@@ -1051,13 +1051,13 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             # channel IS that topic and the session key layout carries the thread slot
             # (gateway.session.build_session_key). Deriving without it targets the root
             # chat's session, i.e. a different conversation than the configured home.
-            home_source = SessionSource(
+            home_sources = [SessionSource(
                 platform=target_platform, chat_id=home.chat_id,
-                chat_type=home_chat_type,
+                chat_type=chat_type,
                 thread_id=getattr(home, "thread_id", None),
                 user_id=None,
                 profile=want_profile if want_profile != "default" else None,
-            )
+            ) for chat_type in chat_types]
             # Budget BEFORE session creation: a refused injection must not mint a
             # routing entry, and the slot is only committed once admission accepts.
             budget_key = f"{target_platform.value}:{home.chat_id}"
@@ -1080,18 +1080,18 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             # participant-less home key can never match - exactly the broadcast
             # degradation the invariant prescribes. The namespace comes from the
             # profile argument (build_session_key ignores source.profile).
-            derived_key = build_session_key(
+            derived_keys = [build_session_key(
                 home_source,
                 group_sessions_per_user=getattr(store.config, "group_sessions_per_user", True)
                 if getattr(store, "config", None) is not None else True,
                 profile=want_profile if want_profile != "default" else None,
-            )
-            entry = store.lookup_by_session_key(derived_key)
+            ) for home_source in home_sources]
+            entry = next(filter(None, map(store.lookup_by_session_key, derived_keys)), None)
             if entry is None:
                 logger.warning(
                     "[%s] No existing session for the derived home key (%s); "
                     "delivering via broadcast instead of minting one",
-                    self.name, derived_key,
+                    self.name, ", ".join(derived_keys),
                 )
                 return False
 
@@ -1298,14 +1298,30 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             return None  # -... may be group, supergroup/forum, or channel: not derivable
         return None
 
+    @classmethod
+    def _session_chat_types(cls, home, *, explicit: bool) -> Tuple[str, ...]:
+        """Chat types whose session key may be this chat's, best first; empty when none can be named.
+
+        A negative Telegram id does not say what the chat is, but a configured chat or topic leaves few
+        possible keys, and the caller only uses one that already exists. ``group`` comes first: core keys
+        every supergroup message that way, topics included. ``forum`` is what a ``/handoff`` into one makes.
+        """
+        if resolved := cls._resolve_home_chat_type(home):
+            return (resolved,)
+        if getattr(getattr(home, "platform", None), "value", "") != "telegram" or not str(home.chat_id).startswith("-"):
+            return ()
+        if getattr(home, "thread_id", None):
+            return ("group", "forum")
+        return ("group", "forum", "channel") if explicit else ()
+
     def _delivery_channel(self, platform: Platform, profile: Optional[str], chat_id: str, thread_id: str):
         """Where an alert goes on *platform*: the explicit chat/topic when configured, else the home channel."""
-        if chat_id:
-            return HomeChannel(platform=platform, chat_id=chat_id, name=chat_id, thread_id=thread_id or None)
         home = self._target_home_channel(platform, profile)
-        if home and thread_id:
+        if chat_id and (not home or str(getattr(home, "chat_id", "")) != chat_id):
+            return HomeChannel(platform=platform, chat_id=chat_id, name=chat_id, thread_id=thread_id or None)
+        if home and (chat_id or thread_id):  # the home chat named explicitly keeps what /sethome recorded about it
             home = copy.copy(home)
-            home.thread_id = thread_id
+            home.thread_id = thread_id or None
         return home
 
     def _target_home_channel(self, platform: Platform, profile: Optional[str]):

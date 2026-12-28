@@ -1917,3 +1917,38 @@ async def test_session_mode_injects_into_the_configured_chat():
 
     assert [event.metadata["gateway_session_key"] for event in target.handled] == [key]
     adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("home", "topic", "stored", "expected"), [
+    (("999", "dm"), "35", ["group"], "group"),
+    (("999", "dm"), "35", ["forum"], "forum"),
+    (("999", "dm"), "35", ["forum", "group"], "group"),
+    (("999", "dm"), "35", [], None),
+    (("999", "dm"), None, ["group"], "group"),
+    (("-1001234", None), "35", ["group"], "group"),
+    (("-1001234", "forum"), "35", ["forum", "group"], "forum"),  # the home's own recorded type wins
+])
+async def test_session_mode_finds_the_configured_telegram_group_session(home, topic, stored, expected):
+    """A negative Telegram id does not name its chat type: use the session that exists, never invent one."""
+    from gateway.session import build_session_key
+
+    adapter = _make_session_mode_adapter(
+        watch_entities=["sensor.s"], deliver="telegram", deliver_mode="session",
+        deliver_chat_id="-1001234", **({"deliver_thread_id": topic} if topic else {}))
+    keys = {kind: build_session_key(SessionSource(platform=Platform.TELEGRAM, chat_id="-1001234", chat_type=kind,
+                                                  thread_id=topic), group_sessions_per_user=False) for kind in stored}
+    target = _RecordingAdapter()
+    store = _Store([_Entry(key, "-1001234") for key in keys.values()],
+                   config=type("C", (), {"group_sessions_per_user": False})())
+    runner = _Runner(target, store, home_chat_id=home[0], home_chat_type=home[1], home_thread_id="1")
+    channel = runner.home()
+    channel.platform = Platform.TELEGRAM
+    _wire_session_mode(adapter, runner, channel)
+    adapter.handle_message = AsyncMock()
+
+    await adapter._handle_ha_event(_make_event("sensor.s", "0", "1"))
+
+    assert [event.metadata["gateway_session_key"] for event in target.handled] == ([keys[expected]] if expected else [])
+    assert adapter.handle_message.await_count == (0 if expected else 1), "without a session the alert is broadcast"
+    assert store.created == []

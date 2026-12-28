@@ -71,6 +71,25 @@ def test_blocked_checkpoint_shows_in_the_scan_and_list(tmp_path):
     assert listed == detail
 
 
+def test_pending_dependencies_remain_waiting_in_scan_list(tmp_path, monkeypatch):
+    service, sid = _started(tmp_path)
+    monkeypatch.setattr(service, '_start_dependency_check', lambda scan_id: None)
+    service.store.update_scan_options(sid, {'dependenciesPending': True})
+    with service.store._connection() as conn:
+        conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (sid,))
+    assert service.stall(service._scan(sid)) is None
+    assert service.workbench_scans()['items'][0]['stall'] is None
+
+
+def test_missing_snapshot_block_is_not_hidden_in_scan_list(tmp_path):
+    service, sid = _started(tmp_path)
+    with service.store._connection() as conn:
+        conn.execute("UPDATE scans SET snapshot_digest='' WHERE scan_id=?", (sid,))
+    detail = service.get_scan(sid)['stall']
+    assert detail is not None and 'no inventory snapshot' in detail['why']
+    assert service.workbench_scans()['items'][0]['stall'] == detail
+
+
 def test_blocked_checkpoint_is_not_progress_for_automatic_continue(tmp_path):
     service, sid = _started(tmp_path)
     before = service.next_step(sid)['progressKey']

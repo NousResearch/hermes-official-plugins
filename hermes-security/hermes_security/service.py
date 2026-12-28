@@ -570,12 +570,11 @@ class SecurityService:
             return None
 
     def stall_idle(self, scan, now=None):
-        """``stall`` from stored facts only, for a page of rows.
+        """A lightweight list-row ``stall`` verdict from stored facts only.
 
-        ``stall`` needs the scan's next step, which rebuilds the packet plan and reads
-        the target's whole inventory. The workbench list asks once per open scan, so on
-        a large repository that is tens of seconds per row. The next step only picks the
-        wording; the verdict comes from a live worker and the last progress event.
+        Rebuilding each row's next step reads the target's whole inventory. Preserve
+        explicit blocks, preparation waits, live-worker waits, and the inactivity
+        timeout without that work; the detail endpoint remains phase-specific.
         """
         if scan['sealed_at'] or scan['status'] not in stall.OPEN:
             return None
@@ -1148,9 +1147,8 @@ class SecurityService:
         """Read-only SQL pagination including the desktop's scan-mode and repository filters.
 
         A row summarises its scan. ``target`` and ``options`` carry the frozen plan of every
-        file in the target, so sending them per row made one large scan a 39.8 MB response:
-        over the route's JSON cap, so the whole list answered 500. The full record stays on
-        ``get_scan``, which is what a scan's own page reads.
+        file in the target. The response serializer already omits them; avoid hydrating and
+        rebuilding them for every row as well. Full-record reads remain unchanged.
         """
         self._filters(dict(q=q, status=status, mode=mode, repo_key=repo_key, limit=limit, offset=offset),
                       {'q', 'status', 'mode', 'repo_key', 'limit', 'offset'})
@@ -1163,7 +1161,8 @@ class SecurityService:
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
         with self.store._connection() as conn:
             total = conn.execute('SELECT count(*) FROM scans' + where, args).fetchone()[0]
-            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) + ' FROM scans' + where +
+            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) +
+                                ", json_extract(options, '$.dependenciesPending') AS dependencies_pending FROM scans" + where +
                                 ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
             items = [dict(row) for row in rows]
             for item in items:

@@ -18,10 +18,14 @@ logger = logging.getLogger(__name__)
 # Teams platform settings mirrored into the pipeline's teams_delivery config (pipeline keys win).
 _DELIVERY_KEYS = ("incoming_webhook_url", "incoming_webhook_urls", "access_token", "team_id", "channel_id", "chat_id")
 
+# "No chat, use the channel". Core's writer fills any empty key from its TEAMS_* variable and prefers a chat over a
+# channel, so an empty chat_id would become TEAMS_CHAT_ID. It strips the id after that step, which leaves no chat.
+_NO_CHAT = " "
+
 
 def _teams_delivery_is_configured(teams_extra: dict[str, Any], teams_delivery: dict[str, Any]) -> bool:
     def pick(key: str) -> Any:
-        return teams_delivery.get(key) or teams_extra.get(key)
+        return str(teams_delivery.get(key) or "").strip() or teams_extra.get(key)
     delivery_mode = str(teams_delivery.get("mode") or pick("delivery_mode") or "").strip().lower()
     if delivery_mode == "incoming_webhook":
         return bool(pick("incoming_webhook_url") or pick("incoming_webhook_urls"))
@@ -47,7 +51,7 @@ def build_pipeline_runtime_config(gateway_config: Any) -> dict[str, Any]:
             teams_delivery["mode"] = delivery_mode
         displaced = set()
         if teams_delivery.get("channel_id") and not teams_delivery.get("chat_id"):
-            teams_delivery["chat_id"] = ""
+            teams_delivery["chat_id"] = _NO_CHAT
             displaced.add("chat_id")
         if teams_delivery.get("incoming_webhook_url"):
             displaced.add("incoming_webhook_urls")

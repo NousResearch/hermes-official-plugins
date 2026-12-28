@@ -6,6 +6,7 @@ import base64
 import binascii
 import re
 import tempfile
+from datetime import UTC
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable
@@ -135,6 +136,8 @@ def _transcript_sort_key(artifact: MeetingArtifact) -> tuple[int, int, str]:
     has_download = int(bool(artifact.download_url or artifact.source_url))
     is_completed = int(status in {"available", "completed", "succeeded"})
     stamp = artifact.available_at or artifact.created_at
+    if stamp is not None and stamp.tzinfo is not None:
+        stamp = stamp.astimezone(UTC)
     return (is_completed, has_download, stamp.isoformat() if stamp is not None else "")
 
 

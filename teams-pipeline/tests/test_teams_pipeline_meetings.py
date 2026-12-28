@@ -11,6 +11,14 @@ from teams_pipeline_plugin.meetings import (
 from teams_pipeline_plugin.models import MeetingArtifact, TeamsMeetingRef
 
 
+def test_preferred_transcript_compares_instants_across_offsets():
+    from teams_pipeline_plugin.meetings import select_preferred_transcript
+
+    earlier = MeetingArtifact.from_dict({"artifact_type": "transcript", "id": "first", "createdDateTime": "2026-01-02T10:00:00+02:00"})
+    later = MeetingArtifact.from_dict({"artifact_type": "transcript", "id": "second", "createdDateTime": "2026-01-02T09:00:00Z"})
+    assert select_preferred_transcript([earlier, later]) is later
+
+
 class FakeGraphClient:
     def __init__(self, payload):
         self.payload = payload

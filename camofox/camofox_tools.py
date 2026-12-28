@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 VISION_TASK = "camofox_vision"
 _SCROLL_REPEAT = 5  # the Camofox REST scroll has a fixed step; five steps ≈ core's half-viewport-plus
+_MAX_IMAGE_SNAPSHOT_PAGES = 50
 _EVAL_UNSUPPORTED = ("JavaScript evaluation is not supported by this Camofox server. "
                      "Use browser_snapshot or browser_vision to inspect page state.")
 
@@ -302,10 +303,76 @@ def _parse_snapshot_images(snapshot: str) -> list[dict[str, str]]:
     return images
 
 
+def _join_snapshot_chunks(chunks: list[str]) -> str:
+    return "".join(chunks).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def _collect_image_snapshot(session: dict[str, Any]) -> tuple[str, bool]:
+    """Join snapshot windows before parsing so an image can span two windows."""
+    chunks: list[str] = []
+    offset = 0
+    rewound = False
+    for page in range(_MAX_IMAGE_SNAPSHOT_PAGES):
+        data = _snapshot_data(session, offset)
+        raw_snapshot = data.get("snapshot", "")
+        if not isinstance(raw_snapshot, str):
+            raw_snapshot = ""
+        has_more = bool(data.get("hasMore"))
+        raw_window = raw_snapshot.partition("\n[... truncated at char ")[0] if has_more else raw_snapshot
+        window = raw_window
+        if rewound:
+            _, sep, tail = window.partition("\n")
+            window = sep + tail if sep else window
+        elif chunks and chunks[-1].endswith("\n") and window.startswith("\n"):
+            window = window[1:]
+
+        raw_next = data.get("nextOffset")
+        can_advance = (
+            has_more
+            and page + 1 < _MAX_IMAGE_SNAPSHOT_PAGES
+            and isinstance(raw_next, int)
+            and not isinstance(raw_next, bool)
+            and raw_next > offset
+        )
+        if not can_advance:
+            if window:
+                chunks.append(window)
+            return _join_snapshot_chunks(chunks), has_more
+
+        next_offset = raw_next
+        next_rewound = False
+        # Camofox counts offsets in UTF-16 code units. Only rewind to a newline when another page
+        # will be fetched and the window has a trailing unfinished line after a newline.
+        aligned_end = (
+            raw_window.endswith("\n")
+            and offset + len(raw_window.encode("utf-16-le", "surrogatepass")) // 2 == raw_next
+        )
+        if not aligned_end:
+            head, sep, _ = raw_window.rpartition("\n")
+            if sep and head:
+                boundary = offset + len(head.encode("utf-16-le", "surrogatepass")) // 2
+                if offset < boundary < raw_next:
+                    if rewound:
+                        _, rsep, rtail = head.partition("\n")
+                        window = rsep + rtail if rsep else head
+                    else:
+                        window = head
+                    next_offset = boundary
+                    next_rewound = True
+        if window:
+            chunks.append(window)
+        offset, rewound = next_offset, next_rewound
+    return _join_snapshot_chunks(chunks), True
+
+
 def browser_get_images(task_id: Optional[str] = None) -> str:
     def body(session):
-        images = policy.redact_output(_parse_snapshot_images(_snapshot_data(session).get("snapshot", "")))
-        return _dumps({"success": True, "images": images, "count": len(images)})
+        snapshot, truncated = _collect_image_snapshot(session)
+        images = policy.redact_output(_parse_snapshot_images(snapshot))
+        result = {"success": True, "images": images, "count": len(images)}
+        if truncated:
+            result["truncated"] = True
+        return _dumps(result)
     return _with_tab(task_id, body, read_only=True)
 
 

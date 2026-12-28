@@ -122,6 +122,10 @@ PLATFORM_NAME = "feishu"
 _MARKDOWN_HINT_RE = re.compile(
     # Pipe table: any header line + separator line both starting with '|'.
     r"(^\|.*\|\s*\n\|[-:|\s]+\|)"
+    # Outer pipes are optional. Require a piped header and at least two
+    # delimiter cells so ordinary piped prose stays plain text.
+    r"|(^[^|\n]*\|.*\n[ \t]*\|?[ \t]*:?-+:?[ \t]*"
+    r"(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*\r?$)"
     # Headings, lists, code, bold/italic/strike/underline, links, blockquotes.
     r"|(^#{1,6}\s)"
     r"|(^\s*[-*]\s)"

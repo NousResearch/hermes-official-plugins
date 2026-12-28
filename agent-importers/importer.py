@@ -162,14 +162,15 @@ def extract_markdown_entries(text: str) -> list[str]:
     """Split markdown into memory entries: headings become context prefixes; bullets and
     paragraphs become entries; code blocks and tables are skipped."""
     entries: list[str] = []
-    headings: list[str] = []
+    headings: list[tuple[int, str]] = []
     paragraph_lines: list[str] = []
 
     def add_entry(content: str) -> None:
-        prefix = " > ".join(
-            h for h in headings
+        prefix = " > ".join([
+            h for _, h in headings
             if h and not re.search(r"\b(MEMORY|USER|SOUL|AGENTS|TOOLS|IDENTITY|CLAUDE)\.md\b",
-                                   h, re.IGNORECASE))
+                                   h, re.IGNORECASE)
+        ])
         entries.append(f"{prefix}: {content}" if prefix else content)
 
     def flush_paragraph() -> None:
@@ -191,8 +192,10 @@ def extract_markdown_entries(text: str) -> list[str]:
         heading_match = re.match(r"^(#{1,6})\s+(.*\S)\s*$", stripped)
         if heading_match:
             flush_paragraph()
-            # Drop deeper (and same-level) headings, then push this one.
-            headings[len(heading_match.group(1)) - 1:] = [heading_match.group(2).strip()]
+            level = len(heading_match.group(1))
+            while headings and headings[-1][0] >= level:
+                headings.pop()
+            headings.append((level, heading_match.group(2).strip()))
             continue
         bullet_match = re.match(r"^\s*(?:[-*]|\d+\.)\s+(.*\S)\s*$", line)
         if bullet_match:

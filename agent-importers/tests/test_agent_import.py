@@ -366,6 +366,21 @@ def test_claude_hooks_become_shell_hooks_that_keep_their_event_name(claude_tree,
     assert all(i["status"] != "imported" for i in again["items"] if i["kind"] == "hooks")
 
 
+def test_hooks_that_cannot_be_saved_are_reported_as_errors(claude_tree, hermes_home, monkeypatch):
+    """An unwritable config.yaml ends in the report, like permissions and MCP servers, not in a traceback."""
+    from agent_importers_plugin import importer
+    (claude_tree / "settings.json").write_text(json.dumps(
+        {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "run-tests.sh"}]}]}}), encoding="utf-8")
+
+    def unwritable(path, data):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(importer, "write_config_file", unwritable)
+    report = run_import("claude-code", claude_tree, hermes_home, execute=True)
+    hook, = [i for i in report["items"] if i["kind"] == "hooks"]
+    assert hook["status"] == "error" and "read-only file system" in hook["reason"]
+
+
 @pytest.mark.parametrize("matcher, matches, misses, unmapped", [
     ("Edit|MultiEdit|Write", ["patch", "write_file"], ["terminal"], []),
     ("^(Bash|Read)$|^(Bash|Write)$", ["terminal", "read_file", "write_file"], ["patch"], []),

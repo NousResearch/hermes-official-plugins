@@ -651,6 +651,7 @@ class AgentImporter:
         raw_block = config.get("hooks")
         block: dict[str, Any] = raw_block if isinstance(raw_block, dict) else {}
         added: list[tuple[str, dict[str, Any]]] = []
+        pending: list[tuple[str, str, list[str]]] = []
         for claude_event, groups in hooks.items():
             event = CLAUDE_HOOK_EVENTS.get(str(claude_event))
             if event is None:
@@ -686,14 +687,20 @@ class AgentImporter:
                         self.record(kind, source, f"config.yaml hooks.{event}", "skipped", "Hook already present")
                         continue
                     added.append((event, entry))
-                    self.record(kind, source, f"config.yaml hooks.{event}", "imported",
-                                "" if self.execute else "Would add shell hook (consent prompt on first use)",
-                                notes=_hook_notes(str(claude_event), command, unmapped, dropped))
+                    pending.append((source, event, _hook_notes(str(claude_event), command, unmapped, dropped)))
+        error = ""
         if added and self.execute:
             for event, entry in added:
                 block[event] = [*(block.get(event) if isinstance(block.get(event), list) else []), entry]
             config["hooks"] = block
-            write_config_file(destination, config)
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                error = f"Could not write {destination}: {exc}"
+        planned = "" if self.execute else "Would add shell hook (consent prompt on first use)"
+        for source, event, notes in pending:
+            self.record(kind, source, f"config.yaml hooks.{event}", "error" if error else "imported",
+                        error or planned, notes=notes)
 
     def import_mcp_servers(self, servers: dict[str, Any], kind: str) -> None:
         """mcpServers / [mcp_servers.*] → config.yaml mcp_servers."""

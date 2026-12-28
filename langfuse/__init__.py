@@ -1335,18 +1335,6 @@ def on_api_request_error(*, task_id: str = "", session_id: str = "", api_call_co
         state.last_updated_at = time.time()
 
 
-def _trace_matches_session(scope: str, state: TraceState, session_id: str) -> bool:
-    """Whether a live trace belongs to ``session_id`` (exact ID match, never prefix substring)."""
-    if state.session_id or state.task_id:
-        return session_id == (state.task_id or state.session_id)
-    if scope == session_id:
-        return True
-    for fragment in (f"session:{session_id}", f"task:{session_id}"):
-        if scope == fragment or scope.startswith((f"{fragment}:turn:", f"{fragment}:api:")):
-            return True
-    return False
-
-
 def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> None:
     """Session-end boundary: close still-open traces. A turn ending on a
     tool-only or empty final response never reaches ``_finish_trace``; its root
@@ -1356,19 +1344,16 @@ def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> 
     if client is None or client is _INIT_FAILED or not hasattr(client, "flush"):
         return
 
-    # This profile's session traces (all in the profile, when no session_id). Keys carry the session as
-    # "session:<id>" or "task:<id>" (gateway: task_id == session_id) or bare legacy id.
+    # This profile's session traces (all in the profile, when no session_id). Matched on the recorded id,
+    # never on the key text: "user-1" is a prefix of "user-10". The task id wins because a background
+    # fork (/btw) shares the parent's session_id under its own task_id.
     profile_prefix = _profile_state_prefix()
     with _STATE_LOCK:
         keys = []
         for key, state in _TRACE_STATE.items():
-            if key.startswith(profile_prefix):
-                scope = key[len(profile_prefix):]
-            elif not key.startswith("profile:"):
-                scope = key  # Preserve unscoped legacy state.
-            else:
+            if key.startswith("profile:") and not key.startswith(profile_prefix):
                 continue
-            if not session_id or _trace_matches_session(scope, state, session_id):
+            if not session_id or session_id == (state.task_id or state.session_id):
                 keys.append(key)
     for key in keys:
         _finish_trace(key)

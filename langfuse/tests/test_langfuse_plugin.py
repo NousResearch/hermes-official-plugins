@@ -1625,6 +1625,7 @@ class TestApiRequestErrorHook:
         gen, root = self._seed_state(mod, task_key)
         tool, _ = self._seed_state(mod, "unused")
         mod._TRACE_STATE[task_key].tools["call_1"] = tool
+        mod._TRACE_STATE[task_key].session_id = "s"
 
         # An interrupted turn never reaches post_llm_call; the session boundary closes it.
         mod.on_session_finalize(session_id="s", reason="session_boundary")
@@ -1683,6 +1684,7 @@ class TestSessionFinalizeHook:
 
         s1, r1 = self._state(mod)
         s2, r2 = self._state(mod)
+        s1.session_id, s2.session_id = "sess-a", "sess-b"
         mod._TRACE_STATE["session:sess-a:turn:1"] = s1
         mod._TRACE_STATE["session:sess-b:turn:1"] = s2
 
@@ -1771,35 +1773,6 @@ class TestSessionFinalizeHook:
             messages=[{"role": "user", "content": "btw"}], model="m",
         )
         assert len(roots) == 2
-
-    def test_finalize_legacy_key_fallback_matches_exact_session_only(self, monkeypatch):
-        mod = self._fresh_plugin()
-        flushes = []
-        client = self._client(flushes)
-        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
-        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
-        mod._TRACE_STATE.clear()
-
-        cases = {
-            "session:user-1:turn:1": True,
-            "task:user-1:api:req1": True,
-            "user-1": True,
-            "session:user-10:turn:1": False,
-            "task:user-10:turn:1": False,
-            "user-10": False,
-            "session:user-1:alice:turn:1": False,
-        }
-        roots = {}
-        for key in cases:
-            state, root = self._state(mod)
-            mod._TRACE_STATE[key] = state
-            roots[key] = root
-
-        mod.on_session_finalize(session_id="user-1")
-
-        for key, should_close in cases.items():
-            assert (key not in mod._TRACE_STATE) is should_close, key
-            assert roots[key].ended is should_close, key
 
     def test_finalize_without_session_closes_all(self, monkeypatch):
         mod = self._fresh_plugin()
@@ -1894,7 +1867,7 @@ class TestSessionFinalizeHook:
         monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
         mod._TRACE_STATE.clear()
         key = mod._trace_key("", "live", turn_id="turn")
-        mod._TRACE_STATE[key] = mod.TraceState(trace_id="t", root_span=_Obs(),
+        mod._TRACE_STATE[key] = mod.TraceState(trace_id="t", root_span=_Obs(), session_id="live",
                                                generations={"1": _Obs()})
         finish = {
             "success": lambda: mod.on_post_llm_call(session_id="live", turn_id="turn", api_call_count=1,

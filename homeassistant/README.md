@@ -156,7 +156,7 @@ platforms:
 | `timezone` | *(the instance's `time_zone`)* | Zone for the `*_local` timestamps `ha_get_state` adds (e.g. `Europe/Berlin`). Unset uses the instance's own configured zone; when that cannot be read, the machine's local time |
 | `watch_domains` | *(none)* | Only watch these entity domains (e.g. `climate`, `light`, `binary_sensor`) |
 | `watch_entities` | *(none)* | Only watch these specific entity IDs |
-| `watch_all` | `false` | Receive **all** state changes (not recommended for most setups) |
+| `watch_all` | `false` | Receive **all** state changes except `ignore_entities` (not recommended for most setups). `watch_domains` / `watch_entities` entries then only set per-entity options such as `deliver` |
 | `ignore_entities` | *(none)* | Always ignore these entities (applied before domain/entity filters) |
 | `report_unavailable` | `true` | Send an event when an entity goes offline (`unavailable` / `unknown`) and when it comes back. Can be set per `watch_entities` / `watch_domains` entry |
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |

@@ -9,6 +9,7 @@ and ``picker_refusal`` (fail-closed).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -411,7 +412,7 @@ class FeishuModelPickerMixin:
         if action == "noop":
             return self._card_response()
 
-        schedule_args: Optional[tuple[str, str]] = None
+        schedule_args: Optional[tuple[str, str, bool]] = None
         response_card: Optional[dict[str, Any]] = None
         toast_msg: Optional[str] = None
         raw_stage = action_value.get("stage")
@@ -483,6 +484,13 @@ class FeishuModelPickerMixin:
                     state["selected_provider_name"] = ""
                     state["model_list"] = []
                     response_card = self._build_provider_stage_card(picker_id, state)
+            elif action == "confirm":
+                if (pending := state.get("pending_selection")) is None:
+                    toast_msg = t("platform.feishu.model_picker.invalid_selection")
+                else:
+                    state["switching"] = True
+                    state["created_at"] = time.time()
+                    schedule_args = (*pending, True)
             elif action == "pick":
                 raw_idx = action_value.get("model_index")
                 models = state.get("model_list") or []
@@ -503,19 +511,20 @@ class FeishuModelPickerMixin:
                     provider_slug = str(state.get("selected_provider") or "")
                     state["switching"] = True
                     state["created_at"] = time.time()
-                    schedule_args = (model_id, provider_slug)
+                    schedule_args = (model_id, provider_slug, False)
 
         if toast_msg is not None:
             return self._card_toast(toast_msg)
         if schedule_args is not None:
-            model_id, provider_slug = schedule_args
-            coro = self._apply_model_picker_selection(picker_id, model_id, provider_slug)
+            model_id, provider_slug, confirmed = schedule_args
+            coro = self._apply_model_picker_selection(picker_id, model_id, provider_slug, confirmed=confirmed)
             if not self._submit_on_loop(loop, coro):
                 with self._picker_state_lock:
                     if (state := self._picker_state_map.get(picker_id)) is not None:
                         state["switching"] = False
                 return self._card_toast(t("platform.feishu.model_picker.switch_error", error="event loop unavailable"))
-            return self._card_toast(t("platform.feishu.model_picker.switching_toast", model=model_id))
+            toast_key = "switching_toast" if confirmed else "checking_toast"
+            return self._card_toast(t(f"platform.feishu.model_picker.{toast_key}", model=model_id))
         if response_card is not None:
             return self._card_response(response_card)
         return self._card_response()
@@ -540,12 +549,65 @@ class FeishuModelPickerMixin:
             return False
         return True
 
+    async def _model_pick_needs_no_confirmation(self, picker_id: int, model_id: str, provider_slug: str) -> bool:
+        """Core's selection guard (cost, data training), which core leaves to each platform's picker.
+
+        True lets the switch go ahead. Otherwise the card now shows core's warning with Confirm / Cancel, or,
+        when the check or that card update failed, the picker is closed and the user is told what to type.
+        """
+        with self._picker_state_lock:
+            state = self._picker_state_map.get(picker_id)
+            if state is None:
+                return False
+            message_id = str(state.get("message_id") or "")
+            chat_id, reply_meta = str(state.get("chat_id") or ""), state.get("metadata")
+            provider = next((p for p in state.get("providers") or [] if p.get("slug") == provider_slug), {})
+
+        try:
+            from hermes_cli.model_selection_guards import combined_selection_warning
+            # Off the event loop: the price lookup can hit the network on a cache miss.
+            warning = await asyncio.to_thread(
+                combined_selection_warning, model_id, provider=provider_slug, base_url=provider.get("api_url") or None)
+        except Exception:
+            logger.warning("[Feishu] Model selection check failed for %s; not switching", model_id, exc_info=True)
+            header, body = f"⚙ {t('platform.feishu.model_picker.title')}", t("platform.feishu.model_picker.check_failed")
+        else:
+            if warning is None:
+                return True
+            header, body = f"⚠ {warning.title}", warning.message
+            with self._picker_state_lock:
+                if (state := self._picker_state_map.get(picker_id)) is None:
+                    return False
+                state["pending_selection"] = (model_id, provider_slug)
+                state["_stage_seq"] += 1
+                stage = state["_stage_seq"]
+                state["switching"] = False
+                state["created_at"] = time.time()
+            buttons = [
+                self._mp_btn(t("platform.feishu.model_picker.switch_anyway"), "danger", picker_id, "confirm", stage=stage),
+                self._mp_btn(t("platform.feishu.model_picker.cancel"), "default", picker_id, "cancel", stage=stage),
+            ]
+            card = self._model_picker_card(header, "red", f"{_inline_code(model_id)}\n\n{body}", action_rows=[buttons])
+            if await self._patch_model_picker_card(message_id, card):
+                return False
+
+        with self._picker_state_lock:
+            self._picker_state_map.pop(picker_id, None)
+        body += "\n\n" + t("platform.feishu.model_picker.type_instead", model=model_id, provider=provider_slug)
+        if not await self._patch_model_picker_card(message_id, self._model_picker_card(header, "grey", body)):
+            await self.send(chat_id, body, metadata=reply_meta)
+        return False
+
     async def _apply_model_picker_selection(
         self,
         picker_id: int,
         model_id: str,
         provider_slug: str,
+        *,
+        confirmed: bool = False,
     ) -> None:
+        if not confirmed and not await self._model_pick_needs_no_confirmation(picker_id, model_id, provider_slug):
+            return
         with self._picker_state_lock:
             state = self._picker_state_map.get(picker_id)
             if state is None:

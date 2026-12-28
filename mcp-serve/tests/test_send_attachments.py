@@ -19,7 +19,7 @@ def attachment(filename="image.png", data=b"image bytes"):
 def sender(monkeypatch):
     """Mock both sender locations so this suite works across core versions."""
     send = Mock(return_value='{"success": true}')
-    module = SimpleNamespace(send_message_tool=send)
+    module = SimpleNamespace(send_message_tool=send, __spec__=None)
     monkeypatch.setitem(sys.modules, "tools.send_message_tool", module)
     monkeypatch.setitem(sys.modules, "gateway.outbound.send", module)
     return send

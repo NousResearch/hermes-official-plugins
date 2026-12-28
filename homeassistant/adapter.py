@@ -17,7 +17,8 @@ import sys
 import time
 import uuid
 from datetime import datetime
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, Tuple
+from urllib.parse import quote, unquote
 
 try:
     import aiohttp
@@ -26,7 +27,7 @@ except ImportError:
     AIOHTTP_AVAILABLE = False
     aiohttp = None  # type: ignore[assignment]
 
-from gateway.config import Platform, PlatformConfig
+from gateway.config import HomeChannel, Platform, PlatformConfig
 from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.restart import is_supervised_gateway_launch
@@ -245,6 +246,10 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         # Deliver target overrides (issue #35060)
         # Per-entry override keyed by entity_id or domain name.
         self._deliver_overrides: Dict[str, str] = {}
+        # Explicit (chat, topic) on the deliver platform, keyed like the overrides (#1049);
+        # an empty part means the platform's home channel or its topic.
+        self._deliver_destinations: Dict[str, Tuple[str, str]] = {}
+        self._default_deliver_destination = self._read_destination(extra)
         # Default deliver target: "homeassistant" unless overridden top-level.
         self._default_deliver: str = "homeassistant"
 
@@ -285,6 +290,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                     continue
                 self._watch_entities.add(entity_id)
                 if isinstance(cfg, dict):
+                    if any(destination := self._read_destination(cfg)):
+                        self._deliver_destinations[entity_id] = destination
                     _m = cfg.get("deliver_mode")
                     if isinstance(_m, str) and _m.strip().lower() in ("broadcast", "session"):
                         self._deliver_mode_overrides[entity_id] = _m.strip().lower()
@@ -333,6 +340,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                     continue
                 self._watch_domains.add(domain)
                 if isinstance(cfg, dict):
+                    if any(destination := self._read_destination(cfg)):
+                        self._deliver_destinations[domain] = destination
                     _m = cfg.get("deliver_mode")
                     if isinstance(_m, str) and _m.strip().lower() in ("broadcast", "session"):
                         self._deliver_mode_overrides[domain] = _m.strip().lower()
@@ -369,6 +378,12 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         # Injection budget: chat budget_key -> injection timestamps inside the
         # rolling window (pruned on each decision; keys evicted when empty).
         self._injection_times: Dict[str, list] = {}
+
+    @staticmethod
+    def _read_destination(cfg: Dict[str, Any]) -> Tuple[str, str]:
+        """``(deliver_chat_id, deliver_thread_id)`` of one config level; YAML may read an id as an int."""
+        chat, thread = (str(cfg[key]).strip() if cfg.get(key) else "" for key in ("deliver_chat_id", "deliver_thread_id"))
+        return chat, thread
 
     @staticmethod
     def _read_cooldown(raw: Any) -> int:
@@ -436,6 +451,22 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         if domain in self._deliver_overrides:
             return self._deliver_overrides[domain]
         return self._default_deliver
+
+    def resolve_deliver_destination(self, entity_id: str) -> Tuple[str, str]:
+        """Explicit ``(chat, topic)`` for a watched entity; empty parts mean the home channel's.
+
+        The most specific level that sets ``deliver`` or a destination decides both parts, so an
+        id is never combined with another level's platform or chat.
+        """
+        for key in (entity_id, _domain_of(entity_id)):
+            if key in self._deliver_overrides or key in self._deliver_destinations:
+                return self._deliver_destinations.get(key, ("", ""))
+        return self._default_deliver_destination
+
+    def _deliver_tag(self, target: str, entity_id: str) -> str:
+        """The event's chat_id, which ``send()`` routes the reply by: ``ha_events:<platform>[;chat=..][;thread=..]``."""
+        parts = zip(("chat", "thread"), self.resolve_deliver_destination(entity_id))
+        return f"ha_events:{target}" + "".join(f";{name}={quote(value, safe='')}" for name, value in parts if value)
 
     def _warn_missing_gateway_internals(self) -> None:
         """Once per process, name any gateway internal the deliver paths need that core lacks."""
@@ -733,12 +764,12 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             return
         self._last_event_time[entity_id] = now
         # Resolve cross-platform deliver target + mode (issue #35060 follow-up).
-        # Tag format ``ha_events:<target>`` keeps the broadcast behavior of #96930;
-        # ``ha_events:<target>;session`` requests session-integrated delivery.
+        # ``_deliver_tag`` alone keeps the broadcast behavior of #96930; a trailing
+        # ``;session`` requests session-integrated delivery.
         target = self.resolve_deliver_target(entity_id)
         if target != "homeassistant":
             mode = self.resolve_deliver_mode(entity_id)
-            _chat_id = f"ha_events:{target}" + (";session" if mode == "session" else "")
+            _chat_id = self._deliver_tag(target, entity_id) + (";session" if mode == "session" else "")
         else:
             if self.resolve_deliver_mode(entity_id) == "session":
                 # Session integration needs a non-default target session to inject into;
@@ -769,7 +800,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 return  # delivered into the target session; no source-session turn
             # Not injectable (no home channel, unresolved session, budget spent):
             # fall through to the normal source-session path, which broadcasts.
-            _chat_id = _chat_id.split(";")[0]
+            _chat_id = _chat_id.removesuffix(";session")
 
         # Build MessageEvent and forward to handler
         source = self.build_source(
@@ -830,12 +861,12 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         reads from the same WS connection.
         """
         # Cross-platform routing for tagged chat_ids (issue #35060). Tag grammar:
-        # ``ha_events:<platform>[;session]`` — the optional ``;session`` suffix selects
-        # session-integrated delivery (#35060 follow-up) and is stripped before the
-        # platform name is resolved.
+        # ``ha_events:<platform>[;chat=<id>][;thread=<id>][;session]`` — the options are
+        # stripped before the platform name is resolved; ``;session`` selects
+        # session-integrated delivery (#35060 follow-up) and means nothing here.
         if chat_id and chat_id.startswith("ha_events:"):
-            _tag_body = chat_id.split(":", 1)[1]
-            platform_name = _tag_body.split(";")[0]
+            platform_name, *options = chat_id.split(":", 1)[1].split(";")
+            destination = {name: unquote(value) for name, _, value in (option.partition("=") for option in options)}
             if not platform_name:
                 return await self._send_ha_notification(content)
             if not getattr(self, "gateway_runner", None):
@@ -879,7 +910,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
 
                 # Home channel of that same profile — a secondary's ``home_channel`` lives in
                 # its own config.yaml, not the default profile's (#65939).
-                home = self._target_home_channel(target_platform, profile)
+                home = self._delivery_channel(
+                    target_platform, profile, destination.get("chat", ""), destination.get("thread", ""))
                 if not home or not getattr(home, "chat_id", None):
                     logger.warning(
                         "[%s] No home channel for platform '%s'; "
@@ -950,7 +982,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                     "[%s] Gateway silence markers unavailable; delivering '%s' as a plain alert "
                     "instead of injecting it into a model turn", self.name, entity_id,
                 )
-                await self.send(f"ha_events:{target_platform_name}", message)
+                await self.send(self._deliver_tag(target_platform_name, entity_id), message)
                 return True
             if not getattr(self, "gateway_runner", None):
                 logger.warning(
@@ -977,7 +1009,7 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 )
                 return False
 
-            home = self._target_home_channel(target_platform, profile)
+            home = self._delivery_channel(target_platform, profile, *self.resolve_deliver_destination(entity_id))
             if not home or not getattr(home, "chat_id", None):
                 logger.warning(
                     "[%s] No home channel for platform '%s'; delivering via the source session",
@@ -1270,6 +1302,16 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 return "dm"
             return None  # -... may be group, supergroup/forum, or channel: not derivable
         return None
+
+    def _delivery_channel(self, platform: Platform, profile: Optional[str], chat_id: str, thread_id: str):
+        """Where an alert goes on *platform*: the explicit chat/topic when configured, else the home channel."""
+        if chat_id:
+            return HomeChannel(platform=platform, chat_id=chat_id, name=chat_id, thread_id=thread_id or None)
+        home = self._target_home_channel(platform, profile)
+        if home and thread_id:
+            home = copy.copy(home)
+            home.thread_id = thread_id
+        return home
 
     def _target_home_channel(self, platform: Platform, profile: Optional[str]):
         """Home channel for *platform* as seen by *profile* (the default's config when unset)."""

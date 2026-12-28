@@ -1872,3 +1872,48 @@ async def test_missing_gateway_internal_warns_once_and_deliver_falls_back(monkey
     assert "gateway_runner._authorization_adapter" in warnings[0]
     assert result.success is True
     adapter._send_ha_notification.assert_awaited_once_with("door opened")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["broadcast", "session"])
+async def test_events_reach_the_configured_chat_and_topic(mode):
+    """The reply to an event is routed by the event's own chat_id, so drive the event and then send() to it."""
+    adapter = _make_deliver_adapter(
+        deliver="telegram", deliver_mode=mode, deliver_chat_id=-100123, deliver_thread_id=35,
+        watch_domains=["sensor", {"lock": {"deliver": "matrix"}}],
+        watch_entities=[{"sensor.door": {"deliver_chat_id": "-100999"}}, {"sensor.attic": {"deliver_thread_id": "7"}},
+                        {"light.hall": {"deliver": "matrix", "deliver_chat_id": "!room:example.org"}}])
+    target = _RecordingAdapter()
+    runner = _Runner(target, _Store([]), home_chat_id="home", home_chat_type="group", home_thread_id="1")
+    _wire_session_mode(adapter, runner, runner.home())
+    adapter.handle_message = AsyncMock()
+
+    for entity in ("sensor.any", "sensor.door", "sensor.attic", "light.hall", "lock.front"):
+        await adapter._handle_ha_event(_make_event(entity, "0", "1"))
+        await adapter.send(adapter.handle_message.await_args.args[0].source.chat_id, entity)
+
+    assert [(content, chat_id, (metadata or {}).get("thread_id")) for chat_id, content, metadata in target.sent] == [
+        ("sensor.any", "-100123", "35"),
+        ("sensor.door", "-100999", None),
+        ("sensor.attic", "home", "7"),
+        ("light.hall", "!room:example.org", None),
+        ("lock.front", "home", "1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_mode_injects_into_the_configured_chat():
+    from gateway.session import build_session_key
+
+    adapter = _make_session_mode_adapter(
+        watch_entities=["sensor.s"], deliver="telegram", deliver_mode="session", deliver_chat_id="12345")
+    target = _RecordingAdapter()
+    key = build_session_key(SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm"))
+    runner = _Runner(target, _Store([_Entry(key, "12345")]), home_chat_id="999", home_chat_type="dm")
+    _wire_session_mode(adapter, runner, runner.home())
+    adapter.handle_message = AsyncMock()
+
+    await adapter._handle_ha_event(_make_event("sensor.s", "0", "1"))
+
+    assert [event.metadata["gateway_session_key"] for event in target.handled] == [key]
+    adapter.handle_message.assert_not_awaited()

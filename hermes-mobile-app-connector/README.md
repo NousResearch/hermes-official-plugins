@@ -86,7 +86,19 @@ Every relay request (`/notify`, `/activity`, device wakes) carries the install k
 | `HERMES_MOBILE_PUSH_RELAY_URL` | Base URL of the push relay (`https://`, or `http://` to localhost only, since the install key travels with every request); overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_INSTALL_KEY` | Install key pairing this Hermes install with your devices; overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_HOME_CHANNEL` | Optional label so `deliver: push` resolves (default `device`) |
-| `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Optional comma-separated gateway platforms whose finished turns notify; unset notifies every gateway platform except natively notifying messaging apps |
+| `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Older, comma-separated form of `platforms.push.hook_platforms` (below), which wins over it |
+
+### Which platforms notify
+
+By default a finished turn on any gateway platform notifies, except on messaging apps that notify natively. To choose them yourself, list them in `config.yaml`:
+
+```yaml
+platforms:
+  push:
+    hook_platforms: [api_server, homeassistant, webhook]   # default: unset
+```
+
+A gateway platform that is not listed sends no reply push and shows no Live Activity. So to keep a client that already notifies you (an ACP editor, say) off the phone, list the other platforms you use and leave it out. A natively notifying app you list (`telegram`) sends reply pushes but still shows no Live Activity. The list does not apply to sessions of the mobile app, Desktop, the TUI or the CLI, to subagents, to cron, or to `deliver: push`, and approvals and questions still notify on every platform. An empty list counts as unset. Edits are picked up without a restart.
 
 ### While you are at the computer
 

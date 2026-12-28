@@ -233,6 +233,20 @@ def test_mention_patterns_json_and_csv():
 
 
 @pytest.mark.asyncio
+async def test_group_mention_gate_ignores_blank_json_patterns(monkeypatch):
+    monkeypatch.setenv("XCHAT_REQUIRE_MENTION", "true")
+    monkeypatch.setenv("XCHAT_MENTION_PATTERNS", '["", "  ", "^@bot"]')
+    adapter = _make_adapter(monkeypatch)
+    captured = _capture(adapter, monkeypatch)
+
+    for mid, text in [("e1", "just chatting"), ("e2", "@bot hello")]:
+        await adapter._dispatch_inbound(
+            conv_id="g123", sender_id="5", text=text, message_id=mid, raw={}
+        )
+    assert [event.text for event in captured] == ["hello"]
+
+
+@pytest.mark.asyncio
 async def test_group_mention_gate(monkeypatch):
     monkeypatch.setenv("XCHAT_REQUIRE_MENTION", "true")
     adapter = _make_adapter(monkeypatch)

@@ -1066,10 +1066,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.info("[%s] After processing: images=%d, voice=%d", self._log_tag, len(image_urls), len(voice_transcripts))
 
         quoted = await self._process_quoted_context(d)
-        # Quoted/context block rides in channel_context, NOT text: core prepends it
-        # only after slash-command dispatch, so a `/status` with attached recent
-        # messages still parses as a command instead of plain agent text.
-        channel_context = quoted["quote_block"] or None
+        # A slash command must start the text, so its quote rides in channel_context, which core
+        # prepends after command dispatch. Any other quote stays in the text: that is all core
+        # carries into a running turn, and a quote-only @ has no text of its own.
+        channel_context = None
+        if text.startswith("/"):
+            channel_context = quoted["quote_block"] or None
+        else:
+            text = self._merge_quote_into(text, quoted["quote_block"])
         if quoted["image_urls"]:
             image_urls = image_urls + quoted["image_urls"]
             image_media_types = image_media_types + quoted["image_media_types"]
@@ -1124,6 +1128,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             "quote_block": "[Quoted message]:\n" + "\n".join(lines) if lines else "[Quoted message]: (image)",
             "image_urls": quoted_images,
             "image_media_types": att_result.get("image_media_types") or []}
+
+    @staticmethod
+    def _merge_quote_into(text: str, quote_block: str) -> str:
+        """Prepend ``quote_block`` to *text*, separated by a blank line."""
+        if not quote_block:
+            return text
+        return f"{quote_block}\n\n{text}".strip() if text.strip() else quote_block
 
     # ── Attachment processing ──
 

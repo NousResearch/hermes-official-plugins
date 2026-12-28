@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-27
+
 ### Added
 
 - `gateway_handles_login` (off by default): with an `upstream_url` gateway that supplies the Claude credential itself, the Desktop model picker lists Claude's models although this machine has no Claude login. Since 0.5.5 the provider disappeared there (#1048).

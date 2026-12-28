@@ -3946,6 +3946,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             parent_chat_id = str(getattr(parent, "chat_id", "") or "").strip()
             normalized = self._normalize(msg_type, raw_content, parent_mentions)
             text = self._extract_text_from_normalized(normalized)
+            if normalized.raw_type == "merge_forward" and text == FALLBACK_FORWARD_TEXT:
+                from .adapter_merge_forward import render_merge_forward_text
+
+                text = render_merge_forward_text(self, message_id, items) or text
             cached = (text, normalized, parent_chat_id)
             parent_cache[message_id] = cached
             while len(parent_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:

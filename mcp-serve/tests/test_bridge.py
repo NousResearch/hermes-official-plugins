@@ -345,6 +345,13 @@ class TestAttachmentExtraction:
         result = json.loads(tools.attachments_fetch("chat", message["id"]))
         assert result["attachments"] == [{"type": "image", "url": url}]
 
+        class _Db:
+            def get_messages(self, session_id):
+                return rows
+
+        events = bridge._message_events(_Db(), {"chat": {"session_id": "s"}}, 1, None)
+        assert [event.data["message_id"] for event in events] == ["2"]
+
     def test_image_url_block(self):
         from mcp_serve_plugin.bridge import _extract_attachments
         msg = {"content": [

@@ -1610,6 +1610,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
         # is routed through the reply API using this anchor.
         self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
+        # (thread_id, sender open_id) pairs whose session already received the topic root.
+        self._quoted_topics: collections.OrderedDict[tuple[str, Optional[str]], None] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -2991,10 +2993,20 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             or getattr(message, "root_id", None) or None
         )
         # Feishu stamps every message in a topic with the topic root as parent/root; that is
-        # thread membership, not the user quoting the root. The topic history already holds the
-        # root, so quoting it again (and re-fetching its media) only repeats it every turn.
-        if thread_id and reply_to_message_id == getattr(message, "root_id", None):
-            reply_to_message_id = None
+        # thread membership, not the user quoting the root. Quote it on this sender's first turn
+        # (the root may predate the bot joining the topic, so nothing else carries it), then stop:
+        # the topic history holds it. A bare "@bot" always keeps it, since the root is its subject,
+        # and a command forgets the topic because /new may have emptied that history.
+        topic_key = (thread_id, getattr(sender_id, "open_id", None))
+        if thread_id and inbound_type == MessageType.COMMAND:
+            self._quoted_topics.pop(topic_key, None)
+        elif thread_id and (text or media_urls):
+            if topic_key in self._quoted_topics and reply_to_message_id == getattr(message, "root_id", None):
+                reply_to_message_id = None
+            self._quoted_topics[topic_key] = None
+            self._quoted_topics.move_to_end(topic_key)
+            while len(self._quoted_topics) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+                self._quoted_topics.popitem(last=False)
         if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
             r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
                 reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,

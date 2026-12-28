@@ -6,6 +6,10 @@
 
 - Plan-limit history, off by default: with `plan_history_days` set, each change in the plan windows Claude Code reports with every request (5-hour and weekly use, resets, status, extra-usage state) is appended to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home. The login is a one-way hash; no message text; nothing is sent anywhere (#868 by @curiouscleo).
 
+### Changed
+
+- The README says what changing the reasoning effort in the middle of a chat costs: the history after the first message is written to the cache once more (#859 by @jogirules).
+
 ### Fixed
 
 - With `extra_usage: ask` or `stop`, a plan limit that one Hermes process reaches (gateway, Desktop, CLI or cron) now stops the profile's other processes as well. Each learned it on its own before, so each could still send a request billed as extra usage (#398).

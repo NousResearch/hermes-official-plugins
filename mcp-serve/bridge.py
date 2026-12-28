@@ -608,8 +608,8 @@ def _conversation_messages(session_key: str):
     return messages, None
 
 
-def _platform_matches(wanted: Optional[str], actual: object) -> bool:
-    return not wanted or (isinstance(actual, str) and actual.lower() == wanted.lower())
+def _platform_matches(wanted: Optional[str], actual: str) -> bool:
+    return not wanted or actual.lower() == wanted.lower()
 
 
 _MAX_ATTACHMENTS = 4
@@ -711,20 +711,14 @@ class _ToolHandlers:
         search_lower = search.lower() if search else ""
         conversations = []
         for key, entry in _load_sessions_index().items():
-            if not isinstance(entry, dict):
-                continue
-            origin = entry.get("origin")
-            if not isinstance(origin, dict):
-                origin = {}
+            origin = entry.get("origin", {})
             entry_platform = entry.get("platform") or origin.get("platform", "")
             if not _platform_matches(platform, entry_platform):
                 continue
             display_name = entry.get("display_name", "")
             chat_name = origin.get("chat_name", "")
-            if search_lower and not any(
-                isinstance(value, str) and search_lower in value.lower()
-                for value in (display_name, chat_name, key)
-            ):
+            # An unnamed chat is stored with a null name.
+            if search_lower and not any(search_lower in (s or "").lower() for s in (display_name, chat_name, key)):
                 continue
             conversations.append({
                 "session_key": key, "session_id": entry.get("session_id", ""), "platform": entry_platform,
@@ -733,11 +727,7 @@ class _ToolHandlers:
                 "user_name": origin.get("user_name", ""), "updated_at": entry.get("updated_at", ""),
             })
 
-        conversations = sorted(
-            conversations,
-            key=lambda c: c.get("updated_at") if isinstance(c.get("updated_at"), str) else "",
-            reverse=True,
-        )[:limit]
+        conversations = sorted(conversations, key=lambda c: c.get("updated_at", ""), reverse=True)[:limit]
         return json.dumps({"count": len(conversations), "conversations": conversations}, indent=2)
 
     def conversation_get(self, session_key: str) -> str:
@@ -747,11 +737,9 @@ class _ToolHandlers:
             session_key: The session key from conversations_list
         """
         entry = _load_sessions_index().get(session_key)
-        if not entry or not isinstance(entry, dict):
+        if not entry:
             return json.dumps({"error": f"Conversation not found: {session_key}"})
-        origin = entry.get("origin")
-        if not isinstance(origin, dict):
-            origin = {}
+        origin = entry.get("origin", {})
         return json.dumps({
             "session_key": session_key, "session_id": entry.get("session_id", ""),
             "platform": entry.get("platform") or origin.get("platform", ""),

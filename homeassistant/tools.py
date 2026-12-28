@@ -866,7 +866,8 @@ async def _async_call_service(
             raise
     out = _parse_service_response(domain, service, result, entity_id)
     if out.get("success") is False and entity_id:
-        # HA can include unrelated state changes. Read the target when the response omits it.
+        # HA answers with the states changed under this call's context. That can name other entities (a
+        # group's members, say) and not the target, so read the target itself when the response omits it.
         import aiohttp
         try:
             state = await _api_json("GET", f"/api/states/{entity_id}", 10)
@@ -898,7 +899,7 @@ async def _async_call_service(
         ):
             out["success"] = True
             del out["error"]
-            out["affected_entities"] = [{"entity_id": entity_id, "state": state["state"]}]
+            out["affected_entities"].append({"entity_id": entity_id, "state": state["state"]})
             out["note"] = (
                 f"{entity_id} changed from '{baseline['state']}' to '{state['state']}' "
                 f"after {domain}.{service}. The service response did not include {entity_id}."
@@ -958,7 +959,9 @@ async def _verify_unchanged_entity(
     out["success"] = True
     reached = _requested_state_reached(service, observed)
     if reached:
-        out["note"] = f"{entity_id} was already in state '{observed}' — nothing to change."
+        out["note"] = (f"{entity_id} was already in state '{observed}'; the call changed the affected_entities listed."
+                       if out["affected_entities"] else
+                       f"{entity_id} was already in state '{observed}' — nothing to change.")
         return out
     if reached is None:
         # No target state to compare with (set_cover_position, set_temperature, ...).
@@ -977,7 +980,7 @@ async def _verify_unchanged_entity(
             break
         moved = current != observed and current not in ("unavailable", "unknown", None)
         if moved or _requested_state_reached(service, current):
-            out["affected_entities"] = [{"entity_id": entity_id, "state": current}]
+            out["affected_entities"].append({"entity_id": entity_id, "state": current})
             out["note"] = f"{entity_id} is now '{current}' (the device confirmed after the call returned)."
             return out
     out["success"] = False

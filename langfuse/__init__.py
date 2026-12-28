@@ -417,9 +417,15 @@ def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_resul
         return _describe_content(value)
     if tool_result_of is not None:
         tool_name, args = tool_result_of
-        value = _maybe_parse_json_string(value) if isinstance(value, str) else value
+        value = _parse_payload(value) if isinstance(value, str) else value
         value, parse_json_strings = _normalize_payload(value, tool_name=tool_name, args=args), True
     return _safe_value(value, parse_json_strings=parse_json_strings)
+
+
+def _capture_tool_payload(value: Any) -> Any:
+    """Tool arguments. Sanitized mode parses JSON strings so secret-named fields holding a list or an
+    object are masked; full mode keeps the raw string."""
+    return _capture_content(value, parse_json_strings=_capture_mode() == "sanitized")
 
 
 # Sentinel: "_get_langfuse() has tried and failed". Tests reset by reloading
@@ -671,6 +677,19 @@ def _maybe_parse_json_string(value: str) -> Any:
     return {"data": parsed, hint_key: trailing}
 
 
+def _parse_payload(value: str) -> Any:
+    """``value`` parsed when it is JSON, else a string. Sanitized mode redacts the text first, because
+    parsing splits up what the text patterns match on. Where a mask breaks the JSON, the original is parsed
+    instead: ``_safe_value`` still masks each string, field and command line in it. A private key is the
+    exception, since its lines can sit anywhere in the payload and mean nothing one by one."""
+    if _capture_mode() == "sanitized" and value.lstrip()[:1] in ("{", "["):
+        redacted = _redact_secrets(value)
+        parsed = _maybe_parse_json_string(redacted)
+        if parsed is not redacted or "PRIVATE KEY" in value or "Private-Lines:" in value:
+            return parsed
+    return _maybe_parse_json_string(value)
+
+
 def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> Any:
     """Collapse a read_file result (line-numbered content + file metadata) into a compact preview."""
     is_read_file = (
@@ -736,6 +755,27 @@ def _resolve_max_chars(configured_chars: str) -> int:
         return 12000
 
 
+def _redact_argv(items: list[str]) -> list[str]:
+    """``["--token", "<value>"]``: only the flag beside it marks the value as secret, so redact the
+    joined command line too and mask each item that did not survive there."""
+    joined = _redact_secrets(" ".join(items))
+    alone = [_redact_secrets(item) for item in items]
+    return ["[REDACTED]" if a == item and item not in joined else a for item, a in zip(items, alone)]
+
+
+def _is_secret_field(key: Any, value: Any) -> bool:
+    """Whether a mapping entry holds a credential: core's field names, HTTP header spelling included
+    (``X-Api-Key``), plus the two names only the value can settle."""
+    from agent.redact import is_secret_field_name
+
+    name = str(key).lower()
+    if isinstance(value, str) and name in ("cookie", "set-cookie"):
+        return "=" in value
+    if isinstance(value, str) and name == "key":
+        return _looks_random(value)
+    return is_secret_field_name(key) or is_secret_field_name(name.replace("-", "_"))
+
+
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
     if max_chars is None:
@@ -750,24 +790,27 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         return {"type": "bytes", "len": len(value)}
     recurse = lambda v, d: _safe_value(v, max_chars=max_chars, depth=d, parse_json_strings=parse_json_strings, max_depth=max_depth)
     if isinstance(value, str):
-        parsed = _maybe_parse_json_string(value) if parse_json_strings else value
-        return recurse(parsed, depth) if parsed is not value else _truncate_text(value, max_chars)
+        parsed = _parse_payload(value) if parse_json_strings else value
+        return recurse(parsed, depth) if not isinstance(parsed, str) else _truncate_text(parsed, max_chars)
     if isinstance(value, dict):
         normalized = _normalize_payload(value)
         if normalized is not value:
             return recurse(normalized, depth)
         # Parsed JSON loses the key context the text redactor keys on: as text,
         # '"access_token": "<opaque>"' is masked, the bare value is not.
-        from agent.redact import is_secret_field_name
         mask = _capture_mode() == "sanitized"
         # Mask the whole value under a secret field name, not just scalars: {"password": 123456}
         # parses to an int, and a list/dict under "credentials" or "token" has no secret-named
         # keys inside it for the recursive pass to catch. Only None/bool/"" carry no secret.
-        return {str(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
-                and v != "" and is_secret_field_name(k) else recurse(v, depth + 1)
+        name = lambda k: _redact_secrets(str(k)) if mask and (not str(k).isidentifier() or len(str(k)) >= 20) else str(k)
+        return {name(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
+                and v != "" and _is_secret_field(k, v) else recurse(v, depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple, set)):
-        return [recurse(v, depth + 1) for v in list(value)[:50]]
+        items = list(value)[:50]
+        if _capture_mode() == "sanitized" and all(isinstance(v, str) for v in items) and any(v.startswith("-") for v in items):
+            items = _redact_argv(items)
+        return [recurse(v, depth + 1) for v in items]
     if hasattr(value, "__dict__"):
         return recurse(vars(value), depth + 1)
     return _truncate_text(repr(value), max_chars)
@@ -806,6 +849,10 @@ def _messages_for_langfuse_input(*, request_messages: Any = None, messages: Any 
     return serialized if system_msg is None else [system_msg, *serialized]
 
 
+def _is_tool_block(block: Any) -> bool:
+    return isinstance(block, dict) and (block.get("type") in ("tool_use", "tool_result") or "toolUse" in block or "toolResult" in block)
+
+
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     # Responses API input items carry type/call_id/name/arguments/output (reasoning: summary), no
     # role/content: the chat shape below would export them as {"role": null, "content": null}.
@@ -814,8 +861,14 @@ def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
         return {k: _capture_content(v, parse_json_strings=True) if k in ("arguments", "output", "summary") else v
                 for k, v in message.items() if k in ("type", "call_id", "name", "arguments", "output", "summary")}
     role, is_tool = message.get("role"), message.get("role") == "tool"
+    content = message.get("content")
+    if isinstance(content, list) and _capture_mode() == "sanitized":
+        # Anthropic and Bedrock carry tool calls and results as content blocks, not in a "tool" role.
+        content = [_safe_value(b, depth=1, parse_json_strings=is_tool or _is_tool_block(b)) for b in content[:50]]
+    else:
+        content = _capture_content(content, parse_json_strings=is_tool)
     return {
-        "role": role, "content": _capture_content(message.get("content"), parse_json_strings=is_tool),
+        "role": role, "content": content,
         **({"tool_call_id": message["tool_call_id"]} if is_tool and message.get("tool_call_id") else {}),
         **({"name": _safe_value(message["name"])} if is_tool and message.get("name") else {}),
         **({"tool_calls": _capture_content(message["tool_calls"], parse_json_strings=True)} if message.get("tool_calls") else {}),
@@ -828,7 +881,7 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
 
 def _serialize_tool_call(tool_call: Any) -> dict[str, Any]:
     fn = getattr(tool_call, "function", None)
-    name, safe_arguments = getattr(fn, "name", None), _capture_content(getattr(fn, "arguments", None))
+    name, safe_arguments = getattr(fn, "name", None), _capture_tool_payload(getattr(fn, "arguments", None))
     return {"id": getattr(tool_call, "id", None), "type": getattr(tool_call, "type", None) or "function",
             "name": name, "arguments": safe_arguments, "function": {"name": name, "arguments": safe_arguments}}
 
@@ -1384,7 +1437,7 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
         state = _TRACE_STATE.get(task_key)
         if state is None:
             return
-        observation = _start_child_observation(state, name=f"Tool: {tool_name}", as_type="tool", input_value=_capture_content(args),
+        observation = _start_child_observation(state, name=f"Tool: {tool_name}", as_type="tool", input_value=_capture_tool_payload(args),
                                                metadata={"tool_name": tool_name, "tool_call_id": tool_call_id})
         if tool_call_id:
             state.tools[tool_call_id] = observation
@@ -1553,7 +1606,7 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
         return
 
     metadata = {"child_role": child_role, **{k: v for k, v in (("status", child_status), ("duration_ms", duration_ms)) if v},
-                **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_content(tool_call_history)}
+                **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_tool_payload(tool_call_history)}
                    if isinstance(tool_call_history, list) else {})}
     _end_observation(observation, output=_capture_content(child_summary), metadata=metadata)
 

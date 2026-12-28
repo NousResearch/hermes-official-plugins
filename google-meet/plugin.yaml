@@ -35,3 +35,8 @@ config_schema:
     default: ""
     label: Guest name
     description: Display name when joining as a guest. Blank uses Hermes Agent.
+  join_notice:
+    type: str
+    default: ""
+    label: Join notice
+    description: Message the bot posts once in the meeting chat after it is let in. Blank posts nothing.

@@ -704,7 +704,7 @@ class _MeetPage:
             self.stop["stop"] = True
 
 
-def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=False, caption_language=""):
+def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=False, caption_language="", join_notice=""):
     import time
     from types import SimpleNamespace
 
@@ -719,7 +719,7 @@ def _run_meeting(tmp_path, *, admit_at, end_at, realtime=False, captions_on=Fals
     with patch.object(meet_bot, "time", clock):
         _join(page, _BotConfig(guest_name="Bot"), state, timeout=5.0, keep_mic=realtime)
         _drain_loop(page, _BotConfig(guest_name="Bot", duration_s=0, lobby_timeout=300,
-                                     caption_language=caption_language), state,
+                                     caption_language=caption_language, join_notice=join_notice), state,
                     {"session": None, "enabled": realtime}, stop)
     return page, state
 
@@ -753,6 +753,27 @@ def test_waiting_room_is_not_in_the_call(tmp_path):
     assert state.captions_enabled_attempted is False
     status = json.loads(state.status_path.read_text(encoding="utf-8"))
     assert status["inCall"] is False and status["lobbyWaiting"] is True
+
+
+@pytest.mark.parametrize("outcomes, posts, at, error", [
+    ([None, True], 2, True, None),  # the chat was not there yet
+    ([False], 1, False, "did not show up"),  # sent but unconfirmed: never sent again
+    ([None, None, None], 3, False, "not available"),
+])
+def test_join_notice_is_posted_once_after_admission(tmp_path, monkeypatch, outcomes, posts, at, error):
+    from google_meet_plugin import meet_bot
+
+    calls, left = [], list(outcomes)
+    monkeypatch.setattr(meet_bot, "_post_join_notice", lambda page, text: calls.append((page.phase(), text)) or left.pop(0))
+    _, state = _run_meeting(tmp_path, admit_at=20, end_at=90, join_notice=" Hi,\nI take notes ")
+    status = json.loads(state.status_path.read_text(encoding="utf-8"))
+    assert calls == [("call", "Hi, I take notes")] * posts
+    assert bool(status["joinNoticeAt"]) is at
+    assert (error is None and status["joinNoticeError"] is None) or error in status["joinNoticeError"]
+
+    calls.clear()
+    _run_meeting(tmp_path / "unset", admit_at=20, end_at=90)
+    assert calls == []
 
 
 def test_admitted_bot_turns_captions_on_once_and_stays_muted(tmp_path):

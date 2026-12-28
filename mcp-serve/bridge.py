@@ -306,8 +306,9 @@ def _extract_attachments(msg: dict) -> list[dict]:
             continue
         if url:
             attachments.append({"type": "image", "url": url})
-    for match in re.finditer(r'MEDIA:\s*(\S+)', _extract_message_content(msg)):
-        attachments.append({"type": "media", "path": match.group(1)})
+    # _send_with_attachments quotes paths, including profile names with spaces.
+    for match in re.finditer(r'MEDIA:\s*(?:"([^"\r\n]+)"|(\S+))', _extract_message_content(msg)):
+        attachments.append({"type": "media", "path": match.group(1) or match.group(2)})
     return attachments
 
 

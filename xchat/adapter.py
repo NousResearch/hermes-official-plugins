@@ -361,7 +361,7 @@ def _compile_mention_patterns(raw: Any) -> List[re.Pattern]:
         text = str(raw).strip()
         if text.startswith("["):
             try:
-                patterns = [str(p) for p in json.loads(text)]
+                patterns = [str(p) for p in json.loads(text) if str(p).strip()]
             except (ValueError, TypeError):
                 patterns = [text]
         else:

@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from .token_refresh import call_with_fresh_token
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,7 +31,7 @@ async def _exec_request(client, method, uri, paths=None, queries=None, body=None
     for setter, value in (("paths", paths), ("queries", queries), ("body", body)):
         if value or (setter == "body" and value is not None):
             builder = getattr(builder, setter)(value)
-    response = await asyncio.to_thread(client.request, builder.build())
+    response = await asyncio.to_thread(call_with_fresh_token, client, client.request, builder.build())
     code, msg, raw = getattr(response, "code", None), getattr(response, "msg", ""), getattr(response, "raw", None)
     has_raw = bool(raw and hasattr(raw, "content"))
     try:

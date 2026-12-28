@@ -158,7 +158,7 @@ platforms:
 | `watch_entities` | *(none)* | Only watch these specific entity IDs |
 | `watch_all` | `false` | Receive **all** state changes (not recommended for most setups) |
 | `ignore_entities` | *(none)* | Always ignore these entities (applied before domain/entity filters) |
-| `report_unavailable` | `false` | Also send an event when an entity goes offline (`unavailable` / `unknown`) and when it comes back. Can be set per `watch_entities` / `watch_domains` entry |
+| `report_unavailable` | `true` | Send an event when an entity goes offline (`unavailable` / `unknown`) and when it comes back. Can be set per `watch_entities` / `watch_domains` entry |
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |
 | `ws_heartbeat_seconds` | `30` | WebSocket ping interval. Raise it if your instance does not answer a ping in time (the adapter then reconnects in a loop); `0` turns the ping off |
 | `notification_id` | `hermes_agent` | Persistent-notification ID for agent replies; set to an empty string to create a new notification per reply |
@@ -169,18 +169,21 @@ platforms:
 
 #### Devices that go offline
 
-An integration reload or a Home Assistant restart takes entities through `unavailable` or `unknown`, or
-announces them all again. That is not forwarded: a device that comes back with the state it had before is no
-event, and one that comes back different is reported against its last real state (`locked` to `unlocked`).
-
-To be told when a device goes offline, set `report_unavailable` on it. It then alerts on every drop and
-recovery, a Home Assistant restart included:
+An entity that goes `unavailable` or `unknown`, and one that comes back, is an event. An integration reload or a
+Home Assistant restart does that to many entities at once. To leave those out, set `report_unavailable: false` for
+the platform, and turn it back on for the devices where going offline matters:
 
 ```yaml
+      report_unavailable: false
       watch_entities:
         - sensor.freezer_temperature:
             report_unavailable: true
 ```
+
+With it off, a device that comes back with the state it had before is no event, and one that comes back different
+is reported against its last real state (`locked` to `unlocked`).
+
+Entities that Home Assistant announces again after a restart with an unchanged state are never forwarded.
 
 #### Cross-platform delivery (`deliver`)
 

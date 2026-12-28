@@ -252,8 +252,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         self._notification_id: str = str(extra.get("notification_id", "hermes_agent"))
         self._last_event_time: Dict[str, float] = {}  # entity_id -> last event ts
         self._last_reading: Dict[str, Dict[str, Any]] = {}  # entity_id -> last state that was a reading
-        # Going offline / coming back is noise by default; per entity_id or domain, else top level.
-        self._default_report_unavailable: bool = extra.get("report_unavailable") is True
+        # Going offline / coming back alerts unless turned off; per entity_id or domain, else top level.
+        self._default_report_unavailable: bool = extra.get("report_unavailable") is not False
         self._unavailable_overrides: Dict[str, bool] = {}
 
         # Deliver target overrides (issue #35060)

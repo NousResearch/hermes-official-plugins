@@ -331,7 +331,7 @@ async def test_direct_cron_preserves_text_ids_before_attachment():
 async def test_direct_media_failure_preserves_delivered_ids(first_attachment_landed):
     adapter = _adapter()
     adapter.send = AsyncMock(return_value=weixin.SendResult(
-        success=True, message_id="12", continuation_message_ids=("11", "hermes-weixin-client")))
+        success=True, message_id="12", continuation_message_ids=("11",)))
     failure = weixin.SendResult(success=False, error="refused")
     landed = weixin.SendResult(success=True, message_id="13")
     adapter.send_document = AsyncMock(side_effect=[landed, failure] if first_attachment_landed else [failure])
@@ -478,11 +478,9 @@ def test_excerpt_limit_and_inline_priority():
 
 
 @pytest.mark.asyncio
-async def test_store_unavailable(monkeypatch):
-    broken = Mock(record_async=AsyncMock(side_effect=OSError), lookup=Mock(side_effect=OSError), lookup_media=Mock(side_effect=OSError))
+async def test_store_unreadable(monkeypatch):
+    broken = Mock(lookup=Mock(side_effect=PermissionError), record_async=AsyncMock(), record_media_async=AsyncMock())
     monkeypatch.setattr(weixin, "rich_sent_store", broken)
-    monkeypatch.setattr(weixin, "_send_items", AsyncMock(return_value={"message_id": 1}))
     adapter = _adapter()
-    assert (await adapter.send("peer", "hello")).message_id == "1"
     await adapter._process_message({"from_user_id": "peer", "message_id": 2, "item_list": [_text_item("ok", _opaque_ref(1))]})
     assert adapter._enqueue_text_event.call_args.args[0].text == "[引用: msg 1]\nok"

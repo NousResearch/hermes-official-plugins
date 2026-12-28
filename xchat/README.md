@@ -36,6 +36,9 @@ hermes plugins install NousResearch/hermes-official-plugins#xchat
 The install asks once before preparing the plugin's Python dependencies: `chatxdk` (X's official
 Chat XDK, a native E2EE binding, pinned to `0.8.3`) and `httpx`. Needs Hermes Agent `0.21.5` or newer.
 
+**Windows on ARM:** the install fails with "no compatible wheels" for `chatxdk`, because X publishes no
+native Windows ARM64 build of it. Run Hermes in WSL2, where the Linux ARM64 build works.
+
 Then run `hermes xchat setup` for a guided walk-through, or pick **X Chat** in `hermes gateway setup`.
 
 ## Prerequisites

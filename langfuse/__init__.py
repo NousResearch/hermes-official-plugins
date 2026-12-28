@@ -186,10 +186,24 @@ def _failsafe(label: str):
 
 # Off unless the profile opts in: the machine's hostname then goes to Langfuse with every trace.
 _HOST_LABEL_SETTING = "host_label"
+_SLACK_CHANNEL_SETTING = "slack_channel_label"
 
 
-def _deployment_labels() -> dict[str, str]:
-    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true``.
+def _slack_channel(platform: str) -> str:
+    """The Slack channel this turn was sent in; ``""`` for direct messages (group ones too) and turns from
+    anywhere else. A subagent runs in its spawning turn's context, so it reads the same channel."""
+    from gateway.session_context import get_session_env
+
+    if platform not in ("slack", "subagent") or get_session_env("HERMES_SESSION_PLATFORM") != "slack":
+        return ""
+    channel = get_session_env("HERMES_SESSION_CHAT_ID")
+    direct = get_session_env("HERMES_SESSION_CHAT_TYPE") == "dm" or channel.startswith("D")
+    return "" if direct else channel
+
+
+def _deployment_labels(platform: str) -> dict[str, str]:
+    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true`` and
+    ``slack_channel_id`` when it set ``slack_channel_label: true``.
 
     Langfuse keeps ``metadata`` as a flat ``Map(String,String)``, and only those keys can be filtered
     or grouped on in the UI and the Metrics API; the OTel resource's ``service.name`` stays inside
@@ -199,6 +213,9 @@ def _deployment_labels() -> dict[str, str]:
     labels = {"service": _env("OTEL_SERVICE_NAME") or "hermes-agent"}
     if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_HOST_LABEL_SETTING, False) is True:
         labels["host"] = socket.gethostname()
+    if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_SLACK_CHANNEL_SETTING, False) is True \
+            and (channel := _slack_channel(platform)):
+        labels["slack_channel_id"] = channel
     return labels
 
 
@@ -1048,7 +1065,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     # be joined back to the card without guessing from session names. Omitted outside kanban.
     kanban = {k: v for k, v in (("kanban_task_id", _env("HERMES_KANBAN_TASK")),
                                 ("kanban_run_id", _env("HERMES_KANBAN_RUN_ID"))) if v}
-    labels = _deployment_labels()
+    labels = _deployment_labels(platform)
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,

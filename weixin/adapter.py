@@ -608,7 +608,10 @@ async def _download_and_decrypt_media(
 
 
 def _walk_markdown_lines(content: str):
-    """Yield ``(rstripped line, is_fence, in_code_block)`` per line; ``in_code_block`` is the state *before* a fence toggles it."""
+    """Yield ``(line, is_fence, in_code_block)`` per line, preserving whitespace in code bodies.
+
+    ``in_code_block`` is the state before a fence toggles it.
+    """
     fence = ""
     for raw_line in content.splitlines():
         line = raw_line.rstrip()
@@ -616,7 +619,7 @@ def _walk_markdown_lines(content: str):
         if fence:
             # Only a bare run of the same marker, at least as long, closes the block.
             closing = stripped.startswith(fence) and not stripped.strip(fence[0])
-            yield line, closing, True
+            yield line if closing else raw_line, closing, True
             if closing:
                 fence = ""
         else:

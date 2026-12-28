@@ -133,6 +133,7 @@ platforms:
 
 - `native`: every platform in `NATIVELY_NOTIFYING`. A platform can also be listed by name (`telegram`).
 - `local`: jobs that only keep their output (`deliver: local`). Beside another target, `local` needs no listing: `local,telegram` is quiet with `[native]`.
+- `inbox`: jobs filed only in the Desktop Inbox. Hermes files most jobs created in a Desktop or Web chat there unless you name another target, and the Inbox is not shown on the phone, so with `inbox` listed those reminders no longer reach it. Ask for `deliver: push` on the ones that should.
 
 A run is held back only when every target it delivers to is listed. Jobs that deliver to `push` or to a Bot Chat notify as before, and failure notices a job sends with `failure_deliver: push` are separate deliveries and are not affected. Each held-back run is logged at `INFO` with the job id and targets.
 

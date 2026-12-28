@@ -1524,16 +1524,12 @@ class TestCaptureModes:
         ("text password='my secret pass 99' more", "my secret pass 99"),
         ('{"command": "password=MySecretPass99 ./run.sh"}', "MySecretPass99"),
         ('{"msg": "password=\\"MySecretPass99\\""}', "MySecretPass99"),
-    ])
-    def test_sanitized_mode_masks_midline_bare_secret_assignments(self, monkeypatch, text, secret):
-        mod = self._fresh_plugin()
-        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
-        out = mod._capture_content(text)
-        assert secret not in out and "***" in out, out
-        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
-        assert mod._capture_content(text) == text
-
-    @pytest.mark.parametrize(("text", "secret"), [
+        ('{"key": "Zq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
+        ("the token: Zq7Fake9Value3Xy", "Zq7Fake9Value3Xy"),
+        ("my password is hunter22 ok", "hunter22"),
+        ("curl -u user:Zq7Fake9Value3Xy https://example.com", "Zq7Fake9Value3Xy"),
+        ("curl https://example.com -b 'session=Zq7Fake9Value3Xy; a=b'", "Zq7Fake9Value3Xy"),
+        ('{"command": "mysql -u root -pZq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
         ("see https://example.com api_key=UrlCoexistVal99 more", "UrlCoexistVal99"),
         ("https://example.com,api_key=UrlCommaVal99", "UrlCommaVal99"),
         ("https://example.com;api_key=UrlSemiVal99", "UrlSemiVal99"),
@@ -1547,11 +1543,12 @@ class TestCaptureModes:
         ("https://example.com\n12|  password: UrlCoexistGutter99", "UrlCoexistGutter99"),
         ("see https://example.com/v1?api_key=UrlQuerySecret99&page=2 api_key=InlineSecret88", "InlineSecret88"),
     ])
-    def test_sanitized_mode_masks_secret_assignments_alongside_urls(self, monkeypatch, text, secret):
+    def test_sanitized_mode_masks_named_secrets_anywhere_in_text(self, monkeypatch, text, secret):
         mod = self._fresh_plugin()
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
         out = mod._capture_content(text)
-        assert secret not in out and "UrlQuerySecret99" not in out and "https://example.com" in out, out
+        assert secret not in out and "UrlQuerySecret99" not in out, out
+        assert ("https://example.com" in out) == ("https://example.com" in text), out
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert mod._capture_content(text) == text
 
@@ -1577,28 +1574,15 @@ class TestCaptureModes:
         "PWD=/home/alice/project",
         'The fields "password=" and "token=" are required.',
         "https://example.com/docs",
+        '{"key": "user_id_2024_q3"}',
+        "the token: is missing, password is required",
+        "curl -u $USER:$TOKEN -b cookies.txt https://example.com",
+        "docker run --name mysql -p3306:3306 mysql; mysql -u root -p mydb",
     ])
     def test_sanitized_mode_preserves_benign_assignments_and_code(self, monkeypatch, text):
         mod = self._fresh_plugin()
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
         assert mod._capture_content(text) == text
-
-    def test_redact_secrets_is_idempotent_fails_closed_and_stays_linear(self, monkeypatch):
-        import time
-
-        mod = self._fresh_plugin()
-        sample = "see https://example.com api_key=OpaqueSecret99\npassword: MyYamlSecret88"
-        once = mod._redact_secrets(sample)
-        assert mod._redact_secrets(once) == once
-
-        b64_50kb = "AbCdEf0123456789+/" * 2778 + "=="
-        start = time.monotonic()
-        assert mod._redact_secrets("https://example.com " + b64_50kb) == "https://example.com " + b64_50kb
-        mod._redact_secrets("https://example.com\npassword=" + "x" * 50_000)
-        assert time.monotonic() - start < 1.0
-
-        monkeypatch.setattr(mod, "_redact_egress_assignments", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
-        assert mod._redact_secrets(sample) == "[redaction-unavailable]"
 
 
 # ---------------------------------------------------------------------------

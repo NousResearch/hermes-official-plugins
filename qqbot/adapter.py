@@ -711,8 +711,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not isinstance(d, dict):
             return
         msg_id = str(d.get("id", ""))
-        # Full-scope bots get an @ twice under one id. When the full event came first and
-        # was gated as a non-@, the @-event must still start the turn, not count as a duplicate.
+        # Full-scope bots get an @ twice under one id, each in its own task. When the full event came
+        # first and is gated as a non-@, the @-event must still start the turn, not count as a
+        # duplicate, so the full event is marked here, before its first await.
+        if (event_type == GROUP_MESSAGE_CREATE and msg_id not in self._seen_message_ids
+                and not self._addresses_bot(event_type, d)):
+            self._gated_group_ids[msg_id] = str(d.get("group_openid", ""))
+            while len(self._gated_group_ids) > DEDUP_MAX_SIZE:
+                self._gated_group_ids.popitem(last=False)
         gated = event_type == GROUP_AT_MESSAGE_CREATE and self._gated_group_ids.pop(msg_id, None)
         if not msg_id or (not gated and await self._is_duplicate_message(msg_id)):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
@@ -926,15 +932,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.
         if author.get("bot"):
             return
-        mentioned = detect_mentioned(event_type, d, content, self._app_id)
+        mentioned = self._addresses_bot(event_type, d)
         require_mention = resolve_require_mention(
             group_openid, global_default=self._group_require_mention,
             per_group=self._group_mode_overrides,
             runtime_overrides=self._group_mode_runtime_overrides)
         if require_mention and not mentioned:
-            self._gated_group_ids[msg_id] = group_openid
-            while len(self._gated_group_ids) > DEDUP_MAX_SIZE:
-                self._gated_group_ids.popitem(last=False)
+            if msg_id not in self._gated_group_ids:
+                return  # its @-event already claimed it while this task was waiting
             self._group_context.record(
                 group_openid, sender=member, text=content, msg_id=msg_id,
                 attachment_tag=summarize_attachments(d.get("attachments")))
@@ -952,6 +957,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             d, msg_id, text, d.get("attachments"), timestamp,
             chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group",
             channel_context=channel_context)
+
+    def _addresses_bot(self, event_type: str, d: dict[str, Any]) -> bool:
+        return detect_mentioned(event_type, d, str(d.get("content", "")), self._app_id)
 
     def _set_group_mode_override(self, group_openid: str, require_mention: bool) -> None:
         """In-memory mention gate for one group. Highest priority, not persisted."""

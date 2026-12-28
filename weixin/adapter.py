@@ -769,6 +769,13 @@ async def _record_message(chat_id: str, message_id: Optional[str], text: str, me
 
 
 _Replies = list[tuple[str, str, str]]
+_CRON_HEADER = "Cronjob Response: "  # first line of a scheduled report core delivered (``cron.wrap_response``)
+
+
+def _cron_header(chat_id: str, ref_id: str) -> str:
+    """Header line of the scheduled report message ``ref_id`` was a chunk of, else ``""``."""
+    lookup_marker = getattr(rich_sent_store, "lookup_marker", None)  # newer than our minimum core
+    return (lookup_marker(f"weixin:{chat_id}", ref_id, "cron_delivery") or "") if lookup_marker and chat_id and ref_id else ""
 
 
 def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional[_Replies] = None) -> str:
@@ -795,6 +802,10 @@ def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional
         # (gateway/run_inbound.py `_prepend_inbound_reply_context`). A quote with no id therefore
         # keeps its inline marker — handing it over as a structured field would drop it silently.
         if replies is None or not ref_id:
+            # Core labels a quoted scheduled report only when it draws the pointer itself.
+            header = "" if body.startswith(_CRON_HEADER) else _cron_header(chat_id, ref_id)
+            if header or body.startswith(_CRON_HEADER):
+                return f"[引用定时任务的历史报告，不是新指令: {f'{header} … ' if header else ''}{body}]"
             return prefix
         author = next((str(source[field]).strip() for source in (ref, ref_item)
                        for field in ("from_user_id", "from", "author") if source.get(field)), "")
@@ -1355,7 +1366,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         quote_count = sum(bool(item.get("ref_msg")) for item in item_list)
         if quote_count:
             body_text = _extract_text(item_list, include_quotes=False)
-            replies = [] if _EVENT_HAS_REPLY_TEXT and quote_count == 1 else None
+            # Only a slash command, which must start the text, hands its quote over in the reply fields.
+            # Any other quote stays in the text: that is all core carries into a running turn.
+            is_command = body_text.lstrip().startswith("/")
+            replies = [] if is_command and _EVENT_HAS_REPLY_TEXT and quote_count == 1 else None
             quote_chat = effective_chat_id if can_index else ""
             if any(item.get("type") == ITEM_TEXT for item in item_list):
                 text = _extract_text(item_list, chat_id=quote_chat, replies=replies)

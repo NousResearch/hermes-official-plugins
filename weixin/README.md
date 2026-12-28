@@ -74,7 +74,7 @@ inspected. The degraded path never logs the quoted title or body — one debug l
 
 | Problem | Fix |
 |---------|-----|
-| Scheduled/cron message never arrived, and the log shows `iLink sendmessage session not ready` | The iLink peer session went stale: the peer's `context_token` only refreshes when they message the bot. The adapter retries once without the token, and this error means iLink refused that too (typically `ret=-2`, `errmsg=prepare failed`). Have the recipient send the bot any message (or re-pair) to re-establish the session. |
+| Scheduled/cron message, or the reply to a long-running turn, never arrived, and the log shows `iLink sendmessage session not ready` | iLink accepts a send only for a while after the peer last messaged the bot. Tencent documents no length for that window; users report anything from about 2 to 24 minutes, so a reply that takes several minutes can miss it too. The iLink peer session went stale: the peer's `context_token` only refreshes when they message the bot. The adapter retries once without the token, and this error means iLink refused that too (typically `ret=-2`, `errmsg=prepare failed`). Have the recipient send the bot any message (or re-pair) to re-establish the session. |
 
 ## Tests
 

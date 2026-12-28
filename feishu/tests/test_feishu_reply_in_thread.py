@@ -38,7 +38,7 @@ def test_reply_in_thread_setting_reads_config(extra, expected):
 
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_top_level_reply_is_threaded_only_when_enabled(enabled):
-    adapter, seen = _stub_adapter(enabled=enabled)
+    adapter, seen = _stub_adapter(enabled=enabled, chat_info={"raw_mode": "group"})
     await adapter._send_raw_message(chat_id="oc_1", msg_type="text", payload="{}", reply_to="om_top", metadata=None)
     assert seen["reply_in_thread"] is enabled
 

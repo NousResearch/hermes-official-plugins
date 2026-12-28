@@ -4359,16 +4359,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         ``get_chat_info`` falls back to ``type="dm"`` without ``raw_mode`` on lookup
         errors, which must not disable ``reply_in_thread`` in group chats.
         """
-        if not chat_id:
-            return False
         if chat_id.startswith(("ou_", "feishu_user_id:")):
             return True
-        try:
-            chat_info = await self.get_chat_info(chat_id)
-        except Exception:
-            logger.debug("[Feishu] chat type check for reply_in_thread failed", exc_info=True)
-            return False
-        return str((chat_info or {}).get("raw_mode") or "").strip().lower() == "p2p"
+        return (await self.get_chat_info(chat_id)).get("raw_mode") == "p2p"
 
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],

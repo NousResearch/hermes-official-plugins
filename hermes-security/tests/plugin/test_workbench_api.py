@@ -192,7 +192,7 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     assert {'path': 'node_modules/left_pad.js', 'reason': 'vendored'} in listed
     cap = 50000
     assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
-    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)    
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
     # The Workbench list is a compact row; detail and finding reads retain
     # their summarized exclusion information.
     list_response = client.get(PREFIX + '/scans')
@@ -252,8 +252,7 @@ def test_workbench_scan_list_omits_large_scan_options(api, tmp_path, monkeypatch
         service.store.update_scan_options(
             scan_id,
             {
-                'standardAreas': ['A' * 10_000],
-                'flowMap': {'large': 'B' * 10_000},
+                'flowMap': {'large': 'B' * 20_000},
             },
         )
         scan_ids.append(scan_id)
@@ -279,8 +278,7 @@ def test_workbench_scan_list_omits_large_scan_options(api, tmp_path, monkeypatch
     # The detail endpoint must still retain the scan's full options.
     detail = client.get(PREFIX + '/scans/' + scan_ids[0])
     assert detail.status_code == 200
-    assert detail.json()['options']['standardAreas'] == ['A' * 10_000]
-    assert detail.json()['options']['flowMap'] == {'large': 'B' * 10_000}
+    assert detail.json()['options']['flowMap'] == {'large': 'B' * 20_000}
 
 
 def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):

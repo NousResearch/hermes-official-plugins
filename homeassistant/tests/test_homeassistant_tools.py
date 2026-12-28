@@ -256,7 +256,7 @@ class TestCallServiceVerification:
         assert result["success"] is True and "error" not in result
         assert "already" not in result["note"]
         assert "now 'off'" in result["note"]
-        assert result["affected_entities"] == [{"entity_id": "switch.plug", "state": "off"}]
+        assert result["affected_entities"] == post_result + [{"entity_id": "switch.plug", "state": "off"}]
         assert reads == 3
 
     def test_turn_on_that_never_confirms_is_an_actionable_error_not_a_noop(self):
@@ -308,11 +308,18 @@ class TestCallServiceVerification:
             ["on", "off"], "light", "turn_off", "light.bulb", post_result=post_result,
         )
         assert result["success"] is True
-        assert result["affected_entities"] == [{"entity_id": "light.bulb", "state": "off"}]
+        assert result["affected_entities"] == post_result + [{"entity_id": "light.bulb", "state": "off"}]
         assert "changed from 'on' to 'off'" in result["note"]
         assert "The service response did not include light.bulb." in result["note"]
         assert "already in state" not in result["note"]
         assert reads == 2 and sleeps == []
+
+    def test_group_members_that_changed_stay_in_the_result(self):
+        # Dimming a group that is already on: HA names the members, the group itself stays "on".
+        members = [{"entity_id": "light.lamp_1", "state": "on"}, {"entity_id": "light.lamp_2", "state": "on"}]
+        result, _, _ = self._call_with_states(["on"], "light", "turn_on", "light.living_group", post_result=members)
+        assert result["success"] is True and result["affected_entities"] == members
+        assert "nothing to change" not in result["note"]
 
     def test_a_failed_recheck_while_waiting_is_reported_not_raised(self):
         reads = []

@@ -49,7 +49,7 @@ const context = {
       const refused = env.refuse || []
       const was = env.fixtures['/scans'].items.filter((row) => ids.includes(row.scanId))
       const deleted = was.filter((row) => !refused.includes(row.scanId)).map((row) => ({
-        scanId: row.scanId, deleted: true, findings: 2, stopped: row.status === 'running'
+        scanId: row.scanId, deleted: true, findings: 2
       }))
       env.fixtures['/scans'].items = env.fixtures['/scans'].items.filter((row) => !deleted.some((d) => d.scanId === row.scanId))
       return { deleted, failed: refused.map((id) => ({ scanId: id, error: 'stop the scan before deleting it' })), total: ids.length }
@@ -172,7 +172,7 @@ test('confirming sends the picked ids and the count, then reports the outcome', 
   assert.match(env.notice.message, /2 scans deleted/)
 })
 
-test('Delete counts the running scans and the dialog says they stop first', () => {
+test('Delete counts the running scans and the dialog says they are kept', () => {
   reset()
   env.fixtures['/scans'] = { items: [{ ...scan('scan_run', 'billing', 'standard', 'running') }], total: 1 }
   const tree = scanView({ picked: ['scan_run'] })
@@ -180,13 +180,13 @@ test('Delete counts the running scans and the dialog says they stop first', () =
   assert.deepEqual(env.writes.at(-1), { ids: ['scan_run'], running: 1 })
   const confirm = dialog(scanView({ picked: ['scan_run'], confirming: { ids: ['scan_run'], running: 1 } }))
   assert.equal(confirm.props.title, 'Delete 1 scan?')
-  assert.match(confirm.props.description, /^One of them is still running and will be stopped first\./)
+  assert.match(confirm.props.description, /^One of them is still running and will be kept\./)
 })
 
 test('the dialog counts how many in the batch are still running', () => {
   const copy = plugin.deleteScansCopy(3, 2)
   assert.equal(copy.title, 'Delete 3 scans?')
-  assert.match(copy.description, /^2 of them are still running and will be stopped first\./)
+  assert.match(copy.description, /^2 of them are still running and will be kept\./)
   assert.equal(plugin.deleteScansCopy(1, 0).description.startsWith('Their findings'), true)
 })
 

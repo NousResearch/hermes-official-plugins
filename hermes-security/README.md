@@ -161,11 +161,9 @@ resume.
 
 Right-click a scan for **Delete**, or tick several scans in the list, use
 **Select all N shown** (only the rows this page has loaded, and it says so) and
-then **Delete N**. The confirmation states how many scans it removes, and that
-any of them still running will be stopped first. Deleting one scan on its own
-still refuses a scan that is running; deleting a batch stops it first and then
-removes it. A scan that cannot be stopped is reported while the rest are
-deleted. Deleting a scan removes its findings, its saved files, and the notes
+then **Delete N**. The confirmation states how many scans you picked and how many
+of those are still running. A running scan is never deleted, alone or in a batch:
+it is kept and reported while the rest are deleted. Stop it first to delete it. Deleting a scan removes its findings, its saved files, and the notes
 that belong only to it — a note another scan still reports stays.
 
 ### Testing a running app (optional)

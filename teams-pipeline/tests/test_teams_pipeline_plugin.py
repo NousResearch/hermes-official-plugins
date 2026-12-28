@@ -107,6 +107,46 @@ def test_runtime_config_keeps_pipeline_teams_delivery_overrides():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("override", "url"), [
+    ({"mode": "incoming_webhook", "incoming_webhook_url": "https://hook.example/pipeline"}, "https://hook.example/pipeline"),
+    ({"team_id": "team-2", "channel_id": "channel-2"}, "/teams/team-2/channels/channel-2/messages"),
+    ({"chat_id": "summary-chat"}, "/chats/summary-chat/messages"),
+])
+async def test_summary_is_posted_to_the_pipeline_target(tmp_path, override, url):
+    """Through core's Teams writer, which merges the platform settings in again."""
+    import httpx
+    from plugins.platforms.teams.summary_writer import TeamsSummaryWriter
+    from teams_pipeline_plugin.models import TeamsMeetingPipelineJob, TeamsMeetingRef, TeamsMeetingSummaryPayload
+    from teams_pipeline_plugin.pipeline import TeamsMeetingPipeline
+    from teams_pipeline_plugin.runtime import build_pipeline_runtime_config
+    from teams_pipeline_plugin.store import TeamsPipelineStore
+
+    teams = PlatformConfig(enabled=True, extra={
+        "delivery_mode": "graph", "chat_id": "platform-chat", "incoming_webhook_url": "https://hook.example/platform",
+        "incoming_webhook_urls": ["https://hook.example/platform-list"], "meeting_pipeline": {"teams_delivery": override}})
+    posted = []
+
+    class Graph:
+        async def post_json(self, path, *, json_body):
+            posted.append(path)
+            return {"id": "message-1"}
+
+    def hook(request):
+        posted.append(str(request.url))
+        return httpx.Response(200)
+
+    config = build_pipeline_runtime_config(GatewayConfig(platforms={Platform("teams"): teams}))
+    pipeline = TeamsMeetingPipeline(
+        graph_client=None, store=TeamsPipelineStore(tmp_path / "store.json"), config=config,
+        teams_sender=TeamsSummaryWriter(teams, graph_client=Graph(), transport=httpx.MockTransport(hook)))
+    ref = TeamsMeetingRef(meeting_id="meeting-1")
+    job = TeamsMeetingPipelineJob(job_id="job-1", event_id="e", source_event_type="updated", dedupe_key="e",
+                                  status="received", meeting_ref=ref)
+    await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    assert posted == [url]
+
+
+@pytest.mark.anyio
 async def test_bind_adapter_attaches_scheduler(monkeypatch, tmp_path):
     from teams_pipeline_plugin import runtime as runtime_module
 

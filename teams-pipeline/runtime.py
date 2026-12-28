@@ -38,12 +38,22 @@ def build_pipeline_runtime_config(gateway_config: Any) -> dict[str, Any]:
     pipeline_config = dict(teams_extra.get("meeting_pipeline") or {})
     if teams_config and teams_config.enabled:
         teams_delivery = dict(pipeline_config.get("teams_delivery") or {})
-        if delivery_mode := str(teams_extra.get("delivery_mode") or "").strip():
-            if not (teams_delivery.get("mode") or teams_delivery.get("delivery_mode")):
-                teams_delivery["mode"] = delivery_mode
+        # Core's Teams writer reads the platform settings too, and prefers ``delivery_mode`` over ``mode`` and
+        # ``chat_id`` over a channel; the pipeline prefers ``incoming_webhook_urls`` over the single URL. So a
+        # pipeline target also has to displace the platform setting that would outrank it.
+        if own_mode := teams_delivery.get("delivery_mode") or teams_delivery.get("mode"):
+            teams_delivery["mode"] = teams_delivery["delivery_mode"] = own_mode
+        elif delivery_mode := str(teams_extra.get("delivery_mode") or "").strip():
+            teams_delivery["mode"] = delivery_mode
+        displaced = set()
+        if teams_delivery.get("channel_id") and not teams_delivery.get("chat_id"):
+            teams_delivery["chat_id"] = ""
+            displaced.add("chat_id")
+        if teams_delivery.get("incoming_webhook_url"):
+            displaced.add("incoming_webhook_urls")
         for key in _DELIVERY_KEYS:
             value = teams_extra.get(key)
-            if value is not None and value != "" and not teams_delivery.get(key):
+            if value is not None and value != "" and key not in displaced and not teams_delivery.get(key):
                 teams_delivery[key] = value
         if teams_delivery:
             teams_delivery["enabled"] = _teams_delivery_is_configured(teams_extra, teams_delivery)

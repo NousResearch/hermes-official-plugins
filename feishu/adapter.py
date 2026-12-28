@@ -24,6 +24,7 @@ import collections
 import concurrent.futures
 import contextvars
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -41,7 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, proxy_bypass, urlopen
 
 # aiohttp/websockets are independent optional deps — import outside lark_oapi
@@ -1583,6 +1584,10 @@ def _tenant_get_request(uri: str, *, queries: Optional[list[tuple[str, str]]] = 
     if queries is not None:
         builder = builder.queries(queries)
     return builder.token_types({AccessTokenType.TENANT}).build()
+
+
+class _ResourceTooLargeError(Exception):
+    """An attachment is over ``gateway.max_inbound_media_bytes``, whichever resource type it is requested as."""
 
 
 def _sdk_domain(domain_name: str) -> Any:
@@ -3596,7 +3601,47 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         request = self._build_message_resource_request(
             message_id=message_id, file_key=file_key, resource_type=resource_type,
         )
-        return await self._run_blocking(self._client.im.v1.message_resource.get, request)
+        return await self._run_blocking(self._get_message_resource, request)
+
+    def _get_message_resource(self, request: Any) -> Any:
+        """The SDK's ``message_resource.get``, streamed: the SDK buffers any size before returning."""
+        import requests
+        from gateway.platforms.base import get_inbound_media_max_bytes, validate_inbound_media_size
+        from lark_oapi.api.im.v1 import GetMessageResourceResponse
+        from lark_oapi.core.model import RequestOption
+        from lark_oapi.core.token import verify
+        from lark_oapi.core.utils import Files
+        from lark_oapi.core.utils.user_agent import build_user_agent
+
+        config, option = self._client.config, RequestOption()
+        verify(config, request, option)
+        max_bytes = get_inbound_media_max_bytes()
+        body = io.BytesIO()
+        # requests, like the SDK: httpx ignores REQUESTS_CA_BUNDLE and CIDR entries in NO_PROXY.
+        with requests.get(
+            f"{config.domain}/open-apis/im/v1/messages/{quote(request.message_id, safe='')}"
+            f"/resources/{quote(request.file_key, safe='')}",
+            params=request.queries, timeout=config.timeout, stream=True,
+            headers={"Authorization": f"Bearer {option.tenant_access_token}", "User-Agent": build_user_agent()},
+        ) as raw:
+            declared = raw.headers.get("Content-Length", "")
+            try:
+                validate_inbound_media_size(int(declared) if declared.isdecimal() else 0, max_bytes=max_bytes)
+                for chunk in raw.iter_content(64 * 1024):
+                    validate_inbound_media_size(body.tell() + len(chunk), max_bytes=max_bytes)
+                    body.write(chunk)
+            except ValueError as exc:
+                raise _ResourceTooLargeError(str(exc)) from exc
+        if 200 <= raw.status_code < 300:
+            response = GetMessageResourceResponse({"code": 0})
+            response.file, response.file_name = body, Files.parse_file_name(raw.headers)
+        else:
+            try:
+                response = GetMessageResourceResponse(json.loads(body.getvalue()))
+            except ValueError:
+                response = GetMessageResourceResponse({"msg": f"HTTP {raw.status_code}"})
+        response.raw = raw
+        return response
 
     async def _download_feishu_image(self, *, message_id: str, image_key: str) -> tuple[str, str]:
         if not self._client or not message_id:
@@ -3617,6 +3662,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             ext = self._guess_extension(filename, content_type, ".jpg", allowed=_IMAGE_EXTENSIONS)
             cached_path = await cache_image_from_bytes_async(raw_bytes, ext=ext)
             return cached_path, self._normalize_media_type(content_type, default=self._default_image_media_type(ext))
+        except _ResourceTooLargeError as exc:
+            logger.warning("[Feishu] Skipped image resource %s: %s", image_key, exc)
+            return "", ""
         except Exception:
             logger.warning("[Feishu] Failed to cache image resource %s", image_key, exc_info=True)
             return "", ""
@@ -3669,6 +3717,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     media_type = media_type or self._guess_document_media_type(filename)
                 logger.info("[Feishu] Cached message %s resource at %s", kind, cached_path)
                 return cached_path, media_type
+            except _ResourceTooLargeError as exc:
+                logger.warning("[Feishu] Skipped message resource %s/%s: %s", message_id, file_key, exc)
+                break
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
         return "", ""

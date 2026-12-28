@@ -232,7 +232,7 @@ def _pb_play(client: SpotifyClient, args: dict, action: str) -> str:
         return tool_error(guard)
     offset = args.get("offset")
     payload_offset = {k: v for k, v in offset.items() if v is not None} if isinstance(offset, dict) else None
-    uris = normalize_spotify_uris(_as_list(args.get("uris")), "track") if args.get("uris") else None
+    uris = normalize_spotify_uris(_as_list(args.get("uris")), "track", deduplicate=False) if args.get("uris") else None
     if uris and not args.get("context_uri"):
         return _pb_play_tracks(client, args, action, uris)
     context_uri = None

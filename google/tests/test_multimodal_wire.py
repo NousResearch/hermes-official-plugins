@@ -382,3 +382,51 @@ def test_interactions_shares_parsers_and_tables_with_native_adapter(native_adapt
     assert interactions._parse_data_url is native_adapter._parse_data_url
     assert interactions.normalize_youtube_url is native_adapter.normalize_youtube_url
     assert interactions.normalize_audio_mime is native_adapter.normalize_audio_mime
+
+
+def test_input_audio_supports_aiff_aif_and_canonical_m4a_on_both_wires(native_adapter, interactions):
+    for fmt, expected_mime in (("aiff", "audio/aiff"), ("aif", "audio/aiff"), ("m4a", "audio/mp4")):
+        part = {"type": "input_audio", "input_audio": {"data": _TINY_WAV_B64, "format": fmt}}
+        assert native_adapter._audio_inline_data_part(part) == {
+            "inlineData": {"mimeType": expected_mime, "data": _TINY_WAV_B64}
+        }
+        assert interactions._content_blocks([part]) == [
+            {"type": "audio", "mime_type": expected_mime, "data": _TINY_WAV_B64}
+        ]
+
+
+def test_fallback_youtube_normalizer_matches_core_strict_rules(native_adapter):
+    expected = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    for fn in (native_adapter._fallback_normalize_youtube_url, native_adapter.normalize_youtube_url):
+        for valid in (
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ/",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        ):
+            assert fn(valid) == expected, (fn.__name__, valid)
+        for invalid in (
+            "https://m.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://music.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=jNQXAC9IVRw",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=bad",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ%0a",
+            "https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com:443/watch?v=dQw4w9WgXcQ",
+        ):
+            assert fn(invalid) is None, (fn.__name__, invalid)
+
+
+def test_native_adapter_enforces_part_type_mime_prefix_matching(native_adapter):
+    for mismatched in (
+        {"type": "image_url", "image_url": {"url": f"data:video/mp4;base64,{_TINY_VIDEO_B64}"}},
+        {"type": "image_url", "image_url": {"url": f"data:audio/wav;base64,{_TINY_WAV_B64}"}},
+        {"type": "image_url", "image_url": {"url": f"data:application/pdf;base64,{_TINY_PDF_B64}"}},
+        {"type": "input_image", "image_url": f"data:application/pdf;base64,{_TINY_PDF_B64}"},
+        {"type": "video_url", "video_url": {"url": _TINY_1X1_PNG_URL}},
+        {"type": "input_video", "input_video": {"url": f"data:application/pdf;base64,{_TINY_PDF_B64}"}},
+        {"type": "audio_url", "audio_url": {"url": _TINY_1X1_PNG_URL}},
+        {"type": "document_url", "document_url": {"url": _TINY_1X1_PNG_URL}},
+    ):
+        assert native_adapter._inline_data_part(mismatched) is None, mismatched

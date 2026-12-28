@@ -45,26 +45,55 @@ from agent.gemini_urls import (
     is_vertex_express_base_url,
     normalize_gemini_base_url,
 )
+_YOUTUBE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
+_YOUTUBE_WATCH_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"})
+_YOUTUBE_SHORT_HOSTS = frozenset({"youtu.be", "www.youtu.be", "m.youtu.be", "music.youtu.be"})
+_YOUTUBE_NOCOOKIE_HOSTS = frozenset({"youtube-nocookie.com", "www.youtube-nocookie.com"})
+
+
+def _fallback_normalize_youtube_url(url: str) -> Optional[str]:
+    """Local parity fallback matching ``agent.gemini_urls.normalize_youtube_url`` for pre-#166474 cores."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    from urllib.parse import parse_qs, urlsplit
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or parsed.username or parsed.password or port is not None:
+        return None
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    video_id = ""
+    if host in _YOUTUBE_WATCH_HOSTS:
+        if path == "/watch":
+            vs = parse_qs(parsed.query, keep_blank_values=True).get("v") or []
+            if not vs or not all(_YOUTUBE_ID_RE.match(v) and not any(ch.isspace() for ch in v) for v in vs) or len(set(vs)) != 1:
+                return None
+            video_id = vs[0]
+        else:
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 2 and parts[0].lower() in ("shorts", "live", "embed") and _YOUTUBE_ID_RE.match(parts[1]):
+                video_id = parts[1]
+    elif host in _YOUTUBE_NOCOOKIE_HOSTS:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 2 and parts[0].lower() == "embed" and _YOUTUBE_ID_RE.match(parts[1]):
+            video_id = parts[1]
+    elif host in _YOUTUBE_SHORT_HOSTS:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 1 and _YOUTUBE_ID_RE.match(parts[0]):
+            video_id = parts[0]
+    return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+
+
 try:
     from agent.gemini_urls import normalize_youtube_url
 except ImportError:  # Backward-compatible with hermes-agent before #166474
-    _YOUTUBE_VIDEO_ID_RE = re.compile(
-        r"^https?://(?:(?:www|m|music)\.)?"
-        r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})(?:[&#].*)?|"
-        r"(?:shorts|live|embed)/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?)|"
-        r"youtube-nocookie\.com/embed/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?|"
-        r"youtu\.be/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?)$",
-        re.IGNORECASE,
-    )
-
-    def normalize_youtube_url(url: str) -> Optional[str]:
-        if not isinstance(url, str):
-            return None
-        match = _YOUTUBE_VIDEO_ID_RE.match(url.strip())
-        if not match:
-            return None
-        video_id = next((g for g in match.groups() if g), "")
-        return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
+    normalize_youtube_url = _fallback_normalize_youtube_url
 from agent.bounded_response import read_streaming_error_body
 from agent.retry_utils import parse_retry_after_seconds
 from agent.reasoning_effort import bare_gemini_model_id
@@ -357,7 +386,17 @@ def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     mime, cleaned = parsed
     if mime.startswith("audio/"):
         mime = normalize_audio_mime(mime)
-    if not (mime.startswith(("image/", "video/", "audio/")) or mime in _DOCUMENT_INLINE_MIMES):
+    if part_type in ("image_url", "input_image"):
+        allowed = mime.startswith("image/")
+    elif part_type in ("video_url", "input_video"):
+        allowed = mime.startswith("video/")
+    elif part_type in ("audio", "audio_url"):
+        allowed = mime.startswith("audio/")
+    elif part_type in ("document", "document_url"):
+        allowed = mime in _DOCUMENT_INLINE_MIMES
+    else:
+        allowed = False
+    if not allowed:
         return None
     return {"inlineData": {"mimeType": mime, "data": cleaned}}
 
@@ -365,11 +404,13 @@ def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
 _GEMINI_AUDIO_MIMES = {
     "wav": "audio/wav",
     "mp3": "audio/mpeg",
-    "m4a": "audio/m4a",
+    "m4a": "audio/mp4",
     "aac": "audio/aac",
     "ogg": "audio/ogg",
     "flac": "audio/flac",
     "webm": "audio/webm",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
 }
 
 

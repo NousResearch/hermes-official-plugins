@@ -1,4 +1,4 @@
-"""``providers.google-ai-ultra.fallback_on_allowance_limit`` opts a spent allowance into ``fallback_providers``."""
+"""The ``fallback_on_allowance_limit`` plugin setting opts a spent allowance into ``fallback_providers``."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ ALLOWANCE_BODY = {
         "message": "You've reached your monthly Google AI Ultra allowance in third-party apps.",
     }
 }
+
+
+def _setting(value):
+    return {"plugins": {"entries": {"google": {"settings": {"fallback_on_allowance_limit": value}}}}}
 
 
 def _config(monkeypatch, config):
@@ -38,9 +42,8 @@ def _both_decisions(ep):
     "config",
     [
         {},
-        {"providers": {"google-ai-ultra": {"fallback_on_allowance_limit": False}}},
-        {"providers": {"google-ai-ultra": {"fallback_on_allowance_limit": "true"}}},
-        {"providers": {"gemini": {"fallback_on_allowance_limit": True}}},
+        _setting(False),
+        _setting("true"),
         OSError("config unreadable"),
     ],
 )
@@ -54,7 +57,7 @@ def test_spent_allowance_pauses_the_turn_unless_opted_in(monkeypatch, config):
 
 def test_opt_in_lets_a_spent_allowance_walk_fallback_providers(monkeypatch):
     ep = load_plugin_module("error_policy")
-    _config(monkeypatch, {"providers": {"google-ai-ultra": {"fallback_on_allowance_limit": True}}})
+    _config(monkeypatch, _setting(True))
 
     fresh, cooled = _both_decisions(ep)
     assert fresh.should_fallback is True
@@ -66,14 +69,8 @@ def test_opt_in_lets_a_spent_allowance_walk_fallback_providers(monkeypatch):
     assert verdict["should_fallback"] is True
     assert verdict["reason"] == "rate_limit"
 
-
-def test_opt_in_leaves_other_ultra_rejections_terminal(monkeypatch):
-    ep = load_plugin_module("error_policy")
-    _config(monkeypatch, {"providers": {"google-ai-ultra": {"fallback_on_allowance_limit": True}}})
-
     burst = ep.classify_google_error(
         429, {"error": {"code": "too_many_requests", "message": "Rate limit exceeded."}}, retry_after="5",
         model="gemini-4-neon",
     )
-    assert burst.kind == "rate_limited"
-    assert burst.should_fallback is False
+    assert burst.kind == "rate_limited" and burst.should_fallback is False  # only a spent allowance falls back

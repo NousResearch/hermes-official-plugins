@@ -954,15 +954,16 @@ def _work_item(session: dict, message: dict, kind: str, text: str) -> dict:
 
 
 def _classify_work(text: str) -> str:
-    # Match English words and their inflections, not e.g. the "test" in "latest".
+    # Match English words and their inflections, not e.g. the "test" in "latest". Only a Latin letter
+    # continues a word: "test_foo" and "test" next to Chinese text (no spaces) still match.
     lowered = text.lower()
     if re.search(
-        r"\b(?:(?:py|unit)?test(?:s|ed|ing)?|(?:bug|hot)?fix(?:es|ed|ing)?|debug(?:s|ged|ging)?|"
-        r"implement(?:s|ed|ing|ation|ations)?|code[sd]?)\b|\.(?:py|tsx)\b", lowered,
+        r"(?<![a-z])(?:(?:py|unit)?test(?:s|ed|ing)?|(?:bug|hot)?fix(?:es|ed|ing)?|debug(?:s|ged|ging|ger)?|"
+        r"implement(?:s|ed|ing|ation|ations)?|code(?:s|d|base|bases)?)(?![a-z])|\.(?:py|tsx)(?![a-z])", lowered,
     ):
         return "coding"
-    if re.search(r"\b(?:(?:re)?search(?:es|ed|ing)?|investigat(?:e[sd]?|ing)|review(?:s|ed|ing)?)\b", lowered):
+    if re.search(r"(?<![a-z])(?:(?:re)?search(?:es|ed|ing)?|investigat(?:e[sd]?|ing)|review(?:s|ed|ing)?)(?![a-z])", lowered):
         return "research"
-    if re.search(r"\b(?:plan(?:s|ned|ning)?|roadmaps?|design(?:s|ed|ing)?)\b", lowered):
+    if re.search(r"(?<![a-z])(?:plan(?:s|ned|ning)?|roadmaps?|design(?:s|ed|ing)?)(?![a-z])", lowered):
         return "planning"
     return "conversation"

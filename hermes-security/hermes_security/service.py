@@ -582,8 +582,22 @@ class SecurityService:
         now = now or datetime.now(timezone.utc)
         ignore = tuple(k for k in self.NON_PROGRESS_EVENTS if k != 'scan.blocked')
         try:
+            if scan.get('dependencies_pending'):
+                # Preserve list-poll recovery when a preparation thread was lost on restart.
+                self._start_dependency_check(scan['scan_id'])
+            attempts = self._attempts(scan['scan_id'])
+            with self.store._connection() as conn:
+                rows = conn.execute('SELECT data FROM candidates WHERE scan_id=? ORDER BY candidate_id,attempt_id',
+                                    (scan['scan_id'],))
+                candidates = [json.loads(row[0]) for row in rows]
+            try:
+                # Raw rows suffice for conservation and avoid existence checks that hydrate the scan.
+                self._reduced(scan['scan_id'], candidates=candidates, attempts=attempts)
+            except Conflict:
+                # Rare corrupt-candidate rows keep the detail's immediate blocked verdict.
+                return self.stall(self._scan(scan['scan_id']), now=now)
             return stall.derive_idle(scan, self.store.last_event(scan['scan_id'], ignore=ignore),
-                                      self.store.dispatches(scan['scan_id']), now)
+                                      self.store.dispatches(scan['scan_id']), attempts, now)
         except SecurityError:
             return None
 
@@ -881,15 +895,19 @@ class SecurityService:
             self.store.add_event(scan_id, 'validations.recorded', 'Validation receipts recorded.', {'count': len(recorded)})
             return {'scanId': scan_id, 'receipts': recorded}
 
-    def _reduced(self, scan_id):
+    def _reduced(self, scan_id, *, candidates=None, attempts=None):
         # A validator's state is copied onto the discovery rows, so the reducer breaks the tie
         # by order: discovery rows first, then validator rows in the order they finished.
-        attempts = {a['attempt_id']: a for a in self._attempts(scan_id)}
+        if attempts is None:
+            attempts = self._attempts(scan_id)
+        attempts = {a['attempt_id']: a for a in attempts}
+        if candidates is None:
+            candidates = self._candidates(scan_id)
         def order(row):
             aid = (row.get('provenance', {}).get('workerAttemptIds') or [''])[0]
             a = attempts.get(aid, {})
             return (a.get('role') == 'validator', a.get('finished_at') or '', aid)
-        result = reducer.reduce_candidates(sorted(self._candidates(scan_id), key=order))
+        result = reducer.reduce_candidates(sorted(candidates, key=order))
         if result['problems']:
             raise Conflict('candidate conservation check failed')
         return result

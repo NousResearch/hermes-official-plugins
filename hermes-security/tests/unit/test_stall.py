@@ -73,12 +73,44 @@ def test_blocked_checkpoint_shows_in_the_scan_and_list(tmp_path):
 
 def test_pending_dependencies_remain_waiting_in_scan_list(tmp_path, monkeypatch):
     service, sid = _started(tmp_path)
-    monkeypatch.setattr(service, '_start_dependency_check', lambda scan_id: None)
+    started = []
+    monkeypatch.setattr(service, '_start_dependency_check', started.append)
     service.store.update_scan_options(sid, {'dependenciesPending': True})
     with service.store._connection() as conn:
         conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (sid,))
     assert service.stall(service._scan(sid)) is None
+    started.clear()
     assert service.workbench_scans()['items'][0]['stall'] is None
+    assert started == [sid], 'list polling must recover preparation lost to a restart'
+
+
+def test_accepted_dispatch_does_not_suppress_the_list_stall(tmp_path, monkeypatch):
+    service, sid = _started(tmp_path)
+    with service.store._connection() as conn:
+        conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (sid,))
+    running = {'attempt_id': 'att-baseline', 'status': 'running',
+               'dispatched_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+    accepted = [{'attempt_id': 'att-baseline_1', 'status': 'accepted'}]
+    monkeypatch.setattr(service.store, 'dispatches', lambda scan_id: [running])
+    monkeypatch.setattr(service, '_attempts', lambda scan_id: accepted)
+    assert service.workbench_scans()['items'][0]['stall'] is not None
+
+
+def test_candidate_conflict_block_is_not_hidden_in_scan_list(tmp_path, monkeypatch):
+    from hermes_security.errors import Conflict
+    service, sid = _started(tmp_path)
+    for index, packet in enumerate(service._packets(service._scan(sid))):
+        attempt_id = f'att-accepted-{index}'
+        service.store.record_attempt(sid, attempt_id, packet['role'], packet_id=packet['packetId'])
+        service.store.finish_attempt(sid, attempt_id, 'accepted', result_digest=attempt_id)
+
+    def candidate_conflict(scan_id, **preloaded):
+        raise Conflict('candidate conservation check failed')
+
+    monkeypatch.setattr(service, '_reduced', candidate_conflict)
+    detail = service.get_scan(sid)['stall']
+    assert detail is not None and 'candidate records conflict' in detail['why']
+    assert service.workbench_scans()['items'][0]['stall'] == detail
 
 
 def test_missing_snapshot_block_is_not_hidden_in_scan_list(tmp_path):

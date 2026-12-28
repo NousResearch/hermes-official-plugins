@@ -334,6 +334,22 @@ class HermesWithoutTurnOriginTests(_RealHermesTurn):
                 self.doCleanups()
 
 
+class AcpSessionTests(PresenceTestCase):
+    def test_only_a_turn_another_client_sent_into_an_acp_session_notifies(self):
+        for platform in ("acp", "local"):
+            self.policy = types.SimpleNamespace(source="acp", platform="acp")
+            for client in (None, {"name": "zed"}):
+                with self.subTest(platform=platform, client=client):
+                    self.client = client
+                    finish_turn(self.adapter, "local-acp", "Done.", platform)
+                    self.assertEqual(self.sent, [])
+            for client, source in [(IPHONE, "ios"), (ANDROID, "android"), (DESKTOP, "desktop"), (WEBAPP, "desktop")]:
+                with self.subTest(platform=platform, client=client):
+                    self.client = client
+                    self.assertEqual(self.reply(platform=platform)["hermes"]["source"], source)
+            self.sent.clear()
+
+
 class DesktopActiveTests(PresenceTestCase):
     """``hermes.desktop_active``: the user is at a computer, by ``session_viewers()``."""
 

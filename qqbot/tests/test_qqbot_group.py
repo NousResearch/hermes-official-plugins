@@ -5,6 +5,8 @@ mode, or when the payload shows this bot was mentioned. Other lines wait in a
 per-group buffer and ride channel_context on the next @.
 """
 
+import asyncio
+import threading
 from unittest import mock
 
 import pytest
@@ -104,12 +106,8 @@ class TestGroupReplyGate:
     @pytest.mark.asyncio
     async def test_bare_at_still_delivers_pending_context(self):
         adapter = _adapter()
-        await adapter._handle_group_message(
-            _group("before"), "1", "before", {"member_openid": "m1"}, "",
-            event_type="GROUP_MESSAGE_CREATE")
-        await adapter._handle_group_message(
-            _group("<@!1903885637>"), "2", "<@!1903885637>", {"member_openid": "m1"}, "",
-            event_type="GROUP_MESSAGE_CREATE")
+        await adapter._on_message("GROUP_MESSAGE_CREATE", _group("before", msg_id="1"))
+        await adapter._on_message("GROUP_MESSAGE_CREATE", _group("<@!1903885637>", msg_id="2"))
         event = adapter.handle_message.await_args.args[0]
         assert event.text == ""
         assert "before" in event.channel_context
@@ -192,3 +190,24 @@ class TestAtEventAfterGatedFullEvent:
 
         await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("help", msg_id="7"))
         assert adapter.handle_message.await_count == 1  # a replay is still a duplicate
+
+    @pytest.mark.asyncio
+    async def test_at_event_is_answered_while_the_full_event_is_still_being_persisted(self, monkeypatch):
+        """The dispatcher runs both events as separate tasks, so the @ can overtake the full copy."""
+        adapter = _adapter()
+        writing, finish = threading.Event(), threading.Event()
+
+        def slow_persist(*_args):
+            writing.set()
+            assert finish.wait(timeout=5)
+
+        monkeypatch.setattr(adapter, "_persist_seen_message_ids", slow_persist)
+        full = asyncio.create_task(
+            adapter._on_message("GROUP_MESSAGE_CREATE", _group("<@OTHERID> help", msg_id="7")))
+        await asyncio.to_thread(writing.wait, 5)
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("help", msg_id="7"))
+        finish.set()
+        await full
+
+        adapter.handle_message.assert_awaited_once()
+        assert adapter._group_context.drain("g1") == []  # the answered line is not kept as context

@@ -28,14 +28,16 @@ def reduce_candidates(candidates):
         if old:
             unique[cid].setdefault('provenance', {})['workerAttemptIds'] = sorted(set(old.get('provenance', {}).get('workerAttemptIds', []) + raw.get('provenance', {}).get('workerAttemptIds', [])))
     kept, absorbed, rejected = [], [], []
+    winners = {}
     for cid, row in sorted(unique.items(), key=lambda pair: (-priority.get(pair[1].get('evidenceState'), 0), pair[0])):
         if row.get('evidenceState') == 'rejected':
             rejected.append(row)
             continue
         key = (row['ruleId'], row['identity']['anchor'])
-        winner = next((k for k in kept if (k['ruleId'], k['identity']['anchor']) == key), None)
+        winner = winners.get(key)
         if winner is None:
             kept.append(row)
+            winners[key] = row
         else:
             absorbed.append({'candidateId': cid, 'into': winner['candidateId'], 'reason': 'same ruleId and anchor'})
     # A subsumption statement names every absorbed source; CWE alone is never a key.

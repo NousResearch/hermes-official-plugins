@@ -49,6 +49,16 @@ def _covers(dispatch_id, attempt_id):
     return attempt_id == dispatch_id or attempt_id.startswith(dispatch_id + '_')
 
 
+def dispatch_is_live(row, accepted_ids, now):
+    """True while an unanswered running dispatch remains inside its lease."""
+    if row.get('status') != 'running':
+        return False
+    if any(_covers(row['attempt_id'], aid) for aid in accepted_ids):
+        return False   # its result is saved; the stop hook may simply not have fired yet
+    started = _parse(row.get('dispatched_at'))
+    return started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS
+
+
 def _pairs_key(duplicates):
     """Progress while pairs wait for a verdict: it changes only when a pair leaves or joins the set.
 
@@ -96,15 +106,7 @@ def derive(*, scan, packets, attempts, dispatches, reduced, receipts, chains_rec
     accepted = [a for a in attempts if a.get('status') == 'accepted']
     accepted_ids = [a['attempt_id'] for a in accepted]
 
-    def live(row):
-        if row.get('status') != 'running':
-            return False
-        if any(_covers(row['attempt_id'], aid) for aid in accepted_ids):
-            return False   # its result is saved; the stop hook may simply not have fired yet
-        started = _parse(row.get('dispatched_at'))
-        return started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS
-
-    running = [d for d in dispatches if live(d)]
+    running = [d for d in dispatches if dispatch_is_live(d, accepted_ids, now)]
     slots = max(0, max_parallel - len(running))
     done_packets = {a.get('packet_id') for a in accepted}
     items, waiting = [], []
@@ -115,7 +117,7 @@ def derive(*, scan, packets, attempts, dispatches, reduced, receipts, chains_rec
                 continue
             tries = [d for d in dispatches if d.get('packet_id') == pid]
             failed = [a for a in attempts if a.get('packet_id') == pid and a.get('status') != 'accepted']
-            if tries and live(tries[-1]):
+            if tries and dispatch_is_live(tries[-1], accepted_ids, now):
                 waiting.append({'packetId': pid, 'role': packet.get('role'), 'state': 'running',
                                 'attemptId': tries[-1]['attempt_id']})
                 continue

@@ -549,9 +549,10 @@ class SecurityStore:
                 ).rowcount
             return {"inserted": inserted, "duplicates": len(candidates) - inserted}
 
-    def list_candidates(self, scan_id, *, states=None):
+    def list_candidates(self, scan_id, *, states=None, check_scan=True):
         with self._connection() as c:
-            self._scan(c, scan_id)
+            if check_scan:
+                self._scan(c, scan_id)
             sql, args = "SELECT data FROM candidates WHERE scan_id=?", [scan_id]
             if states is not None:
                 sql += " AND state IN (" + ",".join("?" for _ in states) + ")"

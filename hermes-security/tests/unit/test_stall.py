@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from hermes_security.orchestration.stall import STALL_SECONDS, derive
+from hermes_security.orchestration.next_step import STALE_DISPATCH_SECONDS
+from hermes_security.orchestration.stall import STALL_SECONDS, derive, derive_idle, live_dispatch
 from hermes_security.service import SecurityService
 
 NOW = datetime(2026, 10, 25, 2, 40, tzinfo=timezone.utc)
@@ -55,10 +56,31 @@ def test_blocked_step_is_stalled_at_once():
     assert got['why'] == 'Saved candidate records conflict.'
 
 
+def test_live_dispatch_requires_a_fresh_running_unanswered_dispatch():
+    fresh = {'attempt_id': 'att-running', 'status': 'running', 'dispatched_at': stamp(1)}
+    assert live_dispatch([fresh], [], NOW) is True
+    stale = {**fresh, 'dispatched_at': stamp(STALE_DISPATCH_SECONDS // 60 + 1)}
+    for row in [stale, {**fresh, 'status': 'missing'},
+                {**fresh, 'dispatched_at': 'not-a-timestamp'}, {**fresh, 'dispatched_at': None}]:
+        assert live_dispatch([row], [], NOW) is False
+
+
+@pytest.mark.parametrize('over', [{'status': 'canceled'}, {'reason': 'paused: needs attention'}])
+def test_idle_stopped_or_paused_scans_are_not_stalled(over):
+    assert derive_idle(scan(**over), event(600), [], [], NOW) is None
+
+
 def _started(tmp_path):
     root = tmp_path / 'repo'; root.mkdir(); (root / 'app.py').write_text('print(1)\n')
     service = SecurityService(tmp_path / 'data')
     return service, service.start_scan(path=str(root))['scanId']
+
+
+def _accept_all_packets(service, sid):
+    for index, packet in enumerate(service._packets(service._scan(sid))):
+        attempt_id = f'att-accepted-{index}'
+        service.store.record_attempt(sid, attempt_id, packet['role'], packet_id=packet['packetId'])
+        service.store.finish_attempt(sid, attempt_id, 'accepted', result_digest=attempt_id)
 
 
 def test_blocked_checkpoint_shows_in_the_scan_and_list(tmp_path):
@@ -84,6 +106,16 @@ def test_pending_dependencies_remain_waiting_in_scan_list(tmp_path, monkeypatch)
     assert started == [sid], 'list polling must recover preparation lost to a restart'
 
 
+def test_blocked_checkpoint_outranks_pending_dependencies_in_scan_list(tmp_path, monkeypatch):
+    service, sid = _started(tmp_path)
+    monkeypatch.setattr(service, '_start_dependency_check', lambda scan_id: None)
+    service.store.update_scan_options(sid, {'dependenciesPending': True})
+    service.checkpoint(sid, coverage=[], note='Inventory plugin failed.', blocked=True)
+    detail = service.get_scan(sid)['stall']
+    assert detail['why'] == 'Inventory plugin failed.'
+    assert service.workbench_scans()['items'][0]['stall'] == detail
+
+
 def test_accepted_dispatch_does_not_suppress_the_list_stall(tmp_path, monkeypatch):
     service, sid = _started(tmp_path)
     with service.store._connection() as conn:
@@ -99,10 +131,7 @@ def test_accepted_dispatch_does_not_suppress_the_list_stall(tmp_path, monkeypatc
 def test_candidate_conflict_block_is_not_hidden_in_scan_list(tmp_path, monkeypatch):
     from hermes_security.errors import Conflict
     service, sid = _started(tmp_path)
-    for index, packet in enumerate(service._packets(service._scan(sid))):
-        attempt_id = f'att-accepted-{index}'
-        service.store.record_attempt(sid, attempt_id, packet['role'], packet_id=packet['packetId'])
-        service.store.finish_attempt(sid, attempt_id, 'accepted', result_digest=attempt_id)
+    _accept_all_packets(service, sid)
 
     def candidate_conflict(scan_id, **preloaded):
         raise Conflict('candidate conservation check failed')
@@ -110,6 +139,16 @@ def test_candidate_conflict_block_is_not_hidden_in_scan_list(tmp_path, monkeypat
     monkeypatch.setattr(service, '_reduced', candidate_conflict)
     detail = service.get_scan(sid)['stall']
     assert detail is not None and 'candidate records conflict' in detail['why']
+    assert service.workbench_scans()['items'][0]['stall'] == detail
+
+
+def test_stale_finalize_wording_matches_detail_in_scan_list(tmp_path):
+    service, sid = _started(tmp_path)
+    _accept_all_packets(service, sid)
+    with service.store._connection() as conn:
+        conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (sid,))
+    detail = service.get_scan(sid)['stall']
+    assert detail is not None and 'report has not been written' in detail['why']
     assert service.workbench_scans()['items'][0]['stall'] == detail
 
 

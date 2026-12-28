@@ -12,7 +12,7 @@ packet plan.
 """
 from datetime import datetime, timezone
 
-from .next_step import STALE_DISPATCH_SECONDS, _covers
+from .next_step import STALE_DISPATCH_SECONDS, dispatch_is_live
 
 STALL_SECONDS = 15 * 60
 OPEN = {'created', 'running', 'awaiting_analysis', 'finalizing'}
@@ -31,18 +31,16 @@ def _parse(stamp):
         return None
 
 
+def progress_is_stale(last_event, now):
+    """True when the latest relevant progress is at least ``STALL_SECONDS`` old."""
+    started = _parse((last_event or {}).get('created_at'))
+    return started is not None and (now - started).total_seconds() >= STALL_SECONDS
+
+
 def live_dispatch(dispatches, attempts, now):
     """True while an unanswered dispatch could still answer (the ``next_step`` rule)."""
     accepted_ids = [row['attempt_id'] for row in attempts if row.get('status') == 'accepted']
-    for row in dispatches:
-        if row.get('status') != 'running':
-            continue
-        if any(_covers(row['attempt_id'], attempt_id) for attempt_id in accepted_ids):
-            continue
-        started = _parse(row.get('dispatched_at'))
-        if started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS:
-            return True
-    return False
+    return any(dispatch_is_live(row, accepted_ids, now) for row in dispatches)
 
 
 def derive_idle(scan, last_event, dispatches, attempts, now):
@@ -64,8 +62,7 @@ def derive_idle(scan, last_event, dispatches, attempts, now):
                 'why': scan.get('reason') or 'The target has no inventory snapshot; resume preparation before reviewing.'}
     if live_dispatch(dispatches, attempts, now):
         return None
-    started = _parse(since)
-    if started and (now - started).total_seconds() >= STALL_SECONDS:
+    if progress_is_stale(last_event, now):
         return {'since': since, 'why': WAITING_ON['dispatch']}
     return None
 
@@ -83,7 +80,6 @@ def derive(scan, next_step, last_event, now):
     step = next_step.get('step')
     if step == 'blocked':
         return {'since': since, 'why': next_step.get('reason') or 'The scan cannot continue.'}
-    started = _parse(since)
-    if step in WAITING_ON and started and (now - started).total_seconds() >= STALL_SECONDS:
+    if step in WAITING_ON and progress_is_stale(last_event, now):
         return {'since': since, 'why': WAITING_ON[step]}
     return None

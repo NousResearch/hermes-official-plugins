@@ -574,7 +574,7 @@ class SecurityService:
 
         Rebuilding each row's next step reads the target's whole inventory. Preserve
         explicit blocks, preparation waits, live-worker waits, and the inactivity
-        timeout without that work; the detail endpoint remains phase-specific.
+        timeout on ordinary rows. Stale rows use the detail verdict verbatim.
         """
         if scan['sealed_at'] or scan['status'] not in stall.OPEN:
             return None
@@ -582,22 +582,26 @@ class SecurityService:
         now = now or datetime.now(timezone.utc)
         ignore = tuple(k for k in self.NON_PROGRESS_EVENTS if k != 'scan.blocked')
         try:
+            last_event = self.store.last_event(scan['scan_id'], ignore=ignore)
             if scan.get('dependencies_pending'):
                 # Preserve list-poll recovery when a preparation thread was lost on restart.
                 self._start_dependency_check(scan['scan_id'])
+            if last_event and last_event.get('kind') == 'scan.blocked':
+                return stall.derive_idle(scan, last_event, [], [], now)
+            if scan.get('dependencies_pending'):
+                return None
+            if stall.progress_is_stale(last_event, now):
+                # Rare stale/ambiguous rows keep the detail's exact verdict and wording.
+                return self.stall(self._scan(scan['scan_id']), now=now)
             attempts = self._attempts(scan['scan_id'])
-            with self.store._connection() as conn:
-                rows = conn.execute('SELECT data FROM candidates WHERE scan_id=? ORDER BY candidate_id,attempt_id',
-                                    (scan['scan_id'],))
-                candidates = [json.loads(row[0]) for row in rows]
+            candidates = self.store.list_candidates(scan['scan_id'], check_scan=False)
             try:
                 # Raw rows suffice for conservation and avoid existence checks that hydrate the scan.
                 self._reduced(scan['scan_id'], candidates=candidates, attempts=attempts)
             except Conflict:
                 # Rare corrupt-candidate rows keep the detail's immediate blocked verdict.
                 return self.stall(self._scan(scan['scan_id']), now=now)
-            return stall.derive_idle(scan, self.store.last_event(scan['scan_id'], ignore=ignore),
-                                      self.store.dispatches(scan['scan_id']), attempts, now)
+            return stall.derive_idle(scan, last_event, self.store.dispatches(scan['scan_id']), attempts, now)
         except SecurityError:
             return None
 
@@ -1177,10 +1181,12 @@ class SecurityService:
         if q:
             terms.append('(root LIKE ? OR scan_id LIKE ?)'); args.extend(['%' + q + '%'] * 2)
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
+        open_statuses = ', '.join(f"'{status}'" for status in sorted(stall.OPEN))
+        dependencies_pending = ("CASE WHEN sealed_at IS NULL AND status IN (" + open_statuses + ") "
+                                "THEN json_extract(options, '$.dependenciesPending') ELSE NULL END AS dependencies_pending")
         with self.store._connection() as conn:
             total = conn.execute('SELECT count(*) FROM scans' + where, args).fetchone()[0]
-            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) +
-                                ", json_extract(options, '$.dependenciesPending') AS dependencies_pending FROM scans" + where +
+            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) + ', ' + dependencies_pending + ' FROM scans' + where +
                                 ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
             items = [dict(row) for row in rows]
             for item in items:

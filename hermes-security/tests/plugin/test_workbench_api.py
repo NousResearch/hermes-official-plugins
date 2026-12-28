@@ -1117,9 +1117,9 @@ def test_scan_list_stays_within_the_route_cap_for_a_large_plan(populated):
 
 
 def test_scan_list_reads_no_next_step(populated, monkeypatch):
-    """The list must not derive a next step per row: it rebuilds the packet plan and
-    reads the target's whole inventory, which is tens of seconds per open scan on a
-    large repository. A scan's own page still derives it."""
+    """Ordinary rows must not rebuild their next step; that would reread the target's whole
+    inventory. The detail endpoint still derives it, and rare stale rows deliberately share
+    that exact detail verdict to preserve compatibility."""
     module, client, root, sid, fid, secret = populated
     service = module.get_service()
     calls = []
@@ -1139,7 +1139,7 @@ def test_scan_list_reads_no_next_step(populated, monkeypatch):
     assert calls != []
 
 
-def test_scan_list_marks_an_idle_scan_stalled_without_a_live_worker(populated, monkeypatch):
+def test_stale_scan_list_matches_detail_with_and_without_a_live_worker(populated, monkeypatch):
     from datetime import datetime, timezone
     module, client, root, sid, fid, secret = populated
     service = module.get_service()
@@ -1150,9 +1150,11 @@ def test_scan_list_marks_an_idle_scan_stalled_without_a_live_worker(populated, m
     with service.store._connection() as conn:
         conn.execute("UPDATE events SET created_at='2020-01-01T00:00:00Z' WHERE scan_id=?", (open_sid,))
     rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
-    assert rows[open_sid]['stall']['why'] == 'Code review has not finished and no worker is running.'
-    running = {'status': 'running',
+    assert rows[open_sid]['stall'] == client.get(PREFIX + '/scans/' + open_sid).json()['stall']
+    running = {'status': 'running', 'attempt_id': 'att-running',
                'dispatched_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
     monkeypatch.setattr(service.store, 'dispatches', lambda scan_id: [running])
+    detail = client.get(PREFIX + '/scans/' + open_sid).json()['stall']
+    assert detail is not None
     rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
-    assert rows[open_sid]['stall'] is None
+    assert rows[open_sid]['stall'] == detail

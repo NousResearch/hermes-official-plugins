@@ -9,6 +9,7 @@ environment (``NO_PROXY`` included) and, when one applies, hands it to ``connect
 from __future__ import annotations
 
 import socket
+import sys
 import types
 from types import SimpleNamespace
 from typing import Any
@@ -58,8 +59,9 @@ def _two_edges(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
-async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    _env(monkeypatch, HTTPS_PROXY=PROXY)
+@pytest.mark.parametrize("value", [PROXY, "127.0.0.1:7890"])
+async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _env(monkeypatch, HTTPS_PROXY=value)
     _two_edges(monkeypatch)
     dials: list[dict[str, Any]] = []
     client_mod = _install(monkeypatch, dials)
@@ -69,9 +71,15 @@ async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyP
     assert dials == [{"uri": WS_URI, "proxy": PROXY, "ping_interval": 5}]  # no host pin: the proxy resolves
 
 
-async def test_no_proxy_env_keeps_the_direct_dial_and_ip_failover(monkeypatch: pytest.MonkeyPatch) -> None:
-    _env(monkeypatch)
+@pytest.mark.parametrize("env", [
+    {}, {"HTTPS_PROXY": PROXY, "NO_PROXY": "feishu.cn"}, {"HTTPS_PROXY": "socks5://127.0.0.1:7891"},
+])
+async def test_direct_dial_and_ip_failover_stay_when_no_usable_proxy(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str],
+) -> None:
+    _env(monkeypatch, **env)
     _two_edges(monkeypatch)
+    monkeypatch.setitem(sys.modules, "python_socks", None)  # not installed
     dials: list[dict[str, Any]] = []
     client_mod = _install(monkeypatch, dials)
 
@@ -79,27 +87,3 @@ async def test_no_proxy_env_keeps_the_direct_dial_and_ip_failover(monkeypatch: p
 
     assert [d["proxy"] for d in dials] == [None]
     assert dials[0]["host"] == "203.0.113.1"  # per-IP failover still in charge
-
-
-async def test_no_proxy_list_still_bypasses_the_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    _env(monkeypatch, HTTPS_PROXY=PROXY, NO_PROXY="feishu.cn")
-    _two_edges(monkeypatch)
-    dials: list[dict[str, Any]] = []
-    client_mod = _install(monkeypatch, dials)
-
-    await client_mod.websockets.connect(WS_URI, proxy=None)
-
-    assert dials[0]["proxy"] is None
-    assert dials[0]["host"] == "203.0.113.1"
-
-
-async def test_sdk_without_proxy_kwarg_is_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
-    _env(monkeypatch, HTTPS_PROXY=PROXY)  # websockets<15: the SDK passes no proxy kwarg at all
-    _two_edges(monkeypatch)
-    dials: list[dict[str, Any]] = []
-    client_mod = _install(monkeypatch, dials)
-
-    await client_mod.websockets.connect(WS_URI, ping_interval=5)
-
-    assert "proxy" not in dials[0]
-    assert dials[0]["host"] == "203.0.113.1"

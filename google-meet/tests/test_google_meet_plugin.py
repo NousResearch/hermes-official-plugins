@@ -142,7 +142,7 @@ def test_join_rejects_invalid_duration_before_dispatch():
     from google_meet_plugin import tools
 
     with patch.object(tools, "_dispatch", return_value='{"success": true}') as dispatch:
-        for duration in ("30min", "", "0", 0, "-2h", "nan", "inf", "1e308h"):
+        for duration in ("30min", "0", 0, "-2h", "nan", "inf", "1e308h"):
             args = {"url": "https://meet.google.com/abc-defg-hij", "duration": duration}
             result = json.loads(tools.handle_meet_join(args))
             assert result["success"] is False, duration
@@ -156,11 +156,11 @@ def test_join_forwards_valid_or_omitted_duration(monkeypatch):
     monkeypatch.setattr(tools, "check_meet_requirements", lambda: True)
     args = {"url": "https://meet.google.com/abc-defg-hij", "guest_name": "Hermes"}
     with patch.object(tools.pm, "start", return_value={"ok": True}) as start:
-        for duration in (None, "1.5m", "90"):
+        for duration in (None, "", "1.5m", "90"):
             if duration is not None:
                 args["duration"] = duration
             assert json.loads(tools.handle_meet_join(args))["success"] is True
-            assert start.call_args.kwargs["duration"] == duration
+            assert start.call_args.kwargs["duration"] == (duration or None)
 
 
 def test_parse_duration():

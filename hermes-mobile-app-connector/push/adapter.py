@@ -2168,17 +2168,14 @@ def _warn_if_only_another_profile_is_paired():
         name = home.name if home.parent.name == "profiles" else "default"
         if name in _unpaired_profiles_checked:
             return
-        if pairing.resolve_relay_settings().url_refused or not pairing.other_profile_paired(home):
+        if _resolve_relay().url_refused or not pairing.other_profile_paired(home):
             return  # a refused URL has its own warning; with no other pairing push was never set up
-        # Pairing changes nothing for a profile whose platforms.push is already set.
-        configured = all(pairing.relay_settings(pairing.configured_extra()))
         with _unpaired_profiles_lock:
             if name in _unpaired_profiles_checked:
                 return
             _unpaired_profiles_checked.add(name)
-        if not configured:
-            logger.warning("Push notifications for profile '%s' are not delivered: it is not paired, "
-                           "though another profile is. Pair it from the app (Settings > Notifications).", name)
+        logger.warning("Push notifications for profile '%s' are not delivered: it is not paired, "
+                       "though another profile is. Pair it from the app (Settings > Notifications).", name)
     except Exception as error:
         logger.debug("Could not check for an unpaired profile: %s", type(error).__name__)
 

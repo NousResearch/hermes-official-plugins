@@ -167,8 +167,9 @@ def test_interactions_hop_ceiling_yields_length_finish():
             },
         ])
 
-    # Single-request budget -> max_hops == 2 (long_decode_hops + 1); hop 2 hits the ceiling.
-    client = _client_for_streams([_cont_hop("int_1", "cut1", "tok_1"), _cont_hop("int_2", "cut2", "tok_2")])
+    # Gemini 3+ always thinks, so the 1024 cap is raised to the 65535 ceiling:
+    # max_hops == 3 (long_decode_hops + 1); hop 3 hits the ceiling.
+    client = _client_for_streams([_cont_hop(f"int_{i}", f"cut{i}", f"tok_{i}") for i in (1, 2, 3)])
     chunks = list(
         client.chat.completions.create(
             model="gemini-3.8-flash",
@@ -178,7 +179,7 @@ def test_interactions_hop_ceiling_yields_length_finish():
         )
     )
     text = "".join(c.choices[0].delta.content or "" for c in chunks)
-    assert text == "cut1cut2"
+    assert text == "cut1cut2cut3"
     assert chunks[-1].choices[0].finish_reason == "length"
 
 

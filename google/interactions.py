@@ -264,7 +264,7 @@ def build_interactions_request(
     for key, value in (("temperature", temperature), ("top_p", top_p)):
         if value is not None:
             generation[key] = value
-    generation["max_output_tokens"] = _effective_gemini_max_output_tokens(max_tokens, thinking_config)
+    generation["max_output_tokens"] = _effective_gemini_max_output_tokens(max_tokens, thinking_config, model)
     if stop:
         generation["stop_sequences"] = stop if isinstance(stop, list) else [str(stop)]
     if thinking.get("thinkingLevel") in _THINKING_LEVELS:

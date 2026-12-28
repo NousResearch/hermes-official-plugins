@@ -117,19 +117,24 @@ platforms:
 
 Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back by `quiet_while_active`.
 
-### Cron jobs that already notify elsewhere
+### Quiet cron deliveries
 
-A finished cron run also sends a `delivery` push by default, even when the job delivers to a platform whose own app notifies (Telegram, Discord, Slack and the others in `NATIVELY_NOTIFYING`), so the same result arrives twice on a phone with both apps. To skip the push for those runs:
+A finished cron run also sends a `delivery` push by default, even when the job delivers to a platform whose own app notifies (Telegram, Discord, Slack and the others in `NATIVELY_NOTIFYING`), so the same result arrives twice on a phone with both apps, or when it only keeps its output locally (`deliver: local`, for example a job that prepares input for another through `context_from`). List the targets whose runs should not push:
 
 ```yaml
 platforms:
   push:
-    quiet_native_deliveries: true   # default false
+    quiet_cron_deliveries: [native, local]   # default [] (every run pushes)
 ```
 
-A run is held back only when every platform it delivers to notifies natively (`local`, which only keeps the output, does not count). Jobs that deliver to `push`, to a Bot Chat, or only to `local` notify as before, and failure notices a job sends with `failure_deliver: push` are separate deliveries and are not affected. Each held-back run is logged at `INFO` with the job id and platforms.
+- `native`: every platform in `NATIVELY_NOTIFYING`. A platform can also be listed by name (`telegram`).
+- `local`: jobs that only keep their output (`deliver: local`). Beside another target, `local` needs no listing: `local,telegram` is quiet with `[native]`.
 
-Edits to `active_seconds`, `quiet_while_active` and `quiet_native_deliveries` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
+A run is held back only when every target it delivers to is listed. Jobs that deliver to `push` or to a Bot Chat notify as before, and failure notices a job sends with `failure_deliver: push` are separate deliveries and are not affected. Each held-back run is logged at `INFO` with the job id and targets.
+
+**Limit:** the push is skipped when the run ends, before the other platform has accepted the message. If that delivery then fails and the job has no `failure_deliver`, nothing reaches the phone. Give jobs you rely on `failure_deliver: push`.
+
+Edits to `active_seconds`, `quiet_while_active` and `quiet_cron_deliveries` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
 
 ## Known gaps
 

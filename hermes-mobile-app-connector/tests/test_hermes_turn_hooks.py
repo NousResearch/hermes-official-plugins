@@ -201,18 +201,28 @@ class HermesTurnHookTests(unittest.TestCase):
             f"plugins:\n  enabled: [{PUSH.name}]\nplatforms:\n  push:\n{lines}")
 
     @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
-    def test_quiet_native_deliveries_holds_back_the_push_only_when_every_target_notifies_natively(self):
+    def test_quiet_cron_deliveries_holds_back_the_push_only_when_every_target_is_listed(self):
         telegram = {"platform": "telegram", "chat_id": "42"}
-        # Off by default: a cron run delivered to Telegram still pushes.
+        # Off by default: cron runs delivered to Telegram or kept locally still push.
         self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
-        self.write_push_settings(quiet_native_deliveries="true")
-        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
-        # Nothing else that notifies through the push changes.
         self.assertEqual(self.cron_notifications("local"), ["delivery"])
-        self.assertEqual(self.cron_notifications("push"), [])
-        # ``local`` only keeps the output; Telegram's own notification still reaches the user.
+        # ``native``: platforms whose own app notifies.
+        self.write_push_settings(quiet_cron_deliveries="[native]")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
+        # ``local`` only keeps the output, so beside Telegram it does not need listing...
         self.assertEqual(self.cron_notifications("local,origin", origin=telegram), [])
-        self.write_push_settings(quiet_native_deliveries="false")
+        # ...and alone it pushes unless listed (#1107).
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+        self.write_push_settings(quiet_cron_deliveries="[local]")
+        self.assertEqual(self.cron_notifications("local"), [])
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
+        # A platform can also be named on its own.
+        self.write_push_settings(quiet_cron_deliveries="[telegram, local]")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
+        self.assertEqual(self.cron_notifications("local"), [])
+        # A job delivering to push notifies through that delivery, as before.
+        self.assertEqual(self.cron_notifications("push"), [])
+        self.write_push_settings(quiet_cron_deliveries="[]")
         self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
 
     def test_a_cron_run_whose_origin_falls_back_to_another_home_channel_notifies(self):

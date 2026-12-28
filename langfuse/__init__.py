@@ -30,30 +30,20 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-# The optional SDK is imported on the first client build, not at module import: ``import langfuse``
-# pulls numpy and takes seconds on a cold start, which pushed this plugin past the loader's
-# per-plugin deadline before it could register its hooks. Plugins without credentials never build
-# a client, so the import-time import was pure waste. Kept as module globals so type hints and
-# ``is not None`` checks elsewhere in this module read the same.
+# The SDK is imported on the first client build, not at module import: a profile with the plugin
+# enabled but no keys never needs it, and the import can take seconds on a cold start.
 Langfuse = None
 propagate_attributes = None
-_SDK_IMPORT_LOCK = threading.Lock()
 
 
 def _import_sdk() -> bool:
-    """Import the langfuse SDK once. False when the optional dependency is not installed."""
+    """Import the langfuse SDK. False when it is not installed. Caller holds ``_LANGFUSE_CLIENT_LOCK``."""
     global Langfuse, propagate_attributes
-    if Langfuse is not None:
-        return True
-    with _SDK_IMPORT_LOCK:
-        if Langfuse is None:
-            try:
-                from langfuse import Langfuse as _Langfuse
-                from langfuse import propagate_attributes as _propagate_attributes
-            except Exception:  # pragma: no cover - fail-open when optional dep is missing
-                return False
-            Langfuse = _Langfuse
-            propagate_attributes = _propagate_attributes
+    if Langfuse is None:
+        try:
+            from langfuse import Langfuse, propagate_attributes
+        except Exception:  # fail-open when the optional dep is missing
+            return False
     return True
 
 

@@ -22,7 +22,7 @@ import httpx
 
 from agent.gemini_model_family import (
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    effective_gemini_max_output_tokens as _effective_gemini_max_output_tokens,
+    effective_gemini_max_output_tokens as _core_max_output_tokens,
     gemini_requires_tool_call_ids,
     gemini_sampling_deprecated,
     gemini_uses_thinking_level,
@@ -470,6 +470,15 @@ def _translate_tool_choice_to_gemini(tool_choice: Any) -> Optional[dict[str, Any
     return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}} if isinstance(name, str) and name else None
 
 
+def _effective_gemini_max_output_tokens(max_tokens: Optional[int], thinking_config: Any, model: str) -> int:
+    """Core's output cap, plus the models that think unasked: Gemini 3+ thinks when no config is sent, and
+    thoughts bill against the cap, so a small one ends in an empty ``MAX_TOKENS`` reply. A config that hides
+    thoughts keeps the caller's cap, as core decided for titles (hermes-agent#91927)."""
+    if _normalize_thinking_config(thinking_config) is None and gemini_uses_thinking_level(model):
+        thinking_config = {"includeThoughts": True}
+    return _core_max_output_tokens(max_tokens, thinking_config)
+
+
 def _long_decode_cap(max_tokens: Optional[int], extra_body: dict[str, Any]) -> Optional[int]:
     """Long-decode budget (Gemini 4, effort above high) raises the total cap; an explicit larger cap still wins."""
     budget = extra_body.get("max_output_tokens")
@@ -509,7 +518,7 @@ def build_gemini_request(
     request: dict[str, Any] = {"contents": contents, **{k: v for k, v in optional if v}}
     # Key order is part of the wire format (prompt-cache parity): temperature, maxOutputTokens, topP, stop, thinking.
     generation = (
-        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config)),
+        ("temperature", temperature), ("maxOutputTokens", _effective_gemini_max_output_tokens(max_tokens, thinking_config, model)),
         ("topP", top_p), ("stopSequences", (stop if isinstance(stop, list) else [str(stop)]) if stop else None),
         ("thinkingConfig", _normalize_thinking_config(thinking_config)),
     )
@@ -897,13 +906,13 @@ class GeminiNativeClient:
 
     @staticmethod
     def effective_output_cap(*, max_tokens: Optional[int] = None, extra_body: Optional[dict[str, Any]] = None,
-                             **_: Any) -> int:
+                             model: str = "", **_: Any) -> int:
         """The ``maxOutputTokens`` a ``chat.completions.create(**kwargs)`` call would really send: the
         long-decode budget and thinking headroom can raise ``max_tokens`` (the prompt-cache warmer sends
         a keep-alive only when the cap it asked for stands)."""
         extra = extra_body if isinstance(extra_body, dict) else {}
         return _effective_gemini_max_output_tokens(
-            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"))
+            _long_decode_cap(max_tokens, extra), extra.get("thinking_config") or extra.get("thinkingConfig"), model)
 
     def _create_chat_completion(
         self, *, model: str = "gemini-3.7-flash", messages: Optional[list[dict[str, Any]]] = None, stream: bool = False,

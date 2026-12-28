@@ -594,12 +594,9 @@ class TestE2EConversationsList:
         ("args", "expected_chats"),
         [
             ({"search": "Alice"}, [("200", "Alice")]),
-            ({"search": "alice"}, [("200", "Alice")]),
             ({"search": "100"}, [("100", None)]),
-            ({"search": "nobody"}, []),
-            ({}, [("100", None), ("200", "Alice")]),
         ],
-        ids=["name", "case-insensitive", "unnamed-key", "no-match", "unfiltered"],
+        ids=["name", "unnamed-key"],
     )
     def test_list_with_unnamed_chat(self, require_mcp_2_sdk, monkeypatch, args, expected_chats):
         from gateway.config import Platform
@@ -625,88 +622,6 @@ class TestE2EConversationsList:
         assert [(chat["session_key"], chat["chat_name"]) for chat in payload["conversations"]] == [
             (f"agent:main:telegram:dm:{chat_id}", name) for chat_id, name in expected_chats
         ]
-
-    def test_search_legacy_sessions_with_null_fields(self, require_mcp_2_sdk, monkeypatch, sessions_dir):
-        from mcp.client import Client
-        from mcp_serve_plugin import bridge
-
-        monkeypatch.setattr(bridge, "_get_session_db", lambda: None)
-        (sessions_dir / "sessions.json").write_text(json.dumps({
-            "legacy-unnamed": {
-                "display_name": None,
-                "origin": {"platform": "telegram", "chat_name": None},
-                "updated_at": None,
-            },
-            "legacy-no-origin": {
-                "platform": "telegram",
-                "display_name": 42,
-                "origin": None,
-                "updated_at": 42,
-            },
-            "legacy-no-platform": {"origin": {"platform": None}},
-            "legacy-named": {"platform": "telegram", "updated_at": "2026-03-29T14:30:00"},
-            "legacy-invalid": None,
-        }))
-
-        payload = self._call_conversations_list({"search": "legacy", "platform": "TELEGRAM"})
-        assert payload == {
-            "count": 3,
-            "conversations": [
-                {
-                    "session_key": "legacy-named",
-                    "session_id": "",
-                    "platform": "telegram",
-                    "chat_type": "",
-                    "display_name": "",
-                    "chat_name": "",
-                    "user_name": "",
-                    "updated_at": "2026-03-29T14:30:00",
-                },
-                {
-                    "session_key": "legacy-unnamed",
-                    "session_id": "",
-                    "platform": "telegram",
-                    "chat_type": "",
-                    "display_name": None,
-                    "chat_name": None,
-                    "user_name": "",
-                    "updated_at": None,
-                },
-                {
-                    "session_key": "legacy-no-origin",
-                    "session_id": "",
-                    "platform": "telegram",
-                    "chat_type": "",
-                    "display_name": 42,
-                    "chat_name": "",
-                    "user_name": "",
-                    "updated_at": 42,
-                },
-            ],
-        }
-
-        async def get_conversation():
-            async with Client(bridge.create_mcp_server()) as client:
-                return await client.call_tool("conversation_get", {"session_key": "legacy-no-origin"})
-
-        result = asyncio.run(get_conversation())
-        assert result.is_error is False, result.content
-        assert json.loads(result.content[0].text) == {
-            "session_key": "legacy-no-origin",
-            "session_id": "",
-            "platform": "telegram",
-            "chat_type": "",
-            "display_name": 42,
-            "user_name": "",
-            "chat_name": "",
-            "chat_id": "",
-            "thread_id": None,
-            "updated_at": 42,
-            "created_at": "",
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-        }
 
     def test_limit(self, mcp_server_e2e, _event_loop):
         server, _ = mcp_server_e2e

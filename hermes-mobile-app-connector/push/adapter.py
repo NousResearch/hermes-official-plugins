@@ -448,7 +448,7 @@ def _config_stat(home):
 
 
 def _extract_presence_settings(extra):
-    return {key: extra[key] for key in _PRESENCE_SETTINGS if key in extra}
+    return {key: extra[key] for key in (*_PRESENCE_SETTINGS, "hook_platforms") if key in extra}
 
 
 def _same_setting(left, right):
@@ -1238,9 +1238,12 @@ def _activity_profile():
 
 def _activity_begin(fields):
     """Show this turn on the Live Activity, if a person is watching it: not
-    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms."""
+    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms,
+    nor a platform whose finished turns do not notify (``hook_platforms``)."""
     session_id = str(fields.get("session_id") or "")
-    platform = str(fields.get("platform") or "").lower()  # "subagent" for a delegated child
+    platform = str(fields.get("platform") or "").strip().lower()  # "subagent" for a delegated child
+    if not _gateway_platform_notifies(platform):
+        return
     tracker = _activity()
     if not tracker.counts(session_id, platform, natively_notifying=NATIVELY_NOTIFYING,
                           kanban_worker=bool(os.getenv("HERMES_KANBAN_TASK")), ctx=_ctx):
@@ -1499,7 +1502,8 @@ def _delegated_turn(fields):
 
 
 def _gateway_platform_notifies(platform):
-    """Whether a finished turn on *platform* notifies, by ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``.
+    """Whether a finished turn on *platform* notifies, by ``platforms.push.hook_platforms`` in
+    config.yaml, else ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``.
 
     Set, it names exactly the gateway platforms (messaging platforms, webhooks,
     the API server) whose turns notify; unset, those that do not notify natively
@@ -1508,10 +1512,15 @@ def _gateway_platform_notifies(platform):
     """
     if platform in _OWN_SURFACES or platform == "subagent":
         return True
-    allowed = _gate("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
-    if allowed:
-        return platform in {p.strip().lower() for p in allowed.split(",") if p.strip()}
-    return platform not in NATIVELY_NOTIFYING
+    allowed = _hook_platforms()
+    return platform in allowed if allowed else platform not in NATIVELY_NOTIFYING
+
+
+def _hook_platforms():
+    """The gateway platforms the user lists as notifying, lowercased; empty when neither setting lists any."""
+    value = _presence_settings().get("hook_platforms") or _gate("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
+    names = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    return frozenset(str(name).strip().lower() for name in names) - {""}
 
 
 def _autonomous_silence(body):

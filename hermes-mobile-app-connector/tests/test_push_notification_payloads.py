@@ -263,6 +263,32 @@ class TurnReplyTests(AdapterTestCase):
             finish_turn(self.adapter, "s1", "The tests pass.\n\nQUIET", "desktop")
         self.assertEqual([p["body"] for p in self.sent], ["[SILENT]", "The tests pass."])
 
+    def test_the_configured_platform_list_governs_reply_pushes_and_the_live_activity(self):
+        """One list for both: a client that already tells the user is quiet once left out."""
+        shown = []
+        tracker = types.SimpleNamespace(counts=lambda session_id, platform, *, natively_notifying, **_: platform not in
+                                        natively_notifying, begin=lambda session_id, **_: shown.append(session_id))
+        self.adapter._activity = lambda: tracker
+        config = self.home / "config.yaml"
+
+        def notified(platforms=("homeassistant", "api_server", "telegram", "desktop", "")):
+            self.sent.clear(), shown.clear()
+            for platform in platforms:
+                self.adapter._activity_begin({"session_id": "s-" + platform, "platform": platform})
+                finish_turn(self.adapter, "s-" + platform, "Done.", platform)
+            return [p["thread_id"][2:] for p in self.sent], [session_id[2:] for session_id in shown]
+
+        everything = ["homeassistant", "api_server", "desktop", ""]
+        self.assertEqual(notified(), (everything, everything))
+        with patch.dict("os.environ", {"HERMES_MOBILE_PUSH_HOOK_PLATFORMS": "homeassistant"}):
+            self.assertEqual(notified(), (["homeassistant", "desktop", ""], ["homeassistant", "desktop", ""]))
+            for index, value in enumerate(("[API_Server, telegram]", "api_server, telegram")):
+                config.write_text(f"platforms:\n  push:\n    hook_platforms: {value}\n" + "#\n" * index, encoding="utf-8")
+                # A listed messaging app notifies its replies; it never joins the Live Activity.
+                self.assertEqual(notified(), (["api_server", "telegram", "desktop", ""], ["api_server", "desktop", ""]))
+        config.write_text("platforms:\n  push:\n    hook_platforms: []\n", encoding="utf-8")
+        self.assertEqual(notified(), (everything, everything))
+
     def test_natively_notifying_platforms_notify_only_when_listed(self):
         for platform in ["telegram", "discord", "homeassistant"]:
             finish_turn(self.adapter, "s-" + platform, "Done.", platform)

@@ -86,6 +86,16 @@ hermes config set plugins.entries.langfuse.settings.host_label true
 In the Desktop app it is a switch on the plugin's page under **Settings → Plugins**. It is read every
 turn for the profile the turn runs for, so no restart is needed.
 
+### Slack channel label (opt-in)
+
+To filter traces by Slack channel, a profile can add the channel ID as a `slack_channel_id` metadata key
+on every observation of a turn sent in a channel, and of the subagents that turn spawns. Direct messages,
+group ones included, never get it. The ID goes to your Langfuse project, so it is off until you turn it on:
+
+```bash
+hermes config set plugins.entries.langfuse.settings.slack_channel_label true
+```
+
 ### End-user attribution (opt-in)
 
 Langfuse can group traces by the person who sent the message (its **Users** view). That needs a

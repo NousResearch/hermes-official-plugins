@@ -8,6 +8,7 @@ keys. The hostname leaves the machine, so it waits for ``host_label: true``. Dri
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import importlib
 import socket
 import sys
@@ -130,3 +131,29 @@ def test_generation_exports_the_first_stream_chunk_as_completion_start(traced, f
     (update,) = generation.updates
     expected = datetime.fromtimestamp(first_chunk_at, tz=timezone.utc) if first_chunk_at else None
     assert update.get("completion_start_time") == expected
+
+
+@pytest.mark.parametrize(("chat_id", "chat_type", "expected"), [
+    ("C0CHANNEL", "group", "C0CHANNEL"),
+    ("D0DIRECT", "dm", None),
+    ("G0GROUPDM", "dm", None),
+])
+def test_slack_channel_label_names_the_turns_own_channel_and_never_a_dm(traced, chat_id, chat_type, expected):
+    from gateway.session_context import set_session_vars
+
+    mod, roots, _, children, home = traced
+
+    def turns():
+        set_session_vars(platform="slack", chat_id=chat_id, chat_type=chat_type)
+        for platform in ("slack", "subagent", "cron"):
+            _open_turn(mod, session=platform, platform=platform)
+
+    contextvars.copy_context().run(turns)
+    assert not any("slack_channel_id" in r["metadata"] for r in roots)  # off until the profile opts in
+    for recorded in (mod._TRACE_STATE, roots, children):
+        recorded.clear()
+    (home / "config.yaml").write_text(
+        "plugins: {entries: {langfuse: {settings: {slack_channel_label: true}}}}\n", encoding="utf-8")
+    contextvars.copy_context().run(turns)
+    for spans in (roots, children):
+        assert [s["metadata"].get("slack_channel_id") for s in spans] == [expected, expected, None]

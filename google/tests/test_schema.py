@@ -11,7 +11,9 @@ def test_legacy_parameters_fold_tuple_positions_into_items():
     schema = load_plugin_module("schema")
     pair = {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "integer"}]}
     params = {"type": "object", "properties": {
-        "pair": pair, "trailing": {**pair, "items": {"type": "string"}}}}
+        "pair": pair, "trailing": {**pair, "items": {"type": "string"}},
+        "draft07": {"type": "array", "items": pair["prefixItems"], "additionalItems": {"type": "string"}}}}
     props = schema.sanitize_gemini_tool_parameters(params)["properties"]
     assert props["pair"] == {"type": "array", "items": {"type": "integer"}}
     assert props["trailing"] == {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}
+    assert props["draft07"] == props["trailing"]

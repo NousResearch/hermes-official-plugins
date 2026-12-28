@@ -71,7 +71,10 @@ def test_two_attachments_with_same_filename(sender, home):
 
 def test_attachment_only(sender, home):
     assert call("", [attachment()])["success"]
-    assert sender.call_args.args[0]["message"].startswith('MEDIA:"')
+    message = sender.call_args.args[0]["message"]
+    assert message.startswith('MEDIA:"')
+    entries = bridge._extract_attachments({"content": message})
+    assert entries == [{"type": "media", "path": message[len('MEDIA:"'):-1]}]
     assert not list((home / "cache").iterdir())
 
 

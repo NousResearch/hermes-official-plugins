@@ -712,12 +712,13 @@ _MONTHLY_SCHEDULE_RE = re.compile(
 
 
 def _monthly_schedule_cron(text: str) -> str:
-    """Translate an explicit monthly day and clock time without guessing missing details."""
+    """Translate an explicit monthly day and clock time without guessing missing details. Days 29-31 are left out:
+    cron skips the months without them, and the export does not say what Grok does there."""
     match = _MONTHLY_SCHEDULE_RE.fullmatch(text)
     if not match:
         return ""
     day, hour, minute = map(int, match.groups()[:3])
-    if not (1 <= day <= 31 and 1 <= hour <= 12 and 0 <= minute <= 59):
+    if not (1 <= day <= 28 and 1 <= hour <= 12 and 0 <= minute <= 59):
         return ""
     hour = hour % 12 + (12 if match[4].lower() == "pm" else 0)
     return f"{minute} {hour} {day} * *"

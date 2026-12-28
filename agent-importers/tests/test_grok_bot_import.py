@@ -401,7 +401,9 @@ def test_monthly_schedule_text_imports_a_paused_calendar_job(tmp_path, capsys):
         "routines": [{"name": "VAT reminder", "instruction": "File the VAT return.",
                       "trigger": "schedule", "schedule_cron": "",
                       "schedule_text": "Every month on the 15th at 9:00 AM",
-                      "timezone": "America/New_York"}],
+                      "timezone": "America/New_York"},
+                     {"name": "Month end", "instruction": "Close the books.", "trigger": "schedule",
+                      "schedule_text": "Every month on the 31st at 6:00 PM"}],
     }]}
     reply = tmp_path / "reply.json"
     reply.write_text(json.dumps(export), encoding="utf-8")
@@ -410,7 +412,8 @@ def test_monthly_schedule_text_imports_a_paused_calendar_job(tmp_path, capsys):
 
     assert [(job["schedule"]["kind"], job["schedule"]["expr"], job["enabled"])
             for job in _jobs(home)] == [("cron", "0 9 15 * *", False)]
-    assert "need a schedule set" not in capsys.readouterr().out
+    notes = (home / "grok-bot-import" / "account-health-event-routines.md").read_text(encoding="utf-8")
+    assert "Month end" in notes and "VAT reminder" not in notes
 
 
 def test_schedule_text_only_routine_needs_a_schedule_and_import_is_recorded(tmp_path, capsys):

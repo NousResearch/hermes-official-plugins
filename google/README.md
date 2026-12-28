@@ -44,7 +44,7 @@ When the monthly allowance runs out, the turn pauses on the allowance notice so 
 hermes config set plugins.entries.google.settings.fallback_on_allowance_limit true
 ```
 
-It is off by default and set per profile; in Hermes Desktop it is on the plugin's settings form. Only a spent allowance is affected; plan eligibility, region, unsupported-model and sign-in errors still end the turn.
+It is off by default and set per profile; in Hermes Desktop it is on the plugin's settings form. Only a spent allowance in a chat turn or a scheduled job is affected. Hermes' own background requests, such as chat titles, never move to another provider because of it; plan eligibility, region, unsupported-model and sign-in errors still end the turn.
 
 ### Option 2 — Gemini API key
 

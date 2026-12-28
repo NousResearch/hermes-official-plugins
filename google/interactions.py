@@ -463,6 +463,8 @@ def _token(source: dict[str, Any]) -> Optional[str]:
 
 
 def _on_error(event: dict[str, Any], model: str, state: StreamState) -> list[Any]:
+    if state.hop_done and state.status != "requires_continuation":
+        return []  # the finish chunk already went out: a late error cannot undo a finished reply
     raise interaction_error(event.get("error"), fallback="Gemini stream error")
 
 

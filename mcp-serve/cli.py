@@ -13,7 +13,7 @@ def setup_cli(parser) -> None:
     parser.add_argument(
         "--tools-only", action="store_true",
         help="Expose ONLY Hermes' own tool face (web, vision, image generation, skills and TTS) "
-             "and none of the messaging, conversation or approval bridge tools. Implies --tools.")
+             "and none of the messaging or conversation bridge tools. Implies --tools.")
     parser.add_argument(
         "--accept-hooks", action="store_true",
         help="With --tools or --tools-only: run the shell hooks in config.yaml without the first-use "

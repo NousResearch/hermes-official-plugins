@@ -457,6 +457,85 @@ def drop_message_breakpoints(payload):
         return payload
 
 
+# Hermes's per-session tail appended to the flat `--system-prompt-file` text (agent/system_prompt.py
+# and agent/turn_context.py): start date or timeless timezone/session trailer, runtime environment
+# with per-workspace cwd, and API-time ephemeral session context. Keeping them inside native's
+# single marked system block invalidates the entire system prompt cache across sessions, channels,
+# and workspaces.
+_SYSTEM_MIN_PREFIX_CHARS = 1024
+_SYSTEM_ENV_HEADING = '\n\n# Hermes runtime environment\n'
+_SYSTEM_ENV_END = '\n\n<!-- End Hermes runtime environment -->'
+_SYSTEM_CTX_HEADING = '\n\n## Current Session Context\n'
+_SYSTEM_TS_WINDOW_CHARS = 2048
+_SYSTEM_TIMESTAMP_END = re.compile(
+    r"\n\n(?:Conversation started: [^\n]+(?:\nToday's date \(as of [^\n]+)?|Timezone: [^\n]+)"
+    r'(?:\n(?:Session ID|Model|Provider|Platform): [^\n]+)*\Z'
+)
+
+
+def _preceding_system_timestamp(text, end_pos):
+    window_start = max(0, end_pos - _SYSTEM_TS_WINDOW_CHARS)
+    match = _SYSTEM_TIMESTAMP_END.search(text[window_start:end_pos])
+    return window_start + match.start() if match else None
+
+
+def _system_tail_cut(text):
+    end_marker = text.rfind(_SYSTEM_ENV_END)
+    env_pos = text.rfind(_SYSTEM_ENV_HEADING, 0, end_marker) if end_marker != -1 else -1
+    if env_pos == -1:
+        env_pos = text.rfind(_SYSTEM_ENV_HEADING)
+    if env_pos != -1:
+        ts_pos = _preceding_system_timestamp(text, env_pos)
+        cut = ts_pos if ts_pos is not None else env_pos
+    else:
+        ctx_pos = text.rfind(_SYSTEM_CTX_HEADING)
+        if ctx_pos != -1:
+            ts_pos = _preceding_system_timestamp(text, ctx_pos)
+            cut = ts_pos if ts_pos is not None else ctx_pos
+        else:
+            cut = _preceding_system_timestamp(text, len(text))
+    if cut is not None and cut >= _SYSTEM_MIN_PREFIX_CHARS and text[:cut].strip() and text[cut:].strip():
+        return cut
+    return None
+
+
+def split_system_breakpoint(payload):
+    """Move ``system[-1]``'s ``cache_control`` ahead of Hermes's per-session tail.
+
+    Native passes ``--system-prompt-file`` as one marked text block at ``body['system'][-1]``,
+    placing its ``cache_control`` after the per-session footer (date or timeless timezone/session
+    trailer, workspace cwd, channel/user context). Splitting that block into
+    ``[static (marked), dynamic (unmarked)]`` keeps the large static prefix cacheable across
+    sessions without adding a breakpoint (``MAX_BREAKPOINTS`` unchanged) or altering prompt text
+    (``prefix + suffix == original``). Only ``system[-1]`` is eligible, so already-split payloads
+    are strictly idempotent even when static prose quotes footer headings, and short or
+    unexpectedly shaped payloads forward unchanged."""
+    try:
+        body = json.loads(payload)
+        if not isinstance(body, dict):
+            return payload
+        system = body.get('system')
+        if not isinstance(system, list) or not system:
+            return payload
+        block = system[-1]
+        if not (isinstance(block, dict) and block.get('type') == 'text'
+                and isinstance(block.get('text'), str)
+                and isinstance(block.get('cache_control'), dict)
+                and set(block) <= {'type', 'text', 'cache_control'}):
+            return payload
+        text = block['text']
+        cut = _system_tail_cut(text)
+        if cut is None:
+            return payload
+        system[-1:] = [
+            {'type': 'text', 'text': text[:cut], 'cache_control': block['cache_control']},
+            {'type': 'text', 'text': text[cut:]},
+        ]
+        return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return payload
+
+
 def stream_tool_input(payload):
     """Ask the API to stream every tool's arguments as the model writes them (``eager_input_streaming``).
 
@@ -1025,6 +1104,7 @@ class Handler(BaseHTTPRequestHandler):
                 gate.unrestored = str(exc)
             payload = stable_request_context(payload, gate.queried)
             payload = pin_message_breakpoint(payload, gate.queried)
+            payload = split_system_breakpoint(payload)
             if gate.eager:
                 payload = stream_tool_input(payload)
             target = gate.upstream

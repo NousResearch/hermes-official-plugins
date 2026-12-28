@@ -325,7 +325,9 @@ def test_parse_show_sample(rl):
 def test_parse_show_matches_the_plugins_own_formatter(rl):
     """Keeps the parser in step with ``store.describe``, the code that prints ``--show``."""
     from advanced_delegation_plugin import store
-    section = {"backend": "model_map", "backends": {"model_map": {"options": OPTIONS, "default": "standard"}}}
+    # A tool cap and a brief are printed too, and are not what the route runs on.
+    options = [{**option, "toolsets": ["file", "web"], "instructions": "Be brief."} for option in OPTIONS]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": options, "default": "standard"}}}
     assert [r["fingerprint"] for r in rl.parse_show(store.describe(section))] == EXPECTED
     with pytest.raises(ValueError, match="Model routes mode"):
         rl.parse_show(store.describe({"backend": "default"}))

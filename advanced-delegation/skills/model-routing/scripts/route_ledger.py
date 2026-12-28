@@ -176,7 +176,8 @@ def parse_show(text: str, warnings: Optional[List[str]] = None) -> List[Dict[str
 
     Layout (advanced-delegation ``store.describe``): a ``  Model routes (N)...:`` header, then per route
     a 4-space-indented ``name  description`` line and a deeper-indented
-    ``provider-or-url · model [· reasoning X] [· tier] [· daybreak]  [(default)]`` line. Malformed
+    ``provider-or-url · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]  [(default)]``
+    line; the tool cap and the brief are not part of what a route runs on. Malformed
     routes are skipped and reported in *warnings*, as in ``parse_options_json``."""
     warnings = [] if warnings is None else warnings
     lines = text.replace("\r\n", "\n").split("\n")
@@ -204,7 +205,8 @@ def parse_show(text: str, warnings: Optional[List[str]] = None) -> List[Dict[str
             parts = _SEP.split(summary)
             extras = parts[2:]
             effort = next((p.split(None, 1)[1] for p in extras if p.startswith("reasoning ") and " " in p), "")
-            tier = next((p for p in extras if not p.startswith("reasoning ") and p != "daybreak"), "")
+            tier = next((p for p in extras if not p.startswith(("reasoning ", "tools ", "role ")) and p != "daybreak"
+                         and p != "brief"), "")
             seen += 1
             if not _NAME_RE.match(pending[0]):
                 warnings.append(_malformed(seen, pending[0], "invalid name"))

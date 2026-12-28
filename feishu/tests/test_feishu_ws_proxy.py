@@ -59,9 +59,12 @@ def _two_edges(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
-@pytest.mark.parametrize("value", [PROXY, "127.0.0.1:7890"])
-async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    _env(monkeypatch, HTTPS_PROXY=value)
+@pytest.mark.parametrize("env", [
+    {"HTTPS_PROXY": PROXY}, {"HTTPS_PROXY": "127.0.0.1:7890"}, {"ALL_PROXY": PROXY}, {"all_proxy": "127.0.0.1:7890"},
+    {"HTTPS_PROXY": PROXY, "ALL_PROXY": "socks5://127.0.0.1:7891"},
+])
+async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    _env(monkeypatch, **env)
     _two_edges(monkeypatch)
     dials: list[dict[str, Any]] = []
     client_mod = _install(monkeypatch, dials)
@@ -73,6 +76,7 @@ async def test_proxy_env_replaces_the_sdk_proxy_none(monkeypatch: pytest.MonkeyP
 
 @pytest.mark.parametrize("env", [
     {}, {"HTTPS_PROXY": PROXY, "NO_PROXY": "feishu.cn"}, {"HTTPS_PROXY": "socks5://127.0.0.1:7891"},
+    {"ALL_PROXY": PROXY, "NO_PROXY": "feishu.cn"}, {"ALL_PROXY": "socks5://127.0.0.1:7891"},
 ])
 async def test_direct_dial_and_ip_failover_stay_when_no_usable_proxy(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, str],

@@ -187,6 +187,17 @@ _DEFAULT_TEMPLATE = "[Home Assistant] {name} ({entity_id}): changed from '{old}'
 _TRIGGERED = ("cleared", "triggered")  # binary_sensor wording, indexed by ``state == "on"``
 
 
+
+_TRANSIENT_STATES = ("unknown", "unavailable")
+
+
+def _is_transient_state_change(old_state: Any, new_state: Any) -> bool:
+    """True when either side of a state_changed event is literally ``unknown`` or ``unavailable``."""
+    old_val = old_state.get("state") if isinstance(old_state, dict) else None
+    new_val = new_state.get("state") if isinstance(new_state, dict) else None
+    return old_val in _TRANSIENT_STATES or new_val in _TRANSIENT_STATES
+
+
 class HomeAssistantAdapter(BasePlatformAdapter):
     """``state_changed`` -> MessageEvents with domain/entity filtering and per-entity cooldowns.
 
@@ -755,6 +766,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         if (entity_id.startswith("zone.") and not event_data.get("old_state")
                 and (event_data.get("new_state") or {}).get("state") == "0"):
             return  # HA creating the zone (every zone, on each HA start), not someone leaving it
+        if _is_transient_state_change(event_data.get("old_state"), event_data.get("new_state")):
+            return
         now = time.time()
         if (now - self._last_event_time.get(entity_id, 0)) < self._cooldown_seconds:
             return

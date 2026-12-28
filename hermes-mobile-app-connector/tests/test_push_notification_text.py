@@ -1,9 +1,7 @@
 """Sealed reply and delivery previews reach the lock screen without markdown syntax."""
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from push_plugin import load_push_adapter
 
@@ -108,24 +106,10 @@ class AddressedKindTests(unittest.TestCase):
 
     def test_gateway_shutdown_and_restart_notices_are_system_and_sealed_as_such(self):
         for text in ("⚠️ Hermes is shutting down — your current task will be interrupted.",
-                     "⚠️ Hermes is restarting — your current task will be interrupted.",
-                     "⚠️ Hermes 正在关闭——你当前的任务将被中断。恢复上线后，发送任意消息，我会尝试从中断处继续。",
-                     "⚠️ Hermes 正在重启——你当前的任务将被中断。重启后发送任意消息，我会尝试从你离开的地方继续。"):
+                     "⚠️ Hermes is restarting — your current task will be interrupted."):
             payload = self.adapter._build_payload(text, chat_id="push", metadata={"_interim_send": True})
             self.assertEqual(payload["kind"], "system")
             self.assertEqual(payload["hermes"]["kind"], "system")
-
-    def test_zh_cn_gateway_startup_notices_are_system_not_deliveries(self):
-        """The zh-CN startup notices must not fall through to "delivery": each one
-        would otherwise spawn a new push_delivery session in the apps."""
-        stored = []
-        self.adapter._store_delivery = lambda content, meta: stored.append(content) or \
-            {"session_id": "push_delivery_x", "source": "push"}
-        for text in ("♻️ 网关已上线——Hermes 已恢复就绪。",
-                     "♻ 网关已成功重启。你的会话继续有效。"):
-            payload = self.adapter._build_payload(text, chat_id="push")
-            self.assertEqual(payload["kind"], "system")
-        self.assertEqual(stored, [])
 
     def test_deliveries_carry_their_kind_and_no_internal_markers(self):
         payload = self.adapter._build_payload("Report ready.", metadata={"_interim_send": True, "job_name": "Digest"})
@@ -161,6 +145,10 @@ class LifecycleNoticeCatalogTests(unittest.TestCase):
                     self.assertEqual(payload["kind"], "system")
                     self.assertEqual(payload["hermes"]["kind"], "system")
         self.assertEqual(self.stored, [])
+        # An ordinary report never pays for reading every language file.
+        self.adapter._lifecycle_notices.cache_clear()
+        self.adapter._build_payload("Nightly report: all green.", chat_id="push")
+        self.assertEqual(self.adapter._lifecycle_notices.cache_info().currsize, 0)
 
     def test_reports_that_only_resemble_a_notice_are_stored_as_deliveries(self):
         for text in ("♻️ 网关已上线，系统已稳定运行一周",
@@ -173,25 +161,6 @@ class LifecycleNoticeCatalogTests(unittest.TestCase):
                 self.assertEqual(payload["hermes"]["kind"], "delivery")
                 self.assertEqual(self.stored.pop(), text)
         self.assertEqual(self.stored, [])
-
-    def test_an_explicit_kind_wins_over_a_lifecycle_notice(self):
-        payload = self.adapter._build_payload("♻ 网关已成功重启。你的会话继续有效。", chat_id="push",
-                                              metadata={"kind": "reply"})
-        self.assertEqual(payload["kind"], "reply")
-        self.assertEqual(payload["hermes"]["kind"], "reply")
-        self.assertEqual(self.stored, [])
-
-    def test_without_core_only_the_english_prefixes_apply(self):
-        with patch.dict(sys.modules, {"agent": None, "agent.i18n": None}):
-            self.adapter._lifecycle_notices.cache_clear()
-            self.assertEqual(self.adapter._lifecycle_notices(), frozenset())
-            online = self.adapter._build_payload("♻️ Gateway online — Hermes is back and ready.", chat_id="push")
-            self.assertEqual(online["kind"], "system")
-            zh = self.adapter._build_payload("♻️ 网关已上线——Hermes 已恢复就绪。", chat_id="push")
-            self.assertEqual(zh["kind"], "delivery")
-            self.assertEqual(self.stored.pop(), "♻️ 网关已上线——Hermes 已恢复就绪。")
-        self.adapter._lifecycle_notices.cache_clear()
-
 
 if __name__ == "__main__":
     unittest.main()

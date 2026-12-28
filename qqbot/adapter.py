@@ -788,7 +788,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # first and is gated as a non-@, the @-event must still start the turn, not count as a
         # duplicate, so the full event is marked here, before its first await.
         if (event_type == GROUP_MESSAGE_CREATE and msg_id not in self._seen_message_ids
-                and not self._addresses_bot(event_type, d)):
+                and self._requires_mention(str(d.get("group_openid", ""))) and not self._addresses_bot(event_type, d)):
             self._gated_group_ids[msg_id] = str(d.get("group_openid", ""))
             while len(self._gated_group_ids) > DEDUP_MAX_SIZE:
                 self._gated_group_ids.popitem(last=False)
@@ -1051,11 +1051,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if author.get("bot"):
             return
         mentioned = self._addresses_bot(event_type, d)
-        require_mention = resolve_require_mention(
-            group_openid, global_default=self._group_require_mention,
-            per_group=self._group_mode_overrides,
-            runtime_overrides=self._group_mode_runtime_overrides)
-        if require_mention and not mentioned:
+        if self._requires_mention(group_openid) and not mentioned:
             if msg_id not in self._gated_group_ids:
                 return  # its @-event already claimed it while this task was waiting
             self._group_context.record(
@@ -1077,6 +1073,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             user_name=(str(author.get("member_nickname", "")).strip()
                        or str(author.get("username", "")).strip() or None), chat_type="group",
             channel_context=channel_context)
+
+    def _requires_mention(self, group_openid: str) -> bool:
+        return resolve_require_mention(
+            group_openid, global_default=self._group_require_mention,
+            per_group=self._group_mode_overrides,
+            runtime_overrides=self._group_mode_runtime_overrides)
 
     def _addresses_bot(self, event_type: str, d: dict[str, Any]) -> bool:
         return detect_mentioned(event_type, d, str(d.get("content", "")), self._app_id)

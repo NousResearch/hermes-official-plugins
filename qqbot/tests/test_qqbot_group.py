@@ -211,3 +211,12 @@ class TestAtEventAfterGatedFullEvent:
 
         adapter.handle_message.assert_awaited_once()
         assert adapter._group_context.drain("g1") == []  # the answered line is not kept as context
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", [
+        ("GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"), ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE")])
+    async def test_always_mode_answers_the_two_copies_of_an_at_once(self, order):
+        adapter = _adapter(group_require_mention=False)
+        for event_type in order:
+            await adapter._on_message(event_type, _group("help", msg_id="7"))
+        adapter.handle_message.assert_awaited_once()

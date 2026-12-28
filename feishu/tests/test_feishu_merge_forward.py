@@ -46,6 +46,23 @@ def test_rest_children_expanded_in_order_with_senders():
     )
 
 
+def test_reply_to_merged_forward_uses_children_from_parent_lookup():
+    adapter = make_adapter_skeleton()
+    items = [
+        SimpleNamespace(msg_type="merge_forward", body=SimpleNamespace(content="{}")),
+        child("text", {"text": "approved"}, SimpleNamespace(id="ou_alice")),
+        child("text", {"text": "unrelated"}, parent="other"),
+    ]
+    adapter._client = Mock()
+    adapter._build_get_message_request = Mock(return_value=object())
+    adapter._run_blocking = AsyncMock(return_value=SimpleNamespace(
+        success=lambda: True, data=SimpleNamespace(items=items),
+    ))
+
+    assert asyncio.run(adapter._fetch_message_text("om_xxx")) == "[ou_alice] approved"
+    adapter._run_blocking.assert_awaited_once()
+
+
 def test_image_and_file_children_are_text_only():
     result, _ = extract([child("image", {"image_key": "img_secret"}),
                          child("file", {"file_key": "file_secret", "file_name": "report.pdf"})])

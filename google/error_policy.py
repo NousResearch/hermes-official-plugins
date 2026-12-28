@@ -51,6 +51,17 @@ def allowance_fallback_enabled() -> bool:
         value = value.get(segment) if isinstance(value, dict) else None
     return value is True
 
+
+def _in_background_call() -> bool:
+    """Whether this error belongs to one of Hermes' own background requests (titles, compression, ...). Core moves
+    those to the main model or any other provider with a key, not to ``fallback_providers``, and posts no notice."""
+    try:
+        from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT
+        return _RELAY_AUX_CALL_CONTEXT.get() is not None
+    except Exception:  # cannot tell: treat it as one, so nothing is spent without the notice
+        return True
+
+
 SHARED_ALLOWANCE_POOL = "google-ai-ultra-monthly"
 FLASH_LITE_POOL = SHARED_ALLOWANCE_POOL  # Backward-compatible alias; all release models share one pool.
 
@@ -1052,8 +1063,8 @@ def classify_profile_api_error(
 
     Ensures monthly allowance limits, plan eligibility rejections, region blocks, and unsupported
     models pause cleanly without blind retries or silent provider failover. The one exception is a
-    spent monthly allowance when the user opted in with ``fallback_on_allowance_limit`` (see
-    :func:`allowance_fallback_enabled`).
+    spent monthly allowance in a chat turn when the user opted in with ``fallback_on_allowance_limit``
+    (see :func:`allowance_fallback_enabled`).
     """
     details = getattr(error, "details", None)
     if isinstance(details, dict) and details.get("kind") and details.get("failover_reason"):
@@ -1070,7 +1081,7 @@ def classify_profile_api_error(
             "reason": details["failover_reason"],
             "retryable": bool(details.get("retryable", False)),
             "should_rotate_credential": bool(details.get("should_rotate_credential", False)),
-            "should_fallback": bool(details.get("should_fallback", False)),
+            "should_fallback": bool(details.get("should_fallback", False)) and not _in_background_call(),
             "error_context": context,
         }
 
@@ -1108,6 +1119,6 @@ def classify_profile_api_error(
         "reason": decision.failover_reason,
         "retryable": decision.retryable,
         "should_rotate_credential": decision.should_rotate_credential,
-        "should_fallback": decision.should_fallback,
+        "should_fallback": decision.should_fallback and not _in_background_call(),
         "error_context": context,
     }

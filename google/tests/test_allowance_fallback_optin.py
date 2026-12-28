@@ -69,6 +69,13 @@ def test_opt_in_lets_a_spent_allowance_walk_fallback_providers(monkeypatch):
     assert verdict["should_fallback"] is True
     assert verdict["reason"] == "rate_limit"
 
+    # A background request would go to the main model or any provider with a key, not to fallback_providers.
+    from agent.auxiliary_client import _relay_aux_call_scope
+    with _relay_aux_call_scope((), {"task": "title"}):
+        assert ep.classify_profile_api_error(error, status_code=429)["should_fallback"] is False
+        assert ep.classify_profile_api_error(
+            Exception(ALLOWANCE_BODY["error"]["message"]), status_code=429, body=ALLOWANCE_BODY)["should_fallback"] is False
+
     burst = ep.classify_google_error(
         429, {"error": {"code": "too_many_requests", "message": "Rate limit exceeded."}}, retry_after="5",
         model="gemini-4-neon",

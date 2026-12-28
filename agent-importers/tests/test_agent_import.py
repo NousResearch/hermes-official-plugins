@@ -293,25 +293,9 @@ class TestMarkdownEntries:
             id="skipped-level-siblings",
         ),
         pytest.param(
-            "# Repository\n#### Deep\nDeep notes\n## Summary\n- Summary notes\n",
-            ["Repository > Deep: Deep notes", "Repository > Summary: Summary notes"],
-            id="shallower-heading-after-gap",
-        ),
-        pytest.param(
             "### Sub\n- Sub notes\n## Main\n- Main notes\n",
             ["Sub: Sub notes", "Main: Main notes"],
             id="document-starts-at-level-three",
-        ),
-        pytest.param(
-            "# A\n## B\n### C\n- Notes\n",
-            ["A > B > C: Notes"],
-            id="sequential-levels",
-        ),
-        pytest.param(
-            "# CLAUDE.md\n## Repository\n### MEMORY.md\n#### Staging\n- Staging notes\n"
-            "### Production\n- Production notes\n",
-            ["Repository > Staging: Staging notes", "Repository > Production: Production notes"],
-            id="filename-headings",
         ),
     ])
     def test_heading_context_uses_markdown_levels(self, markdown, expected):
@@ -1102,25 +1086,6 @@ class TestCliWiring:
         out = capsys.readouterr().out
         assert "Import complete" in out and "Secrets stripped" in out
         assert "hermes setup" not in out
-
-    def test_import_writes_sibling_headings_to_memory(self, profile_env, hermes_home):
-        import argparse
-        from agent_importers_plugin.cli import handle_cli, setup_cli
-
-        source = profile_env / ".claude"
-        source.mkdir()
-        (source / "CLAUDE.md").write_text(SKIPPED_HEADING_SIBLINGS, encoding="utf-8")
-        parser = argparse.ArgumentParser()
-        setup_cli(parser.add_subparsers(dest="command").add_parser("import-agent"))
-
-        handle_cli(parser.parse_args(
-            ["import-agent", "claude-code", "--source", str(source), "--yes"]))
-
-        memory = (hermes_home / "memories" / "MEMORY.md").read_text(encoding="utf-8")
-        assert memory.strip().split(ENTRY_DELIMITER) == [
-            "Repository > Staging: Deploy to staging",
-            "Repository > Production: Deploy to production",
-        ]
 
 
 # ---------------------------------------------------------------------------

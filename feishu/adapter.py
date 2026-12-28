@@ -2087,11 +2087,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     raise
                 logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
                 response = await _send_plain(chunk)
-            if (
-                msg_type == "post"
-                and not self._response_succeeded(response)
-                and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
-            ):
+            if msg_type == "post" and self._is_post_rejection(response):
                 logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
                 response = await _send_plain(chunk)
             return self._finalize_send_result(response, "send failed")
@@ -2158,7 +2154,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         try:
             msg_type, payload = self._build_outbound_payload(content)
             result = await _update(msg_type, payload)
-            if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+            if msg_type == "post" and self._is_post_rejection(result.raw_response):
                 logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
                 result = await _update(
                     "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
@@ -4295,16 +4291,31 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]], caption: Optional[str],
         key_msg_type: str, key_payload: dict[str, str], media_tag: dict[str, str],
     ) -> Any:
-        """Send an uploaded image/file key: as a captioned ``post`` or as a bare key message."""
+        """Send an uploaded image/file key: as a captioned ``post`` or as a bare key message.
+
+        A refused captioned post goes out as the bare key message, then the caption as text.
+        """
+        async def _send(msg_type: str, payload: str) -> Any:
+            return await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+
         if caption:
-            msg_type = "post"
-            payload = self._build_media_post_payload(caption=caption, media_tag=media_tag)
-        else:
-            msg_type = key_msg_type
-            payload = json.dumps(key_payload, ensure_ascii=False)
-        return await self._feishu_send_with_retry(
-            chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
-        )
+            response = await _send("post", self._build_media_post_payload(caption=caption, media_tag=media_tag))
+            if not self._is_post_rejection(response):
+                return response
+            logger.warning("[Feishu] Captioned post rejected by API; sending the attachment and caption separately")
+        response = await _send(key_msg_type, json.dumps(key_payload, ensure_ascii=False))
+        if caption and self._response_succeeded(response):
+            # The attachment is on screen: a caption failure must not make the caller send it again.
+            try:
+                sent = await _send("text", json.dumps({"text": _strip_markdown_to_plain_text(caption)}, ensure_ascii=False))
+                error = "" if self._response_succeeded(sent) else f"[{getattr(sent, 'code', '?')}] {getattr(sent, 'msg', '')}"
+            except Exception as exc:
+                error = describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc)
+            if error:
+                logger.error("[Feishu] Attachment delivered but its caption was not: %s", error)
+        return response
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
         """Fetch the newest message_id in a thread, for reply-based routing."""
@@ -4421,6 +4432,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     @staticmethod
     def _response_succeeded(response: Any) -> bool:
         return bool(response and getattr(response, "success", lambda: False)())
+
+    @classmethod
+    def _is_post_rejection(cls, response: Any) -> bool:
+        """Feishu refused a ``post`` payload: the format message, or the generic field-validation code
+        (99992402, "field validation failed"). Topic routing with that code is settled in the retry helper."""
+        return not cls._response_succeeded(response) and (
+            getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE
+            or bool(_POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or "")))
+        )
 
     @staticmethod
     def _extract_response_field(response: Any, field_name: str) -> Any:

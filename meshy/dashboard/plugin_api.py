@@ -1127,7 +1127,9 @@ def task_state(task: str):
     if not key:
         raise HTTPException(status_code=400, detail="no Meshy API key")
     row = _task(task, key)
-    status = str(row.get("status") or "")
+    status = row.get("status")
+    if not isinstance(status, str) or not status.strip():
+        raise HTTPException(status_code=502, detail="Meshy task response lacks a status")
     error = row.get("task_error") if isinstance(row.get("task_error"), dict) else {}
     urls = _result_urls(row) if status == "SUCCEEDED" else {}
     view = _viewable_format(urls)
@@ -1224,7 +1226,10 @@ def active(tasks: str = ""):
             continue
         if str(row.get("type") or ""):  # the record's own type, whatever kind the caller guessed
             kind = _TYPE_ENDPOINT.get(str(row["type"]), str(row["type"]))
-        if row.get("status") in _ACTIVE_STATUSES:
+        status = row.get("status")
+        if not isinstance(status, str) or not status.strip():
+            failed.append(task_id)  # An incomplete poll must not remove the task from the watch list.
+        elif status in _ACTIVE_STATUSES:
             running.append(_active_row(kind, task_id, row))
         else:
             done.append(task_id)

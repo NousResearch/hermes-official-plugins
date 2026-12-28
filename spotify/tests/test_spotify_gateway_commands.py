@@ -77,6 +77,11 @@ def test_nowplaying_is_one_line_with_device_and_progress(client):
     assert cmds.nowplaying() == "▶ Blackbird — The Beatles · 0:42 / 9:22 · Kitchen Sonos"
 
 
+def test_nowplaying_distinguishes_a_paused_track_from_active_playback(client):
+    client.response = {"item": TRACK, "progress_ms": 42000, "is_playing": False}
+    assert cmds.spotify_command("np") == "⏸ Blackbird — The Beatles · 0:42 / 9:22"
+
+
 def test_nowplaying_without_a_device_or_track(client):
     client.response = {"item": TRACK, "progress_ms": 0}
     assert cmds.nowplaying() == "▶ Blackbird — The Beatles · 0:00 / 9:22"

@@ -90,7 +90,8 @@ def nowplaying() -> str:
     if not out.get("item"):
         return NOT_PLAYING
     device = (out.get("device") or {}).get("name")
-    line = f"▶ {_title(out['item'])} · {_clock(out.get('progress_ms'))} / {_clock(out['item'].get('duration_ms'))}"
+    indicator = "⏸" if out.get("is_playing") is False else "▶"
+    line = f"{indicator} {_title(out['item'])} · {_clock(out.get('progress_ms'))} / {_clock(out['item'].get('duration_ms'))}"
     return f"{line} · {device}" if device else line
 
 

@@ -79,9 +79,10 @@ config_schema:
       Empty, invalid, 0 or above 100 means 100 (refuse only once extra usage has started).
   plan_history_days:
     type: int
-    default: 30
-    label: Days of plan-limit history to keep
+    default: 0
+    label: Days of plan-limit history to keep (0 = off)
     description: >-
+      Off by default. Set for example 30 to keep how your plan limits moved, for your own charts or scripts.
       Claude Code reports the account's 5-hour and weekly plan windows with every request. Each change is appended
       to plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl in this profile's Hermes home: the
       time, a one-way hash of the Claude login, each window's utilization, reset and status, and the extra-usage

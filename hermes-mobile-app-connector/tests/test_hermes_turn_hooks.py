@@ -184,6 +184,16 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertEqual(self.cron_notifications("local"), ["delivery"])
 
     @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
+    def test_an_inbox_job_reaches_the_phone_unless_inbox_is_a_quiet_target(self):
+        """Hermes files jobs made in a Desktop chat in the Inbox, which the phone does not show: they
+        push by default, and listing ``inbox`` holds back only the jobs that go nowhere else."""
+        self.assertEqual(self.cron_notifications("inbox"), ["delivery"])
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config.write_text(config.read_text() + "platforms:\n  push:\n    quiet_cron_deliveries: [inbox]\n")
+        self.assertEqual(self.cron_notifications("inbox"), [])
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+
+    @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
     def test_a_cron_run_that_cron_delivers_to_push_by_a_routing_token_notifies_once(self):
         from cron.scheduler_delivery import _resolve_delivery_targets
         # "all" reaches every platform with a home channel, and push always has one; "origin"

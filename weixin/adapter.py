@@ -357,13 +357,13 @@ class TypingTicketCache:
 
     def get(self, user_id: str) -> Optional[str]:
         entry = self._cache.get(user_id)
-        if entry and time.time() - entry[1] < self._ttl_seconds:
+        if entry and time.monotonic() - entry[1] < self._ttl_seconds:
             return entry[0]
         self._cache.pop(user_id, None)
         return None
 
     def set(self, user_id: str, ticket: str) -> None:
-        self._cache[user_id] = (ticket, time.time())
+        self._cache[user_id] = (ticket, time.monotonic())
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:

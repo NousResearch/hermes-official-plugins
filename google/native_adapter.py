@@ -997,6 +997,8 @@ class GeminiNativeClient:
                             resume, sends = token, 0 if token else sends
                         yield from chunks
             except httpx.HTTPError as exc:
+                if finished:
+                    return  # The terminal chunk was already delivered; a trailing disconnect cannot undo it.
                 if not resume or sends >= _MAX_TOKEN_SENDS:  # nothing committed to resume from: retry from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", exc)

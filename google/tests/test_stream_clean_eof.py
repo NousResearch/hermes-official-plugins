@@ -215,3 +215,36 @@ def test_error_after_the_finish_reason_does_not_fail_the_reply():
     chunks = list(_client_for_streams([payload]).chat.completions.create(
         model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True))
     assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["after-stop", "before-stop"])
+def test_transport_error_only_fails_before_generate_content_stop(finished):
+    candidate = {"content": {"parts": [{"text": "answer"}]}}
+    event = {"candidates": [candidate]}
+    if finished:
+        candidate["finishReason"] = "STOP"
+        event["usageMetadata"] = {"candidatesTokenCount": 1}
+
+    class DroppedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield _sse_bytes([event])
+            raise httpx.ReadError("connection reset after the last frame")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":streamGenerateContent")
+        return httpx.Response(200, stream=DroppedStream())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = GeminiClient(api_key="dummy", http_client=http_client)
+        stream = client.chat.completions.create(
+            model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True)
+        assert next(stream).choices[0].delta.content == "answer"
+        if not finished:
+            with pytest.raises(GeminiAPIError, match="connection reset") as raised:
+                next(stream)
+            assert raised.value.code == "gemini_stream_error"
+            return
+
+        finish, = list(stream)
+        assert finish.choices[0].finish_reason == "stop"
+        assert finish.usage.completion_tokens == 1

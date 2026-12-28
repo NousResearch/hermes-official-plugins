@@ -61,7 +61,7 @@ def test_tools_mode_dispatches_through_handle_function_call(real_tools):
 
 
 def test_tools_only_mode_serves_the_face_without_the_bridge(real_tools):
-    """--tools-only: the curated Hermes tools, none of the ten messaging/approval bridge tools."""
+    """--tools-only: the curated Hermes tools, none of the messaging bridge tools."""
     server = bridge.create_mcp_server(tools_only=True)
     listed = _listed(server)
     with_bridge = _listed(bridge.create_mcp_server(event_bridge=bridge.EventBridge(), include_tools=True))

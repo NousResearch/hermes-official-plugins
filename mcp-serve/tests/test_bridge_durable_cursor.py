@@ -81,22 +81,6 @@ def test_wait_answers_a_restarted_client_from_state_db(state):
     assert event is not None and event["content"] == "missed"
 
 
-def test_approvals_never_overtake_a_later_message(state):
-    bridge = _launch()
-    state.append_message("s1", role="user", content="m1")
-    bridge._poll_once(state)
-    for approval_id in ("a1", "a2"):
-        bridge._pending_approvals[approval_id] = {"id": approval_id, "session_key": "agent:main:telegram:dm:one"}
-        bridge.respond_to_approval(approval_id, "deny")
-    state.append_message("s1", role="assistant", content="m2")
-    bridge._poll_once(state)
-
-    seen, _ = _drain(bridge, 0)
-    assert [e.get("content") or e["approval_id"] for e in seen] == ["m1", "a1", "a2", "m2"]
-    cursors = [e["cursor"] for e in seen]
-    assert cursors == sorted(set(cursors))
-
-
 def test_a_message_committed_during_a_poll_is_not_skipped(state, monkeypatch):
     """The poll reads one conversation at a time. A commit to an already-read conversation
     gets a lower id than a later commit to a conversation read afterwards; delivering the

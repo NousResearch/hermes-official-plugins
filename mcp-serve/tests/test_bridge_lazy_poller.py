@@ -114,12 +114,12 @@ def test_first_events_call_alone_returns_post_launch_messages(fake_state, monkey
         b.stop()
 
 
-def test_events_tools_start_the_poller_and_approval_tools_do_not(fake_state):
+def test_events_tools_start_the_poller_and_other_tools_do_not(fake_state):
     b = _bridge()
     b.prime()
     h = B._ToolHandlers(b)
     try:
-        h.permissions_list_open()
+        h.channels_list()
         assert b._thread is None
         h.events_poll()
         assert b._running and b._thread.is_alive()

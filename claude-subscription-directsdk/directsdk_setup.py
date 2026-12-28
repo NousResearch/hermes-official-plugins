@@ -1307,7 +1307,7 @@ def fetch_usage(command=None, env=None, timeout=8, login=None):
     if limits is not None:
         key = extra_usage.account_key(child)
         extra_usage.observe_usage(key, limits, threshold=extra_usage.reserve_percent(_setting))
-        extra_usage.share(key, _setting)  # a limit that reset early also lifts the refusal in the other processes
+        extra_usage.share(key, _setting)  # a limit that reset early: the other processes check again too
     return limits, reason
 
 

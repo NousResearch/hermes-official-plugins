@@ -1,7 +1,9 @@
 """Extra-usage policy (#43): what a turn does when the Claude account has spilled past its plan limits
 into paid extra usage. Per profile (`extra_usage` setting), state in memory per process, keyed by the
 account a child signs in with. Under ``ask``/``stop`` the profile's processes (gateway, Desktop, CLI, cron)
-also share it: a small file per login, named by a one-way hash (#398).
+also tell each other: a small file per login, named by a one-way hash (#398). Another process's answer only
+makes this one ask Claude Code again (a free usage check). It never stands in for the check, since the plan can fill up
+or another account can sign in to the same folder in between.
 
 Modes: ``allow`` (do nothing), ``notify`` (default: warn once per limit window when native reports
 ``isUsingOverage``), ``ask`` (refuse until the user allows this window), ``stop`` (refuse until the
@@ -162,14 +164,17 @@ def share(key, setting):
 
 
 def _adopt_shared(key):
-    """Take over the answer another of the profile's processes published, when it is newer than this process's own."""
+    """Take over a refusal another of the profile's processes published, or its end, when it is newer than this
+    process's own answer. It is marked ``unverified``: ``admit`` asks Claude Code before acting on it."""
     path = _shared_path(key)
     try:
         shared = json.loads(path.read_text(encoding="utf-8")) if path else None
         newer = isinstance(shared, dict) and shared.keys() == _FIELDS and shared["observed_at"] <= time.time()
         with _lock:
-            if newer and shared["observed_at"] > _state.get(key, {}).get("observed_at", 0):
-                _state[key] = shared
+            own = _state.get(key, {})
+            if newer and shared["observed_at"] > own.get("observed_at", 0) \
+                    and (shared["using_overage"] or own.get("using_overage")):
+                _state[key] = {**shared, "unverified": True}
     except (OSError, ValueError, TypeError):
         pass  # none yet, or not one of ours
 
@@ -291,6 +296,8 @@ def observe_usage(key, limits, threshold=100.0):
     using, resets_at, window = _spilling_window(windows, overage_allowed, threshold)
     known = _standing(key) if overage_allowed and not using else None
     if known and _any_limit_full(limits):
+        with _lock:
+            _state[key] = {name: known[name] for name in _FIELDS} | {"observed_at": time.time()}
         return True, known["resets_at"]  # spilling on one model's own limit, which the account-wide windows do not show
     _record(key, using, resets_at, window=window, raw_using=False,
             overage_allowed=overage_allowed, windows=windows, full_snapshot=True, threshold=threshold)
@@ -345,7 +352,7 @@ def admit(key, setting, probe):
     with _lock:
         known = _state.get(key)
     decision = None
-    if known is not None:
+    if known is not None and not known.get("unverified"):
         candidate = _evaluate_cached(known, reserve)
         if candidate is not None:
             observed_at = known.get("observed_at")

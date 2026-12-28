@@ -132,6 +132,15 @@ def test_upload_cover_preserves_phone_photo_orientation(monkeypatch):
         assert uploaded.getpixel((20, 60))[0] > 245
 
 
+@pytest.mark.parametrize("image_format", ["PNG", "WEBP"])
+def test_a_readable_image_with_damaged_orientation_data_is_accepted(image_format):
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buffer, format=image_format, exif=b"Exif\x00\x00damaged")
+    assert spotify_cover.encode_cover_jpeg(buffer.getvalue())
+
+
 def test_upload_cover_puts_the_base64_body(monkeypatch):
     client = _FakeClient()
     payload = base64.b64encode(_png()).decode("ascii")

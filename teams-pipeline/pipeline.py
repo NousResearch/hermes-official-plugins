@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
+from html import unescape
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -528,7 +530,32 @@ def _parse_summary_json(content: str) -> dict[str, Any]:
         "confidence_notes": str(payload.get("confidence_notes") or "").strip()}
 
 
+_VTT_TIMESTAMP = r"(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}"
+_VTT_TIMING_LINE = re.compile(rf"{_VTT_TIMESTAMP}[ \t]+-->[ \t]+{_VTT_TIMESTAMP}(?:[ \t]|$)")
+
+
+def _transcript_for_heuristic_summary(text: str) -> str:
+    """Render WebVTT cues for the line-based summary; leave plain STT text alone."""
+    vtt = text.removeprefix("\ufeff")
+    if not re.match(r"^WEBVTT(?:[ \t\r\n]|$)", vtt):
+        return text
+    blocks = re.split(r"\n[ \t]*\n", vtt.replace("\r\n", "\n").replace("\r", "\n"))
+    cues = []
+    for block in blocks[1:]:  # Skip the WEBVTT header (and any header metadata).
+        lines = block.splitlines()
+        if not lines or re.match(r"^NOTE(?:[ \t]|$)", lines[0]) or lines[0] in {"STYLE", "REGION"}:
+            continue
+        for index, line in enumerate(lines[:2]):  # One optional cue identifier before timing.
+            if _VTT_TIMING_LINE.match(line):
+                spoken = unescape(re.sub(r"<[^>]*>", "", " ".join(lines[index + 1:]))).strip()
+                if spoken:
+                    cues.append(spoken)
+                break
+    return "\n".join(cues)
+
+
 def _heuristic_summary(transcript_text: str) -> dict[str, Any]:
+    transcript_text = _transcript_for_heuristic_summary(transcript_text)
     lines = [line.strip(" -*\t") for line in transcript_text.splitlines() if line.strip()]
     lowered = [line.lower() for line in lines]
     return {

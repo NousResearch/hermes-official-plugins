@@ -6,11 +6,9 @@ the history pre-rendered into ``msg_elements[].content``
 into ``text``, so a ``/status`` never started at offset 0, ``is_command()``
 failed, and the command was delivered to the agent as plain text.
 
-The block now rides in ``MessageEvent.channel_context`` instead, which core
+For a slash command the block now rides in ``MessageEvent.channel_context``, which core
 prepends only after slash-command dispatch.
 """
-
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -54,13 +52,17 @@ async def test_quoted_block_goes_to_channel_context_not_text(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_plain_message_has_no_channel_context(monkeypatch):
+@pytest.mark.parametrize("typed", ["", "what does this mean?"])
+async def test_quote_on_an_ordinary_message_stays_in_the_text(monkeypatch, typed):
+    """A quote-only @ (QQ sends ``content: " "``) must still start a turn, and a quote sent while
+    the agent is busy reaches it, because core steers only ``event.text`` into a running turn."""
     adapter = _adapter()
     captured = _capture(adapter, monkeypatch)
     await adapter._ingest(
-        {"message_type": 0, "content": "hi"}, "msg-2", "你好", None,
-        "2026-12-17T00:00:00Z", chat_id="grp-1", qq_chat_type="group",
-        user_id="m1", user_name="小明", chat_type="group")
+        {"message_type": 103, "msg_elements": [{"content": "=== 消息 1 ===\n[消息内容] 你好"}]},
+        "msg-2", typed, None, "2026-12-17T00:00:00Z",
+        chat_id="grp-1", qq_chat_type="group", user_id="m1", chat_type="group")
     event = captured["event"]
-    assert event.text == "你好"
+    assert "你好" in event.text
+    assert event.text.endswith(typed)
     assert event.channel_context is None

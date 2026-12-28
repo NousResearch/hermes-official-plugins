@@ -2071,6 +2071,23 @@ class TestSubagentTracing:
         assert spans[0].kw["metadata"]["child_subagent_id"] == "sub-1"
         assert "child-sess-1" in state.subagents
 
+    @pytest.mark.parametrize("status", ["failed", "error", "timeout", "completed"])
+    def test_subagent_failure_level(self, monkeypatch, status):
+        mod = self._fresh_plugin()
+        spans = []
+        self._state(mod, monkeypatch, "task:task-9:turn:turn-7", spans)
+        mod.on_subagent_start(parent_turn_id="turn-7", child_session_id="child-1")
+        mod.on_subagent_stop(parent_turn_id="turn-7", child_session_id="child-1", child_status=status)
+
+        span, = spans
+        assert span.ended
+        assert span.updates["metadata"]["status"] == status
+        if status == "completed":
+            assert "level" not in span.updates
+        else:
+            assert span.updates["level"] == "ERROR"
+            assert span.updates["status_message"] == status
+
     def test_stop_ends_span_and_records_outcome(self, monkeypatch):
         mod = self._fresh_plugin()
         spans = []

@@ -1469,7 +1469,7 @@ export function deleteScansCopy(count, running = 0) {
   const label = `${count} ${count === 1 ? 'scan' : 'scans'}`
   // The backend refuses a running scan, so the dialog says it stays.
   const stop = running > 0
-    ? ` ${running === 1 ? 'One of them is' : `${running} of them are`} still running and will be kept.`
+    ? ` ${running === 1 ? 'One other selected scan is' : `${running} other selected scans are`} still running and will be kept.`
     : ''
   return { title: `Delete ${label}?`, confirmLabel: `Delete ${label}`,
     description: `${stop.trim()}${stop ? ' ' : ''}Their findings, notes and downloads are removed. This cannot be undone.` }
@@ -2008,7 +2008,8 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
     try {
       const result = await bulkTriage(ids, bulk.state, bulk.note)
       const failed = list(result.failed)
-      const changed = list(result.updated).length
+      const updated = new Set(list(result.updated))
+      const changed = ids.filter((id) => updated.has(id)).length
       const wanted = label(bulk.state).toLowerCase()
       setBulk({ state: bulk.state, note: bulk.note, busy: false,
         error: failed.length ? `${failed.length} could not be changed: ${failed[0].error}` : null,
@@ -2025,9 +2026,14 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
   // Ask first, in the host's ConfirmDialog; the backend keeps open scans, and the dialog
   // says how many of the picked ones that is.
   const askRemove = () => {
-    const ids = pickedIds
-    if (!ids.length || removal.busy) return
-    const running = rows.filter((row) => ids.includes(scanId(row)) && RUNNING.includes(row.status)).length
+    if (!pickedIds.length || removal.busy) return
+    // Freeze the eligible IDs now: a running scan can finish while the dialog is open.
+    const ids = rows.filter((row) => pickedIds.includes(scanId(row)) && !RUNNING.includes(row.status)).map(scanId)
+    const running = pickedIds.length - ids.length
+    if (!ids.length) {
+      setRemoval({ busy: false, error: 'All selected scans are running. Stop them before deleting.', result: null })
+      return
+    }
     setConfirming({ ids, running })
   }
   const finishRemove = (ids, result) => {

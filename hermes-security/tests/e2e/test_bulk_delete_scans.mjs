@@ -172,21 +172,32 @@ test('confirming sends the picked ids and the count, then reports the outcome', 
   assert.match(env.notice.message, /2 scans deleted/)
 })
 
-test('Delete counts the running scans and the dialog says they are kept', () => {
+test('an all-running selection does not open a delete dialog', () => {
   reset()
-  env.fixtures['/scans'] = { items: [{ ...scan('scan_run', 'billing', 'standard', 'running') }], total: 1 }
-  const tree = scanView({ picked: ['scan_run'] })
-  button(tree, 'Delete 1').props.onClick()
-  assert.deepEqual(env.writes.at(-1), { ids: ['scan_run'], running: 1 })
-  const confirm = dialog(scanView({ picked: ['scan_run'], confirming: { ids: ['scan_run'], running: 1 } }))
-  assert.equal(confirm.props.title, 'Delete 1 scan?')
-  assert.match(confirm.props.description, /^One of them is still running and will be kept\./)
+  env.fixtures['/scans'].items[0].status = 'running'
+  button(scanView({ picked: ['scan_one'] }), 'Delete 1').props.onClick()
+  assert.match(env.writes.at(-1).error, /All selected scans are running/)
+  assert.equal(env.calls.length, 0)
+})
+
+test('a scan promised to be kept can finish before confirmation', async () => {
+  reset()
+  const picked = ['scan_one', 'scan_two']
+  env.fixtures['/scans'].items[1].status = 'running'
+  button(scanView({ picked }), 'Delete 2').props.onClick()
+  const confirming = env.writes.at(-1)
+  env.fixtures['/scans'].items[1].status = 'completed'
+  const confirm = dialog(scanView({ picked, confirming }))
+  assert.match(confirm.props.description, /will be kept/)
+  await confirm.props.onConfirm()
+  assert.deepEqual(env.calls.at(-1).options.body, { scanIds: ['scan_one'], confirm: 1 })
+  assert.deepEqual(env.fixtures['/scans'].items.map((s) => s.scanId), ['scan_two', 'scan_three'])
 })
 
 test('the dialog counts how many in the batch are still running', () => {
   const copy = plugin.deleteScansCopy(3, 2)
   assert.equal(copy.title, 'Delete 3 scans?')
-  assert.match(copy.description, /^2 of them are still running and will be kept\./)
+  assert.match(copy.description, /^2 other selected scans are still running and will be kept\./)
   assert.equal(plugin.deleteScansCopy(1, 0).description.startsWith('Their findings'), true)
 })
 

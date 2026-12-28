@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- Hermes is told the moment Claude starts thinking, so the chat says "Thinking" instead of "Waiting for" until the summary arrives. Anthropic sends that summary only when the thinking is over, seconds later. Needs a Hermes version that reads the new mark; older ones behave as before.
+- Plan-limit history, off by default: with `plan_history_days` set, each change in the plan windows Claude Code reports with every request (5-hour and weekly use, resets, status, extra-usage state) is appended to `plugin-data/claude-subscription-directsdk/plan-limits/<UTC day>.jsonl` in the profile's Hermes home. The login is a one-way hash; no message text; nothing is sent anywhere (#868 by @curiouscleo).
 
 ## [0.5.12] - 2026-12-27
 

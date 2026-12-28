@@ -260,8 +260,9 @@ class GoogleAccountClient(GeminiNativeClient):
                     )
                     raise error_from_decision(decision) from exc
                 raise
-            except httpx.HTTPError as exc:  # nothing is stored to resume from: the turn is retried from the start
-                raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
+            except httpx.HTTPError as exc:
+                if not state.hop_done:  # nothing is stored to resume from: the turn is retried from the start
+                    raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
             if retry_auth:
                 continue
             if retry_delay is not None:

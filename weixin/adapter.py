@@ -353,17 +353,18 @@ class TypingTicketCache:
 
     def __init__(self, ttl_seconds: float = 600.0):
         self._ttl_seconds = ttl_seconds
-        self._cache: dict[str, tuple[str, float]] = {}
+        self._cache: dict[str, tuple[str, float, float]] = {}
 
     def get(self, user_id: str) -> Optional[str]:
         entry = self._cache.get(user_id)
-        if entry and time.monotonic() - entry[1] < self._ttl_seconds:
+        # The wall clock can be set back and the monotonic one stops while the machine sleeps: the older age counts.
+        if entry and max(time.monotonic() - entry[1], time.time() - entry[2]) < self._ttl_seconds:
             return entry[0]
         self._cache.pop(user_id, None)
         return None
 
     def set(self, user_id: str, ticket: str) -> None:
-        self._cache[user_id] = (ticket, time.monotonic())
+        self._cache[user_id] = (ticket, time.monotonic(), time.time())
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:

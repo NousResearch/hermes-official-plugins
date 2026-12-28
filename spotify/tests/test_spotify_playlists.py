@@ -98,7 +98,7 @@ def test_remove_items_normalizes_share_urls(monkeypatch):
 
 def test_get_is_unchanged(monkeypatch):
     client, _ = _playlists(monkeypatch, action="get", playlist_id="3lK9HyA9p04GNo4UcjuKvP", limit=5, offset=100)
-    assert client.calls == [("GET", "/playlists/3lK9HyA9p04GNo4UcjuKvP", {"market": None}, None)]
+    assert client.calls == [("GET", "/playlists/3lK9HyA9p04GNo4UcjuKvP", {"market": None, "additional_types": "track,episode"}, None)]
 
 
 def test_add_items_preserves_repeated_tracks_in_order(monkeypatch):

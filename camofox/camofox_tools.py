@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -397,9 +398,11 @@ def _save_screenshot(content: bytes) -> str:
     screenshots_dir = get_hermes_dir("cache/screenshots", "browser_screenshots")
     screenshots_dir.mkdir(parents=True, exist_ok=True)
     _cleanup_old_screenshots(screenshots_dir)
-    path = screenshots_dir / f"browser_screenshot_{uuid.uuid4().hex[:8]}.png"
-    path.write_bytes(content)
-    return str(path)
+    with tempfile.NamedTemporaryFile(
+        dir=screenshots_dir, prefix="browser_screenshot_", suffix=".png", delete=False,
+    ) as screenshot:
+        screenshot.write(content)
+        return screenshot.name
 
 
 def browser_vision(question: str, task_id: Optional[str] = None, *, llm: Any = None) -> str:

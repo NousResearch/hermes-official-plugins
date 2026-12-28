@@ -23,3 +23,15 @@ def test_save_screenshot_uses_cache_screenshots_and_prunes_old_files(tmp_path, m
     assert saved.exists()
     assert not (tmp_path / "browser_screenshots").exists()
     assert not old_png.exists()
+
+
+def test_save_screenshot_preserves_previous_capture_on_name_collision(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Force two captures to share the same truncated UUID.
+    fixed = camofox_tools.uuid.uuid4()
+    monkeypatch.setattr(camofox_tools.uuid, "uuid4", lambda: fixed)
+    first = Path(camofox_tools._save_screenshot(b"first"))
+    second = Path(camofox_tools._save_screenshot(b"second"))
+
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"

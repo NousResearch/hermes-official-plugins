@@ -1077,6 +1077,42 @@ def test_join_same_account_uses_join_here_too_never_switch_here(tmp_path, join_h
     assert page.devices == {"camera": False, "microphone": False}
 
 
+def test_join_here_too_is_clicked_after_the_hint_covering_it_is_closed(tmp_path):
+    """Meet's "Got it" hint bubble takes the pointer events meant for 'Join here too', so the click never landed."""
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _HintPage:
+        hint, joined, clicked = True, False, ()
+
+        def _shows(self, role, name):
+            return role == "button" and (name == "Join here too" or (name == "Got it" and self.hint))
+
+        def get_by_role(self, role, name=None, exact=False):
+            page = self
+
+            class _Elem(_Toggle):
+                def all(self):
+                    return [self] if self.is_visible() else []
+
+                def click(self, timeout=None, force=False):
+                    if name == "Got it":
+                        page.hint = False
+                    elif page.hint:
+                        raise TimeoutError("the hint intercepts pointer events")
+                    else:
+                        page.joined = True
+
+            return _Elem(self, lambda: self._shows(role, name), name)
+
+        def locator(self, sel):
+            return _Toggle(self, lambda: False, sel)
+
+    page = _HintPage()
+    state = _BotState(tmp_path / "out", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
+    assert page.joined
+
+
 def test_join_ignores_other_ways_to_join_without_switch_here(tmp_path):
     """Normal pre-join screens also offer 'Other ways to join'; only expand it when 'Switch here' is present."""
     import time

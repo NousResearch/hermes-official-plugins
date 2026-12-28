@@ -646,6 +646,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             if captions is True and language:
                 language_attempts += 1
                 selected = _quiet(_set_caption_language, page, language)
+                if not selected:  # a failed attempt can leave Meet's settings dialog over the call
+                    _quiet(lambda: page.keyboard.press("Escape"))
                 if selected or language_attempts >= 4:
                     if selected:
                         state.set(caption_language=language)

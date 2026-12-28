@@ -304,6 +304,40 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertIn("curl", self.sent[0]["body"])
         self.assertNotIn(token, self.sent[0]["body"])
 
+    def stored_titles(self, session_ids):
+        from persistence_assembly import open_persistence_reader, profile_scope
+
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            return [reader.sessions.get(session_id).title for session_id in session_ids]
+
+    def test_wrapped_cron_delivery_is_titled_after_its_job(self):
+        def deliver(name, **meta):
+            text = (f"Cronjob Response: {name}\n(job_id: j1)\n-------------\n\nReport\n\n"
+                    f'To stop or manage this job, send me a new message (e.g. "stop reminder {name}").')
+            return self.adapter._build_payload(text, metadata=meta)["hermes"]["session_id"]
+
+        ids = [deliver("Morning digest"), deliver("Morning digest"),
+               deliver("Wrapped name", job_name="Caller name"), deliver("Sourced job", source="scheduler"),
+               deliver("hermes-mobile-device-access-" + "0" * 32), deliver("n" * 150)]
+        self.assertEqual(self.stored_titles(ids), [
+            "Morning digest", "Morning digest #2", "Caller name", "Sourced job", "Device update", "n" * 80])
+
+    def test_simultaneous_deliveries_are_all_titled(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(6)
+
+        def deliver(i):
+            start.wait()
+            return self.adapter._store_delivery(f"Report {i}", {"job_id": "j1", "job_name": "Rush hour"})
+
+        with ThreadPoolExecutor(6) as pool:
+            ids = [d["session_id"] for _ in range(5) for d in pool.map(deliver, range(6))]
+        titles = self.stored_titles(ids)
+        self.assertNotIn(None, titles)
+        self.assertEqual(len(set(titles)), len(ids))
+
     def test_storage_interface_reads_writes_and_resolves_lineage(self):
         from persistence.conversation.sessions import NewSession
         from persistence_assembly import open_persistence, open_persistence_reader, profile_scope

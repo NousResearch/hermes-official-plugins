@@ -12,7 +12,7 @@ packet plan.
 """
 from datetime import datetime, timezone
 
-from .next_step import STALE_DISPATCH_SECONDS
+from .next_step import STALE_DISPATCH_SECONDS, _covers
 
 STALL_SECONDS = 15 * 60
 OPEN = {'created', 'running', 'awaiting_analysis', 'finalizing'}
@@ -31,10 +31,13 @@ def _parse(stamp):
         return None
 
 
-def live_dispatch(dispatches, now):
-    """True while a dispatched worker could still answer (the rule ``next_step`` uses)."""
+def live_dispatch(dispatches, attempts, now):
+    """True while an unanswered dispatch could still answer (the ``next_step`` rule)."""
+    accepted_ids = [row['attempt_id'] for row in attempts if row.get('status') == 'accepted']
     for row in dispatches:
         if row.get('status') != 'running':
+            continue
+        if any(_covers(row['attempt_id'], attempt_id) for attempt_id in accepted_ids):
             continue
         started = _parse(row.get('dispatched_at'))
         if started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS:
@@ -42,7 +45,7 @@ def live_dispatch(dispatches, now):
     return False
 
 
-def derive_idle(scan, last_event, dispatches, now):
+def derive_idle(scan, last_event, dispatches, attempts, now):
     """A lightweight list-row stall verdict from stored facts alone.
 
     Rebuilding the next step reads the target's whole inventory. Keep explicit
@@ -59,7 +62,7 @@ def derive_idle(scan, last_event, dispatches, now):
     if 'snapshot_digest' in scan and not scan['snapshot_digest']:
         return {'since': since,
                 'why': scan.get('reason') or 'The target has no inventory snapshot; resume preparation before reviewing.'}
-    if live_dispatch(dispatches, now):
+    if live_dispatch(dispatches, attempts, now):
         return None
     started = _parse(since)
     if started and (now - started).total_seconds() >= STALL_SECONDS:

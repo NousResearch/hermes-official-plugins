@@ -1076,6 +1076,12 @@ def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(po
 def test_scan_list_does_not_hydrate_stored_scan_records(populated, monkeypatch):
     module, client, root, sid, fid, secret = populated
     service = module.get_service()
+    open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    settled(module, open_sid)
+    candidate = service._candidates(sid)[0]
+    candidate.update(scanId=open_sid, attemptId='att-open')
+    service.store.record_attempt(open_sid, 'att-open', 'baseline')
+    service.store.upsert_candidates(open_sid, 'att-open', [candidate])
 
     def full_record_read(*args):
         raise AssertionError('the list hydrated a full scan record')
@@ -1083,9 +1089,9 @@ def test_scan_list_does_not_hydrate_stored_scan_records(populated, monkeypatch):
     monkeypatch.setattr(service.store, '_scan', full_record_read)
     response = client.get(PREFIX + '/scans')
     assert response.status_code == 200, response.text[:200]
-    item = response.json()['items'][0]
-    assert item['scan_id'] == sid
-    assert 'dependencies_pending' not in item
+    items = response.json()['items']
+    assert {row['scan_id'] for row in items} == {sid, open_sid}
+    assert all('dependencies_pending' not in row for row in items)
 
 
 def test_scan_list_stays_within_the_route_cap_for_a_large_plan(populated):
@@ -1125,6 +1131,7 @@ def test_scan_list_reads_no_next_step(populated, monkeypatch):
 
     monkeypatch.setattr(service, 'next_step', counted)
     open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    settled(module, open_sid)
     calls.clear()
     assert client.get(PREFIX + '/scans').status_code == 200
     assert calls == []
@@ -1137,6 +1144,7 @@ def test_scan_list_marks_an_idle_scan_stalled_without_a_live_worker(populated, m
     module, client, root, sid, fid, secret = populated
     service = module.get_service()
     open_sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
+    settled(module, open_sid)
     rows = {row['scan_id']: row for row in client.get(PREFIX + '/scans').json()['items']}
     assert rows[open_sid]['stall'] is None
     with service.store._connection() as conn:

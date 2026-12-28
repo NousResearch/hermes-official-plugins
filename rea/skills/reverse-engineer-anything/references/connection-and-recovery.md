@@ -32,12 +32,13 @@ Hermes filters arbitrary inherited environment variables before launching MCP
 servers. Exporting `GHIDRA_INSTALL_DIR` in the shell alone is not sufficient for
 this pinned REA build. The plugin forwards `GHIDRA_INSTALL_DIR`, `JAVA_HOME`,
 `REA_ANALYSIS_PROVIDER`, `REA_KUNA_COMMAND`, `REA_TSHARK_COMMAND`,
-`REA_CAPINFOS_COMMAND`, `REA_SIGROK_COMMAND`, `REA_WABT_BIN_DIRECTORY` and
-`REA_PWNTOOLS_PYTHON` when Hermes itself has them: in `~/.hermes/.env` (or the
-profile's `.env`) or in the environment the gateway starts from. An unset one
-is left out. After the user adds one, a new session restarts the server. Tools
-REA finds on `PATH` (`yara`/`yr`, objdump, gdb, rizin) need no variable. Do not
-weaken Hermes' environment filter.
+`REA_CAPINFOS_COMMAND`, `REA_SIGROK_COMMAND`, `REA_WABT_BIN_DIRECTORY`,
+`REA_PWNTOOLS_PYTHON`, `REA_GHIDRA_PROJECT_PATH` and `REA_GHIDRA_PROGRAM_NAME`
+when Hermes itself has them: in `~/.hermes/.env` (or the profile's `.env`) or
+in the environment the gateway starts from. Unset values are left out. Restart
+Hermes after changing its launch environment. Tools REA finds on `PATH`
+(`yara`/`yr`, objdump, gdb, rizin) need no variable. Do not weaken Hermes'
+environment filter.
 
 The desktop build-computer tools (`start_build_computer` and the other
 `*_build_*` tools) need no override either. The plugin forwards none of

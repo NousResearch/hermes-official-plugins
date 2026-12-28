@@ -189,6 +189,27 @@ def test_build_memory_overview_aggregates_subjects_and_daily_logs(memory_wiki_co
     assert all(item["kind"] != "tool" for item in day["work_items"])
 
 
+def test_search_matches_aliases_beyond_displayed_keywords(memory_wiki_core, tmp_path):
+    import hermes_state
+
+    db = hermes_state.SessionDB(db_path=tmp_path / "state.db")
+    try:
+        # These paths share a slug. The oldest spelling falls outside the ten shown.
+        paths = ["src/auth/token/store.py"] + [
+            f"src/auth{a}token{b}store.py"
+            for a in "-_."
+            for b in "-_./"
+        ]
+        for index, path in enumerate(paths):
+            db.create_session(str(index), "cli")
+            db.append_message(str(index), "user", path)
+        subjects = memory_wiki_core.build_memory_subjects(db, query=paths[0])
+        assert [s["slug"] for s in subjects] == ["src-auth-token-store-py"]
+        assert len(subjects[0]["keywords"]) == 10
+    finally:
+        db.close()
+
+
 def test_memory_subject_and_daily_log_detail_lookup_and_query_filter(memory_wiki_core, tmp_path):
     build_memory_subjects = memory_wiki_core.build_memory_subjects
     get_daily_log = memory_wiki_core.get_daily_log

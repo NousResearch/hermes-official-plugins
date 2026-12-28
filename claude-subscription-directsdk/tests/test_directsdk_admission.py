@@ -693,7 +693,8 @@ LETTERS = {'type':'input_json_delta','partial_json':'a'}
 @pytest.mark.parametrize('parts, then, eager, host, dead', [
     ([(TEXT, False)], None, True, '127.0.0.1', True),                      # in the middle of a text
     ([(TEXT, True), (CALL, False)], None, True, '127.0.0.1', True),        # in the middle of a call's arguments
-    ([(TEXT, True), (CALL, True)], None, True, '127.0.0.1', True),         # after a finished call
+    ([(TEXT, True)], None, True, '127.0.0.1', False),                      # after a finished text: Claude may be thinking
+    ([(TEXT, True), (CALL, True)], None, True, '127.0.0.1', False),        # after a finished call: the same
     ([(TEXT, False)], LETTER, True, '127.0.0.1', False),                   # a long text that goes on
     ([(TEXT, True), (CALL, False)], LETTERS, True, '127.0.0.1', False),    # a large argument that goes on
     ([(TEXT, True), (CALL, False)], None, False, '127.0.0.1', False),      # arguments that are not streamed come in one piece

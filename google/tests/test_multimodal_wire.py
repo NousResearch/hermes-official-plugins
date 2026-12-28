@@ -335,6 +335,12 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
     assert interactions._audio_content(
         {"type": "audio", "mime_type": "audio/x-wav", "data": _TINY_WAV_B64}
     ) == {"type": "audio", "mime_type": "audio/wav", "data": _TINY_WAV_B64}
+    assert interactions._audio_content(
+        {"type": "audio", "mime_type": "audio/mp3", "data": _TINY_WAV_B64}
+    ) == {"type": "audio", "mime_type": "audio/mpeg", "data": _TINY_WAV_B64}
+    assert interactions._audio_content(
+        {"type": "audio_url", "audio_url": {"url": f"data:audio/m4a;base64,{_TINY_WAV_B64}"}}
+    ) == {"type": "audio", "mime_type": "audio/mp4", "data": _TINY_WAV_B64}
 
     docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     assert interactions._document_content(
@@ -369,3 +375,10 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
         {"role": "user", "content": [{"type": "document", "mime_type": "application/octet-stream", "data": "bad"}]},
     ])
     assert steps == [{"type": "user_input", "content": [{"type": "text", "text": "[media omitted: invalid payload]"}]}]
+
+
+def test_interactions_shares_parsers_and_tables_with_native_adapter(native_adapter, interactions):
+    assert interactions._clean_strict_base64 is native_adapter._clean_strict_base64
+    assert interactions._parse_data_url is native_adapter._parse_data_url
+    assert interactions.normalize_youtube_url is native_adapter.normalize_youtube_url
+    assert interactions.normalize_audio_mime is native_adapter.normalize_audio_mime

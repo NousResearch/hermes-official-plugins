@@ -285,6 +285,8 @@ def normalize_audio_mime(mime: str) -> str:
     """Normalize non-canonical ``audio/x-*`` MIME aliases to canonical Gemini types."""
     low = (mime or "").split(";", 1)[0].strip().lower()
     return _AUDIO_MIME_ALIASES.get(low, low)
+
+
 _DOCUMENT_INLINE_MIMES = frozenset({
     "application/pdf",
     "text/csv",

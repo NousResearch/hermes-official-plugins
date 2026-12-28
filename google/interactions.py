@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from types import SimpleNamespace
 from typing import Any, Iterator, Optional
@@ -28,21 +27,24 @@ from .native_adapter import (
     _TRIMMED_HISTORY_PLACEHOLDER,
     GeminiAPIError,
     _audio_inline_data_part,
+    _clean_strict_base64,
     _response_text,
     gemini_http_error,
     _coerce_content_to_text,
     _effective_gemini_max_output_tokens,
     _envelope,
     _function_declaration,
-    _inline_data_part,
     _requires_tool_result_text,
     _make_stream_chunk,
     _normalize_thinking_config,
+    _parse_data_url,
     _text_of,
     _tool_call_extra_from_part,
     _tool_call_extra_signature,
     _tool_call_id,
     _tool_call_ns,
+    normalize_audio_mime,
+    normalize_youtube_url,
 )
 from .schema import prepare_gemini_tool_parameters
 
@@ -80,15 +82,6 @@ _DOCUMENT_PART_TYPES = frozenset({"document", "document_url", "file", "input_fil
 _ALL_MEDIA_PART_TYPES = (
     frozenset({"image", "image_url", "input_image"}) | _VIDEO_PART_TYPES | _AUDIO_PART_TYPES | _DOCUMENT_PART_TYPES
 )
-_STRICT_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
-_YOUTUBE_VIDEO_ID_RE = re.compile(
-    r"^https?://(?:(?:www|m|music)\.)?"
-    r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})(?:[&#].*)?|"
-    r"(?:shorts|live|embed)/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?)|"
-    r"youtube-nocookie\.com/embed/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?|"
-    r"youtu\.be/([A-Za-z0-9_-]{11})/?(?:[?#&].*)?)$",
-    re.IGNORECASE,
-)
 # Interaction.status -> OpenAI finish_reason (requires_continuation is consumed by the hop loop).
 _STATUS_FINISH = {
     "completed": "stop", "requires_action": "stop", "incomplete": "length", "budget_exceeded": "length",
@@ -125,20 +118,10 @@ def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     raw = item.get("image_url")
     url = (raw.get("url") if isinstance(raw, dict) else raw) or item.get("url") or ""
-    parsed = _parse_b64_data_url(url) if isinstance(url, str) else None
+    parsed = _parse_data_url(url) if isinstance(url, str) else None
     if not parsed or parsed[0] not in _IMAGE_MIME_TYPES:
         return None
     return {"type": "image", "mime_type": parsed[0], "data": parsed[1]}
-
-
-def _normalize_youtube_url(url: str) -> Optional[str]:
-    if not isinstance(url, str):
-        return None
-    match = _YOUTUBE_VIDEO_ID_RE.match(url.strip())
-    if not match:
-        return None
-    video_id = next((g for g in match.groups() if g), "")
-    return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
 
 
 def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -150,43 +133,12 @@ def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
     if not isinstance(url, str):
         return None
-    if yt_url := _normalize_youtube_url(url):
+    if yt_url := normalize_youtube_url(url):
         return {"type": "video", "uri": yt_url}
-    parsed = _parse_b64_data_url(url)
+    parsed = _parse_data_url(url)
     if not parsed or parsed[0] not in _VIDEO_MIME_TYPES:
         return None
     return {"type": "video", "mime_type": parsed[0], "data": parsed[1]}
-
-
-def _clean_strict_b64(encoded: str) -> Optional[str]:
-    cleaned = "".join(encoded.split()) if ("\n" in encoded or "\r" in encoded or " " in encoded) else encoded
-    if not cleaned or len(cleaned) % 4 != 0 or not _STRICT_BASE64_RE.fullmatch(cleaned):
-        return None
-    return cleaned
-
-
-def _parse_b64_data_url(url: str) -> Optional[tuple[str, str]]:
-    if not isinstance(url, str) or not url.startswith("data:"):
-        return None
-    header, sep, encoded = url.partition(",")
-    if not sep or not header.lower().endswith(";base64"):
-        return None
-    mime = header[5:].split(";", 1)[0].strip().lower()
-    cleaned = _clean_strict_b64(encoded)
-    return (mime, cleaned) if mime and cleaned else None
-
-
-_AUDIO_MIME_ALIASES: dict[str, str] = {
-    "audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/x-pn-wav": "audio/wav",
-    "audio/x-flac": "audio/flac", "audio/x-m4a": "audio/mp4", "audio/x-mp4": "audio/mp4",
-    "audio/x-aiff": "audio/aiff", "audio/x-mpeg": "audio/mpeg", "audio/x-ogg": "audio/ogg",
-    "audio/x-aac": "audio/aac",
-}
-
-
-def _norm_audio_mime(mime: str) -> str:
-    low = (mime or "").split(";", 1)[0].strip().lower()
-    return _AUDIO_MIME_ALIASES.get(low, low)
 
 
 def _audio_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -195,15 +147,15 @@ def _audio_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     if part_type not in _AUDIO_PART_TYPES:
         return None
     if part_type == "audio" and isinstance(item.get("data"), str):
-        mime = _norm_audio_mime(str(item.get("mime_type") or item.get("media_type") or ""))
+        mime = normalize_audio_mime(str(item.get("mime_type") or item.get("media_type") or ""))
         if mime in _AUDIO_MIME_TYPES:
-            cleaned = _clean_strict_b64(item["data"])
+            cleaned = _clean_strict_base64(item["data"])
             return {"type": "audio", "mime_type": mime, "data": cleaned} if cleaned else None
     payload = item.get(part_type)
     url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    parsed = _parse_b64_data_url(url) if isinstance(url, str) else None
+    parsed = _parse_data_url(url) if isinstance(url, str) else None
     if parsed:
-        mime = _norm_audio_mime(parsed[0])
+        mime = normalize_audio_mime(parsed[0])
         if mime in _AUDIO_MIME_TYPES:
             return {"type": "audio", "mime_type": mime, "data": parsed[1]}
     return None
@@ -224,18 +176,18 @@ def _document_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
         else:
             mime, raw_b64 = "", ""
         if raw_b64 and mime in _DOCUMENT_MIME_TYPES:
-            cleaned = _clean_strict_b64(raw_b64)
+            cleaned = _clean_strict_base64(raw_b64)
             return {"type": "document", "mime_type": mime, "data": cleaned} if cleaned else None
     if part_type in ("file", "input_file"):
         fobj = item.get("file") if isinstance(item.get("file"), dict) else item
         fdata = fobj.get("file_data") if isinstance(fobj, dict) else None
-        parsed = _parse_b64_data_url(fdata) if isinstance(fdata, str) else None
+        parsed = _parse_data_url(fdata) if isinstance(fdata, str) else None
         if parsed and parsed[0] in _DOCUMENT_MIME_TYPES:
             return {"type": "document", "mime_type": parsed[0], "data": parsed[1]}
         return None
     payload = item.get(part_type)
     url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    parsed = _parse_b64_data_url(url) if isinstance(url, str) else None
+    parsed = _parse_data_url(url) if isinstance(url, str) else None
     if parsed and parsed[0] in _DOCUMENT_MIME_TYPES:
         return {"type": "document", "mime_type": parsed[0], "data": parsed[1]}
     return None

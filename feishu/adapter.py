@@ -89,6 +89,7 @@ FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
 from gateway.approval_actor import approval_refusal, refusal_text, slash_confirm_refusal, update_prompt_refusal
 from gateway.config import Platform, PlatformConfig
 from ._i18n import t
+from .token_refresh import call_with_fresh_token
 from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, describe_proxy_error, env_proxy_for_redaction,
     SUPPORTED_DOCUMENT_TYPES, cache_document_from_bytes_async, cache_image_from_url,
@@ -1853,7 +1854,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._get_sdk_executor(), contextvars.copy_context().run, func, *args)
+            self._get_sdk_executor(), contextvars.copy_context().run,
+            call_with_fresh_token, getattr(self, "_client", None), func, *args)
 
     def _shutdown_sdk_executor(self) -> None:
         """Stop the adapter-owned SDK executor without touching the loop default."""

@@ -93,6 +93,15 @@ class TestWeixinChunking:
         assert all(chunk.count("```") % 2 == 0 for chunk in chunks)
 
 
+    @pytest.mark.parametrize("marker", ["````", "~~~"])
+    def test_split_preserves_fenced_markdown_examples(self, marker):
+        example = f"{marker}markdown\nExample:\n```python\nprint(1)\n```\n{marker}"
+        content = _make_adapter().format_message(f"Intro\n{example}\nTail")
+
+        assert weixin._split_text_for_weixin_delivery(content, 200, split_per_line=True) == [
+            "Intro", example, "Tail"
+        ]
+
     def test_split_text_can_restore_legacy_multiline_splitting_via_config(self):
         adapter = WeixinAdapter(
             PlatformConfig(
@@ -399,9 +408,9 @@ class TestWeixinOutboundMedia:
              patch("weixin_plugin.adapter._api_post", new_callable=AsyncMock) as api_post_mock, \
              patch("weixin_plugin.adapter.secrets.token_hex", return_value="filekey-123"), \
              patch("weixin_plugin.adapter.secrets.token_bytes", return_value=aes_key):
-            message_id = asyncio.run(adapter._send_file("wxid_test123", str(image_path), ""))
+            result = asyncio.run(adapter._send_file("wxid_test123", str(image_path), ""))
 
-        assert message_id.startswith("hermes-weixin-")
+        assert result.message_id is None
         assert len(session.post_calls) == 1
         upload_url, upload_kwargs = session.post_calls[0]
         assert upload_url == "https://upload.example.com/media"

@@ -138,6 +138,31 @@ def test_bot_state_dedupes_captions_and_flushes_status(tmp_path):
     assert status["transcriptPath"].endswith("transcript.txt")
 
 
+def test_join_rejects_invalid_duration_before_dispatch():
+    from google_meet_plugin import tools
+
+    with patch.object(tools, "_dispatch", return_value='{"success": true}') as dispatch:
+        for duration in ("30min", "0", 0, "-2h", "nan", "inf", "1e308h"):
+            args = {"url": "https://meet.google.com/abc-defg-hij", "duration": duration}
+            result = json.loads(tools.handle_meet_join(args))
+            assert result["success"] is False, duration
+            assert "duration" in result["error"]
+        dispatch.assert_not_called()
+
+
+def test_join_forwards_valid_or_omitted_duration(monkeypatch):
+    from google_meet_plugin import tools
+
+    monkeypatch.setattr(tools, "check_meet_requirements", lambda: True)
+    args = {"url": "https://meet.google.com/abc-defg-hij", "guest_name": "Hermes"}
+    with patch.object(tools.pm, "start", return_value={"ok": True}) as start:
+        for duration in (None, "", "1.5m", "90"):
+            if duration is not None:
+                args["duration"] = duration
+            assert json.loads(tools.handle_meet_join(args))["success"] is True
+            assert start.call_args.kwargs["duration"] == (duration or None)
+
+
 def test_parse_duration():
     from google_meet_plugin.meet_bot import _parse_duration
 
@@ -1075,6 +1100,42 @@ def test_join_same_account_uses_join_here_too_never_switch_here(tmp_path, join_h
     assert state.lobby_waiting is False and state.error is None
     assert state.mic_state == "muted"
     assert page.devices == {"camera": False, "microphone": False}
+
+
+def test_join_here_too_is_clicked_after_the_hint_covering_it_is_closed(tmp_path):
+    """Meet's "Got it" hint bubble takes the pointer events meant for 'Join here too', so the click never landed."""
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _HintPage:
+        hint, joined, clicked = True, False, ()
+
+        def _shows(self, role, name):
+            return role == "button" and (name == "Join here too" or (name == "Got it" and self.hint))
+
+        def get_by_role(self, role, name=None, exact=False):
+            page = self
+
+            class _Elem(_Toggle):
+                def all(self):
+                    return [self] if self.is_visible() else []
+
+                def click(self, timeout=None, force=False):
+                    if name == "Got it":
+                        page.hint = False
+                    elif page.hint:
+                        raise TimeoutError("the hint intercepts pointer events")
+                    else:
+                        page.joined = True
+
+            return _Elem(self, lambda: self._shows(role, name), name)
+
+        def locator(self, sel):
+            return _Toggle(self, lambda: False, sel)
+
+    page = _HintPage()
+    state = _BotState(tmp_path / "out", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
+    assert page.joined
 
 
 def test_join_ignores_other_ways_to_join_without_switch_here(tmp_path):

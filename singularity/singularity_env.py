@@ -268,7 +268,12 @@ class SingularityEnvironment(BaseEnvironment):
             self._overlay_dir.mkdir(parents=True, exist_ok=True)
 
         self._start_instance()
-        self.init_session()
+        try:
+            self.init_session()
+        except BaseException:
+            # The caller never receives the instance on startup failure or Ctrl-C.
+            self.cleanup()
+            raise
 
     def _start_instance(self):
         cmd = [self.executable, "instance", "start", "--containall", "--no-home"]

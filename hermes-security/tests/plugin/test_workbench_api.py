@@ -193,15 +193,32 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     cap = 50000
     assert len(json.dumps(service.store.get_scan(sid)['options'])) > cap
     monkeypatch.setattr(module, 'MAX_JSON_BYTES', cap)
-    # List rows carry counts only; a single scan or finding also lists the non-out-of-scope paths.
-    reads = {'/scans': (lambda body: {r['scan_id']: r for r in body['items']}[sid], []),
-             '/scans/' + sid: (lambda body: body, listed), '/findings/' + fid: (lambda body: body['scan'], listed)}
+    # The Workbench list is a compact row; detail and finding reads retain
+    # their summarized exclusion information.
+    list_response = client.get(PREFIX + '/scans')
+    assert list_response.status_code == 200, list_response.text[:200]
+    list_row = next(
+        row for row in list_response.json()['items']
+        if row['scan_id'] == sid
+    )
+    assert 'options' not in list_row
+    assert 'target' not in list_row
+
+    reads = {
+        '/scans/' + sid: (lambda body: body, listed),
+        '/findings/' + fid: (lambda body: body['scan'], listed),
+    }
     for path, (scan_of, items) in reads.items():
         response = client.get(PREFIX + path)
         assert response.status_code == 200, (path, response.text[:200])
         assert scan_of(response.json())['options']['excluded'] == {
-            'total': len(stored), 'byReason': reasons, 'items': items, 'itemsTruncated': path == '/scans'}
+            'total': len(stored),
+            'byReason': reasons,
+            'items': items,
+            'itemsTruncated': False,
+        }
         assert not any(p in response.text for p in outside)
+
     full = service.coverage(sid)['files']['excluded']
     by_reason = {}
     for item in full:
@@ -218,6 +235,50 @@ def test_scoped_scan_reads_stay_under_the_response_cap(api, tmp_path, monkeypatc
     for result in [service.list_scans(limit=10, offset=0), service.coverage_view(sid)]:
         assert 'result_omitted' not in json.loads(encode_result(result))
     assert service.store.get_scan(sid)['options']['excluded'] == stored
+
+
+def test_workbench_scan_list_omits_large_scan_options(api, tmp_path, monkeypatch):
+    module, client = api
+    service = module.get_service()
+
+    root = tmp_path / 'repo'
+    root.mkdir()
+    (root / 'app.py').write_text('x = 1\n')
+
+    scan_ids = []
+    for _ in range(8):
+        scan_id = service.start_scan(path=str(root))['scanId']
+        settled(module, scan_id)
+        service.store.update_scan_options(
+            scan_id,
+            {
+                'flowMap': {'large': 'B' * 20_000},
+            },
+        )
+        scan_ids.append(scan_id)
+
+    # A small cap makes the regression quick to exercise in the test.
+    monkeypatch.setattr(module, 'MAX_JSON_BYTES', 50_000)
+
+    response = client.get(PREFIX + '/scans')
+    assert response.status_code == 200, response.text[:200]
+    assert len(response.content) < module.MAX_JSON_BYTES
+
+    body = response.json()
+    assert body['total'] == 8
+    assert len(body['items']) == 8
+
+    row = next(item for item in body['items'] if item['scan_id'] == scan_ids[0])
+    assert row['root'] == str(root)
+    assert row['mode']
+    assert row['status']
+    assert 'options' not in row
+    assert 'target' not in row
+
+    # The detail endpoint must still retain the scan's full options.
+    detail = client.get(PREFIX + '/scans/' + scan_ids[0])
+    assert detail.status_code == 200
+    assert detail.json()['options']['flowMap'] == {'large': 'B' * 20_000}
 
 
 def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):
@@ -927,3 +988,86 @@ def test_delegation_registry_wins_and_disabled_plugin_offers_nothing(api, monkey
     _fake_host(monkeypatch, config, registered=[('default', True), ('model_map', False)])
     info = module._delegation_info()
     assert info['installed'] is True and info['available'] is False
+
+
+def test_bulk_triage_stores_what_a_single_dismiss_stores(populated, monkeypatch):
+    import types
+    module, client, root, sid, fid, secret = populated
+    events = []
+    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    single = client.post(PREFIX + '/findings/' + fid + '/triage', json={'state': 'false_positive', 'note': 'Inherited from upstream.'})
+    assert single.status_code == 200, single.text
+    missing = 'hsf_' + '0' * 24
+    response = client.post(PREFIX + '/findings/bulk-triage',
+                           json={'findingIds': [fid, missing, fid], 'state': 'accepted_risk', 'note': 'Accepted for this fork.'})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['state'] == 'accepted_risk' and result['note'] == 'Accepted for this fork.'
+    # Duplicates collapse, and an id this store cannot find is reported instead of aborting the rest.
+    assert result['updated'] == [fid] and result['total'] == 2
+    assert [row['findingId'] for row in result['failed']] == [missing]
+    assert secret not in response.text
+    row = client.get(PREFIX + '/findings/' + fid).json()
+    assert set(row['triage']) == set(single.json()['triage']), 'a bulk dismiss stores exactly the record a single dismiss stores'
+    assert (row['triage']['state'], row['triage']['note']) == ('accepted_risk', 'Accepted for this fork.')
+    assert events[-1] == ('hermes-security', 'finding.updated', {'findingId': fid})
+
+
+def test_bulk_triage_refuses_a_body_it_cannot_apply_and_writes_nothing(populated):
+    from hermes_security.service import BULK_TRIAGE_LIMIT
+    module, client, root, sid, fid, secret = populated
+    before = client.get(PREFIX + '/findings/' + fid).json()['triage']
+    for body in [{}, {'state': 'closed'}, {'findingIds': [], 'state': 'closed'}, {'findingIds': 'hsf', 'state': 'closed'},
+                 {'findingIds': [fid], 'state': 'nope'}, {'findingIds': [fid], 'state': 'closed', 'extra': 1},
+                 {'findingIds': [fid], 'state': 'closed', 'note': 5}, {'findingIds': [fid, 5], 'state': 'closed'}]:
+        response = client.post(PREFIX + '/findings/bulk-triage', json=body)
+        assert response.status_code == 400, (body, response.text)
+    too_many = client.post(PREFIX + '/findings/bulk-triage', json={'findingIds': [fid] * (BULK_TRIAGE_LIMIT + 1), 'state': 'closed'})
+    assert too_many.status_code == 400
+    assert client.get(PREFIX + '/findings/' + fid).json()['triage'] == before
+
+
+def test_bulk_delete_takes_the_single_delete_path_and_keeps_an_open_scan(populated, tmp_path, monkeypatch):
+    import types
+    module, client, root, sid, fid, secret = populated
+    events = []
+    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    service = module.get_service()
+    other = tmp_path / 'second'; other.mkdir(); (other / 'b.py').write_text('y = 2\n')
+    stopped = settled(module, service.start_scan(path=str(other))['scanId'])
+    assert client.post(PREFIX + '/scans/' + stopped + '/cancel').status_code == 200
+    running = settled(module, service.start_scan(path=str(other))['scanId'])
+    events.clear()  # the cancel above is its own broadcast; the batch below is what this asserts
+    missing = 'scan_' + '0' * 24
+    response = client.post(PREFIX + '/scans/bulk-delete',
+                           json={'scanIds': [running, sid, stopped, missing], 'confirm': 4})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert [row['scanId'] for row in body['deleted']] == [sid, stopped] and body['total'] == 4
+    # The open scan is refused as a single delete refuses it, keeps running, and does not stop the batch.
+    assert body['failed'][0] == {'scanId': running, 'error': 'stop the scan before deleting it'}
+    assert [row['scanId'] for row in body['failed']] == [running, missing]
+    assert client.get(PREFIX + '/scans/' + running).json()['status'] == 'awaiting_analysis'
+    assert secret not in response.text
+    assert events == [('hermes-security', 'scan.updated', {'scanId': scan_id}) for scan_id in (sid, stopped)]
+    assert client.get(PREFIX + '/scans/' + sid).status_code == 404
+    assert all(row['scan_id'] != sid for row in client.get(PREFIX + '/findings').json()['items'])
+
+
+def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(populated, tmp_path):
+    from hermes_security.service import BULK_DELETE_LIMIT
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+    other = tmp_path / 'fourth'; other.mkdir(); (other / 'd.py').write_text('w = 4\n')
+    open_scan = settled(module, service.start_scan(path=str(other))['scanId'])
+    for body in [{}, {'scanIds': []}, {'scanIds': [], 'confirm': 0}, {'scanIds': [sid]}, {'scanIds': [sid], 'confirm': 2},
+                 {'scanIds': 'x', 'confirm': 1}, {'scanIds': [sid], 'confirm': 1, 'extra': 1}, {'scanIds': [sid, 5], 'confirm': 2},
+                 {'scanIds': [open_scan], 'confirm': 0}]:
+        response = client.post(PREFIX + '/scans/bulk-delete', json=body)
+        assert response.status_code == 400, (body, response.text)
+    too_many = client.post(PREFIX + '/scans/bulk-delete',
+                           json={'scanIds': [sid] * (BULK_DELETE_LIMIT + 1), 'confirm': BULK_DELETE_LIMIT + 1})
+    assert too_many.status_code == 400
+    assert client.get(PREFIX + '/scans/' + sid).status_code == 200
+    # A refused request stops nothing: the open scan was not canceled on the way.
+    assert client.get(PREFIX + '/scans/' + open_scan).json()['status'] == 'awaiting_analysis'

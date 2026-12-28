@@ -6,7 +6,7 @@ Implements the production error matrix for ``/v1beta/interactions:createPerUserQ
   ``Use a Gemini API key``, never an upgrade link or Gemini model switcher), transient RPM burst
   (bounded retry with jitter), and zero-limit unsupported models or features.
 - Classifies HTTP 403/402 plan eligibility with ``https://ai.dev/ultra`` and ``Gemini API key``
-  fallback, separate from missing scope and disabled API/client errors.
+  fallback, separate from missing scope, disabled API/client and account-verification errors.
 - Classifies HTTP 503/504 transient failures (max 2 retries: 2s, 4s), HTTP 400
   region/stateless/unsupported-model/invalid-argument errors, HTTP 401 token errors, and HTTP 404.
 """
@@ -83,6 +83,8 @@ _UNSUPPORTED_MODEL_RE = re.compile(
 )
 _INSUFFICIENT_SCOPE_RE = re.compile(r"insufficient authentication scopes", re.IGNORECASE)
 _CLIENT_UNAUTHORIZED_RE = re.compile(r"oauth client is not authorized", re.IGNORECASE)
+_ACCOUNT_VERIFICATION_RE = re.compile(r"account must be verified|/verify-account", re.IGNORECASE)
+ACCOUNT_VERIFICATION_URL = "https://aistudio.google.com/verify-account"
 
 _PLAN_ELIGIBILITY_MESSAGE = (
     "This Google Account doesn't have an active Google AI Ultra plan. "
@@ -595,12 +597,37 @@ def _classify_403(
             error_reason=error_reason,
         )
 
+    if _ACCOUNT_VERIFICATION_RE.search(msg):
+        # Google paused API access pending a one-time device check after "unusual activity"; the plan
+        # is still active, so pointing at the upgrade page sends the user the wrong way.
+        return GoogleErrorDecision(
+            kind="account_verification_required",
+            status_code=403,
+            code="google_account_verification_required",
+            message=msg,
+            user_message=(
+                "Google paused Gemini API access for this Google Account until it is verified. "
+                f"Your Google AI Ultra plan is not affected: verify at {ACCOUNT_VERIFICATION_URL} "
+                "(scan the QR code with your phone), then retry."
+            ),
+            model=model,
+            retryable=False,
+            failover_reason="auth_permanent",
+            should_rotate_credential=False,
+            should_fallback=False,
+            raw_code=raw_code,
+            error_reason=error_reason,
+        )
+
+    # Unrecognized 403: keep the plan-eligibility guidance, but carry Google's own text so a new
+    # rejection reason is never hidden behind it.
+    detail = f" Google said: {msg}" if msg else ""
     return GoogleErrorDecision(
         kind="not_entitled",
         status_code=403,
         code="google_plan_not_eligible",
         message=msg,
-        user_message=f"{_PLAN_ELIGIBILITY_MESSAGE} Upgrade: {UPGRADE_URL}",
+        user_message=f"{_PLAN_ELIGIBILITY_MESSAGE} Upgrade: {UPGRADE_URL}{detail}",
         model=model,
         retryable=False,
         upgrade_url=UPGRADE_URL,

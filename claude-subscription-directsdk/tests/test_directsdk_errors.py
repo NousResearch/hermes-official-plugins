@@ -189,6 +189,55 @@ def test_authentication_failed_marks_dead_when_unverified_or_logged_out(profile,
     assert extract_api_error_context(err).get('reason') == 'invalid_token'
 
 
+@pytest.mark.parametrize('pooled', [False, True])
+@pytest.mark.parametrize('outcome', ['recovers', 'persistent', 'partial', 'cancel', 'signed-out'])
+def test_single_login_refresh_retries_once(profile, tmp_path, monkeypatch, pooled, outcome):
+    import directsdk_setup
+    from test_directsdk import Contract
+
+    attempts = tmp_path / 'attempts'
+    script = tmp_path / 'refresh.py'
+    script.write_text(r'''
+import os, pathlib, sys
+if sys.argv[1:3] == ['auth', 'status']:
+ print('{"loggedIn": false}' if os.environ['OUTCOME'] == 'signed-out' else '{"loggedIn": true, "subscriptionType": "max"}')
+ sys.exit()
+if '--settings' in sys.argv:
+ attempts = pathlib.Path(os.environ['ATTEMPTS'])
+ with attempts.open('a') as log:
+  log.write('x')
+ if os.environ['OUTCOME'] == 'partial':
+  print('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"started"}}}', flush=True)
+ if attempts.read_text() == 'x' or os.environ['OUTCOME'] == 'persistent':
+  os.environ['NATIVE_ERROR'] = 'authentication_failed:whatever wording Claude Code uses'
+''' + FAKE, encoding='utf-8')
+    seat = tmp_path / 'seat'
+    key = f'claude-config-dir:{seat}' if pooled else None
+    if pooled:
+        _pool_rows((key, False))
+    env = {'PATH': os.defpath, 'HOME': str(tmp_path), 'CLAUDE_CONFIG_DIR': str(seat),
+           'ATTEMPTS': str(attempts), 'OUTCOME': outcome}
+    client = directsdk.Client(command=[sys.executable, str(script)], env=env, api_key=key)
+    try:
+        if outcome == 'cancel':
+            def cancel_during_probe(*args):
+                client.cancel()
+                return True
+
+            monkeypatch.setattr(directsdk, 'login_confirmed_signed_in', cancel_during_probe)
+            with pytest.raises(RuntimeError, match='request cancelled'):
+                client.create(**Contract().request())
+        elif outcome == 'recovers':
+            assert client.create(**Contract().request()).choices[0].message.content.strip() == 'hello'
+        else:
+            with pytest.raises(directsdk_setup.ClaudeCodeLoggedOut):
+                client.create(**Contract().request())
+        assert attempts.read_text() == ('xx' if outcome in ('recovers', 'persistent') else 'x')
+        assert not client._requests
+    finally:
+        client.close()
+
+
 def test_authentication_failed_single_login_stays_logged_out_even_when_signed_in(profile, tmp_path):
     import directsdk_setup
     from agent.agent_runtime_helpers import extract_api_error_context

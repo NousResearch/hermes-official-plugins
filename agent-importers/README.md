@@ -203,10 +203,13 @@ its routines until you turn them off, so turn each off there, then `hermes cron 
 | `settings.json` `permissions.allow` (`Bash(...)` rules) | `command_allowlist` in `config.yaml` |
 | `settings.json` `permissions.deny` (`Bash(...)` rules) | `approvals.deny` in `config.yaml` |
 | `~/.claude.json` / `settings.json` `mcpServers` | `mcp_servers` in `config.yaml` |
+| `settings.json` `hooks` (command hooks) | `hooks:` shell hooks in `config.yaml` |
 | `skills/<name>/` (dirs with `SKILL.md`) | `skills/claude-code-imports/<name>/` |
 | `commands/*.md` | Reported as skipped (no direct equivalent) |
 
 Claude's `Bash(npm run test:*)` prefix rules become `npm run test*` globs. Non-`Bash` rules and bare `Bash` are reported as not mapped.
+
+Hooks: `PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`SubagentStart`/`SubagentStop`/`SessionStart`/`SessionEnd` map to `pre_tool_call`/`post_tool_call`/`pre_llm_call`/`pre_verify`/`subagent_start`/`subagent_stop`/`on_session_start`/`on_session_finalize`. Tool names in a `matcher` are renamed (`Bash` → `terminal`, `Edit` → `patch`, …). Each entry keeps the original event as `event_name`, so a script that checks `hook_event_name == "PreToolUse"` still sees that name (needs a Hermes version that reads the `event_name` key; on one that does not, such a script never blocks, and the report and the preview say so under each hook). `prompt` hooks, `PreCompact`, `Notification` and `PermissionRequest` are skipped, and so is a hook whose command spells out a credential (a `Bearer` header, `--api-key abc`, `user:password@` in a URL); one that reads it from a variable (`$TOKEN`) is imported. A matcher on any other event (SessionStart `startup`) is dropped, since Hermes filters only tool events by matcher. Scripts receive Hermes tool names on stdin (`terminal`, not `Bash`). The report prints a warning under each tool hook about that, under each dropped matcher, under each hook whose matcher names a tool Hermes lacks, that uses `$CLAUDE_PROJECT_DIR` (it resolves to the folder Hermes runs in), and under each event whose output or exit code Hermes reads differently (exit code 2 blocks only for `PreToolUse`; `Stop` runs only on turns that edited files). A command that needs a shell (`$VAR`, `~` in an argument, pipes, redirects, `&&`) is wrapped in `bash -c` on macOS and Linux, because Hermes runs hook commands without one; on Windows the report warns instead. Imported hooks are not pre-approved: each asks for consent the first time it runs.
 
 ### Codex CLI (`~/.codex`)
 
@@ -259,7 +262,7 @@ Antigravity imports are one-off and not registered for `--sync`.
 
 ## What is never imported
 
-Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`, anything under `~/.gemini` outside the customization files above) are never read, an Antigravity sidecar's `env` is never copied, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
+Credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.cursor/cli-config.json`, anything under `~/.gemini` outside the customization files above) are never read, an Antigravity sidecar's `env` is never copied, and MCP server environment variables or headers with secret-looking names (`*_TOKEN`, `*_API_KEY`, `Authorization`, ...) are stripped and listed in the report so you can re-add them deliberately. The same goes for a credential written out elsewhere: an MCP server with one in its command, arguments or URL, a hook command or a permission rule is skipped and named, without printing it. Run `hermes setup` for providers, or put secrets in the profile's `.env`.
 
 ## Behaviour
 

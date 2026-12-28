@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any
 
 from gateway.config import Platform, load_gateway_config
@@ -18,10 +19,14 @@ logger = logging.getLogger(__name__)
 # Teams platform settings mirrored into the pipeline's teams_delivery config (pipeline keys win).
 _DELIVERY_KEYS = ("incoming_webhook_url", "incoming_webhook_urls", "access_token", "team_id", "channel_id", "chat_id")
 
+# "No chat, use the channel". Core's writer fills any empty key from its TEAMS_* variable and prefers a chat over a
+# channel, so an empty chat_id would become TEAMS_CHAT_ID. It strips the id after that step, which leaves no chat.
+_NO_CHAT = " "
+
 
 def _teams_delivery_is_configured(teams_extra: dict[str, Any], teams_delivery: dict[str, Any]) -> bool:
     def pick(key: str) -> Any:
-        return teams_delivery.get(key) or teams_extra.get(key)
+        return str(teams_delivery.get(key) or "").strip() or teams_extra.get(key)
     delivery_mode = str(teams_delivery.get("mode") or pick("delivery_mode") or "").strip().lower()
     if delivery_mode == "incoming_webhook":
         return bool(pick("incoming_webhook_url") or pick("incoming_webhook_urls"))
@@ -38,11 +43,22 @@ def build_pipeline_runtime_config(gateway_config: Any) -> dict[str, Any]:
     pipeline_config = dict(teams_extra.get("meeting_pipeline") or {})
     if teams_config and teams_config.enabled:
         teams_delivery = dict(pipeline_config.get("teams_delivery") or {})
-        if delivery_mode := str(teams_extra.get("delivery_mode") or "").strip():
+        # Core's Teams writer reads the platform settings too, and prefers ``delivery_mode`` over ``mode`` and
+        # ``chat_id`` over a channel; the pipeline prefers ``incoming_webhook_urls`` over the single URL. So a
+        # pipeline target also has to displace the platform setting that would outrank it.
+        if own_mode := teams_delivery.get("delivery_mode") or teams_delivery.get("mode"):
+            teams_delivery["mode"] = teams_delivery["delivery_mode"] = own_mode
+        elif delivery_mode := str(teams_extra.get("delivery_mode") or "").strip():
             teams_delivery["mode"] = delivery_mode
+        displaced = set()
+        if teams_delivery.get("channel_id") and not teams_delivery.get("chat_id"):
+            teams_delivery["chat_id"] = _NO_CHAT
+            displaced.add("chat_id")
+        if teams_delivery.get("incoming_webhook_url"):
+            displaced.add("incoming_webhook_urls")
         for key in _DELIVERY_KEYS:
             value = teams_extra.get(key)
-            if value is not None and value != "":
+            if value is not None and value != "" and key not in displaced and not teams_delivery.get(key):
                 teams_delivery[key] = value
         if teams_delivery:
             teams_delivery["enabled"] = _teams_delivery_is_configured(teams_extra, teams_delivery)
@@ -151,6 +167,11 @@ def bind_adapter(adapter: Any) -> bool:
                          notification.get("id"), notification.get("resource"))
         adapter.set_notification_scheduler(_drop)
         return False
+    owner = getattr(adapter, "_owner_profile", None)
+    # os.environ holds the launch profile's values, so an explicit path there is one store for every served profile.
+    if owner and os.getenv("MSGRAPH_WEBHOOK_STORE_PATH", "").strip():
+        logger.warning("Teams pipeline: profile '%s' shares the job store %s with the gateway's launch profile "
+                       "(MSGRAPH_WEBHOOK_STORE_PATH)", owner, runtime.store.path)
     _install_scheduler(adapter, runtime)
     adapter._teams_pipeline_runtime = runtime
     adapter._teams_pipeline_runtime_error = None

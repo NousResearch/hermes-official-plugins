@@ -202,13 +202,14 @@ def find_image(mappings, binary, core, own_id):
     else (a renamed copy) by build ID."""
     name = os.path.basename(binary)
     first = next((m for m in mappings if m["file_offset"] == 0 and os.path.basename(m["path"]) == name), None)
-    if first is not None:
-        return first, core_image_build_id(core, first["start"])
-    if own_id:
+    first_id = core_image_build_id(core, first["start"]) if first is not None else None
+    if own_id and first_id != own_id:
+        # A different library can share the basename. Prefer a verified match,
+        # keeping the name-based result for missing IDs or a mismatch warning.
         for m in mappings:
-            if m["file_offset"] == 0 and core_image_build_id(core, m["start"]) == own_id:
+            if m is not first and m["file_offset"] == 0 and core_image_build_id(core, m["start"]) == own_id:
                 return m, own_id
-    return None, None
+    return first, first_id
 
 
 def main():

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
@@ -133,11 +132,7 @@ def test_build_pipeline_runtime_skips_sender_when_adapter_layer_is_unavailable(m
         "teams_pipeline_plugin.runtime.TeamsPipelineStore",
         lambda path: {"path": path},
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "plugins.platforms.teams.adapter",
-        ModuleType("plugins.platforms.teams.adapter"),
-    )
+    monkeypatch.setitem(sys.modules, "plugins.platforms.teams.summary_writer", None)  # import raises ImportError
 
     runtime = build_pipeline_runtime(gateway_config)
 
@@ -168,3 +163,16 @@ def test_summary_target_comes_from_the_config_the_adapter_runs_under(monkeypatch
     [gateway_config] = built
     delivery = runtime_module.build_pipeline_runtime_config(gateway_config)["teams_delivery"]
     assert delivery["chat_id"] == expected_chat
+
+
+@pytest.mark.parametrize(("owner_profile", "explicit", "warns"), [("b", True, True), (None, True, False), ("b", False, False)])
+def test_a_served_profile_on_the_launch_profiles_store_is_logged(monkeypatch, tmp_path, caplog, owner_profile, explicit, warns):
+    from teams_pipeline_plugin import runtime as runtime_module
+
+    monkeypatch.setenv("MSGRAPH_WEBHOOK_STORE_PATH", str(tmp_path / "launch.json") if explicit else "")
+    monkeypatch.setattr(runtime_module, "load_gateway_config", lambda: GatewayConfig(platforms={}))
+    monkeypatch.setattr(runtime_module, "build_graph_client", object)
+    adapter = _Adapter()
+    adapter._owner_profile = owner_profile
+    assert runtime_module.bind_adapter(adapter) is True
+    assert ("profile 'b' shares the job store" in caplog.text) is warns

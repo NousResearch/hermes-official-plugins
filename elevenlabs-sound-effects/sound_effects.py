@@ -291,7 +291,16 @@ def _save(audio: bytes, prompt: str, output_format: str, sound_id: str) -> str:
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     path = directory / f"sfx_{_slug(prompt)}_{stamp}_{sound_id}.{FORMATS[output_format]}"
-    path.write_bytes(audio)
+    partial = path.with_suffix(".part")
+    try:
+        partial.write_bytes(audio)
+        partial.replace(path)
+    except OSError:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass  # Preserve the original save error.
+        raise
     return str(path)
 
 
@@ -336,7 +345,13 @@ def generate(args: dict, settings: Callable[[str], Any], session_id: str = "") -
             f"ElevenLabs returned HTTP 200 with {content_type}, but the response is not recognizable "
             f"{FORMATS[output_format]} audio")
     sound_id = uuid.uuid4().hex[:12]
-    path = _save(audio, body["text"], output_format, sound_id)
+    try:
+        path = _save(audio, body["text"], output_format, sound_id)
+    except OSError as exc:
+        cost = headers.get("character-cost")
+        billing = f"ElevenLabs reported {cost} billed characters." if cost else "The request may have been billed."
+        return tool_error(f"ElevenLabs generated the sound but could not save it locally: {exc}. "
+                          f"{billing} {_NO_RETRY}")
     requested = body.get("duration_seconds")
     length = _audio_length.audio_seconds(audio, FORMATS[output_format])
     result = {

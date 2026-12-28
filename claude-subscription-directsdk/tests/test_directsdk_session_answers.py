@@ -1,4 +1,4 @@
-"""Main's 0.5.11 changed what per-call does with an answer: one complete at the relay stands without Claude Code's result
+"""Main's 0.5.11 and 0.5.12 changed what per-call does with an answer: one complete at the relay stands without Claude Code's result
 line, a fault inside a 200 stream keeps its status, the reply names the model that answered, a mislabeled picture goes
 with its real type, and a turn waits out an update replacing Claude Code. A kept step does the same, with per-call's
 bytes. Real CLI, loopback upstream, no credentials."""
@@ -223,3 +223,92 @@ def test_main_temp_cleanup_leaves_a_live_kept_process_alone_and_ending_it_cleans
     assert not list(scratch.glob('claude-directsdk-launch-*'))
     with directsdk._live_lock:
         assert not [n for n in directsdk._live if getattr(n, 'process', None) is not None and n.process.pid == pid]
+
+
+class StopsMidText(Upstream):
+    """The third request starts a text block, sends one delta, then only pings: the stall main's 0.5.12 ends at once
+    the idle limit passes (an answer that stops halfway while pings go on)."""
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        body = json.loads(raw)
+        if sum(m['role'] == 'assistant' for m in body['messages']) != 2:
+            self.rfile = io.BytesIO(raw)
+            return super().do_POST()
+        self.server.bodies.append(raw)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        events = [{'type': 'message_start', 'message': {'id': 'msg_x', 'type': 'message', 'role': 'assistant',
+                                                         'model': body['model'], 'content': [], 'usage': s.USAGE}},
+                  {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+                  {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'half'}}]
+        try:
+            for event in events + [{'type': 'ping'}] * 150:
+                self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(.2 if event['type'] == 'ping' else 0)
+        except OSError:
+            pass  # the relay gave up on the stream
+
+
+def test_an_answer_stopped_halfway_while_pings_go_on_fails_a_kept_step_as_per_call(home, upstream, monkeypatch):
+    """Main's a79b6e56 and 378b0e10: inside a text or a tool call, pings alone do not keep a stream alive. A kept
+    step's relay applies the same rule and the step fails with per-call's error."""
+    import admission
+    monkeypatch.setattr(admission, 'STREAMING_HOSTS', ('127.0.0.1',))  # the rule's host check, for the loopback upstream
+    monkeypatch.setattr(admission, 'UPSTREAM_IDLE_SECONDS', 2)
+    upstream.RequestHandlerClass = StopsMidText
+
+    def run(c):
+        began = time.monotonic()
+        with pytest.raises(directsdk.ClaudeAPIError) as failed:
+            converse(c, turns=('go',))
+        return failed.value.status_code, str(failed.value).split(' (request_id=')[0], time.monotonic() - began < 25
+    (per_call, per_call_bodies), (kept, kept_bodies) = both(home, upstream, monkeypatch, run)
+    assert 'relay failure UpstreamIdle during upstream_read' in per_call[1] and per_call[2]  # the pings alone run 30 s
+    assert kept == per_call and kept_bodies == per_call_bodies
+
+
+def test_a_refresh_failure_another_process_won_is_retried_once_on_a_kept_step_as_per_call(home, upstream, monkeypatch):
+    """Main's 1a3abb12 and 1f84a856: when Claude Code reports a failed login refresh before anything streamed and the
+    login checks out as signed in (another process won the refresh), the step runs once more. A kept step that meets it
+    retries the same way: its process ends, and the retry answers with per-call's bytes."""
+    import test_directsdk_session_login as login
+    signed_in = directsdk.login_confirmed_signed_in
+
+    def run(c):
+        messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
+        for _ in range(2):
+            m = c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000).choices[0].message.model_dump()
+            messages.append({k: v for k, v in m.items() if k in ('role', 'content', 'tool_calls', 'reasoning_details') and v is not None})
+            messages += [{'role': 'tool', 'tool_call_id': t['id'], 'content': 'r'} for t in m['tool_calls']]
+        before = session_pids(c)
+        credentials = os.path.join(home, '.credentials.json')
+        saved = open(credentials).read()
+        os.unlink(credentials)  # Claude Code finds its login gone mid-refresh
+        checks = []
+
+        def won_elsewhere(*_):
+            checks.append(1)
+            open(credentials, 'w').write(saved)  # the process that won the refresh saved the new login
+            return True
+        monkeypatch.setattr(directsdk, 'login_confirmed_signed_in', won_elsewhere)
+        try:
+            reply = c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000)
+        finally:
+            monkeypatch.setattr(directsdk, 'login_confirmed_signed_in', signed_in)
+        return reply.choices[0].message.content, len(checks), bool(before), before != session_pids(c) or not before
+
+    out = []
+    for session in (False, True):
+        login.file_login(home)
+        upstream.bodies = []
+        c = login.folder_client(home, upstream, monkeypatch, session)
+        try:
+            out.append((run(c), list(upstream.bodies)))
+        finally:
+            c.close()
+    (per_call, per_call_bodies), (kept, kept_bodies) = out
+    assert per_call[1] == 1 and kept[:2] == per_call[:2] and kept[2] and kept[3]
+    assert kept_bodies == per_call_bodies

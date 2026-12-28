@@ -36,6 +36,19 @@ const plugin: HermesPlugin = {
     let fileTimer: ReturnType<typeof setTimeout> | undefined
     let pendingDiskValue: string | undefined
 
+    // Serialize writes so a slow reset cannot overwrite a newer dispose flush.
+    // Start the first write immediately, even when the plugin is shutting down.
+    let lastWrite: Promise<unknown> | undefined
+    const writeDisk = (text: string) => {
+      const write = () => ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, text)
+      const current = lastWrite ? lastWrite.then(write, write) : write()
+      lastWrite = current
+      const clear = () => {
+        if (lastWrite === current) lastWrite = undefined
+      }
+      void current.then(clear, clear)
+    }
+
     const restore = (value: unknown) => {
       const hex = typeof value === 'string' ? normalizeHex(value) : null
 
@@ -79,7 +92,7 @@ const plugin: HermesPlugin = {
 
       if (hex === null) {
         pendingDiskValue = undefined
-        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, '')
+        writeDisk('')
         return
       }
 
@@ -90,7 +103,7 @@ const plugin: HermesPlugin = {
         pendingDiskValue = undefined
 
         if (next !== undefined) {
-          void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+          writeDisk(next)
         }
       }, 400)
     }
@@ -103,7 +116,7 @@ const plugin: HermesPlugin = {
       if (pendingDiskValue !== undefined) {
         const next = pendingDiskValue
         pendingDiskValue = undefined
-        void ctx.files.writeText(ctx.files.dataFolder, FILE_NAME, next)
+        writeDisk(next)
       }
 
       setAccentOverride(null)

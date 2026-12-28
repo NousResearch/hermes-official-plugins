@@ -63,6 +63,10 @@ def resolve_teams_pipeline_store_path(path: str | Path | None = None) -> Path:
     return Path(explicit or env_path) if (explicit or env_path) else get_hermes_home() / DEFAULT_TEAMS_PIPELINE_STORE_FILENAME
 
 
+class TeamsPipelineStoreError(RuntimeError):
+    """The job store on disk cannot be read as a job store."""
+
+
 class TeamsPipelineStore:
     """JSON-backed durable store for Teams pipeline state; every write is an atomic temp-file replace."""
 
@@ -93,10 +97,18 @@ class TeamsPipelineStore:
             if not self.path.exists():
                 self._state = {bucket: {} for bucket in _BUCKETS}
                 return
-            data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
-            if not isinstance(data, dict):
-                return
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
+            except ValueError as exc:
+                raise self._unreadable(f"is not valid JSON ({exc})") from exc
+            if not isinstance(data, dict) or not all(isinstance(data.get(bucket) or {}, dict) for bucket in _BUCKETS):
+                raise self._unreadable("does not have the expected layout")
             self._state = {bucket: dict(data.get(bucket) or {}) for bucket in _BUCKETS}
+
+    def _unreadable(self, problem: str) -> TeamsPipelineStoreError:
+        # Never carry on with an empty state here: the next write would replace the user's jobs and subscriptions.
+        return TeamsPipelineStoreError(f"The Teams pipeline job store {self.path} {problem}. Nothing was changed: "
+                                       "repair the file, or move it away to start with an empty store.")
 
     def _persist(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

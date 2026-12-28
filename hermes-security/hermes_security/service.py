@@ -21,7 +21,7 @@ from .domain.models import normalize_candidate, promote_to_finding
 from .domain.identities import finding_id
 from .domain.validate import validate_worker_result, validate_document, public_problems
 from .errors import SecurityError, ValidationError, NotFound, Conflict, SealedError, PolicyDenied
-from .store.db import SecurityStore
+from .store.db import SecurityStore, TRIAGE
 from .store import leases
 from .store.artifacts import scan_dir, write_artifact, read_artifact
 from .standards import ledger
@@ -35,6 +35,10 @@ from .fsutil import is_link, set_private
 # bounds holders that cannot be checked, and outlasts several missed renewals.
 LEASE_TTL_S = 300
 LEASE_RENEW_S = 30
+# One bulk triage request is bounded so a stale page cannot ask for an unbounded write.
+BULK_TRIAGE_LIMIT = 500
+# Deleting a scan also removes its files, so a bulk delete is bounded tighter.
+BULK_DELETE_LIMIT = 100
 
 
 class SecurityService:
@@ -273,6 +277,35 @@ class SecurityService:
         if not isinstance(excluded, list):
             return scan
         return {**scan, 'options': {**options, 'excluded': cls._excluded_summary(excluded, limit=excluded_limit)}}
+
+    @staticmethod
+    def _workbench_scan_row(scan):
+        """Return only the fields needed to render a Workbench scan row."""
+        row = {
+            key: scan[key]
+            for key in (
+                'scan_id',
+                'repo_key',
+                'root',
+                'mode',
+                'safety_level',
+                'status',
+                'created_at',
+                'sealed_at',
+                'counts',
+                'stall',
+                'timing',
+            )
+            if key in scan
+        }
+
+        # The UI uses reason to explain paused scans. Bound it so this
+        # convenience field cannot make a list row unexpectedly large.
+        reason = scan.get('reason')
+        if isinstance(reason, str):
+            row['reason'] = reason[:200]
+
+        return row
 
     def start_scan(self, *, user_authorized=False, authorization_source=None, background_dependencies=False,
                    background=False, **opts):
@@ -1113,7 +1146,7 @@ class SecurityService:
         for item in items:
             item['stall'] = self.stall(item)
             item['timing'] = timing.scan_timing(item, now)
-        return {'items': [self._summarized(item, excluded_limit=0) for item in items], 'total': total}
+        return {'items': [self._workbench_scan_row(item) for item in items], 'total': total}
 
     def workbench_findings(self, *, q=None, triage=None, severity=None, evidence_state=None,
                            validation_level=None, repo_key=None, folder=None, owasp=None,
@@ -1191,6 +1224,36 @@ class SecurityService:
         self._safe(note)
         return self.store.set_triage(finding_id, state, note=note)
 
+    def triage_many(self, finding_ids, state, note=None):
+        """Set one triage state and note on several findings.
+
+        Each finding gets exactly the record a single triage writes (state, note,
+        updated_at); nothing is stored for a finding the store cannot find, and that
+        finding comes back in ``failed`` so a stale list still applies what it can.
+        The note is checked once, before any write, so a refused note writes nothing.
+        """
+        if not isinstance(finding_ids, (list, tuple)) or not finding_ids:
+            raise ValidationError('findingIds must be a non-empty list')
+        if len(finding_ids) > BULK_TRIAGE_LIMIT:
+            raise ValidationError('at most %d findings per bulk action' % BULK_TRIAGE_LIMIT)
+        if not isinstance(state, str) or state not in TRIAGE:
+            raise ValidationError('invalid triage state')
+        if note is not None and not isinstance(note, str):
+            raise ValidationError('triage note must be text')
+        if not all(isinstance(finding_id, str) for finding_id in finding_ids):
+            raise ValidationError('every findingId must be text')
+        self._safe(note)
+        updated, failed = [], []
+        unique = list(dict.fromkeys(finding_ids))
+        for finding_id in unique:
+            try:
+                self.store.set_triage(finding_id, state, note=note)
+            except NotFound as exc:
+                failed.append({'findingId': finding_id, 'error': exc.message})
+            else:
+                updated.append(finding_id)
+        return {'state': state, 'note': note, 'updated': updated, 'failed': failed, 'total': len(unique)}
+
     def patch_preview(self, finding_id):
         row = self.get_finding(finding_id)
         finding = row.get('data', row)
@@ -1237,6 +1300,27 @@ class SecurityService:
             except OSError:
                 result['filesLeft'] = str(directory)  # records are gone; a locked file can be removed later
         return result
+
+    def delete_scans(self, scan_ids):
+        """Delete several scans, one at a time, through the single-delete path.
+
+        An open scan is refused exactly as a single delete refuses it: it is reported in
+        ``failed``, keeps running, and the rest of the batch carries on.
+        """
+        if not isinstance(scan_ids, (list, tuple)) or not scan_ids:
+            raise ValidationError('scanIds must be a non-empty list')
+        if len(scan_ids) > BULK_DELETE_LIMIT:
+            raise ValidationError('at most %d scans per bulk action' % BULK_DELETE_LIMIT)
+        if not all(isinstance(scan_id, str) for scan_id in scan_ids):
+            raise ValidationError('every scanId must be text')
+        deleted, failed = [], []
+        unique = list(dict.fromkeys(scan_ids))
+        for scan_id in unique:
+            try:
+                deleted.append(self.delete_scan(scan_id))
+            except (NotFound, Conflict) as exc:
+                failed.append({'scanId': scan_id, 'error': exc.message})
+        return {'deleted': deleted, 'failed': failed, 'total': len(unique)}
 
     def clone_repository(self, url):
         """Clone (or update) a remote repository into the profile so it can be scanned."""

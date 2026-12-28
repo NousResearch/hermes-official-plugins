@@ -224,7 +224,7 @@ def read_hermes_bundle(path):
     from hermes_security.reports import verify_bundle
     checked = verify_bundle(path)
     if not checked['ok']: raise ValueError('bundle verification: ' + '; '.join(checked['problems']))
-    return {name: json.loads((Path(path) / name).read_text()) for name in ('scan-manifest.json', 'findings.json')}
+    return {name: json.loads((Path(path) / name).read_text(encoding='utf-8')) for name in ('scan-manifest.json', 'findings.json')}
 
 
 def validate_case_target(manifest, case):

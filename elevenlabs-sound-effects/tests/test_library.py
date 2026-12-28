@@ -254,6 +254,16 @@ def test_a_record_file_bigger_than_the_read_window_keeps_whole_records(api, monk
     assert listing["readable"] == 29 and listing["total"] == 30  # the count covers records past the window
 
 
+def test_a_record_starting_exactly_at_the_read_window_is_kept(api, monkeypatch):
+    prov = api[0]._prov
+    prov.record({"id": "000000000001"})
+    index = prov.data_dir() / prov.FILE_NAME
+    start = index.stat().st_size
+    prov.record({"id": "000000000002"})
+    monkeypatch.setattr(prov, "_TAIL_BYTES", index.stat().st_size - start)
+    assert [row["id"] for row in prov.read_all()] == ["000000000002"]
+
+
 def test_the_bundled_skill_is_registered(loaded):
     manager, _ = loaded
     skills = manager._plugin_skills

@@ -358,7 +358,7 @@ def _message_events(db, index: dict, after_id: int, upto_id: Optional[int],
             if msg.get("role", "") not in {"user", "assistant"}:
                 continue
             content = _extract_message_content(msg)
-            if not content:
+            if not content and not _extract_attachments(msg):
                 continue
             events.append(QueueEvent(msg_id * _CURSOR_SLOTS, "message", key, {
                 "role": msg.get("role", ""), "content": content[:500],
@@ -767,8 +767,11 @@ class _ToolHandlers:
         filtered = []
         for msg in all_messages:
             role = msg.get("role", "")
-            content = _extract_message_content(msg) if role in {"user", "assistant"} else ""
-            if content:
+            if role not in {"user", "assistant"}:
+                continue
+            content = _extract_message_content(msg)
+            # attachments_fetch needs the message ID even when there is no caption.
+            if content or _extract_attachments(msg):
                 filtered.append({"id": str(msg.get("id", "")), "role": role,
                                  "content": content[:2000], "timestamp": msg.get("timestamp", "")})
         messages = filtered[-limit:]

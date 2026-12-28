@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -57,6 +58,39 @@ _SECRET_KEY_RE = re.compile(
 def is_secret_key(key: str) -> bool:
     """Return True when an env-var name looks like a credential."""
     return bool(_SECRET_KEY_RE.search(key or ""))
+
+
+def _is_secret_header(name: str, value: Any) -> bool:
+    """Header names use hyphens (``X-Auth-Token``), which the env-var pattern does not split on."""
+    return (is_secret_key(name.replace("-", "_")) or "authorization" in name.lower() or "cookie" in name.lower()
+            or bool(re.match(r"\s*(?:Bearer|Basic|Token)\s+\S", str(value), re.IGNORECASE)))
+
+
+# ``$VAR``, ``${VAR}``, ``$(cmd)``, `cmd` and ``%VAR%`` name a credential without holding it.
+_REFERENCE_RE = re.compile(r"\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$\{[^}]*\}|\$\w+|%[A-Za-z_]\w*%")
+# ``--flag value`` / ``name=value``, ``Name: value`` (a header or JSON field) and curl's ``-u user:password``.
+_ASSIGNED_RE = re.compile(r"(?:(--?[A-Za-z][\w-]*)(?:\s+|=)|([A-Za-z_][\w-]*)=)"
+                          r"(?=[\"'\\]*([^\s\"'\\;&|()<>\[\]-][^\s\"'\\;&|()<>\[\]]*))")
+_FIELD_RE = re.compile(r"([A-Za-z][\w-]*)(?:[\"'\\]+\s*:\s*|:\s+)[\"'\\]*([^\"'\\\n]+)")
+_BASIC_USER_RE = re.compile(r"(?:^|\s)(?:-u\s*|--user[ =])[\"']?[^\s:\"'*]+:(?!\*\*\*|\d+\b)[^\s\"']")
+# A number, a path or an env var's name is not itself the credential.
+_NOT_A_CREDENTIAL_RE = re.compile(r"\d+|[~/.].*|[A-Z]+(?:_[A-Z0-9]+)+")
+
+
+def has_literal_credential(text: str) -> bool:
+    """True when ``text`` (a command line, a URL, an env value) spells out a credential. Core's redactor
+    decides by shape; the importer's own name rules add the short values core leaves readable."""
+    from agent.redact import redact_sensitive_text
+    # References become core's own redaction marker, so masking them again changes nothing.
+    text = re.sub(r"[\"'\\]*\*{3}[\"'\\;&|)]+", "*** ", _REFERENCE_RE.sub("***", text))
+    text = re.sub(r"(//[^/\s@:]*):?\*{3}\s*@|(//)git@|(?<=ssh:)(//)[\w.-]+@", r"\1\2\3/", text)
+    text = re.sub(r"(?<!\S)\+\d{7,15}\b", "", text)  # a phone number: private, but not a credential
+    if redact_sensitive_text(text, force=True, redact_url_credentials=True) != text or _BASIC_USER_RE.search(text):
+        return True
+    named = [(m[1] or m[2], m[3]) for m in _ASSIGNED_RE.finditer(text)
+             if not _NOT_A_CREDENTIAL_RE.fullmatch(m[3]) and m[1] != "--key" and m[2] != "key"]
+    return any("***" not in value and _is_secret_header(name.lstrip("-"), value)
+               for name, value in named + _FIELD_RE.findall(text))
 
 
 def strip_frontmatter(text: str) -> str:
@@ -228,6 +262,110 @@ def claude_rule_to_command_pattern(rule: str) -> Optional[str]:
     return inner[:-2] + "*" if inner.endswith(":*") else inner
 
 
+# settings.json ``hooks`` event -> Hermes shell-hook event. Each imported entry keeps the Claude name as
+# ``event_name`` so a script branching on ``hook_event_name`` still sees ``PreToolUse`` (read by cores with
+# the shell-hook ``event_name`` key, NousResearch/hermes-agent#158713; older cores ignore it and send the
+# Hermes name, which the report says per hook). Absent on purpose: PreCompact (no
+# Hermes event), Notification / PermissionRequest (UI-only), and ``type: "prompt"`` hooks (LLM-judged).
+CLAUDE_HOOK_EVENTS: dict[str, str] = {
+    "PreToolUse": "pre_tool_call", "PostToolUse": "post_tool_call",
+    "UserPromptSubmit": "pre_llm_call", "Stop": "pre_verify",
+    "SubagentStart": "subagent_start", "SubagentStop": "subagent_stop",
+    "SessionStart": "on_session_start", "SessionEnd": "on_session_finalize",  # on_session_end fires every turn
+}
+# Claude tool name -> Hermes tool name inside a ``matcher``; ``mcp__<server>__<tool>`` is shared as is.
+CLAUDE_TOOL_NAMES: dict[str, str] = {
+    "Bash": "terminal", "Read": "read_file", "Write": "write_file", "Edit": "patch", "MultiEdit": "patch",
+    "Grep": "search_files", "Glob": "search_files", "Task": "delegate_task", "Agent": "delegate_task",
+    "WebFetch": "web_extract", "WebSearch": "web_search", "TodoWrite": "todo_list",
+}
+_MATCHER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# Whole-word Claude tool names in a regex matcher; an MCP name (with its group) is matched first and kept.
+_CLAUDE_TOOL_WORD_RE = re.compile(r"mcp__\w*(?:\([^)]*\))?|\b(?:" + "|".join(map(re.escape, CLAUDE_TOOL_NAMES)) + r")\b")
+
+
+def claude_hook_matcher(matcher: Any) -> tuple[Optional[str], list[str]]:
+    """``"Edit|Write"`` -> (``"patch|write_file"``, []): the Hermes matcher (None = every tool) and the
+    plain tool names with no Hermes counterpart (such a matcher alternative can never match)."""
+    if not isinstance(matcher, str) or matcher.strip() in ("", "*", ".*"):
+        return None, []
+    tokens = [t for t in (part.strip() for part in matcher.split("|")) if t]
+    # ``a|b`` inside a group is not a list of tool names, so a grouped regex reports none as unknown.
+    unmapped = [t for t in tokens if "(" not in matcher and _MATCHER_TOKEN_RE.match(t)
+                and t not in CLAUDE_TOOL_NAMES and not t.startswith("mcp__")]
+    if all(_MATCHER_TOKEN_RE.match(t) for t in tokens):
+        return "|".join(dict.fromkeys(CLAUDE_TOOL_NAMES.get(t, t) for t in tokens)) or None, unmapped
+    # A regex is renamed in place: splitting or deduplicating it could cut a group in half.
+    return _CLAUDE_TOOL_WORD_RE.sub(lambda m: CLAUDE_TOOL_NAMES.get(m.group(0), m.group(0)), matcher.strip()), unmapped
+
+
+# Claude Code runs a hook command through a shell; Hermes splits it into argv and expands only a leading ``~``.
+_NEEDS_SHELL_RE = re.compile(r"[$`|&;<>(){}*?\[\n]|\s~|^\w+=")
+
+
+def _hermes_hook_command(command: str) -> str:
+    """``command``, wrapped in ``bash -c`` when it relies on shell syntax (POSIX only)."""
+    if os.name == "nt" or not _NEEDS_SHELL_RE.search(command):
+        return command
+    prefix = 'export CLAUDE_PROJECT_DIR="$PWD"; ' if "CLAUDE_PROJECT_DIR" in command else ""
+    return "bash -c " + shlex.quote(prefix + command)
+
+
+# The only Claude events whose ``matcher`` filters on a tool; Hermes honours ``matcher`` only on their
+# counterparts, so any other event's matcher (SessionStart ``startup|resume``) cannot be carried over.
+_CLAUDE_TOOL_HOOK_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
+
+
+# How a hook's answer is read differently per event. Core honours exit code 2 for ``pre_tool_call`` only.
+_CLAUDE_EVENT_NOTES: dict[str, tuple[str, ...]] = {
+    "PreToolUse": ("to block, exit 2 or print {\"decision\": \"block\", \"reason\": \"...\"}; some Hermes versions ignore "
+                   "`hookSpecificOutput.permissionDecision` (check with `hermes hooks test pre_tool_call`)",),
+    "PostToolUse": ("runs for its side effects only: the agent does not see its output or exit code",),
+    "UserPromptSubmit": ("exit code 2 does not block here; print {\"decision\": \"block\", \"reason\": \"...\"}",
+                         "plain text output is not added to the chat; print {\"context\": \"...\"}"),
+    "Stop": ("runs only on turns that edited files (Hermes pre_verify)",
+             "exit code 2 does not keep the agent going; print {\"decision\": \"block\", \"reason\": \"...\"}"),
+    "SubagentStop": ("cannot keep a subagent going: Hermes ignores its output and exit code",),
+    "SessionStart": ("runs for its side effects only: its output is not added to the chat",),
+}
+
+
+# The Claude events whose script can stop or redirect the agent here (see ``_CLAUDE_EVENT_NOTES``).
+_CLAUDE_GATE_EVENTS = frozenset({"PreToolUse", "UserPromptSubmit", "Stop"})
+
+
+def core_sends_event_name() -> bool:
+    """Whether this Hermes reads a hook entry's ``event_name``. Without it (before
+    NousResearch/hermes-agent#158713) a script is told ``pre_tool_call``, never ``PreToolUse``."""
+    from agent.shell_hooks import iter_configured_hooks
+    spec, = iter_configured_hooks({"hooks": {"pre_tool_call": [{"command": "true", "event_name": "PreToolUse"}]}})
+    return getattr(spec, "event_name", None) == "PreToolUse"
+
+
+def _hook_notes(claude_event: str, command: str, unmapped: list[str], dropped: Optional[str],
+                event_name_sent: bool) -> list[str]:
+    """What the user must know for an imported hook to behave as it did under Claude Code."""
+    notes = []
+    if not event_name_sent:
+        effect = "will not block" if claude_event in _CLAUDE_GATE_EVENTS else "will not act"
+        notes.append(f"a script that checks `hook_event_name` for `{claude_event}` {effect} on this Hermes version, "
+                     f"which sends `{CLAUDE_HOOK_EVENTS[claude_event]}`; make the script accept both names")
+    if claude_event in _CLAUDE_TOOL_HOOK_EVENTS:
+        notes.append("stdin `tool_name`/`tool_input` use Hermes tools (`terminal`, `patch`, ...); "
+                     "a script that checks for `Bash` or `Edit` never matches")
+    if dropped:
+        notes.append(f"matcher {dropped!r} dropped: Hermes runs this hook on every {CLAUDE_HOOK_EVENTS[claude_event]}")
+    if unmapped:
+        notes.append(f"matcher names {', '.join(unmapped)}, which Hermes has no tool for; that part never matches")
+    if "CLAUDE_PROJECT_DIR" in command:
+        notes.append("$CLAUDE_PROJECT_DIR is the folder Hermes runs in, which may not be your project; "
+                     "use an absolute path if the script is not found")
+    if os.name == "nt" and _NEEDS_SHELL_RE.search(command):
+        notes.append("uses shell syntax, which Hermes does not run through a shell on Windows; "
+                     "put it in a script and call that")
+    return notes + list(_CLAUDE_EVENT_NOTES.get(claude_event, ()))
+
+
 def detect_agents() -> list[str]:
     """Return the list of supported agents whose default dirs exist."""
     return [a for a in SUPPORTED_AGENTS if (Path.home() / AGENT_DEFAULT_DIRS[a]).is_dir()]
@@ -237,7 +375,8 @@ def sanitize_mcp_env(env: Any) -> tuple[dict[str, str], list[str]]:
     """Split an MCP server env dict into (kept, stripped-secret-names)."""
     if not isinstance(env, dict):
         return {}, []
-    kept = {str(k): v for k, v in env.items() if not is_secret_key(str(k))}
+    kept = {str(k): v for k, v in env.items()
+            if not is_secret_key(str(k)) and not has_literal_credential(str(v))}
     return kept, [str(k) for k in env if str(k) not in kept]
 
 
@@ -259,8 +398,7 @@ def _translate_mcp_server(name: str, srv: dict[str, Any]) -> tuple[dict[str, Any
         hermes_srv["url"] = srv["url"]
         headers = srv.get("headers")
         if isinstance(headers, dict):
-            kept_headers = {k: v for k, v in headers.items()
-                            if not is_secret_key(str(k)) and "authorization" not in str(k).lower()}
+            kept_headers = {k: v for k, v in headers.items() if not _is_secret_header(str(k), v)}
             if kept_headers:
                 hermes_srv["headers"] = kept_headers
             stripped.extend(f"mcp_servers.{name}.headers.{k}" for k in headers if k not in kept_headers)
@@ -367,6 +505,7 @@ class AgentImporter:
         self.import_context_file(self.source_root / "CLAUDE.md", "claude-md")
         self._import_permission_rules(settings, "allow")
         self._import_permission_rules(settings, "deny")
+        self._import_hooks(settings)
         # mcpServers: ~/.claude.json (preferred; lives NEXT TO ~/.claude/) then settings.json
         claude_json = self._load_source_mapping(
             "mcp-servers", self.source_root.parent / ".claude.json", json.loads, self._JSON_ERRORS)
@@ -388,6 +527,11 @@ class AgentImporter:
                                            tomllib.loads, Exception, record_missing=True)
         self.import_context_file(self.source_root / "AGENTS.md", "agents-md")
         mcp = config.get("mcp_servers")
+        if isinstance(mcp, dict):
+            for server in mcp.values():
+                if isinstance(server, dict) and "http_headers" in server:
+                    # Route Codex static headers through the shared secret filter.
+                    server["headers"] = server["http_headers"]
         self.import_mcp_servers(mcp if isinstance(mcp, dict) else {}, kind="mcp-servers")
         memories_dir = self.source_root / "memories"
         self._import_markdown_files(
@@ -511,7 +655,11 @@ class AgentImporter:
         if not isinstance(rules, list) or not rules:
             self.record(kind, None, destination, "skipped", f"No permissions.{key} rules found")
             return
-        mapped = [(r, claude_rule_to_command_pattern(r)) for r in rules if isinstance(r, str)]
+        safe_rules = [r for r in rules if not (isinstance(r, str) and has_literal_credential(r))]
+        if len(safe_rules) < len(rules):
+            self.record(kind, label, None, "skipped", f"{len(rules) - len(safe_rules)} permissions.{key} rule(s) "
+                        "spell out a credential, so they were not imported")
+        mapped = [(r, claude_rule_to_command_pattern(r)) for r in safe_rules if isinstance(r, str)]
         patterns = sorted(dict.fromkeys(p for _, p in mapped if p))
         skipped_rules = [r for r, p in mapped if not p]
         unmapped: dict[str, Any] = {"unmapped_rules": skipped_rules} if track_unmapped else {}
@@ -548,6 +696,79 @@ class AgentImporter:
         self.apply(kind, label, destination, "Would merge patterns", write,
                    {"added_patterns": added, **unmapped})
 
+    def _import_hooks(self, settings: dict[str, Any]) -> None:
+        """settings.json ``hooks`` -> config.yaml ``hooks:`` shell-hook entries (command hooks only).
+        Never touches the shell-hook consent allowlist: nothing imported runs until the user approves it."""
+        kind, destination = "hooks", self.target_root / "config.yaml"
+        hooks = settings.get("hooks")
+        if not isinstance(hooks, dict) or not hooks:
+            self.record(kind, None, destination, "skipped", "No hooks found")
+            return
+        config = self.load_target_config(kind, "settings.json hooks", destination)
+        if config is None:
+            return
+        raw_block = config.get("hooks")
+        block: dict[str, Any] = raw_block if isinstance(raw_block, dict) else {}
+        added: list[tuple[str, dict[str, Any]]] = []
+        pending: list[tuple[str, str, list[str]]] = []
+        event_name_sent = core_sends_event_name()
+        for claude_event, groups in hooks.items():
+            event = CLAUDE_HOOK_EVENTS.get(str(claude_event))
+            if event is None:
+                self.record(kind, f"hooks.{claude_event}", None, "skipped", f"{claude_event} has no Hermes hook event")
+                continue
+            present = [e for e in block.get(event) or [] if isinstance(e, dict)]
+            for group in groups if isinstance(groups, list) else []:
+                if not isinstance(group, dict):
+                    continue
+                matcher, unmapped = claude_hook_matcher(group.get("matcher"))
+                dropped = None
+                if matcher and str(claude_event) not in _CLAUDE_TOOL_HOOK_EVENTS:
+                    dropped, matcher, unmapped = str(group.get("matcher")), None, []
+                for hook in group.get("hooks") or []:
+                    if not isinstance(hook, dict):
+                        continue
+                    command = hook.get("command")
+                    if isinstance(command, str) and has_literal_credential(command):
+                        where = f"hooks.{claude_event}[{group.get('matcher') or '*'}]"
+                        self.record(kind, where, None, "skipped",
+                                    f"{where}: the command spells out a credential, so it was not imported; "
+                                    "read it from an environment variable or a script instead, then import again")
+                        continue
+                    source = f"hooks.{claude_event}[{group.get('matcher') or '*'}] {command or hook.get('type')}"
+                    if hook.get("type", "command") != "command" or not isinstance(command, str) or not command.strip():
+                        self.record(kind, source, None, "skipped",
+                                    f"{hook.get('type')!r} hooks are not shell commands; Hermes shell hooks run commands only")
+                        continue
+                    entry: dict[str, Any] = {"command": _hermes_hook_command(command.strip()), "event_name": str(claude_event)}
+                    if matcher:
+                        entry["matcher"] = matcher
+                    if isinstance(hook.get("timeout"), (int, float)) and hook["timeout"] > 0:
+                        entry["timeout"] = int(hook["timeout"])
+                    # Identity within an event is (command, matcher): core registers each (event, matcher,
+                    # command) once, and consent keys on (event, command).
+                    same = [e for e in present + [e for ev, e in added if ev == event]
+                            if (e.get("command"), e.get("matcher")) == (entry["command"], entry.get("matcher"))]
+                    if same:
+                        self.record(kind, source, f"config.yaml hooks.{event}", "skipped", "Hook already present")
+                        continue
+                    added.append((event, entry))
+                    pending.append((source, event, _hook_notes(str(claude_event), command, unmapped, dropped,
+                                                                event_name_sent)))
+        error = ""
+        if added and self.execute:
+            for event, entry in added:
+                block[event] = [*(block.get(event) if isinstance(block.get(event), list) else []), entry]
+            config["hooks"] = block
+            try:
+                write_config_file(destination, config)
+            except OSError as exc:
+                error = f"Could not write {destination}: {exc}"
+        planned = "" if self.execute else "Would add shell hook (consent prompt on first use)"
+        for source, event, notes in pending:
+            self.record(kind, source, f"config.yaml hooks.{event}", "error" if error else "imported",
+                        error or planned, notes=notes)
+
     def import_mcp_servers(self, servers: dict[str, Any], kind: str) -> None:
         """mcpServers / [mcp_servers.*] → config.yaml mcp_servers."""
         destination = self.target_root / "config.yaml"
@@ -567,6 +788,15 @@ class AgentImporter:
             if name in existing and not self.overwrite:
                 self.record(kind, name, f"mcp_servers.{name}", "conflict",
                             "MCP server already exists in Hermes config")
+                continue
+            args = srv.get("args") if isinstance(srv.get("args"), list) else []
+            command = shlex.join(str(part) for part in (srv.get("command") or "", *args))
+            leaks = [label for label, text in (("command or args", command), ("url", str(srv.get("url") or "")))
+                     if has_literal_credential(text)]
+            if leaks:
+                self.record(kind, name, None, "skipped",
+                            f"{name}: its {' and '.join(leaks)} spell out a credential, so it was not imported; "
+                            "add it by hand with ${VAR} and the value in .env")
                 continue
             hermes_srv, stripped = _translate_mcp_server(name, srv)
             self.stripped_secrets.extend(stripped)

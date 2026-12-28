@@ -136,6 +136,11 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     meeting_id = _meeting_id_from_url(url)
     out = out_dir or (_root() / meeting_id)
     out.mkdir(parents=True, exist_ok=True)
+    # Reset before spawning, not in the worker: callers can enqueue as soon as start returns.
+    if mode == "realtime":
+        queue = out / "say_queue.jsonl"
+        with say_queue_lock(queue):
+            queue.unlink(missing_ok=True)
     # Wipe stale files from a previous run of this meeting id.
     for name in ("transcript.txt", "status.json"):
         with contextlib.suppress(OSError):

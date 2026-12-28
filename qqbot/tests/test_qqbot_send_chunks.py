@@ -37,7 +37,7 @@ async def test_cron_delivery_preserves_all_qq_chunks(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_send_marks_partial_overflow_when_second_chunk_fails():
-    bot = QQAdapter.__new__(QQAdapter)
+    bot = QQAdapter(PlatformConfig(enabled=True))
 
     async def fake_ensure_connected():
         return True

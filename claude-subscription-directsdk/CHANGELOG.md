@@ -16,8 +16,9 @@
   alive between model calls. Hermes' tools are an SDK MCP server inside the plugin, so Claude Code never runs one, and
   a tool round no longer pays a process start and a history replay (0.5 to 1.0 s offline, growing with history; 0.03 s
   kept). Upstream requests are byte-identical to a fresh process's, so caching and cost do not change. Restarts and
-  replays on any divergence; auxiliary, tool-less, concurrent and over-the-cap calls run one-shot. The inert MCP helper
-  process and its manifest file are gone.
+  replays on any divergence; auxiliary, tool-less, concurrent and over-the-cap calls run one-shot. A one-shot with tools
+  mounts main's inert MCP helper, as per-call always has: Claude Code then has tools of its own in both modes, and from
+  2.1.353 a process with none tells the model it has no tools that run commands or read or write files.
 - Tool calls stream as Claude writes them: the name at once (Hermes shows "Preparing <tool>"), then the arguments (#326).
 
 ### Changed
@@ -79,7 +80,7 @@
   until an idle hour passed, and later ones ran per-call). A parked tool call no longer counts as idle. A finished
   subagent's process ends when Hermes closes the child agent, which closes its client.
 - Session mode runs only on the Claude Code versions its tests passed on (`session_versions` in `plugin.yaml`:
-  2.1.292, 2.1.322 to 2.1.337, 2.1.339 to 2.1.341 and 2.1.345 to 2.1.352; maintainer review of #361, item 5). Any
+  2.1.292, 2.1.322 to 2.1.337, 2.1.339 to 2.1.341 and 2.1.345 to 2.1.358; maintainer review of #361, item 5). Any
   other version runs per-call, with one log line
   that says why; a kept process ends at its next step when its binary changes or its version leaves the list, and one
   that reports another version than the gate allowed is not kept (`version`). The version is the
@@ -161,6 +162,23 @@
 - Session mode: a cancelled step lets Claude Code finish saving a login it is refreshing before it is ended, as main's
   0.5.11 does for per-call (#1115): the kept process serving the step, and the one-shot that builds per-call's request
   for a kept process's first resumed step. Before, both were killed at once, which can cost the login.
+
+## [0.5.12] - 2026-12-27
+
+### Added
+
+- `gateway_handles_login` (off by default): with an `upstream_url` gateway that supplies the Claude credential itself, the Desktop model picker lists Claude's models although this machine has no Claude login. Since 0.5.5 the provider disappeared there (#1048).
+
+### Changed
+
+- The README and the setting's description say that `extra_usage: ask` and `stop` refuse a `claude setup-token` login, because Claude Code reports no plan limits for a token when asked (#1062).
+
+### Fixed
+
+- Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.
+- An answer that came back unstreamed is also kept when Claude Code exits or hangs before its closing line. No `message_stop` follows such an answer, so the request failed and the same answer was paid for again.
+- An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before, between and after those parts and while Claude thinks nothing changes, nor behind `upstream_url`.
+- With one Claude login, a sign-in refresh that lost a race with another Claude Code process no longer ends the turn at once: when Claude Code still reports the login as signed in and nothing was sent or shown yet, the request is tried once more. A second failure shows the sign-in message as before (#1089).
 
 ## [0.5.11] - 2026-12-26
 

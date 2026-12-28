@@ -74,6 +74,81 @@ def test_runtime_config_uses_existing_teams_platform_settings():
     }
 
 
+def test_runtime_config_keeps_pipeline_teams_delivery_overrides():
+    from teams_pipeline_plugin.runtime import build_pipeline_runtime_config
+
+    gateway_config = GatewayConfig(
+        platforms={
+            Platform("teams"): PlatformConfig(
+                enabled=True,
+                extra={
+                    "delivery_mode": "graph",
+                    "chat_id": "platform-chat",
+                    "team_id": "team-1",
+                    "meeting_pipeline": {
+                        "teams_delivery": {
+                            "mode": "incoming_webhook",
+                            "incoming_webhook_url": "https://hook.example/pipeline",
+                            "chat_id": "summary-chat",
+                        },
+                    },
+                },
+            )
+        }
+    )
+
+    teams_delivery = build_pipeline_runtime_config(gateway_config)["teams_delivery"]
+
+    assert teams_delivery["mode"] == "incoming_webhook"
+    assert teams_delivery["incoming_webhook_url"] == "https://hook.example/pipeline"
+    assert teams_delivery["chat_id"] == "summary-chat"
+    assert teams_delivery["team_id"] == "team-1"
+    assert teams_delivery["enabled"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("override", "url"), [
+    ({"mode": "incoming_webhook", "incoming_webhook_url": "https://hook.example/pipeline"}, "https://hook.example/pipeline"),
+    ({"team_id": "team-2", "channel_id": "channel-2"}, "/teams/team-2/channels/channel-2/messages"),
+    ({"chat_id": "summary-chat"}, "/chats/summary-chat/messages"),
+])
+async def test_summary_is_posted_to_the_pipeline_target(tmp_path, monkeypatch, override, url):
+    """Through core's Teams writer, which merges the platform settings and the TEAMS_* variables in again."""
+    import httpx
+    from plugins.platforms.teams.summary_writer import TeamsSummaryWriter
+    from teams_pipeline_plugin.models import TeamsMeetingPipelineJob, TeamsMeetingRef, TeamsMeetingSummaryPayload
+    from teams_pipeline_plugin.pipeline import TeamsMeetingPipeline
+    from teams_pipeline_plugin.runtime import build_pipeline_runtime_config
+    from teams_pipeline_plugin.store import TeamsPipelineStore
+
+    for name in ("CHAT_ID", "TEAM_ID", "CHANNEL_ID", "INCOMING_WEBHOOK_URL", "GRAPH_ACCESS_TOKEN"):
+        monkeypatch.setenv(f"TEAMS_{name}", f"env-{name}")
+    monkeypatch.setenv("TEAMS_DELIVERY_MODE", "incoming_webhook" if url.startswith("/") else "graph")
+    teams = PlatformConfig(enabled=True, extra={
+        "delivery_mode": "graph", "chat_id": "platform-chat", "incoming_webhook_url": "https://hook.example/platform",
+        "incoming_webhook_urls": ["https://hook.example/platform-list"], "meeting_pipeline": {"teams_delivery": override}})
+    posted = []
+
+    class Graph:
+        async def post_json(self, path, *, json_body):
+            posted.append(path)
+            return {"id": "message-1"}
+
+    def hook(request):
+        posted.append(str(request.url))
+        return httpx.Response(200)
+
+    config = build_pipeline_runtime_config(GatewayConfig(platforms={Platform("teams"): teams}))
+    pipeline = TeamsMeetingPipeline(
+        graph_client=None, store=TeamsPipelineStore(tmp_path / "store.json"), config=config,
+        teams_sender=TeamsSummaryWriter(teams, graph_client=Graph(), transport=httpx.MockTransport(hook)))
+    ref = TeamsMeetingRef(meeting_id="meeting-1")
+    job = TeamsMeetingPipelineJob(job_id="job-1", event_id="e", source_event_type="updated", dedupe_key="e",
+                                  status="received", meeting_ref=ref)
+    await pipeline._write_sinks(job, TeamsMeetingSummaryPayload(meeting_ref=ref, summary="ok"))
+    assert posted == [url]
+
+
 @pytest.mark.anyio
 async def test_bind_adapter_attaches_scheduler(monkeypatch, tmp_path):
     from teams_pipeline_plugin import runtime as runtime_module
@@ -336,6 +411,40 @@ class TestTeamsMeetingPipeline:
         assert job.status == "retry_scheduled"
         assert job.error_info["retryable"] is True
         assert "Recording unavailable" in job.error_info["message"]
+
+    async def test_successful_rerun_clears_retry_error(self, tmp_path, monkeypatch):
+        from teams_pipeline_plugin import pipeline as pipeline_module
+
+        async def fetch_transcript(client, meeting_ref):
+            return MeetingArtifact(artifact_type="transcript", artifact_id="tx-1"), "Decision: Ship today."
+
+        async def summarize(**kwargs):
+            return pipeline_module.TeamsMeetingSummaryPayload(
+                meeting_ref=kwargs["resolved_meeting"], title="Sync",
+                transcript_text=kwargs["transcript_text"], summary="Ship today.",
+            )
+
+        monkeypatch.setattr(pipeline_module, "resolve_meeting_reference", _transcript_meeting_resolver)
+        monkeypatch.setattr(pipeline_module, "fetch_preferred_transcript_text", fetch_transcript)
+        monkeypatch.setattr(pipeline_module, "enrich_meeting_with_call_record", _no_call_record)
+        store = TeamsPipelineStore(tmp_path / "teams-store.json")
+        pipeline = TeamsMeetingPipeline(
+            graph_client=FakeGraphClient(), store=store,
+            config={"transcript_min_chars": 10}, summarize_fn=summarize,
+        )
+        job = pipeline.create_job_from_notification({
+            "id": "notif-retry", "resource": "communications/onlineMeetings/meeting-123",
+            "resourceData": {"id": "meeting-123"},
+        })
+        store.upsert_job(job.job_id, {
+            "status": "retry_scheduled", "error_info": {"message": "Transcript unavailable", "retryable": True},
+        })
+
+        completed = await pipeline.run_job(job.job_id)
+
+        assert completed.status == "completed", completed.error_info
+        assert completed.error_info == {}
+        assert not store.get_job(job.job_id).get("error_info")
 
     async def test_duplicate_notification_reuses_completed_job(self, tmp_path, monkeypatch):
         from teams_pipeline_plugin import pipeline as pipeline_module

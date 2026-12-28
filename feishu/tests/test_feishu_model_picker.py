@@ -22,6 +22,7 @@ if "lark_oapi" not in sys.modules and importlib.util.find_spec("lark_oapi") is N
 import feishu_plugin.adapter as feishu_module
 from feishu_plugin.adapter import FeishuAdapter
 from gateway.config import PlatformConfig
+from hermes_cli import model_selection_guards
 
 CHAT = "oc_chat"
 
@@ -60,6 +61,8 @@ def adapter(monkeypatch):
     monkeypatch.setattr(feishu_module, "P2CardActionTriggerResponse", _Resp)
     monkeypatch.setattr(feishu_module, "CallBackCard", _Card)
     monkeypatch.setattr(feishu_module, "CallBackToast", _Toast)
+    # Core's real guard registry minus the cost guard, whose price lookup goes to the network.
+    monkeypatch.setattr(model_selection_guards, "_GUARDS", (model_selection_guards._data_policy_guard,))
     a = FeishuAdapter(PlatformConfig(enabled=True))
     a._client = MagicMock()
     a._client.im.v1.message.patch.return_value = SimpleNamespace(code=0, msg="ok", success=lambda: True)
@@ -518,3 +521,46 @@ async def test_model_picker_route_preserves_choice_card_routes(adapter):
         "hermes_slash_confirm",
     ):
         assert key in routes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_provider", ["openrouter", "openai"])
+@pytest.mark.parametrize("outcome", ["confirm", "cancel", "expired", "patch_refused", "check_fails"])
+async def test_guarded_model_switches_only_after_its_opener_confirms(adapter, monkeypatch, outcome, current_provider):
+    model = "meta/muse-spark-1.3-contributor"
+    providers = [*_sample_providers(), {"slug": "openrouter", "name": "OpenRouter", "models": [model], "total_models": 1}]
+    cb, calls = _make_callback("ou_ok")
+    card = await _open_picker(adapter, cb, providers=providers, current_provider=current_provider)
+    models = _click(adapter, _button_by_action(card, "provider", provider_slug="openrouter")["value"]).card.data
+    pick = _button_by_action(models, "pick", model_id=model)["value"]
+    if outcome == "patch_refused":
+        adapter._client.im.v1.message.patch.return_value = SimpleNamespace(code=999, msg="no", success=lambda: False)
+    elif outcome == "check_fails":
+        monkeypatch.setattr(model_selection_guards, "combined_selection_warning", MagicMock(side_effect=RuntimeError("x")))
+    scheduled = _capture_switch(adapter)
+    _click(adapter, pick)
+    await _run_scheduled(scheduled)
+    assert calls == []
+
+    if outcome in {"patch_refused", "check_fails"}:
+        shown = adapter.send.await_args.args[1] if outcome == "patch_refused" else _markdown(_patched_card(adapter))
+        assert f"/model {model} --provider openrouter" in shown
+        assert pick["picker_id"] not in adapter._model_picker_state
+        return
+    warning = _patched_card(adapter)
+    assert "TRAINS ON YOUR DATA" in _markdown(warning)
+    confirm = _button_by_action(warning, "confirm")["value"]
+    assert "Opener" in _click(adapter, confirm, open_id="ou_other").toast.content
+    _click(adapter, pick)  # a second tap on the replaced model button is not a confirmation
+    assert scheduled == []
+    if outcome == "confirm":
+        _click(adapter, confirm)
+        await _run_scheduled(scheduled)
+        assert calls == [(CHAT, model, "openrouter")]
+        return
+    if outcome == "expired":
+        adapter._model_picker_state[pick["picker_id"]]["created_at"] = time.time() - 400.0
+    else:
+        _click(adapter, _button_by_action(warning, "cancel")["value"])
+    assert _click(adapter, confirm).card.data["header"]["template"] == "grey"
+    assert scheduled == [] and calls == []

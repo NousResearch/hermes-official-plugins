@@ -38,7 +38,8 @@ answers "which route does this task take".
 - **A task that picks a route** runs on it. A model route resolves exactly like the
   `delegation.*` keys: `provider` uses the credentials you already configured for that provider;
   `base_url` + `model` targets an OpenAI-compatible endpoint. A profile route runs the subagent as
-  that profile, exactly as if you had started `hermes -p <profile>` for that task.
+  that profile, as if you had started `hermes -p <profile>` for that task, except for its
+  [tools](#profile-routes-profile_routes).
 - **A task that picks none** runs on the mode's `default` when you set one, otherwise on the
   parent's own model. In these two modes `delegation.model` / `delegation.provider` are not used;
   switching back to Default makes them apply again.
@@ -214,6 +215,9 @@ delegation:
           provider: openai-codex
           model: gpt-6-sol               # the real base model
           daybreak: true                 # OpenAI Daybreak trusted access for this route only
+        - name: coder
+          description: "Writes and debugs code."
+          model: coder                   # a name from your model_aliases: no provider needed
         - name: scout
           description: "Read-only recon: give it one question about the repo."
           provider: openrouter
@@ -225,12 +229,18 @@ delegation:
 ```
 
 Route keys: `name` and `description` (required), `model` (required), `provider` and/or `base_url`
-(at least one), and optionally `daybreak` (below), `reasoning_effort`, `service_tier`, `fallback_providers`, `api_key`
+(at least one, unless `model` is a name from `model_aliases`), and optionally `daybreak` (below), `reasoning_effort`, `service_tier`, `fallback_providers`, `api_key`
 and `api_mode`, the last five each meaning the same as the matching `delegation.*` key. Prefer `provider:` over `api_key:`: provider
 credentials stay in `.env` / `auth.json`, while an `api_key` here is stored in `config.yaml` in plain
 text. Malformed routes and repeated names are skipped with a warning in `hermes logs`. When `default`
 names a route that is missing or was skipped, tasks that pick none are refused with a message naming it;
 they never run on the parent's model instead. Leave `default` empty if that is what you want.
+
+A route with neither `provider` nor `base_url` runs on the `model_aliases` entry its `model` names
+(matched like `/model`, ignoring case): that entry's model, provider, endpoint and key, read when each task
+starts. Change the alias and every route that names it follows. A route that sets `provider` or `base_url`
+uses its `model` exactly as written. Desktop's route editor still asks every route for a provider, so edit
+alias routes with `hermes delegation config` or YAML.
 
 `instructions` and `toolsets` turn a route into a named specialist. `instructions` goes into the system
 prompt of every subagent on the route, so its brief is written once instead of in every task.

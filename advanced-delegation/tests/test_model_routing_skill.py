@@ -333,6 +333,24 @@ def test_parse_show_matches_the_plugins_own_formatter(rl):
         rl.parse_show(store.describe({"backend": "default"}))
 
 
+def test_an_alias_route_saves_and_reaches_the_ledger_as_what_it_runs_on(rl, ledger, monkeypatch):
+    from advanced_delegation_plugin import store
+    config = Path(rl.routes_path()).parents[2] / "config.yaml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("model_aliases:\n  coder: {model: m1, provider: openrouter}\n"
+                      "  mine: {model: m2, base_url: 'http://localhost:8080/v1'}\n", encoding="utf-8")
+    routes = [{"name": name, "description": "Codes.", "model": name} for name in ("coder", "mine")]
+    assert [store.validate_route(route, []) for route in routes] == [[], []]
+    assert "model_aliases" in " ".join(store.validate_route({**routes[0], "model": "raw/model"}, []))
+    section = {"backend": "model_map", "backends": {"model_map": {"options": routes}}}
+    outputs = {"config": json.dumps(routes), "delegation": store.describe(section)}
+    monkeypatch.setattr(rl, "_run", lambda cmd, timeout: SimpleNamespace(
+        returncode=0, stderr="", stdout="model_map" if cmd[-1] == "delegation.backend" else outputs[cmd[1]]))
+    found, _, warnings = rl.read_from_hermes("hermes")
+    assert [route["fingerprint"] for route in found] == ["openrouter:m1@inherit", "http://localhost:8080/v1:m2@inherit"]
+    assert not warnings
+
+
 def test_parse_options_json_keeps_config_order_and_drops_secrets(rl):
     warnings = []
     routes = rl.parse_options_json(OPTIONS + [{"name": "bad name", "model": "m", "provider": "p"},

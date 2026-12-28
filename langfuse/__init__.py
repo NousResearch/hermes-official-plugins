@@ -810,6 +810,7 @@ def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, 
             request_count=usage.get("request_count", 1),
             **({"cache_write_by_ttl": tuple(map(tuple, ttl))} if (ttl := usage.get("cache_write_by_ttl")) else {}),
             **{attr: usage.get(attr, 0) for attr in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")},
+            **({"cache_write_by_ttl": tuple(map(tuple, ttl))} if (ttl := usage.get("cache_write_by_ttl")) else {}),
         )
         return _canonical_usage_and_cost(canonical, provider=provider, model=model, base_url=base_url)
     except Exception as exc:  # pragma: no cover - fail-open

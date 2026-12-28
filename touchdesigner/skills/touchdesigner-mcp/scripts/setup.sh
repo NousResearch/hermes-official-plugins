@@ -108,7 +108,10 @@ else
 fi
 
 # ── 4. Test if MCP port is responding ──
-if nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
+if ! command -v nc >/dev/null 2>&1; then
+    echo -e " ${WARN} Cannot check port ${MCP_PORT}: nc (netcat) is unavailable"
+    manual_steps+=("Inspect the endpoint response manually: curl -fs ${MCP_ENDPOINT}")
+elif nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
     echo -e " ${OK} Port ${MCP_PORT} is open"
 
     # ── 5. Verify MCP endpoint responds ──

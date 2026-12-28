@@ -1071,7 +1071,8 @@ class PushAdapter(BasePlatformAdapter):
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")[:200]
+                # One bounded read, off the event loop: an error reply can be slow or huge too.
+                detail = (await asyncio.to_thread(exc.read1, 800)).decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
             logger.warning("push relay rejected notification: HTTP %s", exc.code)

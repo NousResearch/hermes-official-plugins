@@ -397,16 +397,9 @@ class DesktopActiveTests(PresenceTestCase):
         self.client = None
         self.assertIs(self.active(), False)
 
-    def test_terminal_restart_does_not_signal_user_input(self):
-        self.origin = "restart_resume"
-        self.client = None
-        self.policy = types.SimpleNamespace(source="cli", platform="cli")
-        self.adapter._on_api_request(session_id="local-1", turn_id="turn-1", platform="cli")
-        self.assertEqual(self.reply(platform="cli")["hermes"]["source"], "cli")
-
-    def test_terminal_replies_use_desktop_filter_and_first_request_age(self):
-        for platform, client in [("cli", None), ("tui", {"kind": "tui"})]:
-            self.client = client
+    def test_a_message_typed_in_a_named_terminal_uses_the_desktop_filter_and_its_first_request_age(self):
+        for platform in ("cli", "tui"):
+            self.client = {"name": f"hermes-{platform}", "kind": platform}
             self.policy = types.SimpleNamespace(source=platform, platform=platform)
             for age in (10, 300):
                 with self.subTest(platform=platform, age=age):
@@ -417,9 +410,19 @@ class DesktopActiveTests(PresenceTestCase):
                         clock.monotonic.return_value = 100 + age
                         self.adapter._on_api_request(**request)  # tool follow-up, not new input
                         reply = self.reply(platform=platform)["hermes"]
-                    self.assertEqual(reply["source"], "desktop")
-                    self.assertEqual(reply["platform"], platform)
+                    self.assertEqual((reply["source"], reply["platform"]), ("desktop", platform))
                     self.assertIs(reply["desktop_active"], age < 300)
+
+    def test_a_terminal_turn_that_names_no_client_keeps_its_push(self):
+        """A /goal continuation, a /loop tick or a restart resume: turn_client() and turn_origin() are both None."""
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        for platform in ("cli", "tui"):
+            with self.subTest(platform=platform):
+                self.policy = types.SimpleNamespace(source=platform, platform=platform)
+                self.adapter._on_api_request(session_id="local-1", turn_id="turn-1", platform=platform)
+                reply = self.reply(platform=platform)["hermes"]
+                self.assertEqual(reply["source"], platform)
+                self.assertNotIn("desktop_active", reply)
 
     def test_only_a_reply_labelled_desktop_carries_it(self):
         """The relay reads ``desktop_active`` only beside ``source: desktop``: a phone, CLI or messaging

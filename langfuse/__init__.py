@@ -698,24 +698,33 @@ def _parse_payload(value: str) -> Any:
     """``value`` parsed when it is JSON, else a string. Sanitized mode redacts the text first, because
     parsing splits up what the text patterns match on. Where a mask breaks the JSON, the original is parsed
     instead: ``_safe_value`` still masks each string, field and command line in it. A private key is the
-    exception, since its lines can sit anywhere in the payload and mean nothing one by one."""
+    exception, since its lines can sit anywhere in the payload and mean nothing one by one.
+
+    A read_file result without one skips the pass: only a few of its lines are kept, ``_safe_value`` masks
+    those, and scanning whole files (again on every later request) made tool-heavy turns seconds slower."""
     if _capture_mode() == "sanitized" and value.lstrip()[:1] in ("{", "["):
+        private_key = "PRIVATE KEY" in value or "Private-Lines:" in value
+        if not private_key and _is_read_file_result(original := _maybe_parse_json_string(value)):
+            return original
         redacted = _redact_secrets(value)
         parsed = _maybe_parse_json_string(redacted)
-        if parsed is not redacted or "PRIVATE KEY" in value or "Private-Lines:" in value:
+        if parsed is not redacted or private_key:
             return parsed
     return _maybe_parse_json_string(value)
 
 
-def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> Any:
-    """Collapse a read_file result (line-numbered content + file metadata) into a compact preview."""
-    is_read_file = (
+def _is_read_file_result(value: Any) -> bool:
+    return (
         isinstance(value, dict)
         and isinstance(value.get("content"), str)
         and all(k in value for k in ("total_lines", "file_size", "is_binary", "is_image"))
         and not value.get("error")
     )
-    if not is_read_file:
+
+
+def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> Any:
+    """Collapse a read_file result (line-numbered content + file metadata) into a compact preview."""
+    if not _is_read_file_result(value):
         return value
     normalized: dict[str, Any] = {}
     if tool_name == "read_file" and isinstance(args, dict):

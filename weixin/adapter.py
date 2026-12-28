@@ -760,16 +760,12 @@ def _coerce_bool(value: Any, default: bool = True) -> bool:
 
 
 async def _record_message(chat_id: str, message_id: Optional[str], text: str, media: Optional[list[tuple[str, str]]] = None) -> None:
-    if not message_id or message_id.startswith("hermes-weixin-"):
+    if not message_id:
         return
     # Match core's _chat_key for cron markers; group and DM IDs share this namespace.
     key = f"weixin:{chat_id}"
-    if media:
-        with contextlib.suppress(Exception):
-            await rich_sent_store.record_media_async(key, message_id, media)
-    if text:
-        with contextlib.suppress(Exception):
-            await rich_sent_store.record_async(key, message_id, text)
+    await rich_sent_store.record_media_async(key, message_id, media or [])
+    await rich_sent_store.record_async(key, message_id, text)
 
 
 _Replies = list[tuple[str, str, str]]
@@ -812,18 +808,18 @@ def _quoted_prefix(item: dict[str, Any], *, chat_id: str = "", replies: Optional
         inline = " | ".join(filter(None, (title, body)))
         return render(body or title, f"[引用: {inline}]")
     if ref_id and chat_id:
-        key = f"weixin:{chat_id}"
-        with contextlib.suppress(Exception):
+        key, media = f"weixin:{chat_id}", []
+        # Cores before v0.23.2 raise when the index file cannot be read; that must not lose the message.
+        with contextlib.suppress(OSError):
             body = rich_sent_store.lookup(key, ref_id)
-            if body:
-                excerpt = body[:200] + ("…" if len(body) > 200 else "")
-                return render(excerpt, f"[引用: 「{excerpt}」]")
-        with contextlib.suppress(Exception):
             media = rich_sent_store.lookup_media(key, ref_id)
-            if media:
-                path, mime = media[0]
-                label = {"image": "图片", "audio": "语音", "video": "视频"}.get(mime.partition("/")[0], "文件")
-                return f"[引用媒体: {label} {Path(path).name}]"
+        if body:
+            excerpt = body[:200] + ("…" if len(body) > 200 else "")
+            return render(excerpt, f"[引用: 「{excerpt}」]")
+        if media:
+            path, mime = media[0]
+            label = {"image": "图片", "audio": "语音", "video": "视频"}.get(mime.partition("/")[0], "文件")
+            return f"[引用媒体: {label} {Path(path).name}]"
     # `svr_id` alone is the other id-only shape: dropping it here would leave the early
     # return contradicting the marker below, silently losing a quote that can be named.
     if not ref_item and not title and not ref_id:
@@ -1944,13 +1940,10 @@ async def _deliver_direct(
                 earlier_ids.append(last_result.message_id)
         last_result = media_result
     message_id = last_result.message_id if last_result else None
-    if message_id and message_id.startswith("hermes-weixin-"):
-        message_id = None
     if message_id or "error" not in result:
         result["message_id"] = message_id
     if last_result:
         earlier_ids.extend(last_result.continuation_message_ids)
-    earlier_ids = [mid for mid in earlier_ids if mid and not mid.startswith("hermes-weixin-")]
     if earlier_ids:
         result["continuation_message_ids"] = tuple(earlier_ids)
     return result

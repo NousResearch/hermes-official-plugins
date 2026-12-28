@@ -593,9 +593,54 @@ class WorkerLifecycleTests(unittest.TestCase):
         # A hook of a late turn (a session on another thread) arrives after unload.
         t.begin("s2", profile="default", relay=RELAY)
         t.tool_started("s2")
-        time.sleep(0.1)  # Give any zombie worker a moment to spawn and post.
+        self.assertIs(t._worker, worker, "a late hook replaced the stopped worker")
         self.assertEqual(len(self._live_workers()), baseline,
                          "a late hook after unload spawned a zombie worker")
+
+    def test_unload_during_first_active_post_still_says_idle(self):
+        idle = threading.Event()
+        reports = []
+
+        def post(relay, snapshot):
+            reports.append((snapshot["seq"], len(snapshot["agents"])))
+            if snapshot["agents"]:
+                tracker.unload()  # First active report has no acknowledgement yet.
+            else:
+                idle.set()
+
+        tracker = activity.Tracker(post=post)
+        tracker.begin("s1", profile="default", relay=RELAY)
+        self.assertTrue(idle.wait(timeout=2), reports)
+        self.assertEqual(reports, [(1, 1), (2, 0)])
+        worker = self._wait_for_worker(tracker)
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "worker survived unload during first active post")
+
+    def test_unload_during_stalled_first_active_post_says_idle_without_blocking(self):
+        active_in_flight = threading.Event()
+        release_active = threading.Event()
+        self.addCleanup(release_active.set)
+        reports = []
+
+        def post(relay, snapshot):
+            reports.append((snapshot["seq"], len(snapshot["agents"])))
+            if snapshot["agents"]:
+                active_in_flight.set()
+                release_active.wait(timeout=5.0)
+
+        tracker = activity.Tracker(post=post)
+        tracker.begin("s1", profile="default", relay=RELAY)
+        worker = self._wait_for_worker(tracker)
+        self.assertTrue(active_in_flight.wait(timeout=2.0), "worker never started active post")
+        started = time.monotonic()
+        tracker.unload()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, f"unload blocked for {elapsed:.2f}s on a stalled post")
+        self.assertEqual(reports, [(1, 1), (2, 0)])
+        release_active.set()
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "stalled worker survived unload after post returned")
+        self.assertEqual(reports, [(1, 1), (2, 0)])
 
     def test_unload_from_inside_the_worker_does_not_deadlock(self):
         # A posted snapshot that itself triggers unload (e.g. logging into a

@@ -80,9 +80,6 @@ DROPPED_TURNS = 64
 # What a relay last holds after a report that got no clear answer: unknown, so
 # it matches no snapshot and the next one is posted, idle included.
 UNCONFIRMED = object()
-# How long unload() waits for the worker to exit. The worker only sits here when
-# a post is in flight; once the post returns it checks the stop flag and exits.
-UNLOAD_JOIN_SECONDS = 5.0
 
 THINKING, TOOL, WRITING, WAITING = "thinking", "tool", "writing", "waiting"
 
@@ -265,21 +262,16 @@ class Tracker:
         with self._lock:
             self._sessions.clear()
             snapshots = [(relay, self._snapshot(relay)) for relay, install in self._relays.items()
-                         if install["essentials"] not in (None, ())]
+                         if install.get("posting_active") or install["essentials"] not in (None, ())]
             self._stop = True
-            worker = self._worker
+        # Wake the worker outside the lock so it exits as soon as it wakes or
+        # finishes any in-flight post, without blocking unload on a slow relay.
+        self._wake.set()
         for relay, snapshot in snapshots:
             try:
                 self._post(relay, snapshot)
             except Exception:
                 logger.debug("Could not report idle on unload", exc_info=True)
-        # Wake the worker outside the lock so it can exit; join under a bound in
-        # case a post to another relay is still in flight (REQUEST_TIMEOUT_SECONDS).
-        # Never join from inside the worker itself (unload called from a hook on
-        # that thread would deadlock).
-        self._wake.set()
-        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
-            worker.join(timeout=UNLOAD_JOIN_SECONDS)
 
     def _update(self, session_id, turn_id="", *, status, tool=False):
         with self._lock:
@@ -312,7 +304,8 @@ class Tracker:
         install = self._relays.get(relay)
         if install is None:
             install = self._relays[relay] = {"profile": "", "essentials": None, "detail": None,
-                                             "posted_at": None, "backoff_until": 0.0, "retry_at": 0.0}
+                                             "posted_at": None, "backoff_until": 0.0, "retry_at": 0.0,
+                                             "posting_active": False}
         return install
 
     def _agents(self, relay):
@@ -383,8 +376,19 @@ class Tracker:
 
     def _flush(self, relay):
         with self._lock:
+            if self._stop:
+                return
             snapshot = self._snapshot(relay)
             essentials, detail = self._essentials(snapshot["agents"]), self._detail(snapshot["agents"])
+            # Unload may need to retract this report before the relay answers.
+            self._relays[relay]["posting_active"] = bool(snapshot["agents"])
+        try:
+            self._send_snapshot(relay, snapshot, essentials, detail)
+        finally:
+            with self._lock:
+                self._relays[relay]["posting_active"] = False
+
+    def _send_snapshot(self, relay, snapshot, essentials, detail):
         try:
             self._post(relay, snapshot)
         except urllib.error.HTTPError as error:

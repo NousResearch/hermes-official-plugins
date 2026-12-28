@@ -41,7 +41,8 @@ def _failure(out: dict) -> str | None:
 
 
 def _title(item: dict) -> str:
-    artists = ", ".join(a.get("name", "") for a in item.get("artists") or [] if a.get("name"))
+    credits = item.get("artists") or [item.get("show") or {}]  # a podcast episode names its show instead
+    artists = ", ".join(a.get("name", "") for a in credits if a.get("name"))
     name = item.get("name") or "Unknown"
     return f"{name} — {artists}" if artists else name
 

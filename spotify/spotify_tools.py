@@ -13,7 +13,7 @@ from tools.registry import tool_error, tool_result
 
 from .spotify_auth import auth_status
 from .spotify_client import (
-    SpotifyClient, SpotifyError, normalize_spotify_id, normalize_spotify_uri, normalize_spotify_uris,
+    WITH_EPISODES, SpotifyClient, SpotifyError, normalize_spotify_id, normalize_spotify_uri, normalize_spotify_uris,
     spotify_uri_type)
 from .spotify_cover import cover_content_type, resolve_cover_image
 from .spotify_device import resolve_default_device
@@ -355,11 +355,10 @@ _playlist_path = lambda args, suffix="": f"/playlists/{normalize_spotify_id(str(
 
 _handle_spotify_playlists = _dispatcher("spotify_playlists", "list", {
     "list": lambda c, a, act: tool_result(c.request("GET", "/me/playlists", params={"limit": _limit(a), "offset": _offset(a)})),
-    "get": lambda c, a, act: tool_result(c.request("GET", _playlist_path(a), params={"market": a.get("market")})),
+    "get": lambda c, a, act: tool_result(c.request("GET", _playlist_path(a), params={"market": a.get("market"), **WITH_EPISODES})),
     # get embeds only the first 100 items and takes no paging params; items pages past that.
     "items": lambda c, a, act: tool_result(c.request(
-        "GET", _playlist_path(a, "/items"),
-        params={**_page_params(a), "additional_types": "track,episode"})),
+        "GET", _playlist_path(a, "/items"), params={**_page_params(a), **WITH_EPISODES})),
     "create": lambda c, a, act: tool_result(c.request("POST", "/me/playlists", json_body={
         "name": _nonblank(a.get("name"), "name is required for action='create'"), "public": _coerce_bool(a.get("public")),
         "collaborative": _coerce_bool(a.get("collaborative")), "description": a.get("description")})),

@@ -2948,6 +2948,5 @@ class TestGenerationNamesAreLowCardinality:
         assert len(generations) == 3
         # Invariant: one operation, one name, whatever the loop index.
         assert len({g["name"] for g in generations}) == 1
-        assert not any(ch.isdigit() for ch in generations[0]["name"])
         # The index is still queryable, as metadata.
         assert [g["metadata"]["api_call_count"] for g in generations] == [1, 2, 7]

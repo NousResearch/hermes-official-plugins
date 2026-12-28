@@ -164,8 +164,9 @@ or share a hosted link instead.
 - **Voice not transcribed:** check for `asr_refer_text`, then `QQ_STT_API_KEY` / `extra.stt`, then the gateway log.
 - **Messages not delivered:** intents enabled at q.qq.com, `QQ_ALLOWED_USERS` / group policy (`group_policy`
   must admit the group via `open` or an allowlist entry). Mention mode (the default) replies only when the bot
-  is **@mentioned**; set `group_require_mention: false` to reply to every group message (which also needs the
-  QQ console permission that delivers `GROUP_MESSAGE_CREATE`). Check `QQBOT_HOME_CHANNEL` for cron.
+  is **@mentioned** (when QQ leaves out the mention list, the bot looks up its own id in that group with
+  `GET /v2/groups/{group_openid}/bot_state`; a failed lookup is logged and the message stays unanswered);
+  set `group_require_mention: false` to reply to every group message (which also needs the QQ console permission that delivers `GROUP_MESSAGE_CREATE`). Check `QQBOT_HOME_CHANNEL` for cron.
 - **Connection errors:** reachability of `api.sgroup.qq.com` and the WebSocket gateway; proxy env vars
   (`WSS_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`) are honoured.
 

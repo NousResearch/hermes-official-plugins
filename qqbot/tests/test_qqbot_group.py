@@ -139,8 +139,9 @@ class TestGroupReplyGate:
     def test_is_you_mention_id_is_stripped_when_it_differs_from_the_app_id(self):
         from qqbot_plugin.adapter import QQAdapter
 
-        payload = {"mentions": [{"id": "bot-openid", "is_you": True}]}
-        assert QQAdapter._strip_at_mention("<@!bot-openid> status", "1903885637", payload) == "status"
+        for key in ("id", "member_openid"):
+            payload = {"mentions": [{key: "bot-openid", "is_you": True}]}
+            assert QQAdapter._strip_at_mention("<@!bot-openid> status", "1903885637", payload) == "status"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("require_mention", [True, False])
@@ -220,3 +221,25 @@ class TestAtEventAfterGatedFullEvent:
         for event_type in order:
             await adapter._on_message(event_type, _group("help", msg_id="7"))
         adapter.handle_message.assert_awaited_once()
+
+
+BOT_OPENID, OTHER_OPENID = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D", "A1B2C3D4E5F6A1B2C3D4E5F6A1B2C3D4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_state, answered", [
+    ({"member_openid": BOT_OPENID}, ["what is <@%s> on?" % OTHER_OPENID]),
+    (RuntimeError("bot_state unavailable"), []),
+])
+async def test_at_without_mentions_is_matched_against_the_bots_own_openid(bot_state, answered):
+    """QQ can send ``mentions: null`` with an @ (hermes-agent#63761). Only a tag carrying the id QQ
+    reports for this bot in this group counts; an @ of anyone else, or of everyone, never does."""
+    adapter = _adapter()
+    adapter._api_request = mock.AsyncMock(side_effect=[bot_state] * 5)
+    for msg_id, text in enumerate(["plain", f"<@{OTHER_OPENID}> hi", "<@all> hi",
+                                   f"<@{BOT_OPENID}> what is <@{OTHER_OPENID}> on?"]):
+        await adapter._on_message("GROUP_MESSAGE_CREATE", {**_group(text, msg_id=str(msg_id)), "mentions": None})
+    if answered:  # looked up once per group, and the @-event copy of an answered line is a duplicate
+        adapter._api_request.assert_awaited_once_with("GET", "/v2/groups/g1/bot_state")
+        await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("what?", msg_id="3"))
+    assert [call.args[0].text for call in adapter.handle_message.await_args_list] == answered

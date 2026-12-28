@@ -78,3 +78,19 @@ async def test_only_a_recording_of_the_same_call_replaces_a_brief_transcript(tmp
 
     assert job.status == "completed", job.error_info
     assert job.summary_payload.action_items == [expected]
+
+
+@pytest.mark.anyio
+async def test_empty_vtt_without_recording_schedules_retry(tmp_path, monkeypatch):
+    meeting = TeamsMeetingRef(meeting_id="m-1")
+    transcript = MeetingArtifact(artifact_type="transcript", artifact_id="t-1", metadata={"callId": "this-week"})
+    monkeypatch.setattr(pipeline, "resolve_meeting_reference", AsyncMock(return_value=meeting))
+    monkeypatch.setattr(pipeline, "fetch_preferred_transcript_text", AsyncMock(return_value=(transcript, "WEBVTT")))
+    monkeypatch.setattr(pipeline, "list_recording_artifacts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline, "async_call_llm", AsyncMock(side_effect=RuntimeError("model unavailable")))
+    runner = pipeline.TeamsMeetingPipeline(graph_client=object(), store=TeamsPipelineStore(tmp_path / "store.json"))
+
+    job = await runner.run_notification({"resourceData": {"meetingId": "m-1"}})
+
+    assert job.status == "retry_scheduled"
+    assert job.summary_payload is None

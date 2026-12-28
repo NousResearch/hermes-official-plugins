@@ -295,7 +295,7 @@ class TeamsMeetingPipeline:
             short_artifact = artifacts[-1] if short_text else None
             return await self._transcript_from_recording(job, resolved_meeting, artifacts, instead_of=short_artifact)
         except Exception as exc:
-            if not short_text:
+            if not short_text or not _spoken_text(short_text).strip():
                 raise
             # A brief meeting with no usable recording (none, no permission, STT failed): its few words are all there is.
             logger.info("Keeping the short transcript of meeting %s: %s", resolved_meeting.meeting_id, exc)

@@ -247,6 +247,20 @@ async def test_multiple_quotes_keep_first_text_inline(first_id, second_id):
 
 
 @pytest.mark.asyncio
+async def test_identical_commands_on_distinct_quoted_messages():
+    adapter = _adapter()
+    # Separate system messages can have the same placeholder preview. The third
+    # delivery repeats the second reply under a new inbound message id.
+    for delivery_id, target in ((51, 41), (52, 42), (53, 42)):
+        ref = {"svr_id": target, "message_item": _text_item("系统消息：[引用] [引用]")}
+        await adapter._process_message({
+            "from_user_id": "peer", "message_id": delivery_id,
+            "item_list": [_text_item("/goal 继续", ref)],
+        })
+    assert [call.args[0].reply_to_message_id for call in adapter.handle_message.await_args_list] == ["41", "42"]
+
+
+@pytest.mark.asyncio
 async def test_single_quote_without_id_stays_inline():
     adapter = _adapter()
     await adapter._process_message({"from_user_id": "peer", "item_list": [_text_item("好", {"title": "标题"})]})

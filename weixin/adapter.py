@@ -790,6 +790,12 @@ def _cron_header(account_id: str, chat_id: str, ref_id: str) -> str:
     return lookup_marker(f"weixin:{chat_id}", ref_id, "cron_delivery") or ""
 
 
+def _quoted_message_id(ref: dict[str, Any]) -> str:
+    # A blank msg_id must not shadow a usable svr_id.
+    item = ref.get("message_item") or {}
+    return str(item.get("msg_id") or "").strip() or str(ref.get("svr_id") or "").strip()
+
+
 def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str = "", replies: Optional[_Replies] = None) -> str:
     """``[引用: …]`` prefix for one item's ``ref_msg``, or ``""`` when there is no quote.
 
@@ -803,12 +809,8 @@ def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str =
     ref = item.get("ref_msg") or {}
     ref_item = ref.get("message_item") or {}
     title = str(ref.get("title") or "").strip()
-    # Normalise both id candidates *before* choosing: a blank ``msg_id`` must not shadow a
-    # usable ``svr_id`` just because the whitelist runs first.
-    ref_id = next(
-        (c for c in (str(ref_item.get("msg_id") or "").strip(), str(ref.get("svr_id") or "").strip()) if c),
-        "",
-    )
+    ref_id = _quoted_message_id(ref)
+
     def render(body: str, prefix: str) -> str:
         # Core only draws the pointer when *both* reply_to_text and reply_to_message_id are set
         # (gateway/run_inbound.py `_prepend_inbound_reply_context`). A quote with no id therefore
@@ -1361,7 +1363,9 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
             dedup_material = json.dumps(
                 [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None,
-                 _inbound_media_refs(item_list)],
+                 _inbound_media_refs(item_list),
+                 # Distinct quoted messages can render the same preview.
+                 [_quoted_message_id(item["ref_msg"]) for item in item_list if item.get("ref_msg")]],
                 ensure_ascii=False,
                 separators=(",", ":"),
             )

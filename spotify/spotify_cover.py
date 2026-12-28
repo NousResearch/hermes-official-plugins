@@ -55,7 +55,10 @@ def encode_cover_jpeg(data: bytes) -> str:
     try:
         with Image.open(io.BytesIO(data)) as original:
             # JPEG re-encoding drops EXIF, so apply the display orientation first.
-            source = ImageOps.exif_transpose(original)
+            try:
+                source = ImageOps.exif_transpose(original)
+            except (SyntaxError, OSError):  # damaged orientation data in a readable image
+                source = original
             image = _flatten(source) if source.mode in ("RGBA", "LA", "P") else source.convert("RGB")
             width, height = image.size
             while True:

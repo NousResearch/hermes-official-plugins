@@ -399,3 +399,57 @@ async def test_concurrent_media_download_401s_share_one_refresh_grant():
     assert stale_hits == 2
     assert calls.count("/2/oauth2/token") == 1
     await api.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    ["", ".", "..", "a..b", "../users/me", "a/b", "a\\b", "a?x=1", "a#frag", "a%2fb", "a b"],
+)
+async def test_path_segments_reject_traversal_and_injection_before_any_http_call(bad):
+    calls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"data": {}})
+
+    # Even with an expired token that would proactively refresh, validation must fail first.
+    api = XChatApi(
+        "tok",
+        refresh_token="rt",
+        client_id="cid",
+        token_expires_at=time.time() - 10,
+        client=_client(handler),
+    )
+    with pytest.raises(ValueError):
+        await api.media_download("111:999", bad)
+    with pytest.raises(ValueError):
+        await api.media_download(bad, "mhk9")
+    with pytest.raises(ValueError):
+        await api.get_public_keys(bad)
+    with pytest.raises(ValueError):
+        await api.add_public_key(bad, {"public_key": {}})
+    with pytest.raises(ValueError):
+        await api.get_events(bad)
+    with pytest.raises(ValueError):
+        await api.send_message(bad, {"message_id": "1"})
+    assert calls == []
+    await api.aclose()
+
+
+@pytest.mark.asyncio
+async def test_media_upload_rejects_malicious_session_id_before_append():
+    calls: List[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"data": {"session_id": "../../users/me", "media_hash_key": "mhk9"}},
+        )
+
+    api = XChatApi("tok", client=_client(handler))
+    with pytest.raises(ValueError, match="session_id"):
+        await api.media_upload("111:999", b"cipher")
+    assert calls == ["/2/chat/media/upload/initialize"]
+    await api.aclose()

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable, Optional
 
@@ -42,6 +43,16 @@ _EVENT_FIELDS = (
 
 # Refresh the access token this many seconds before its reported expiry.
 _TOKEN_REFRESH_SLACK = 300
+
+_SAFE_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9._=-]+")
+
+
+def _safe_path_segment(value: Any, name: str) -> str:
+    """Validate a single URL path segment against traversal and query/fragment injection."""
+    segment = str(value or "")
+    if segment == "." or ".." in segment or not _SAFE_PATH_SEGMENT_RE.fullmatch(segment):
+        raise ValueError(f"invalid X Chat {name}: {segment!r}")
+    return segment
 
 
 class XChatApiError(Exception):
@@ -224,7 +235,8 @@ class XChatApi:
 
     async def get_public_keys(self, user_id: str) -> list[dict[str, Any]]:
         """GET /2/users/{id}/public_keys — a user's registered E2EE keys."""
-        out = await self._request("GET", f"/2/users/{user_id}/public_keys")
+        uid = _safe_path_segment(user_id, "user_id")
+        out = await self._request("GET", f"/2/users/{uid}/public_keys")
         data = out.get("data") or []
         return data if isinstance(data, list) else [data]
 
@@ -235,14 +247,15 @@ class XChatApi:
         :class:`XChatRateLimited` on 429 so callers stop instead of burning
         the daily budget.
         """
-        return await self._request("POST", f"/2/users/{user_id}/public_keys", json_body=body)
+        uid = _safe_path_segment(user_id, "user_id")
+        return await self._request("POST", f"/2/users/{uid}/public_keys", json_body=body)
 
     # -- conversations ---------------------------------------------------------
 
     @staticmethod
     def _conv_path_id(conversation_id: str) -> str:
         # Events embed the colon form; URL paths take the hyphen form.
-        return str(conversation_id).replace(":", "-")
+        return _safe_path_segment(str(conversation_id or "").replace(":", "-"), "conversation_id")
 
     async def get_conversations(
         self, *, max_results: int = 100, pagination_token: Optional[str] = None
@@ -346,6 +359,7 @@ class XChatApi:
         media_hash_key = str(data.get("media_hash_key") or "")
         if not session_id or not media_hash_key:
             raise XChatApiError(500, f"media upload initialize returned no session: {init}")
+        session_id = _safe_path_segment(session_id, "session_id")
 
         num_parts = (len(encrypted_blob) + chunk_size - 1) // chunk_size
         for index in range(num_parts):
@@ -381,9 +395,11 @@ class XChatApi:
         """
         from gateway.platforms.base import get_inbound_media_max_bytes
 
+        conv = self._conv_path_id(conversation_id)
+        key = _safe_path_segment(media_hash_key, "media_hash_key")
         max_bytes = get_inbound_media_max_bytes()
         await self.ensure_token()
-        url = f"{self._base_url}/2/chat/media/{self._conv_path_id(conversation_id)}/{media_hash_key}"
+        url = f"{self._base_url}/2/chat/media/{conv}/{key}"
         token_used = self._access_token
         headers = {"Authorization": f"Bearer {token_used}"}
         async with self._http().stream("GET", url, headers=headers) as resp:

@@ -17,7 +17,7 @@ def started(monkeypatch, tmp_path):
     monkeypatch.setattr(singularity_env, "_ensure_singularity_available", lambda: "/usr/bin/apptainer")
     monkeypatch.setattr(singularity_env, "_get_or_build_sif",
                         lambda image, executable="apptainer": str(tmp_path / "image.sif"))
-    monkeypatch.setattr(singularity_env, "_register_exit_sweep", lambda: None)
+    monkeypatch.setattr(singularity_env, "_used_overlays", {tmp_path})  # non-empty: no real atexit hook
     monkeypatch.setattr(singularity_env, "run_capture",
                         lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0, stderr=""))
     monkeypatch.setattr(singularity_env.SingularityEnvironment, "init_session", lambda self: None)
@@ -178,13 +178,28 @@ def test_timed_out_sif_build_leaves_no_partial_file_behind(monkeypatch, tmp_path
     assert not sif_path.exists()
 
 
-def test_exit_sweep_removes_scratch_dirs_only(tmp_path):
-    scratch = tmp_path / "scratch"
-    (scratch / "hermes-overlays" / "overlay-default").mkdir(parents=True)
-    (scratch / ".apptainer").mkdir()
-    singularity_env._sweep_scratch_dirs()
-    assert not (scratch / "hermes-overlays").exists()
-    assert (scratch / ".apptainer").is_dir()
+def test_exit_sweep_leaves_another_processs_overlay_alone(started, tmp_path, monkeypatch):
+    other = tmp_path / "scratch" / "hermes-overlays" / "overlay-of-the-gateway"
+    other.mkdir(parents=True)
+    env, _ = started(persistent_filesystem=True, task_id="mine")
+    singularity_env._used_overlays.discard(tmp_path)
+    singularity_env._sweep_used_overlays()
+    assert not env._overlay_dir.exists() and other.is_dir()
+
+
+def test_a_sif_appears_in_the_cache_only_once_it_is_complete(monkeypatch, tmp_path):
+    """Another process, or the next run after a killed build, must never take a half-written file for the image."""
+    sif_path = tmp_path / "scratch" / ".apptainer" / "python-3.12.sif"
+
+    def interrupted_build(cmd, **kw):
+        open(cmd[2], "w").close()
+        assert not sif_path.exists()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(singularity_env, "run_capture", interrupted_build)
+    with pytest.raises(KeyboardInterrupt):
+        singularity_env._get_or_build_sif("docker://python:3.12")
+    assert not list(sif_path.parent.rglob("*.sif"))
 
 
 def test_disk_warning_counts_scratch_dirs(monkeypatch, tmp_path):

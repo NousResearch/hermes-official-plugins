@@ -117,3 +117,13 @@ def test_validate_accepts_msgraph_credentials_for_graph_delivery(monkeypatch, ca
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["issues"] == []
+
+
+@pytest.mark.parametrize("content", ['{"jobs": {"job-1": {"status": "comp', '[]', '{"jobs": ["job-1"]}'])
+def test_an_unreadable_store_is_reported_and_left_alone(capsys, tmp_path, content):
+    path = tmp_path / "store.json"
+    path.write_text(content, encoding="utf-8")
+    args = _make_args(teams_pipeline_action="list", store_path=str(path), limit=20, status="")
+    assert teams_pipeline_command(args) == 1
+    assert str(path) in capsys.readouterr().out
+    assert path.read_text(encoding="utf-8") == content

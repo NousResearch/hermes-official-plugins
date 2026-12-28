@@ -57,12 +57,27 @@ def _fetch_snapshot(session: dict[str, Any], offset: int = 0) -> dict[str, Any]:
     Camoufox's aria snapshot prints a filled input's value (a typed or vault-filled password included),
     so the text crosses the same redaction boundary as every other browser read."""
     data = _snapshot_data(session, offset)
-    snapshot, threshold = policy.redact_text(data.get("snapshot", "")), policy.snapshot_threshold()
+    text = data.get("snapshot", "")
+    following = data.get("nextOffset") if data.get("hasMore") else None
+    if data.get("hasMore"):
+        # Drop the server's preview tail and carry the unfinished row into the next
+        # window. JS offsets count UTF-16 code units, not Python characters.
+        window = text.partition("\n[... truncated at char ")[0]
+        text, sep, _ = window.rpartition("\n")
+        if sep and text and following is not None:
+            boundary = int(offset) + len(text.encode("utf-16-le", "surrogatepass")) // 2
+            if int(offset) < boundary < following:
+                following = boundary
+    if offset:
+        # Our continuation starts on the newline. An arbitrary offset can land
+        # inside a row, so never pass its leading fragment to the redactor.
+        text = text.partition("\n")[2]
+    snapshot, threshold = policy.redact_text(text), policy.snapshot_threshold()
     if len(snapshot) > threshold:
         snapshot = policy.truncate_snapshot(snapshot, max_chars=threshold)
     result = {"snapshot": snapshot, "element_count": data.get("refsCount", 0)}
-    if data.get("hasMore") and data.get("nextOffset") is not None:
-        result["next_offset"] = data["nextOffset"]
+    if following is not None:
+        result["next_offset"] = following
     return result
 
 

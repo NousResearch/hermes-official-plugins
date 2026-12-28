@@ -139,7 +139,7 @@ class TestTabTools:
         def window(method, path, query, body):
             if path == "/tabs/tab-1/snapshot":
                 if query.get("offset") == ["17800"]:
-                    return 200, {"snapshot": '- link "More" [e9]', "hasMore": False, "nextOffset": None}
+                    return 200, {"snapshot": '\n- link "More" [e9]', "hasMore": False, "nextOffset": None}
                 return 200, {"snapshot": "first window", "hasMore": True, "nextOffset": 17800}
             return route(method, path, query, body)
 
@@ -150,6 +150,22 @@ class TestTabTools:
         page = _j(t.handle_snapshot({"offset": nav["next_offset"]}, task_id="t1"))
         assert "[e9]" in page["snapshot"]
         assert "next_offset" not in page
+
+    def test_snapshot_passes_complete_rows_to_redaction(self, monkeypatch):
+        tree = '🍋 first\nsecond row\nthird row'
+        seen = []
+
+        def window(session, offset):
+            if not offset:
+                return {'snapshot': '🍋 first\nsec\n[... truncated at char 12 of 29. ...]\nrow',
+                        'hasMore': True, 'nextOffset': 12}
+            return {'snapshot': tree.encode('utf-16-le')[2 * offset:].decode('utf-16-le')}
+
+        monkeypatch.setattr(t, '_snapshot_data', window)
+        monkeypatch.setattr(t.policy, 'redact_text', lambda text: seen.append(text) or text)
+        first = t._fetch_snapshot({})
+        t._fetch_snapshot({}, first['next_offset'])
+        assert seen == ['🍋 first', 'second row\nthird row']
 
     def test_snapshot(self, camofox):
         t.browser_navigate("https://example.com", task_id="t1")

@@ -147,6 +147,8 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     if mode not in {"transcribe", "realtime"}:
         return _err(f"mode must be 'transcribe' or 'realtime' (got {mode!r})")
     duration = args.get("duration")
+    if duration == "":  # models fill an unused optional string with ""
+        duration = None
     if duration is not None:
         from .meet_bot import _parse_duration
 

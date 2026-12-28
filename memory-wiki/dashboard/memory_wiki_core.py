@@ -339,18 +339,18 @@ def build_memory_subjects(
     ranked = sorted(subjects.values(), key=lambda s: (
         not s["_user_supported"], -s["_score"], -s["session_count"], s["name"].lower(),
     ))
-    results = [_finalize_subject(subject) for subject in ranked]
+    # Search all aliases before finalization trims keywords for display.
     if query:
         needle = query.lower().strip()
-        results = [
+        ranked = [
             subject
-            for subject in results
+            for subject in ranked
             if needle in subject["slug"]
             or needle in subject["name"].lower()
             or any(needle in keyword.lower() for keyword in subject["keywords"])
         ]
 
-    return results[:limit]
+    return [_finalize_subject(subject) for subject in ranked[:limit]]
 
 
 def get_memory_subject(db, slug: str, *, cache=None) -> dict | None:

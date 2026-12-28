@@ -69,7 +69,15 @@ def _has_active_device(client: SpotifyClient) -> bool:
     real cause behind a misleading "no active device" message.
     """
     devices = client.request("GET", "/me/player/devices") or {}
-    return any(bool(device.get("is_active")) for device in devices.get("devices") or [])
+    for device in devices.get("devices") or []:
+        if device.get("is_active"):
+            if device.get("is_restricted"):
+                raise SpotifyError(
+                    "The active Spotify device is restricted and cannot receive Web API commands. "
+                    "Use `spotify_devices` to transfer playback to an unrestricted device."
+                )
+            return True
+    return False
 
 
 def _spotify_tool_error(exc: Exception) -> str:

@@ -136,6 +136,18 @@ def test_queue_add_without_an_active_device_is_refused(monkeypatch):
     assert not any(call[1] == "/me/player/queue" for call in client.calls)
 
 
+@pytest.mark.parametrize("handler,args", [
+    (spotify_tools._handle_spotify_queue, {"action": "add", "uri": "spotify:track:abc"}),
+    (spotify_tools._handle_spotify_playback, {"action": "pause"}),
+])
+def test_restricted_active_device_cannot_receive_commands(monkeypatch, handler, args):
+    client = _FakeClient(devices=[{"id": "dev", "is_active": True, "is_restricted": True}])
+    _install(monkeypatch, client)
+    out = _call(handler, args)
+    assert "restricted" in out.get("error", "")
+    assert client.calls == [("GET", "/me/player/devices", None, None)]
+
+
 def test_an_explicit_device_id_skips_the_device_lookup(monkeypatch):
     client = _FakeClient(devices=[])
     out = _queue(monkeypatch, client, uri="spotify:track:abc", device_id="dev")

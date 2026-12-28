@@ -43,19 +43,22 @@ def live_dispatch(dispatches, now):
 
 
 def derive_idle(scan, last_event, dispatches, now):
-    """``derive``'s verdict from stored facts alone, for a page of rows.
+    """A lightweight list-row stall verdict from stored facts alone.
 
-    ``derive`` needs the scan's next step, which rebuilds the packet plan from the
-    target's whole inventory: tens of seconds per open scan on a large repository, and
-    the workbench list asks for every row. The step only picks the wording here: a scan
-    with a live worker is waiting, and any other open scan that has not moved for
-    ``STALL_SECONDS`` is stalled either way.
+    Rebuilding the next step reads the target's whole inventory. Keep explicit
+    blocks, preparation waits, and live-worker waits without doing that work;
+    the detail endpoint still supplies phase-specific wording.
     """
     if scan.get('sealed_at') or scan.get('status') not in OPEN or (scan.get('reason') or '').startswith('paused:'):
         return None
     since = (last_event or {}).get('created_at')
     if last_event and last_event.get('kind') == 'scan.blocked':
         return {'since': since, 'why': last_event.get('message') or 'The agent could not continue.'}
+    if scan.get('dependencies_pending'):
+        return None
+    if 'snapshot_digest' in scan and not scan['snapshot_digest']:
+        return {'since': since,
+                'why': scan.get('reason') or 'The target has no inventory snapshot; resume preparation before reviewing.'}
     if live_dispatch(dispatches, now):
         return None
     started = _parse(since)

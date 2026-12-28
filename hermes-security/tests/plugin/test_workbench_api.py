@@ -1071,12 +1071,28 @@ def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(po
     assert client.get(PREFIX + '/scans/' + sid).status_code == 200
     # A refused request stops nothing: the open scan was not canceled on the way.
     assert client.get(PREFIX + '/scans/' + open_scan).json()['status'] == 'awaiting_analysis'
-def test_scan_list_stays_within_the_route_cap_for_a_large_plan(populated):
-    """A scan's options hold the frozen plan of every file in the target.
 
-    One scan over a whole project directory reached 39.8 MB, over the route's 2 MB
-    cap, so the list answered 500 and the page showed nothing at all. A row is a
-    summary; the record itself stays on the scan's own route.
+
+def test_scan_list_does_not_hydrate_stored_scan_records(populated, monkeypatch):
+    module, client, root, sid, fid, secret = populated
+    service = module.get_service()
+
+    def full_record_read(*args):
+        raise AssertionError('the list hydrated a full scan record')
+
+    monkeypatch.setattr(service.store, '_scan', full_record_read)
+    response = client.get(PREFIX + '/scans')
+    assert response.status_code == 200, response.text[:200]
+    item = response.json()['items'][0]
+    assert item['scan_id'] == sid
+    assert 'dependencies_pending' not in item
+
+
+def test_scan_list_stays_within_the_route_cap_for_a_large_plan(populated):
+    """Keep the original large-plan incident covered at the real route cap.
+
+    Upstream already projects compact response rows. That protection must remain
+    intact while the list stops hydrating the large stored plans behind the rows.
     """
     module, client, root, sid, fid, secret = populated
     service = module.get_service()

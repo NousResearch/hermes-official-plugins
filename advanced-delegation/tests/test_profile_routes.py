@@ -54,10 +54,9 @@ def test_profile_parameter_is_an_enum_of_the_listed_profiles_with_their_descript
     (" researcher ", "Omit to run as the default profile, researcher."),
     (None, "Omit to run on the parent's own model, not a profile."),
     ("", "Omit to run on the parent's own model, not a profile."),
-    ("admin", "Omit to run on the parent's own model, not a profile."),  # not listed: route_task ignores it
+    ("admin", "Always set it: the configured default profile is not in this list."),  # route_task refuses
 ])
 def test_profile_parameter_says_what_omitting_it_does(provider, default, omit):
-    # route_task falls back to `default` only when it names a listed profile; otherwise the parent's route.
     settings = {"profiles": PROFILES} if default is None else {"profiles": PROFILES, "default": default}
     first = provider.task_parameters(_config(**settings))["profile"]["description"].split("\n")[0]
     assert first.endswith(" " + omit)
@@ -122,12 +121,11 @@ def test_task_without_profile_uses_the_configured_default(provider):
     assert route == {"profile": "researcher", "label": "researcher"}
 
 
-def test_default_outside_the_list_is_ignored_with_a_warning_naming_the_new_path(provider, caplog):
+def test_a_default_outside_the_list_refuses_instead_of_using_the_parents_model(provider):
+    from agent.delegation_provider import DelegationRouteError
     config = {**_config(profiles=PROFILES, default="admin"), "model": "m"}
-    with caplog.at_level(logging.WARNING):
-        assert provider.route_task({"goal": "g", "index": 0}, config) == {}
-    assert ("delegation.backends.profile_routes.default 'admin' is not in "
-            "delegation.backends.profile_routes.profiles") in caplog.text
+    with pytest.raises(DelegationRouteError, match=r"'admin' .*profile_routes\.default.*Set `profile` to one of"):
+        provider.route_task({"goal": "g", "index": 0}, config)
 
 
 def test_pickers_show_the_user_facing_name_and_one_line_summary(provider):

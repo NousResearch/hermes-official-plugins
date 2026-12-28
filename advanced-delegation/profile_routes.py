@@ -15,7 +15,7 @@ Settings live in ``delegation.backends.profile_routes`` of config.yaml::
 
 ``delegate_task`` gains a per-task ``profile`` enum of those names. A task that sets one runs as that
 Hermes profile (core binds the profile's own config, model, credentials, skills and SOUL.md); a task
-without one runs as ``default`` when set, else on the parent's own route (in this mode
+without one runs as ``default`` when set (a ``default`` that is not listed refuses the task), else on the parent's own route (in this mode
 ``delegation.model`` / ``delegation.provider`` are inactive).
 """
 
@@ -94,6 +94,8 @@ class ProfilesDelegationProvider(DelegationProvider):
         default = default.strip() if isinstance(default, str) else ""
         if default in {name for name, _ in profiles}:
             omit = f"Omit to run as the default profile, {default}."
+        elif default:
+            omit = "Always set it: the configured default profile is not in this list."
         else:
             omit = "Omit to run on the parent's own model, not a profile."
         lines = [
@@ -120,6 +122,12 @@ class ProfilesDelegationProvider(DelegationProvider):
             default = default.strip()
             if default in {name for name, _ in configured_profiles(settings)}:
                 return {"profile": default, "label": default}
-            _warn_once("%s.default %r is not in %s.profiles; tasks without a profile use the default route.",
-                       SETTINGS_PATH, default, SETTINGS_PATH)
+            # Never the parent's own route: the user asked for another profile's model and credentials here.
+            from agent.delegation_provider import DelegationRouteError
+            names = ", ".join(name for name, _ in configured_profiles(settings))
+            usable = f"Set `profile` to one of: {names}. " if names else ""
+            raise DelegationRouteError(
+                f"The default profile {default!r} ({SETTINGS_PATH}.default) is not in the list of profile routes, so "
+                f"this task was not started. {usable}The user can pick a new default, or none, with "
+                f"`hermes delegation config`.")
         return {}  # the parent's route: delegation.model / delegation.provider are inactive in this mode

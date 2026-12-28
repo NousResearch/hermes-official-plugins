@@ -11,6 +11,7 @@ from .lark_client import (
     build_request,
     raw_body,
     resolve_client)
+from .token_refresh import call_with_fresh_token
 from tools.registry import tool_error, tool_result
 
 TOOLSET = "feishu_doc"
@@ -49,7 +50,7 @@ def _handle_feishu_doc_read(args: dict, **kwargs) -> str:
         return tool_error("lark_oapi not installed")
 
     # Handlers run synchronously in a worker thread (no event loop): call the blocking client.
-    response = client.request(request)
+    response = call_with_fresh_token(client, client.request, request)
     code = getattr(response, "code", None)
     if code != 0:
         return tool_error(f"Failed to read document: code={code} msg={getattr(response, 'msg', 'unknown error')}")

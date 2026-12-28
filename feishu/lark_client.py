@@ -15,6 +15,7 @@ from .adapter import (
     _sdk_domain,
     app_credentials,
 )
+from .token_refresh import call_with_fresh_token
 
 # The lark client of the comment being answered: feishu_comment sets it around the agent run.
 # A context variable, because each tool call runs on a worker thread that gets a copy of the
@@ -112,7 +113,7 @@ def lark_call(client, method, uri, paths=None, queries=None, body=None):
     Tool handlers run synchronously in a worker thread (no running event loop), so the
     blocking lark client is called directly.
     """
-    response = client.request(build_request(method, uri, paths, queries, body))
+    response = call_with_fresh_token(client, client.request, build_request(method, uri, paths, queries, body))
     return getattr(response, "code", None), getattr(response, "msg", ""), response_data(response)
 
 

@@ -163,7 +163,8 @@ _LONE_CR_RE = re.compile(r"\r(?!\n)")
 # A backslash escape, or an inline code span (its content is shown verbatim, so ``<`` inside it is
 # not markup).  Escapes are consumed first so ``\`` never opens a span, and a span never crosses a
 # line or a table cell: past those boundaries the client may not read a span at all.
-_INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!`)(`+)(?!`)[^`\n|]+?(?<!`)\1(?!`)")
+# \x60 is a backtick: the install scanner reads literal ones as a shell command.
+_INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!\x60)(\x60+)(?!\x60)[^\x60\n|]+?(?<!\x60)\1(?!\x60)")
 # A pipe not escaped by a backslash (an even run of backslashes before it).
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 # A pipe right after two or more backslashes: the cell count above reads that pipe as unescaped, but

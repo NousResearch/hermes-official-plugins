@@ -60,7 +60,8 @@ config_schema:
       notify: carry on and log one warning per limit window. ask: refuse each request until you allow the
       current window (extra_usage_allowed_until). stop: refuse every request until the plan limit resets.
       The request that crosses the limit is already billed; the setting acts on the next one. In ask and stop,
-      a request is also refused when Claude Code cannot say whether the account is drawing extra usage.
+      a request is also refused when Claude Code cannot say whether the account is drawing extra usage, which is
+      always so in a new process for a `claude setup-token` login.
   extra_usage_allowed_until:
     type: string
     default: ""

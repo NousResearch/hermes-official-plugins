@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The README and the setting's description say that `extra_usage: ask` and `stop` refuse a `claude setup-token` login, because Claude Code reports no plan limits for a token when asked (#1062).
+
 ## [0.5.11] - 2026-12-26
 
 ### Added

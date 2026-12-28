@@ -726,6 +726,7 @@ def run_bot() -> int:
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state
+    exit_details = {}
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -737,7 +738,7 @@ def run_bot() -> int:
             try:
                 page.goto(_force_english_ui(cfg.url), wait_until="domcontentloaded", timeout=30_000)
             except Exception as e:
-                state.set(error=f"navigate failed: {e}", exited=True)
+                exit_details["error"] = f"navigate failed: {e}"
                 return 4
             _join(page, cfg, state, keep_mic=rt["enabled"])
             if not cfg.caption_language:
@@ -751,11 +752,12 @@ def run_bot() -> int:
             context.close()
             browser.close()
             _teardown_realtime(rt)
-            state.set(in_call=False, captioning=False, exited=True)
             return 0
     except Exception as e:
-        state.set(error=f"unhandled: {e}", exited=True)
+        exit_details["error"] = f"unhandled: {e}"
         return 1
+    finally:
+        state.set(in_call=False, captioning=False, lobby_waiting=False, exited=True, **exit_details)
 
 
 def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:

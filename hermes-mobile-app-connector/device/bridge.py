@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -95,6 +96,10 @@ def _instant(value, name):
         parsed = None
     if parsed is None or parsed.tzinfo is None:
         raise BridgeError(f"{name} is an ISO 8601 date and time with timezone")
+    # fromisoformat carries excess offset minutes into hours, but the phone
+    # receives the original string, not the normalized datetime.
+    if re.search(r"[+-][0-9]{2}:?[6-9][0-9]", value):
+        raise BridgeError(f"{name} timezone offset minutes must be between 00 and 59")
     return parsed
 
 

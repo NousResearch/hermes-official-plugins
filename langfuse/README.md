@@ -61,7 +61,8 @@ via `HERMES_LANGFUSE_MAX_CHARS`).
 Root traces carry `platform:<name>` and `trigger:cron|interactive` tags (cron runs also
 `cron-job:<job-id>`), and their metadata names the Hermes `profile` the turn ran for, so scheduled
 runs and profiles sharing one project can be filtered apart. Kanban worker turns also carry
-`kanban_task_id` / `kanban_run_id`, so a trace joins back to its board card.
+`kanban_task_id` / `kanban_run_id`, so a trace joins back to its board card, and a `kanban:<task-id>`
+tag, so a dashboard widget can group tokens or latency by card.
 
 Each profile traces into its own Langfuse **environment**, named after the profile (`default` for the
 default profile), so a multiplexed gateway's profiles no longer share one bucket. `HERMES_LANGFUSE_ENV`

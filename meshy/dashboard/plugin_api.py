@@ -1084,7 +1084,7 @@ def _save_obj_material(row: dict, mtl_url: str, folder: Path, stem: str) -> None
                 line = src.readline()
                 if not line:
                     break
-                dst.write(f"mtllib {stem}.mtl\n".encode() if line.startswith(b"mtllib ") else line)
+                dst.write(f"mtllib {stem}.mtl\n".encode() if re.match(rb"[ \t]*mtllib[ \t]+", line) else line)
             shutil.copyfileobj(src, dst, 1 << 20)
         os.replace(tmp, obj)
     finally:

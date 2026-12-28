@@ -241,6 +241,12 @@ def sanitize_mcp_env(env: Any) -> tuple[dict[str, str], list[str]]:
     return kept, [str(k) for k in env if str(k) not in kept]
 
 
+def _is_secret_header(name: str, value: Any) -> bool:
+    """Header names use hyphens (``X-Auth-Token``), which the env-var pattern does not split on."""
+    return (is_secret_key(name.replace("-", "_")) or "authorization" in name.lower() or "cookie" in name.lower()
+            or bool(re.match(r"\s*(?:Bearer|Basic|Token)\s+\S", str(value), re.IGNORECASE)))
+
+
 def _translate_mcp_server(name: str, srv: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Map one Claude/Codex MCP server entry to Hermes shape; returns (server, stripped secret paths)."""
     hermes_srv: dict[str, Any] = {}
@@ -259,8 +265,7 @@ def _translate_mcp_server(name: str, srv: dict[str, Any]) -> tuple[dict[str, Any
         hermes_srv["url"] = srv["url"]
         headers = srv.get("headers")
         if isinstance(headers, dict):
-            kept_headers = {k: v for k, v in headers.items()
-                            if not is_secret_key(str(k)) and "authorization" not in str(k).lower()}
+            kept_headers = {k: v for k, v in headers.items() if not _is_secret_header(str(k), v)}
             if kept_headers:
                 hermes_srv["headers"] = kept_headers
             stripped.extend(f"mcp_servers.{name}.headers.{k}" for k in headers if k not in kept_headers)

@@ -10,7 +10,7 @@ const PLUGIN_BUNDLE = path.resolve(__dirname, '..', 'desktop', 'plugin.js')
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function loadBundle() {
+function loadBundle(renderer = {}) {
   const source = fs
     .readFileSync(PLUGIN_BUNDLE, 'utf8')
     .replace(/import\s+[\s\S]*?from\s+["'][^"']+["'];?/g, '')
@@ -27,7 +27,10 @@ function loadBundle() {
     setAccentOverride: v => {
       override = v
     },
-    normalizeHex: v => (/^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : null),
+    normalizeHex: v => {
+      if (/^#[0-9a-f]{3}$/i.test(v)) return v.toLowerCase().replace(/[^#]/g, digit => digit.repeat(2))
+      return /^#[0-9a-f]{6}$/i.test(v) ? v.toLowerCase() : null
+    },
     PALETTE_AREA: 'palette',
     STATUSBAR_AREAS: { right: 'right' },
     hexToOklch: () => ({}),
@@ -35,7 +38,8 @@ function loadBundle() {
     oklchToHex: () => '#000000',
     jsx2: (_comp, props) => props,
     setTimeout,
-    clearTimeout
+    clearTimeout,
+    ...renderer
   })
 
   return {
@@ -81,9 +85,78 @@ function enablePlugin(plugin, storage, disk, { readDelayMs = 5 } = {}) {
   return {
     dispose,
     persist: pickerProps.persist,
-    reset: resetItem.data.run
+    reset: resetItem.data.run,
+    renderPicker: pickerItem.render
   }
 }
+
+test('typing a hex keeps the draft when a valid prefix retints the theme', () => {
+  const element = (type, props) => ({ type, props })
+  const state = []
+  let slot = 0
+  let lastDeps = []
+  let effects = []
+  const { plugin, getOverride } = loadBundle({
+    jsx: element,
+    jsxs: element,
+    jsx2: (type, props) => ({ ...element(type, props), ...props }),
+    Popover: 'popover',
+    PopoverContent: 'popover-content',
+    PopoverTrigger: 'popover-trigger',
+    contrastRatio: () => 5,
+    hexToOklch: () => ({ l: 0.5, c: 0.1, h: 260 }),
+    // Model the SDK repainting after the shorthand input, and adapting the final seed.
+    useTheme: () => ({
+      theme: { colors: { primary: getOverride() === '#8250df' ? '#9e6cff' : getOverride() ?? '#0053fd' } },
+      renderedMode: 'dark'
+    }),
+    useValue: atom => atom.get(),
+    useRef: value => ({ current: value }),
+    useState: initial => {
+      const index = slot++
+      if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
+      return [state[index], value => { state[index] = value }]
+    },
+    useEffect: (effect, deps) => {
+      if (deps.some((value, index) => value !== lastDeps[index])) effects.push(effect)
+      lastDeps = deps
+    }
+  })
+  const registration = enablePlugin(plugin, new Map([['accent', null]]), { text: '' })
+  try {
+    const trigger = registration.renderPicker()
+    const panel = trigger.type(trigger.props).props.children[1].props.children
+    const render = () => {
+      slot = 0
+      return panel.type(panel.props)
+    }
+    const input = () => {
+      render()
+      for (const effect of effects) effect()
+      effects = []
+      const field = render().props.children.flatMap(child => child.props.children ?? [])
+        .find(child => child?.type === 'input')
+      return field.props
+    }
+
+    input().onChange({ target: { value: '#' } })
+    for (const digit of '8250df') {
+      const next = input().value + digit
+      input().onChange({ target: { value: next } })
+      assert.equal(input().value, next)
+    }
+    assert.equal(getOverride(), '#8250df')
+    input().onBlur()
+    assert.equal(input().value, '#8250df')
+
+    input().onChange({ target: { value: '#8' } })
+    assert.equal(input().value, '#8')
+    input().onBlur()
+    assert.equal(input().value, '#8250df')
+  } finally {
+    registration.dispose()
+  }
+})
 
 test('disabling during in-flight startup readText (with empty storage) does not strand accent override', async () => {
   const { plugin, getOverride } = loadBundle()

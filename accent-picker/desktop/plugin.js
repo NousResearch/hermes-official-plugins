@@ -144,21 +144,20 @@ function AccentPicker({ persist }) {
   const { theme, renderedMode } = useTheme();
   const override = useValue($accentOverride);
   const painted = theme.colors.primary;
-  const [lch, setLch] = useState(() => hexToOklch(painted) ?? { l: 0.5, c: 0.15, h: 260 });
-  const [text, setText] = useState(painted);
+  const selected = override ?? painted;
+  const [lch, setLch] = useState(() => hexToOklch(selected) ?? { l: 0.5, c: 0.15, h: 260 });
+  const [draft, setDraft] = useState(null);
   const dragging = useRef(false);
   useEffect(() => {
     if (!dragging.current) {
-      setLch(hexToOklch(painted) ?? { l: 0.5, c: 0.15, h: 260 });
-      setText(painted);
+      setLch(hexToOklch(selected) ?? { l: 0.5, c: 0.15, h: 260 });
     }
-  }, [painted]);
+  }, [selected]);
   const commit = (next) => {
     dragging.current = true;
     setLch(next);
-    const hex = oklchToHex(next);
-    setText(hex);
-    persist(hex);
+    setDraft(null);
+    persist(oklchToHex(next));
     requestAnimationFrame(() => {
       dragging.current = false;
     });
@@ -173,13 +172,15 @@ function AccentPicker({ persist }) {
       /* @__PURE__ */ jsx(
         "input",
         {
+          "aria-label": "Accent hex color",
           className: "min-w-0 flex-1 rounded-sm border border-(--dt-border) bg-transparent px-1.5 py-0.5 font-mono text-[11px] uppercase",
+          onBlur: () => setDraft(null),
           onChange: (event) => {
-            setText(event.target.value);
+            setDraft(event.target.value);
             persist(event.target.value);
           },
           spellCheck: false,
-          value: text
+          value: draft ?? selected
         }
       ),
       /* @__PURE__ */ jsx(

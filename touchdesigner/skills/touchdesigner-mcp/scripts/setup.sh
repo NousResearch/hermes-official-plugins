@@ -112,10 +112,16 @@ else
 fi
 
 # ── 4. Test if MCP port is responding ──
-if ! command -v nc >/dev/null 2>&1; then
-    echo -e " ${WARN} Cannot check port ${MCP_PORT}: nc (netcat) is unavailable"
-    manual_steps+=("Inspect the endpoint response manually: curl -fs ${MCP_ENDPOINT}")
-elif nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null; then
+port_rc=0
+if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$MCP_PORT" 2>/dev/null || port_rc=7
+else  # curl exits 7 when nothing listens; any other result means the port took the connection
+    curl -s --noproxy '*' --max-time 3 -o /dev/null "http://127.0.0.1:${MCP_PORT}/mcp" 2>/dev/null || port_rc=$?
+fi
+if [[ "$port_rc" -eq 127 ]]; then
+    echo -e " ${WARN} Cannot check port ${MCP_PORT}: neither nc (netcat) nor curl is available"
+    manual_steps+=("Install curl, then rerun setup.sh")
+elif [[ "$port_rc" -ne 7 ]]; then
     echo -e " ${OK} Port ${MCP_PORT} is open"
 
     # ── 5. Verify MCP endpoint responds ──

@@ -377,6 +377,18 @@ def test_fallback_reasoning_is_validated(config_file):
     assert config_file.read_bytes() == before
 
 
+def test_daybreak_preset_with_non_codex_fallback(config_file, monkeypatch):
+    monkeypatch.setattr(store, "offered_daybreak", lambda route: True)
+    route = {"name": "deep", "description": "Hard work", "provider": "openai-codex",
+             "model": "gpt-5.5", "daybreak": True,
+             "fallback_providers": [{"provider": "openrouter", "model": "backup"}]}
+    store.save_routes([route], "deep")
+    store.save_preset("work")
+    store.save_routes([OPTION], "local")
+    store.use_preset("work")
+    assert store.routes(section(config_file)) == [route]
+
+
 def test_daybreak_route_survives_a_preset_round_trip(config_file, monkeypatch):
     """A main-branch Daybreak route (``daybreak: true``) saves, lists and applies like any other route."""
     monkeypatch.setattr(store, "offered_daybreak", lambda route: True)

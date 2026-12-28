@@ -495,8 +495,8 @@ class TestCodexImport:
         (codex_tree / "config.toml").write_text(
             '[mcp_servers.remote]\n'
             'url = "https://example.org/mcp"\n'
-            'http_headers = { X-Region = "eu", Authorization = "Bearer private", X-Auth-Token = "private-2", '
-            'Cookie = "sid=private-3", X-Upstream = "Bearer private-4" }\n',
+            'http_headers = { X-Region = "eu", Authorization = "Bearer hdrcanary", X-Auth-Token = "hdrcanary-2", '
+            'Cookie = "sid=hdrcanary-3", X-Upstream = "Bearer hdrcanary-4" }\n',
             encoding="utf-8",
         )
         report = run_import("codex", codex_tree, hermes_home, execute=True)
@@ -504,7 +504,7 @@ class TestCodexImport:
         assert config["mcp_servers"]["remote"]["headers"] == {"X-Region": "eu"}
         assert report["stripped_secrets"] == [
             f"mcp_servers.remote.headers.{name}" for name in ("Authorization", "Cookie", "X-Auth-Token", "X-Upstream")]
-        assert "private" not in json.dumps(report["stripped_secrets"] + report["items"])
+        assert "hdrcanary" not in json.dumps(report["stripped_secrets"] + report["items"])
 
     def test_mcp_servers_from_config_toml(self, report, hermes_home):
         config = yaml.safe_load((hermes_home / "config.yaml").read_text(encoding="utf-8"))

@@ -253,7 +253,7 @@ def _end_user_attribution() -> bool:
 # redact_sensitive_text skips lowercase/dotted/anchored/spaced/YAML rules when "://" appears
 # anywhere in the text and leaves mid-line bare assignments (``password=…``, ``token=…``)
 # unmasked so tool output stays usable for the agent. Exported traces do not need that carve-out.
-_URL_STASH_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*+://[^\s\"'<>)\]}]*+")
+_URL_STASH_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*+://[^\s\"'<>)\]},;]*+")
 _BARE_ASSIGN_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])"
     r"(?P<key>password|passwd|pwd|passphrase|secret|token|apikey|auth|credential|key)"
@@ -307,7 +307,11 @@ def _redact_bare_match(m: re.Match[str]) -> str:
         return m.group(0)
     if key == "PWD" and (val.startswith(("/", "~")) or (len(val) == 2 and val[1] == ":" and m.string[m.end():m.end() + 1] == "\\")):
         return m.group(0)
-    if not quoted and (any(c in val for c in "([{") or (val.startswith("{{") and "}}" in m.string[m.start("uq"):m.start("uq") + 128])):
+    if not quoted and (any(c in val for c in "([{")
+                       or lo == key.lower()
+                       or (re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", val)
+                           and val.rsplit(".", 1)[-1].lower() == key.lower())
+                       or (val.startswith("{{") and "}}" in m.string[m.start("uq"):m.start("uq") + 128])):
         return m.group(0)
     if key.lower() == "key" and not _looks_opaque(val):
         return m.group(0)

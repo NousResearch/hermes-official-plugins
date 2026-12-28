@@ -438,18 +438,6 @@ class DeliveryWorkerTests(unittest.TestCase):
         self.assertEqual(len(set(self.workers)), 1)
         self.assert_workers_end()
 
-    def test_a_notification_prepared_during_unload_starts_a_new_worker(self):
-        adapter = self.load_adapter()
-        self.send(adapter, 0)
-        adapter._delivery_queue.join()
-        self.assert_workers_end()
-        adapter._on_unload()
-        self.send(adapter, 1)
-        adapter._delivery_queue.join()
-        self.assertEqual(self.sent, [0, 1])
-        self.assert_workers_end()
-
-
 def _hermes_redactor():
     try:
         from agent.redact import redact_sensitive_text

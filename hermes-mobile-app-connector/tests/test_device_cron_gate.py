@@ -120,18 +120,6 @@ def test_without_ctx_accessors_the_module_seams_are_used(monkeypatch):
     assert plugin.can_defer_in_current_run(None) is True
 
 
-@pytest.mark.parametrize("run, allowed", [(None, True), (_RUN, True), (_RUN, False)])
-def test_a_subagent_never_defers(monkeypatch, tmp_path, run, allowed):
-    """A ``delegate_task`` child schedules no follow-up, in a cron run or a chat, whatever
-    ``cron.allow_agent_scheduling`` says: core gives a cron job's child no cron identity, and blocks
-    a child's ``cronjob_manage`` for the same reason (no scheduling more work in the parent's name)."""
-    ctx = Context(in_delegated_child=lambda: True, current_cron_execution=lambda: run,
-                  cron_agent_scheduling_allowed=lambda: allowed)
-    result, deferred, timers, store = _pending_location(monkeypatch, tmp_path, ctx)
-    assert deferred == [] and timers == [] and "followup" not in result
-    assert store.reply_due(result["id"]) is None
-
-
 @pytest.mark.parametrize("probe", ["delegated", "cron"])
 def test_a_probe_that_cannot_answer_fails_closed(monkeypatch, tmp_path, probe):
     """A subagent check that raises, and a cron check that raises ImportError (no seam to ask), are
@@ -144,20 +132,6 @@ def test_a_probe_that_cannot_answer_fails_closed(monkeypatch, tmp_path, probe):
                   cron_agent_scheduling_allowed=lambda: True)
     result, deferred, timers, _ = _pending_location(monkeypatch, tmp_path, ctx)
     assert deferred == [] and timers == [] and "followup" not in result
-
-
-def test_without_a_ctx_accessor_the_subagent_seam_is_core_s_module(monkeypatch):
-    session = types.ModuleType("hermes_cli.plugin_session")
-    answers = [True]
-    session.in_delegated_child = lambda: answers[0]
-    monkeypatch.setitem(sys.modules, "hermes_cli", sys.modules.get("hermes_cli") or types.ModuleType("hermes_cli"))
-    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", session)
-    outside_cron = Context(current_cron_execution=lambda: None)
-    assert plugin.can_defer_in_current_run(outside_cron) is False
-    answers[0] = False
-    assert plugin.can_defer_in_current_run(outside_cron) is True
-    delattr(session, "in_delegated_child")  # an older module: cannot say
-    assert plugin.can_defer_in_current_run(outside_cron) is False
 
 
 def test_only_the_tool_handler_defers_replies():

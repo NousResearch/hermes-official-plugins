@@ -105,6 +105,8 @@ def test_a_reply_for_a_request_the_phone_never_answers_is_scheduled_at_expiry(tm
     store.register("phone", "Phone", ["location.read"], "a" * 32)
     handlers, timers, scheduled = {}, [], []
     class Context:
+        in_delegated_child = staticmethod(lambda: False)
+        current_cron_execution = staticmethod(lambda: None)
         def register_tool(self, **tool):
             handlers[tool["name"]] = tool["handler"]
     plugin.register(Context())

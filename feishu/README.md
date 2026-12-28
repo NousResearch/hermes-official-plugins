@@ -513,6 +513,17 @@ While the agent is working, the bot shows a `Typing` reaction on your message. I
 
 Set `FEISHU_REACTIONS=false` to turn it off.
 
+Feishu notifies the author of a message that gets a reaction, so you may get a push each time the bot starts working. To keep the badge without the push, put it on the bot's own latest message in that chat or topic instead:
+
+```yaml
+platforms:
+  feishu:
+    extra:
+      reaction_on_bot_message: true   # default false
+```
+
+Until the bot has sent a message there since the gateway started, no badge is shown.
+
 ### Burst Protection and Batching
 
 The adapter includes debouncing for rapid message bursts to avoid overwhelming the agent:

@@ -1,6 +1,7 @@
 """Tests for the Feishu gateway integration."""
 
 import asyncio
+import collections
 import importlib.util
 import json
 import os
@@ -2253,6 +2254,7 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
         from feishu_plugin.adapter import FeishuAdapter
 
         adapter = FeishuAdapter.__new__(FeishuAdapter)
+        adapter._quoted_topics = collections.OrderedDict()
         adapter._bot_open_id = "ou_bot"
         adapter._bot_user_id = ""
         adapter._bot_name = "Hermes"
@@ -2437,64 +2439,27 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
         adapter.build_source.assert_called_once()
         self.assertEqual(adapter.build_source.call_args.kwargs["thread_id"], "omt_thread")
 
-    def test_topic_message_does_not_quote_thread_root(self):
+    def test_topic_root_is_quoted_once_then_only_real_quotes(self):
         adapter = self._build_adapter()
-        adapter._fetch_message_text = AsyncMock(return_value="root text")
-        message = SimpleNamespace(
-            content=json.dumps({"text": "follow-up in topic"}),
-            message_type="text",
-            message_id="m8",
-            mentions=[],
-            chat_id="oc_chat",
-            parent_id="om_root",
-            upper_message_id=None,
-            root_id="om_root",
-            thread_id="omt_thread",
-        )
+        adapter._fetch_message_text = AsyncMock(side_effect=lambda mid: f"text of {mid}")
 
-        asyncio.run(
-            adapter._process_inbound_message(
-                data=message,
-                message=message,
-                sender_id=None,
-                chat_type="group",
-                message_id="m8",
+        def quoted(text, parent="om_root"):
+            message = SimpleNamespace(
+                content=json.dumps({"text": text}), message_type="text", message_id="om_new", mentions=[],
+                chat_id="oc_chat", parent_id=parent, upper_message_id=None, root_id="om_root", thread_id="omt_thread",
             )
-        )
+            asyncio.run(adapter._process_inbound_message(
+                data=message, message=message, sender_id=None, chat_type="group", message_id="om_new",
+            ))
+            return adapter._dispatch_inbound_event.call_args.args[0].reply_to_text
 
-        event = adapter._dispatch_inbound_event.call_args.args[0]
-        self.assertIsNone(event.reply_to_message_id)
-        self.assertIsNone(event.reply_to_text)
-        adapter._fetch_message_text.assert_not_awaited()
-
-    def test_topic_reply_to_nested_message_keeps_quote(self):
-        adapter = self._build_adapter()
-        adapter._fetch_message_text = AsyncMock(return_value="nested text")
-        message = SimpleNamespace(
-            content=json.dumps({"text": "quote inside topic"}),
-            message_type="text",
-            message_id="m9",
-            mentions=[],
-            chat_id="oc_chat",
-            parent_id="om_nested",
-            upper_message_id=None,
-            root_id="om_root",
-            thread_id="omt_thread",
-        )
-
-        asyncio.run(
-            adapter._process_inbound_message(
-                data=message,
-                message=message,
-                sender_id=None,
-                chat_type="group",
-                message_id="m9",
-            )
-        )
-
-        event = adapter._dispatch_inbound_event.call_args.args[0]
-        self.assertEqual(event.reply_to_message_id, "om_nested")
-        self.assertEqual(event.reply_to_text, "nested text")
+        # The bot may be tagged into a topic it has never seen: the root is the subject of that turn.
+        self.assertEqual(quoted("what do you think?"), "text of om_root")
+        self.assertIsNone(quoted("follow-up"))
+        self.assertEqual(quoted("quote inside topic", parent="om_nested"), "text of om_nested")
+        # /new empties the history that held the root.
+        quoted("/new")
+        self.assertEqual(quoted("start over"), "text of om_root")
 
 class TestFeishuFetchMessageText(unittest.TestCase):
     def _build_adapter(self):

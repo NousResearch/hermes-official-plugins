@@ -186,16 +186,14 @@ _DOMAIN_TEMPLATES = {
 _DEFAULT_TEMPLATE = "[Home Assistant] {name} ({entity_id}): changed from '{old}' to '{new}'"
 _TRIGGERED = ("cleared", "triggered")  # binary_sensor wording, indexed by ``state == "on"``
 
+_TRANSIENT_STATES = ("unknown", "unavailable")  # no reading, rather than a state of the device
 
 
-_TRANSIENT_STATES = ("unknown", "unavailable")
+_NOT_A_CHANGE: Dict[str, Any] = {}
 
 
-def _is_transient_state_change(old_state: Any, new_state: Any) -> bool:
-    """True when either side of a state_changed event is literally ``unknown`` or ``unavailable``."""
-    old_val = old_state.get("state") if isinstance(old_state, dict) else None
-    new_val = new_state.get("state") if isinstance(new_state, dict) else None
-    return old_val in _TRANSIENT_STATES or new_val in _TRANSIENT_STATES
+def _is_reading(state: Optional[Dict[str, Any]]) -> bool:
+    return bool(state) and state.get("state") not in _TRANSIENT_STATES
 
 
 class HomeAssistantAdapter(BasePlatformAdapter):
@@ -253,6 +251,10 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         # An explicit empty value preserves HA's default create-a-new behavior.
         self._notification_id: str = str(extra.get("notification_id", "hermes_agent"))
         self._last_event_time: Dict[str, float] = {}  # entity_id -> last event ts
+        self._last_reading: Dict[str, Dict[str, Any]] = {}  # entity_id -> last state that was a reading
+        # Going offline / coming back is noise by default; per entity_id or domain, else top level.
+        self._default_report_unavailable: bool = extra.get("report_unavailable") is True
+        self._unavailable_overrides: Dict[str, bool] = {}
 
         # Deliver target overrides (issue #35060)
         # Per-entry override keyed by entity_id or domain name.
@@ -303,6 +305,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 if isinstance(cfg, dict):
                     if any(destination := self._read_destination(cfg)):
                         self._deliver_destinations[entity_id] = destination
+                    if isinstance(cfg.get("report_unavailable"), bool):
+                        self._unavailable_overrides[entity_id] = cfg["report_unavailable"]
                     _m = cfg.get("deliver_mode")
                     if isinstance(_m, str) and _m.strip().lower() in ("broadcast", "session"):
                         self._deliver_mode_overrides[entity_id] = _m.strip().lower()
@@ -353,6 +357,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                 if isinstance(cfg, dict):
                     if any(destination := self._read_destination(cfg)):
                         self._deliver_destinations[domain] = destination
+                    if isinstance(cfg.get("report_unavailable"), bool):
+                        self._unavailable_overrides[domain] = cfg["report_unavailable"]
                     _m = cfg.get("deliver_mode")
                     if isinstance(_m, str) and _m.strip().lower() in ("broadcast", "session"):
                         self._deliver_mode_overrides[domain] = _m.strip().lower()
@@ -524,6 +530,8 @@ class HomeAssistantAdapter(BasePlatformAdapter):
                     "All state_changed events will be dropped. Configure filters in "
                     "your HA platform config to receive events.",
                     self.name)
+            else:
+                await self._remember_current_states()
             self._listen_task = asyncio.create_task(self._listen_loop())
             self._wire_plugin_handlers(None)
             self._mark_connected()
@@ -757,6 +765,49 @@ class HomeAssistantAdapter(BasePlatformAdapter):
             return _domain_of(entity_id) in self._watch_domains or entity_id in self._watch_entities
         return self._watch_all
 
+    def _reports_unavailable(self, entity_id: str) -> bool:
+        """Whether going offline and coming back are events for this entity (entry, domain, top level)."""
+        for key in (entity_id, _domain_of(entity_id)):
+            if key in self._unavailable_overrides:
+                return self._unavailable_overrides[key]
+        return self._default_report_unavailable
+
+    async def _remember_current_states(self) -> None:
+        """Read the watched entities once, so a Home Assistant restart that announces them all again
+        has something to compare with. Without it they are compared from their first event on."""
+        try:
+            async with self._rest_session.get(
+                    f"{self._hass_url}/api/states", headers=_auth_headers(self._hass_token),
+                    timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                resp.raise_for_status()
+                states = await resp.json()
+            for state in states:
+                if self._passes_filters(state["entity_id"]) and _is_reading(state):
+                    self._last_reading.setdefault(state["entity_id"], state)
+        except Exception as e:
+            logger.debug("[%s] Could not read the current states (non-fatal): %s", self.name, e)
+
+    def _previous_state(self, entity_id: str, old: Optional[Dict[str, Any]], new: Optional[Dict[str, Any]]) -> Any:
+        """The state *new* has to be compared with, or ``_NOT_A_CHANGE`` (#1242).
+
+        An integration reload or a Home Assistant restart takes entities through ``unavailable`` /
+        ``unknown``, or announces them again with no old state. The device did not change then, so
+        the reading from before the gap is what counts: the same value afterwards is no event, and a
+        different one is reported against it.
+        """
+        before = self._last_reading.get(entity_id)
+        if _is_reading(old):
+            before = self._last_reading[entity_id] = old
+        if _is_reading(new):
+            self._last_reading[entity_id] = new
+        if self._reports_unavailable(entity_id):
+            return old or before
+        if new and not _is_reading(new):
+            return _NOT_A_CHANGE
+        if before is None and (old or {}).get("state") == "unavailable":
+            return _NOT_A_CHANGE  # offline since before Hermes started: nothing to compare with
+        return before or old
+
     async def _handle_ha_event(self, event: Dict[str, Any]) -> None:
         """Process a state_changed event from Home Assistant."""
         event_data = event.get("data", {})
@@ -766,13 +817,14 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         if (entity_id.startswith("zone.") and not event_data.get("old_state")
                 and (event_data.get("new_state") or {}).get("state") == "0"):
             return  # HA creating the zone (every zone, on each HA start), not someone leaving it
-        if _is_transient_state_change(event_data.get("old_state"), event_data.get("new_state")):
+        old_state = self._previous_state(entity_id, event_data.get("old_state"), event_data.get("new_state"))
+        if old_state is _NOT_A_CHANGE:
             return
         now = time.time()
         if (now - self._last_event_time.get(entity_id, 0)) < self._cooldown_seconds:
             return
         message = self._format_state_change(
-            entity_id, event_data.get("old_state", {}), event_data.get("new_state", {}))
+            entity_id, old_state, event_data.get("new_state", {}))
         if not message:
             return
         self._last_event_time[entity_id] = now

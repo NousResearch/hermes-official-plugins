@@ -264,6 +264,122 @@ class BackgroundDeliveryTests(unittest.TestCase):
         self.assertNotIn("secret-key", logs.output[0])
 
 
+class ConfigRelaySettingsTests(unittest.TestCase):
+    """Relay settings set only under ``platforms.push`` in config.yaml reach reply, approval and Live Activity hooks."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.adapter, self.constants = load_push_adapter(self.home)
+        self.secrets = {}
+        secret_mod = types.ModuleType("agent.secret_scope")
+        secret_mod.get_secret = lambda name, default=None: self.secrets.get(name, default)
+        self.addCleanup(self.adapter._on_unload)
+        patches = [
+            patch.dict(sys.modules, {"hermes_constants": self.constants,
+                                     "agent": types.ModuleType("agent"),
+                                     "agent.secret_scope": secret_mod}),
+            patch.dict("os.environ", {"HERMES_HOME": str(self.home)}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        # Drop any host gateway.platforms._shared so read_secret reads our stubbed scope.
+        saved_shared = sys.modules.pop("gateway.platforms._shared", None)
+        if saved_shared is not None:
+            self.addCleanup(sys.modules.__setitem__, "gateway.platforms._shared", saved_shared)
+
+    def _write_config(self, body):
+        (self.home / "config.yaml").write_text(body, encoding="utf-8")
+
+    def test_config_only_platforms_push_delivers_replies_approvals_and_live_activity(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-relay.example/\n"
+            "    install_key: config-install-key\n"
+        )
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-relay.example", "config-install-key"))
+        self.assertTrue(self.adapter.check_requirements())
+        self.assertEqual(self.adapter._env_enablement(), {"home_channel": {"chat_id": "device", "name": "Push"}})
+
+        posted = []
+        self.adapter._post_notify = lambda url, key, payload: posted.append((url, key, payload)) or (200, '{"status":"sent"}')
+
+        # Reply hook -> _deliver_in_background() with no explicit relay arg.
+        finish_turn(self.adapter, "sess-1", "All done.", "desktop")
+        # Approval hook -> _deliver_in_background() with no explicit relay arg.
+        self.adapter._SESSION_PROMPT_HOOKS = False
+        self.adapter._on_human_input_request(
+            kind="approval", request_id="r1", session_id="sess-1",
+            session_key="agent:main:local:dm:sess-1", platform="local", prompt="rm -rf build",
+        )
+        self.adapter._delivery_queue.join()
+        self.assertEqual(
+            [(url, key, payload["kind"]) for url, key, payload in posted],
+            [("https://config-relay.example", "config-install-key", "reply"),
+             ("https://config-relay.example", "config-install-key", "approval")],
+        )
+
+        # Live Activity hook -> tracker.begin(..., relay=_relay_settings()).
+        activity_posts = []
+        tracker = self.adapter.activity.Tracker(post=lambda relay, snap: activity_posts.append((relay, snap)))
+        tracker._kick = lambda: None
+        self.adapter._activity = lambda: tracker
+        self.adapter._activity_begin({"session_id": "sess-1", "platform": "ios", "turn_id": "t1"})
+        tracker.flush()
+        self.assertEqual([relay for relay, _ in activity_posts], [("https://config-relay.example", "config-install-key")])
+
+    def test_config_only_platforms_push_delivers_gateway_session_prompts(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-relay.example\n"
+            "    install_key: config-install-key\n"
+        )
+        env = {"HERMES_SESSION_PLATFORM": "local", "HERMES_SESSION_ID": "stored-1",
+               "HERMES_SESSION_KEY": "agent:main:local:dm:live-1", "HERMES_SESSION_PROFILE": "default"}
+        self.adapter._session_env = lambda name: env.get(name, "")
+        self.adapter._SESSION_PROMPT_HOOKS = True
+        posted = []
+        self.adapter._post_notify = lambda url, key, payload: posted.append((url, key, payload)) or (200, '{"status":"sent"}')
+        self.adapter._watch_prompts({"session_id": "stored-1", "platform": "desktop"})
+        self.adapter._on_session_prompt(
+            session_id="live-1", kind="approval", prompt_id="appr-1",
+            params={"command": "ls", "description": "List"},
+        )
+        self.adapter._delivery_queue.join()
+        self.assertEqual(
+            [(url, key, payload["kind"], payload["hermes"]["request_id"]) for url, key, payload in posted],
+            [("https://config-relay.example", "config-install-key", "approval", "appr-1")],
+        )
+
+    def test_platforms_push_precedence_partial_merge_and_standalone_fallback(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-wins.example/\n"
+            "    install_key: config-key\n"
+        )
+        self.secrets.update({
+            "HERMES_MOBILE_PUSH_RELAY_URL": "https://env.example/",
+            "HERMES_MOBILE_PUSH_INSTALL_KEY": "env-key",
+        })
+        # config.yaml wins over env; also works without gateway.config_loader.
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-wins.example", "config-key"))
+        with patch.dict(sys.modules, {"gateway.config_loader": None}):
+            self.assertEqual(self.adapter._relay_settings(), ("https://config-wins.example", "config-key"))
+
+        # Partial config.yaml (URL only) merges with env key.
+        self._write_config("platforms:\n  push:\n    relay_url: https://config-only-url.example\n")
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-only-url.example", "env-key"))
+
+        # Malformed config.yaml fails closed to env without raising.
+        self._write_config("platforms: [unclosed\n")
+        self.assertEqual(self.adapter._relay_settings(), ("https://env.example", "env-key"))
+
+
 def _hermes_redactor():
     try:
         from agent.redact import redact_sensitive_text

@@ -79,6 +79,8 @@ def _relay_url_allowed(relay_url):
 
 
 def _resolve_relay(extra=None):
+    if extra is None:
+        extra = _configured_push_extra()
     resolved = pairing.resolve_relay_settings(extra)
     if resolved.url_refused and resolved.raw_relay_url not in _refused_relay_urls:
         _refused_relay_urls.add(resolved.raw_relay_url)
@@ -88,8 +90,8 @@ def _resolve_relay(extra=None):
 
 
 def _relay_settings(extra=None):
-    """The relay URL and install key (environment or profile secret first, then the app's
-    pairing); no URL when it is not HTTPS, so nothing is sent."""
+    """The relay URL and install key (platforms.push in config.yaml first, then environment
+    or profile secret, then the app's pairing); no URL when it is not HTTPS, so nothing is sent."""
     resolved = _resolve_relay(extra)
     return resolved.relay_url, resolved.install_key
 
@@ -427,8 +429,11 @@ def _same_setting(left, right):
     return type(left) is type(right) and left == right
 
 
+_RELAY_SETTINGS = ("relay_url", "install_key")
+
+
 def _read_config_via_gateway(home):
-    """Read ``push`` presence settings via Hermes' read-only config loader, or ``_UNKNOWN`` when
+    """Read ``push`` platform extra via Hermes' read-only config loader, or ``_UNKNOWN`` when
     unavailable (older Hermes or stubbed standalone tests)."""
     try:
         from gateway.config import PlatformConfig as GatewayPlatformConfig
@@ -444,7 +449,7 @@ def _read_config_via_gateway(home):
     block = platform_blocks(path, also=frozenset({"push"})).get("push")
     if not isinstance(block, dict):
         return {}
-    return _extract_presence_settings(GatewayPlatformConfig.from_dict(block).extra)
+    return GatewayPlatformConfig.from_dict(block).extra
 
 
 def _read_config_fallback(home):
@@ -472,7 +477,21 @@ def _read_config_fallback(home):
                 merged_extra.update(block["extra"])
             merged.update(block)
     merged.update(merged_extra)
-    return _extract_presence_settings(merged)
+    return merged
+
+
+def _read_push_config_extra(home):
+    via_gateway = _read_config_via_gateway(home)
+    return _read_config_fallback(home) if via_gateway is _UNKNOWN else via_gateway
+
+
+def _configured_push_extra():
+    """``relay_url`` and ``install_key`` from ``platforms.push`` in the active profile's config.yaml."""
+    try:
+        extra = _read_push_config_extra(pairing.active_home())
+    except Exception:
+        return {}
+    return {key: extra[key] for key in _RELAY_SETTINGS if key in extra}
 
 
 def _read_config_presence_settings(home):
@@ -481,10 +500,7 @@ def _read_config_presence_settings(home):
     Returns a dict of only those keys when parsed (``{}`` when absent), or ``None`` if reading
     or parsing fails so callers can keep any previously valid settings without logging values."""
     try:
-        via_gateway = _read_config_via_gateway(home)
-        if via_gateway is not _UNKNOWN:
-            return via_gateway
-        return _read_config_fallback(home)
+        return _extract_presence_settings(_read_push_config_extra(home))
     except Exception:  # noqa: BLE001 -- YAML parsers (and cached C-extension errors) vary
         # Never log the exception text: a config error may quote the values it read.
         logger.debug("Could not read platforms.push presence settings from config.yaml")

@@ -61,6 +61,10 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Read at import and written next to each request's tools.json: Hermes imports this module from a frozen copy in
+# the temp directory, and a temp cleaner can remove that copy while the process runs (hermes-agent#156493).
+INERT_MCP = Path(__file__).with_name('inert_mcp.py').read_text(encoding='utf-8')
+
 
 
 # Hermes picks retry vs fallback from an error's status_code (main loop and auxiliary ladder alike).
@@ -2258,10 +2262,17 @@ class Client:
             if 'max_tokens' in parsed:
                 env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(parsed['max_tokens'])
             # Native's built-ins are off. A session serves Hermes' tools as the SDK MCP server "hermes": native asks
-            # for each call and waits for Hermes' result, so it never runs one. A one-shot mounts no server (the
-            # tools still go out in the extra body, byte for byte the same), dontAsk denies the call locally, and
-            # native stops after one model step, where it reports the step's list price.
+            # for each call and waits for Hermes' result, so it never runs one. A one-shot with tools mounts main's inert
+            # MCP helper, as main's per-call does: dontAsk denies the call locally (the helper would deny it too), and
+            # native stops after one model step, where it reports the step's list price. Either way Claude Code has tools
+            # of its own, so both describe the session the same way: from 2.1.353 a process whose own tool list is empty
+            # tells the model it has no tools that run commands or read or write files. The tools go out in the extra
+            # body, byte for byte the same. No tools means no helper (#42).
             mcp = {'hermes': {'type': 'sdk', 'name': 'hermes'}} if session else {}
+            if not session and tools:
+                (root / 'tools.json').write_text(json.dumps(tools), encoding='utf-8')
+                (root / 'inert_mcp.py').write_text(INERT_MCP, encoding='utf-8')
+                mcp = {'hermes': {'command': sys.executable, 'args': [str(root / 'inert_mcp.py'), str(root / 'tools.json')]}}
             limit = ['--allowedTools', 'mcp__hermes'] if session else ['--max-turns', '1']
             # The resolved path matters on Windows: CreateProcess finds claude.exe on PATH but not the npm claude.cmd shim.
             command = resolved + ['-p', '--model', native_model(kwargs['model'], facts), '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--system-prompt-file', str(root / 'system.md'), '--settings', str(root / 'settings.json'), '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', *limit, '--permission-mode', 'dontAsk', '--no-session-persistence', '--mcp-config', json.dumps({'mcpServers': mcp})]

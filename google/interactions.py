@@ -22,29 +22,36 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 from .native_adapter import (
+    _ALL_MEDIA_PART_TYPES,
+    _AUDIO_MIME_TYPES as _AUDIO_MIME_TYPES,
+    _DOCUMENT_MIME_TYPES as _DOCUMENT_MIME_TYPES,
     _FREE_TIER_GUIDANCE,
+    _IMAGE_MIME_TYPES as _IMAGE_MIME_TYPES,
     _SKIP_SIGNATURE,
     _TRIMMED_HISTORY_PLACEHOLDER,
+    _VIDEO_MIME_TYPES as _VIDEO_MIME_TYPES,
     GeminiAPIError,
     _audio_inline_data_part,
-    _clean_strict_base64,
-    _response_text,
-    gemini_http_error,
+    _clean_strict_base64 as _clean_strict_base64,
     _coerce_content_to_text,
     _effective_gemini_max_output_tokens,
     _envelope,
     _function_declaration,
     _requires_tool_result_text,
     _make_stream_chunk,
+    _normalize_media_item,
     _normalize_thinking_config,
-    _parse_data_url,
+    _parse_data_url as _parse_data_url,
+    _response_text,
     _text_of,
     _tool_call_extra_from_part,
     _tool_call_extra_signature,
     _tool_call_id,
     _tool_call_ns,
-    normalize_audio_mime,
-    normalize_youtube_url,
+    gemini_http_error,
+    gemini_supports_multimodal_tool_responses,
+    normalize_audio_mime as normalize_audio_mime,
+    normalize_youtube_url as normalize_youtube_url,
 )
 from .schema import prepare_gemini_tool_parameters
 
@@ -54,34 +61,6 @@ logger = logging.getLogger(__name__)
 SINGLE_REQUEST_OUTPUT_CAP = 65_536
 _THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 _TOOL_CHOICES = {"auto": "auto", "required": "any", "none": "none"}
-_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/heic", "image/heif", "image/gif", "image/bmp", "image/tiff"}
-_VIDEO_MIME_TYPES = frozenset({
-    "video/mp4", "video/webm", "video/mov", "video/quicktime", "video/mpeg",
-    "video/x-flv", "video/mpg", "video/wmv", "video/3gpp", "video/avi",
-    "video/x-msvideo", "video/x-matroska",
-})
-_VIDEO_PART_TYPES = frozenset({"video_url", "input_video"})
-_AUDIO_MIME_TYPES = frozenset({
-    "audio/wav", "audio/mp3", "audio/mpeg", "audio/aiff", "audio/aac",
-    "audio/ogg", "audio/flac", "audio/m4a", "audio/mp4", "audio/l16",
-    "audio/opus", "audio/alaw", "audio/mulaw", "audio/webm",
-})
-_AUDIO_PART_TYPES = frozenset({"audio", "audio_url"})
-_DOCUMENT_MIME_TYPES = frozenset({
-    "application/pdf",
-    "text/csv",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.oasis.opendocument.text",
-    "application/vnd.oasis.opendocument.presentation",
-    "application/vnd.oasis.opendocument.spreadsheet",
-})
-_DOCUMENT_PART_TYPES = frozenset({"document", "document_url", "file", "input_file"})
-_ALL_MEDIA_PART_TYPES = (
-    frozenset({"image", "image_url", "input_image"}) | _VIDEO_PART_TYPES | _AUDIO_PART_TYPES | _DOCUMENT_PART_TYPES
-)
 # Interaction.status -> OpenAI finish_reason (requires_continuation is consumed by the hop loop).
 _STATUS_FINISH = {
     "completed": "stop", "requires_action": "stop", "incomplete": "length", "budget_exceeded": "length",
@@ -111,90 +90,35 @@ _HTTP_ERROR_CODES = {401: "gemini_unauthorized", 429: "gemini_rate_limited", 404
 
 
 # ── OpenAI messages -> Interactions steps ────────────────────────────────────
-def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``image`` content for an ``image_url``/``input_image`` item carrying a ``data:`` URL; None otherwise (remote URLs
-    are dropped, as on the generateContent path)."""
-    if item.get("type") not in ("image_url", "input_image"):
+def _media_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    normalized = _normalize_media_item(item)
+    if normalized is None:
         return None
-    raw = item.get("image_url")
-    url = (raw.get("url") if isinstance(raw, dict) else raw) or item.get("url") or ""
-    parsed = _parse_data_url(url) if isinstance(url, str) else None
-    if not parsed or parsed[0] not in _IMAGE_MIME_TYPES:
-        return None
-    return {"type": "image", "mime_type": parsed[0], "data": parsed[1]}
+    kind, mime, clean_b64, uri = normalized
+    if uri:
+        return {"type": kind, "uri": uri}
+    return {"type": kind, "mime_type": mime, "data": clean_b64}
 
 
-def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``video`` content for a ``video_url``/``input_video`` item carrying a ``data:`` URL or YouTube URL."""
-    part_type = item.get("type")
-    if part_type not in _VIDEO_PART_TYPES:
-        return None
-    payload = item.get(part_type)
-    url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    if not isinstance(url, str):
-        return None
-    if yt_url := normalize_youtube_url(url):
-        return {"type": "video", "uri": yt_url}
-    parsed = _parse_data_url(url)
-    if not parsed or parsed[0] not in _VIDEO_MIME_TYPES:
-        return None
-    return {"type": "video", "mime_type": parsed[0], "data": parsed[1]}
+def _media_content_of(item: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    media = _media_content(item)
+    return media if media and media["type"] == kind else None
 
 
-def _audio_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``audio`` content for ``audio``/``audio_url`` carrying base64 data (``input_audio`` uses #736)."""
-    part_type = item.get("type")
-    if part_type not in _AUDIO_PART_TYPES:
-        return None
-    if part_type == "audio" and isinstance(item.get("data"), str):
-        mime = normalize_audio_mime(str(item.get("mime_type") or item.get("media_type") or ""))
-        if mime in _AUDIO_MIME_TYPES:
-            cleaned = _clean_strict_base64(item["data"])
-            return {"type": "audio", "mime_type": mime, "data": cleaned} if cleaned else None
-    payload = item.get(part_type)
-    url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    parsed = _parse_data_url(url) if isinstance(url, str) else None
-    if parsed:
-        mime = normalize_audio_mime(parsed[0])
-        if mime in _AUDIO_MIME_TYPES:
-            return {"type": "audio", "mime_type": mime, "data": parsed[1]}
-    return None
+def _image_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "image")
 
 
-def _document_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``document`` content for ``document``/``document_url``/``file``/``input_file`` carrying base64 data."""
-    part_type = item.get("type")
-    if part_type not in _DOCUMENT_PART_TYPES:
-        return None
-    if part_type == "document":
-        if isinstance(item.get("data"), str):
-            mime = str(item.get("mime_type") or item.get("media_type") or "").split(";", 1)[0].strip().lower()
-            raw_b64 = item["data"]
-        elif isinstance(src := item.get("source"), dict) and src.get("type") == "base64" and isinstance(src.get("data"), str):
-            mime = str(src.get("media_type") or src.get("mime_type") or "").split(";", 1)[0].strip().lower()
-            raw_b64 = src["data"]
-        else:
-            mime, raw_b64 = "", ""
-        if raw_b64 and mime in _DOCUMENT_MIME_TYPES:
-            cleaned = _clean_strict_base64(raw_b64)
-            return {"type": "document", "mime_type": mime, "data": cleaned} if cleaned else None
-    if part_type in ("file", "input_file"):
-        fobj = item.get("file") if isinstance(item.get("file"), dict) else item
-        fdata = fobj.get("file_data") if isinstance(fobj, dict) else None
-        parsed = _parse_data_url(fdata) if isinstance(fdata, str) else None
-        if parsed and parsed[0] in _DOCUMENT_MIME_TYPES:
-            return {"type": "document", "mime_type": parsed[0], "data": parsed[1]}
-        return None
-    payload = item.get(part_type)
-    url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    parsed = _parse_data_url(url) if isinstance(url, str) else None
-    if parsed and parsed[0] in _DOCUMENT_MIME_TYPES:
-        return {"type": "document", "mime_type": parsed[0], "data": parsed[1]}
-    return None
+def _video_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "video")
 
 
-def _media_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    return _image_content(item) or _video_content(item) or _audio_content(item) or _document_content(item)
+def _audio_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "audio")
+
+
+def _document_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "document")
 
 
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
@@ -223,7 +147,9 @@ def _call_arguments(tool_call: dict[str, Any]) -> dict[str, Any]:
     return args if isinstance(args, dict) else {"_value": args}
 
 
-def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+def _function_result(
+    message: dict[str, Any], names: dict[str, str], *, multimodal_tool_parts: bool = True
+) -> dict[str, Any]:
     call_id = str(message.get("tool_call_id") or "")
     raw = message.get("content")
     text = _coerce_content_to_text(raw)
@@ -231,7 +157,11 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
     except json.JSONDecodeError:
         parsed = None
-    media_blocks = [b for b in _content_blocks(raw) if b["type"] in ("image", "video", "audio", "document")] if isinstance(raw, list) else []
+    media_blocks = (
+        [b for b in _content_blocks(raw) if b["type"] in ("image", "video", "audio", "document")]
+        if multimodal_tool_parts and isinstance(raw, list)
+        else []
+    )
     if media_blocks:
         result: Any = [*([{"type": "text", "text": text}] if text else []), *media_blocks]
     elif isinstance(parsed, dict) and not _requires_tool_result_text(parsed):
@@ -285,7 +215,9 @@ def _opens_with_function_call(steps: list[dict[str, Any]]) -> bool:
     return False
 
 
-def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
+def build_input_steps(
+    messages: list[dict[str, Any]], *, multimodal_tool_parts: bool = True
+) -> tuple[list[dict[str, Any]], str | None]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
     steps: list[dict[str, Any]] = []
@@ -297,7 +229,7 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
         if role in ("system", "developer"):
             system.append(_coerce_content_to_text(message.get("content")))
         elif role in ("tool", "function"):
-            steps.append(_function_result(message, names))
+            steps.append(_function_result(message, names, multimodal_tool_parts=multimodal_tool_parts))
         elif role == "assistant":
             steps.extend(_assistant_steps(message, names))
         else:
@@ -356,7 +288,9 @@ def build_interactions_request(
     temperature: Optional[float] = None, max_tokens: Optional[int] = None, top_p: Optional[float] = None,
     stop: Any = None, thinking_config: Any = None, response_format: Any = None,
 ) -> dict[str, Any]:
-    steps, system_instruction = build_input_steps(messages)
+    steps, system_instruction = build_input_steps(
+        messages, multimodal_tool_parts=gemini_supports_multimodal_tool_responses(model)
+    )
     thinking = _normalize_thinking_config(thinking_config) or {}
     generation: dict[str, Any] = {}
     for key, value in (("temperature", temperature), ("top_p", top_p)):

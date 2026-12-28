@@ -16,49 +16,98 @@ import re
 import time
 import uuid
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Iterator, Optional
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import httpx
 
-from agent.gemini_model_family import (
-    GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    effective_gemini_max_output_tokens as _core_max_output_tokens,
-    gemini_requires_tool_call_ids,
-    gemini_sampling_deprecated,
-    gemini_uses_thinking_level,
-    gemini_version as _gemini_version,
-    normalize_gemini_thinking_config as _normalize_thinking_config,
-    thinking_requests_output_headroom as _thinking_requests_output_headroom,
-)
-try:
-    from agent.gemini_model_family import gemini_supports_multimodal_tool_responses
-except ImportError:  # Backward-compatible with hermes-agent before #166474
-    def gemini_supports_multimodal_tool_responses(model: str) -> bool:
-        return gemini_requires_tool_call_ids(model) or gemini_uses_thinking_level(model)
+from agent.bounded_response import read_streaming_error_body
+from agent.retry_utils import parse_retry_after_seconds
+from hermes_cli.version_info import hermes_user_agent
 
-from agent.gemini_urls import (
-    DEFAULT_GEMINI_BASE_URL,
-    VERTEX_EXPRESS_BASE_URL,
-    gemini_accepts_parameters_json_schema,
-    is_native_gemini_base_url,
-    is_vertex_express_base_url,
-    normalize_gemini_base_url,
+try:
+    from hermes_sdk.gemini import (
+        DEFAULT_GEMINI_BASE_URL,
+        GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+        VERTEX_EXPRESS_BASE_URL,
+        bare_gemini_model_id,
+        effective_gemini_max_output_tokens as _core_max_output_tokens,
+        gemini_accepts_parameters_json_schema,
+        gemini_requires_tool_call_ids,
+        gemini_sampling_deprecated,
+        gemini_uses_thinking_level,
+        gemini_version as _gemini_version,
+        is_native_gemini_base_url,
+        is_vertex_express_base_url,
+        normalize_gemini_base_url,
+        normalize_gemini_thinking_config as _normalize_thinking_config,
+        thinking_requests_output_headroom as _thinking_requests_output_headroom,
+    )
+except ImportError:  # Backward-compatible with cores without hermes_sdk.gemini
+    from agent.gemini_model_family import (
+        GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+        effective_gemini_max_output_tokens as _core_max_output_tokens,
+        gemini_requires_tool_call_ids,
+        gemini_sampling_deprecated,
+        gemini_uses_thinking_level,
+        gemini_version as _gemini_version,
+        normalize_gemini_thinking_config as _normalize_thinking_config,
+        thinking_requests_output_headroom as _thinking_requests_output_headroom,
+    )
+    from agent.gemini_urls import (
+        DEFAULT_GEMINI_BASE_URL,
+        VERTEX_EXPRESS_BASE_URL,
+        gemini_accepts_parameters_json_schema,
+        is_native_gemini_base_url,
+        is_vertex_express_base_url,
+        normalize_gemini_base_url,
+    )
+    from agent.reasoning_effort import bare_gemini_model_id
+
+try:
+    from hermes_sdk.gemini import gemini_supports_multimodal_tool_responses
+except ImportError:
+    try:
+        from agent.gemini_model_family import gemini_supports_multimodal_tool_responses
+    except ImportError:  # Backward-compatible with hermes-agent before #166474
+        gemini_supports_multimodal_tool_responses = None
+
+try:
+    from hermes_sdk.gemini import normalize_youtube_url
+except ImportError:
+    try:
+        from agent.gemini_urls import normalize_youtube_url
+    except ImportError:  # Backward-compatible with hermes-agent before #166474
+        normalize_youtube_url = None
+
+from .long_decode import (
+    continuation_token,
+    long_decode_hops,
+    merge_hop_responses,
+    merge_hop_usage,
+    split_stream_continuation,
 )
+from .schema import prepare_gemini_tool_parameters, sanitize_gemini_tool_parameters
+
+logger = logging.getLogger(__name__)
+
 _YOUTUBE_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{11}\Z")
 _YOUTUBE_WATCH_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"})
 _YOUTUBE_SHORT_HOSTS = frozenset({"youtu.be", "www.youtu.be", "m.youtu.be", "music.youtu.be"})
 _YOUTUBE_NOCOOKIE_HOSTS = frozenset({"youtube-nocookie.com", "www.youtube-nocookie.com"})
 
+if gemini_supports_multimodal_tool_responses is None:
+    def gemini_supports_multimodal_tool_responses(model: str) -> bool:
+        return gemini_requires_tool_call_ids(model) or gemini_uses_thinking_level(model)
 
-def _fallback_normalize_youtube_url(url: str) -> Optional[str]:
+
+def _fallback_normalize_youtube_url(url: str) -> str | None:
     """Local parity fallback matching ``agent.gemini_urls.normalize_youtube_url`` for pre-#166474 cores."""
-    if not isinstance(url, str):
+    if not isinstance(url, str) or len(url) > 4096:
         return None
     raw = url.strip()
-    if not raw or any(ch.isspace() for ch in raw):
+    if not raw or not raw[:8].lower().startswith(("http://", "https://")) or any(ch.isspace() for ch in raw):
         return None
-    from urllib.parse import parse_qs, urlsplit
     try:
         parsed = urlsplit(raw)
         port = parsed.port
@@ -90,20 +139,8 @@ def _fallback_normalize_youtube_url(url: str) -> Optional[str]:
     return f"https://www.youtube.com/watch?v={video_id}" if video_id else None
 
 
-try:
-    from agent.gemini_urls import normalize_youtube_url
-except ImportError:  # Backward-compatible with hermes-agent before #166474
+if normalize_youtube_url is None:
     normalize_youtube_url = _fallback_normalize_youtube_url
-from agent.bounded_response import read_streaming_error_body
-from agent.retry_utils import parse_retry_after_seconds
-from agent.reasoning_effort import bare_gemini_model_id
-
-from .long_decode import continuation_token, long_decode_hops, merge_hop_responses, merge_hop_usage, split_stream_continuation
-from .schema import prepare_gemini_tool_parameters, sanitize_gemini_tool_parameters
-
-logger = logging.getLogger(__name__)
-
-from hermes_cli.version_info import hermes_user_agent
 
 
 def _api_client() -> str:
@@ -289,11 +326,29 @@ def _coerce_content_to_text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-_MEDIA_URL_PART_TYPES = frozenset({
-    "image_url", "input_image", "video_url", "input_video",
-    "audio_url", "audio",
-    "document", "document_url", "file", "input_file",
+_IMAGE_MIME_TYPES = frozenset({
+    "image/png", "image/jpeg", "image/webp", "image/heic", "image/heif", "image/gif", "image/bmp", "image/tiff",
 })
+_VIDEO_MIME_TYPES = frozenset({
+    "video/mp4", "video/webm", "video/mov", "video/quicktime", "video/mpeg",
+    "video/x-flv", "video/mpg", "video/wmv", "video/3gpp", "video/avi",
+    "video/x-msvideo", "video/x-matroska",
+})
+_AUDIO_MIME_TYPES = frozenset({
+    "audio/wav", "audio/mpeg", "audio/aiff", "audio/aac",
+    "audio/ogg", "audio/flac", "audio/mp4", "audio/l16",
+    "audio/opus", "audio/alaw", "audio/mulaw", "audio/webm",
+})
+_DOCUMENT_MIME_TYPES = frozenset({
+    "application/pdf",
+    "text/csv",
+})
+_VIDEO_PART_TYPES = frozenset({"video_url", "input_video"})
+_AUDIO_PART_TYPES = frozenset({"audio", "audio_url"})
+_DOCUMENT_PART_TYPES = frozenset({"document", "document_url", "file", "input_file"})
+_ALL_MEDIA_PART_TYPES = (
+    frozenset({"image", "image_url", "input_image"}) | _VIDEO_PART_TYPES | _AUDIO_PART_TYPES | _DOCUMENT_PART_TYPES
+)
 _AUDIO_MIME_ALIASES: dict[str, str] = {
     "audio/x-wav": "audio/wav",
     "audio/wave": "audio/wav",
@@ -316,24 +371,24 @@ def normalize_audio_mime(mime: str) -> str:
     return _AUDIO_MIME_ALIASES.get(low, low)
 
 
-_DOCUMENT_INLINE_MIMES = frozenset({
-    "application/pdf",
-    "text/csv",
-})
 _STRICT_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 
-def _clean_strict_base64(encoded: str) -> Optional[str]:
+def _clean_strict_base64(encoded: str) -> str | None:
     """Validate canonical base64 without allocating a decoded multi-megabyte buffer per turn."""
-    cleaned = "".join(encoded.split()) if ("\n" in encoded or "\r" in encoded or " " in encoded) else encoded
+    cleaned = (
+        "".join(encoded.split())
+        if ("\n" in encoded or "\r" in encoded or " " in encoded or "\t" in encoded)
+        else encoded
+    )
     if not cleaned or len(cleaned) % 4 != 0 or not _STRICT_BASE64_RE.fullmatch(cleaned):
         return None
     return cleaned
 
 
-def _parse_data_url(url: str) -> Optional[tuple[str, str]]:
+def _parse_data_url(url: str) -> tuple[str, str] | None:
     """Return ``(mime, clean_b64)`` for a valid ``data:<mime>;base64,<b64>`` URL; None otherwise."""
-    if not isinstance(url, str) or not url.startswith("data:"):
+    if not isinstance(url, str) or url[:5].lower() != "data:":
         return None
     header, sep, encoded = url.partition(",")
     if not sep or not header.lower().endswith(";base64"):
@@ -343,62 +398,80 @@ def _parse_data_url(url: str) -> Optional[tuple[str, str]]:
     return (mime, cleaned) if mime and cleaned else None
 
 
-def _inline_data_part(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``inlineData`` part for image/video/audio/document parts carrying base64 data,
-    or ``fileData`` for a public YouTube video URL; None otherwise."""
+def _normalize_media_item(item: dict[str, Any]) -> tuple[str, str | None, str | None, str | None] | None:
+    """Normalize an OpenAI/Anthropic/Responses media item into ``(kind, mime_type, clean_b64, uri)``.
+
+    Single source of truth shared by ``generateContent`` and ``interactions`` wires.
+    """
     part_type = item.get("type")
-    if part_type not in _MEDIA_URL_PART_TYPES:
+    if part_type not in _ALL_MEDIA_PART_TYPES:
         return None
-    # Direct {type: "audio"|"document", mime_type: ..., data: <raw_b64>} or Anthropic document source shape
-    if part_type in ("audio", "document"):
+    # Direct {type: "audio"|"document", mime_type: ..., data: <raw_b64>} or Anthropic document source shape.
+    if part_type == "audio" and isinstance(item.get("data"), str):
+        mime = normalize_audio_mime(str(item.get("mime_type") or item.get("media_type") or ""))
+        if mime in _AUDIO_MIME_TYPES and (cleaned := _clean_strict_base64(item["data"])):
+            return ("audio", mime, cleaned, None)
+        return None
+    if part_type == "document":
         if isinstance(item.get("data"), str):
             mime = str(item.get("mime_type") or item.get("media_type") or "").split(";", 1)[0].strip().lower()
             raw_b64 = item["data"]
-        elif part_type == "document" and isinstance(src := item.get("source"), dict) and src.get("type") == "base64" and isinstance(src.get("data"), str):
+        elif (
+            isinstance(src := item.get("source"), dict)
+            and src.get("type") == "base64"
+            and isinstance(src.get("data"), str)
+        ):
             mime = str(src.get("media_type") or src.get("mime_type") or "").split(";", 1)[0].strip().lower()
             raw_b64 = src["data"]
         else:
             mime, raw_b64 = "", ""
         if raw_b64:
-            if part_type == "audio":
-                mime = normalize_audio_mime(mime)
-            allowed = mime.startswith("audio/") if part_type == "audio" else (mime in _DOCUMENT_INLINE_MIMES)
-            if allowed:
-                cleaned = _clean_strict_base64(raw_b64)
-                return {"inlineData": {"mimeType": mime, "data": cleaned}} if cleaned else None
+            if mime in _DOCUMENT_MIME_TYPES and (cleaned := _clean_strict_base64(raw_b64)):
+                return ("document", mime, cleaned, None)
+            return None
     # OpenAI file / input_file shape: {"type": "file", "file": {"file_data": "data:application/pdf;base64,..."}}
     if part_type in ("file", "input_file"):
         fobj = item.get("file") if isinstance(item.get("file"), dict) else item
         fdata = fobj.get("file_data") if isinstance(fobj, dict) else None
         parsed = _parse_data_url(fdata) if isinstance(fdata, str) else None
-        if parsed and parsed[0] in _DOCUMENT_INLINE_MIMES:
-            return {"inlineData": {"mimeType": parsed[0], "data": parsed[1]}}
+        if parsed and parsed[0] in _DOCUMENT_MIME_TYPES:
+            return ("document", parsed[0], parsed[1], None)
         return None
     payload = (item.get("image_url") or item.get("input_image")) if part_type == "input_image" else item.get(part_type)
     url = (payload.get("url") if isinstance(payload, dict) else payload) or item.get("url") or ""
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not url:
         return None
-    if part_type in ("video_url", "input_video") and (yt_url := normalize_youtube_url(url)):
-        return {"fileData": {"fileUri": yt_url, "mimeType": "video/mp4"}}
-    parsed = _parse_data_url(url)
-    if not parsed:
+    # Check data: URLs BEFORE normalize_youtube_url so multi-megabyte inline blobs never enter URL scanning.
+    if url[:5].lower() == "data:":
+        parsed = _parse_data_url(url)
+        if not parsed:
+            return None
+        mime, cleaned = parsed
+        if part_type in ("image_url", "input_image"):
+            return ("image", mime, cleaned, None) if mime in _IMAGE_MIME_TYPES else None
+        if part_type in _VIDEO_PART_TYPES:
+            return ("video", mime, cleaned, None) if mime in _VIDEO_MIME_TYPES else None
+        if part_type in _AUDIO_PART_TYPES:
+            mime = normalize_audio_mime(mime)
+            return ("audio", mime, cleaned, None) if mime in _AUDIO_MIME_TYPES else None
+        if part_type in ("document", "document_url"):
+            return ("document", mime, cleaned, None) if mime in _DOCUMENT_MIME_TYPES else None
         return None
-    mime, cleaned = parsed
-    if mime.startswith("audio/"):
-        mime = normalize_audio_mime(mime)
-    if part_type in ("image_url", "input_image"):
-        allowed = mime.startswith("image/")
-    elif part_type in ("video_url", "input_video"):
-        allowed = mime.startswith("video/")
-    elif part_type in ("audio", "audio_url"):
-        allowed = mime.startswith("audio/")
-    elif part_type in ("document", "document_url"):
-        allowed = mime in _DOCUMENT_INLINE_MIMES
-    else:
-        allowed = False
-    if not allowed:
+    if part_type in _VIDEO_PART_TYPES and (yt_url := normalize_youtube_url(url)):
+        return ("video", None, None, yt_url)
+    return None
+
+
+def _inline_data_part(item: dict[str, Any]) -> dict[str, Any] | None:
+    """``inlineData`` part for image/video/audio/document parts carrying base64 data,
+    or ``fileData`` for a public YouTube video URL; None otherwise."""
+    normalized = _normalize_media_item(item)
+    if normalized is None:
         return None
-    return {"inlineData": {"mimeType": mime, "data": cleaned}}
+    _kind, mime, clean_b64, uri = normalized
+    if uri:
+        return {"fileData": {"fileUri": uri, "mimeType": mime or "video/mp4"}}
+    return {"inlineData": {"mimeType": mime, "data": clean_b64}}
 
 
 _GEMINI_AUDIO_MIMES = {
@@ -616,7 +689,7 @@ def _build_gemini_contents(
         if not parts and role not in {"assistant", "system", "tool", "function"}:
             raw_content = msg.get("content")
             if isinstance(raw_content, list) and any(
-                isinstance(p, dict) and p.get("type") in _MEDIA_URL_PART_TYPES for p in raw_content
+                isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in raw_content
             ):
                 parts = [{"text": "[media omitted: invalid payload]"}]
         if parts:

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
+import time
 
 import pytest
-
 from conftest import load_plugin_module
 
 _TINY_VIDEO_B64 = base64.b64encode(b"\x00\x00\x00\x14ftypmp42").decode("ascii")
@@ -345,7 +345,7 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
     docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     assert interactions._document_content(
         {"type": "document", "mime_type": docx_mime, "data": _TINY_PDF_B64}
-    ) == {"type": "document", "mime_type": docx_mime, "data": _TINY_PDF_B64}
+    ) is None
     assert interactions._document_content(
         {"type": "document", "mime_type": "application/pdf; charset=binary", "data": _TINY_PDF_B64}
     ) == {"type": "document", "mime_type": "application/pdf", "data": _TINY_PDF_B64}
@@ -380,8 +380,110 @@ def test_interactions_video_audio_document_and_empty_turn_alternation(interactio
 def test_interactions_shares_parsers_and_tables_with_native_adapter(native_adapter, interactions):
     assert interactions._clean_strict_base64 is native_adapter._clean_strict_base64
     assert interactions._parse_data_url is native_adapter._parse_data_url
+    assert interactions._normalize_media_item is native_adapter._normalize_media_item
     assert interactions.normalize_youtube_url is native_adapter.normalize_youtube_url
     assert interactions.normalize_audio_mime is native_adapter.normalize_audio_mime
+    assert interactions._IMAGE_MIME_TYPES is native_adapter._IMAGE_MIME_TYPES
+    assert interactions._VIDEO_MIME_TYPES is native_adapter._VIDEO_MIME_TYPES
+    assert interactions._AUDIO_MIME_TYPES is native_adapter._AUDIO_MIME_TYPES
+    assert interactions._DOCUMENT_MIME_TYPES is native_adapter._DOCUMENT_MIME_TYPES
+    assert interactions._ALL_MEDIA_PART_TYPES is native_adapter._ALL_MEDIA_PART_TYPES
+    assert "image/svg+xml" not in native_adapter._IMAGE_MIME_TYPES
+    assert "audio/mp3" not in native_adapter._AUDIO_MIME_TYPES
+    assert "audio/m4a" not in native_adapter._AUDIO_MIME_TYPES
+
+
+def test_native_and_interactions_wire_parity_on_former_drift_cases(native_adapter, interactions):
+    # 1. Nested {"type": "input_image", "input_image": {"url": ...}} accepted by BOTH.
+    nested_input_image = {"type": "input_image", "input_image": {"url": _TINY_1X1_PNG_URL}}
+    assert native_adapter._inline_data_part(nested_input_image) == {
+        "inlineData": {"mimeType": "image/png", "data": _TINY_1X1_PNG_B64}
+    }
+    assert interactions._media_content(nested_input_image) == {
+        "type": "image", "mime_type": "image/png", "data": _TINY_1X1_PNG_B64
+    }
+
+    # 2. .docx MIME rejected by BOTH.
+    docx_item = {
+        "type": "document",
+        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "data": _TINY_PDF_B64,
+    }
+    assert native_adapter._inline_data_part(docx_item) is None
+    assert interactions._media_content(docx_item) is None
+
+    # 3. data:image/svg+xml;base64,... rejected by BOTH.
+    svg_b64 = base64.b64encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>").decode("ascii")
+    svg_item = {"type": "image_url", "image_url": {"url": f"data:image/svg+xml;base64,{svg_b64}"}}
+    assert native_adapter._inline_data_part(svg_item) is None
+    assert interactions._media_content(svg_item) is None
+
+    # 4. Uppercase DATA:image/png;base64,... accepted by BOTH (and tab-wrapped base64).
+    upper_url = f"DATA:image/png;base64,{_TINY_1X1_PNG_B64[:8]}\t{_TINY_1X1_PNG_B64[8:]}"
+    upper_item = {"type": "image_url", "image_url": {"url": upper_url}}
+    assert native_adapter._inline_data_part(upper_item) == {
+        "inlineData": {"mimeType": "image/png", "data": _TINY_1X1_PNG_B64}
+    }
+    assert interactions._media_content(upper_item) == {
+        "type": "image", "mime_type": "image/png", "data": _TINY_1X1_PNG_B64
+    }
+
+    # 5. Invalid {"type": "image"} user turn emits [media omitted: invalid payload] on BOTH.
+    invalid_image_turn = [{"role": "user", "content": [{"type": "image"}]}]
+    native_contents, _ = native_adapter._build_gemini_contents(invalid_image_turn)
+    assert native_contents == [{"role": "user", "parts": [{"text": "[media omitted: invalid payload]"}]}]
+    inter_steps, _ = interactions.build_input_steps(invalid_image_turn)
+    assert inter_steps == [{"type": "user_input", "content": [{"type": "text", "text": "[media omitted: invalid payload]"}]}]
+
+    # 6. gemini-2.0-flash gates multimodal tool results in build_interactions_request.
+    tool_messages = [
+        {"role": "user", "content": "Inspect the image"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "name": "read_file",
+            "content": [
+                {"type": "text", "text": "Loaded image"},
+                {"type": "image_url", "image_url": {"url": _TINY_1X1_PNG_URL}},
+            ],
+        },
+    ]
+    req_g20 = interactions.build_interactions_request(model="gemini-2.0-flash", messages=tool_messages)
+    fn_g20 = next(s for s in req_g20["input"] if s["type"] == "function_result")
+    assert fn_g20["result"] == "Loaded image"
+
+    req_g3 = interactions.build_interactions_request(model="gemini-3.8-flash", messages=tool_messages)
+    fn_g3 = next(s for s in req_g3["input"] if s["type"] == "function_result")
+    assert isinstance(fn_g3["result"], list)
+    assert {"type": "image", "mime_type": "image/png", "data": _TINY_1X1_PNG_B64} in fn_g3["result"]
+
+
+def test_large_20mib_data_video_skips_youtube_scan_and_fast_rejects(native_adapter, interactions):
+    huge_b64 = base64.b64encode(b"\x00" * (15 * 1024 * 1024)).decode("ascii")
+    huge_url = f"data:video/mp4;base64,{huge_b64}"
+    item = {"type": "video_url", "video_url": {"url": huge_url}}
+
+    t0 = time.perf_counter()
+    assert native_adapter._fallback_normalize_youtube_url(huge_url) is None
+    yt_ms = (time.perf_counter() - t0) * 1000.0
+    assert yt_ms < 5.0, f"fallback YouTube fast-reject took {yt_ms:.2f} ms"
+
+    t0 = time.perf_counter()
+    native_part = native_adapter._inline_data_part(item)
+    native_ms = (time.perf_counter() - t0) * 1000.0
+    assert native_part is not None and native_part["inlineData"]["mimeType"] == "video/mp4"
+    assert native_ms < 50.0, f"native_adapter took {native_ms:.2f} ms"
+
+    t0 = time.perf_counter()
+    inter_part = interactions._media_content(item)
+    inter_ms = (time.perf_counter() - t0) * 1000.0
+    assert inter_part is not None and inter_part["type"] == "video" and inter_part["mime_type"] == "video/mp4"
+    assert inter_ms < 50.0, f"interactions took {inter_ms:.2f} ms"
 
 
 def test_input_audio_supports_aiff_aif_and_canonical_m4a_on_both_wires(native_adapter, interactions):

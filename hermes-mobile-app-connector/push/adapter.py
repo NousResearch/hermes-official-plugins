@@ -1437,9 +1437,11 @@ def _on_session_end(*args, **kwargs):
     if (session_id.startswith(_UNATTENDED_SESSION_PREFIXES) or platform in _UNATTENDED_SOURCES
             or os.getenv("HERMES_KANBAN_TASK") or _session_source() in _UNATTENDED_SOURCES):
         return
-    if platform in _CLIENT_SHOWN_SOURCES or _session_source() in _CLIENT_SHOWN_SOURCES:
+    if ((platform in _CLIENT_SHOWN_SOURCES or _session_source() in _CLIENT_SHOWN_SOURCES)
+            and not _client_source(_plugin_session_fact("turn_client"))):
         # An ACP client (an editor, a launcher) renders the reply itself while its user waits on
-        # it; a phone push repeats it. Its approvals and questions still notify (other paths).
+        # it; a phone push repeats it. Its approvals and questions still notify (other paths), and
+        # so does a turn the phone, Desktop or the Webapp submitted into its session.
         return
     if not _gateway_platform_notifies(platform):
         return
@@ -2099,7 +2101,7 @@ def _first_string(mapping, keys):
 _OWN_SURFACES = frozenset({"", "ios", "android", "gui", "web", "desktop", "cli", "tui", "local"})
 # Turns no person waits on: Kanban workers and oneshot runs (hermes chat -q / -z).
 _UNATTENDED_SOURCES = frozenset({"kanban", "oneshot"})
-# Sessions whose client shows the reply as it finishes: no reply push.
+# Sessions whose client shows the reply to its own turns as it finishes: no reply push.
 _CLIENT_SHOWN_SOURCES = frozenset({"acp"})
 # Turns an incoming webhook started: no person asked, and a silent run says nothing.
 _WEBHOOK_SURFACES = frozenset({"webhook", "msgraph_webhook"})

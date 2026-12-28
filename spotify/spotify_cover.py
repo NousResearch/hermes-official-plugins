@@ -48,12 +48,14 @@ def encode_cover_jpeg(data: bytes) -> str:
     is still too large is shrunk until it fits.
     """
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError as exc:  # pragma: no cover - Pillow is a plugin dependency
         raise SpotifyError("Pillow is required to upload a playlist cover.") from exc
 
     try:
-        with Image.open(io.BytesIO(data)) as source:
+        with Image.open(io.BytesIO(data)) as original:
+            # JPEG re-encoding drops EXIF, so apply the display orientation first.
+            source = ImageOps.exif_transpose(original)
             image = _flatten(source) if source.mode in ("RGBA", "LA", "P") else source.convert("RGB")
             width, height = image.size
             while True:

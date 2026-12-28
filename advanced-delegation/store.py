@@ -301,7 +301,9 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
                 problems = _validate_route(
-                    {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime)
+                    # Daybreak is an opt-in on the primary route, not a fallback default.
+                    {**entry, "daybreak": False, **item, "name": "fallback", "description": "Fallback route"},
+                    [], runtime=runtime)
                 if problems:
                     raise ValueError(" ".join(problems))
         seen.append(entry)

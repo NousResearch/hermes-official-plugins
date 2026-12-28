@@ -1059,7 +1059,18 @@ class PushAdapter(BasePlatformAdapter):
         if failure:
             logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
-        return SendResult(success=True, message_id=None)
+        try:
+            relay_body = json.loads(response)
+        except (TypeError, ValueError):
+            relay_body = None
+        return SendResult(
+            success=True,
+            message_id=None,
+            raw_response={
+                "relay_status": status,
+                "relay_body": relay_body if relay_body is not None else response,
+            },
+        )
 
     async def get_chat_info(self, chat_id):
         return {"name": "Push", "type": "push"}

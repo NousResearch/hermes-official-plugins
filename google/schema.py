@@ -71,12 +71,14 @@ def sanitize_gemini_schema(schema: Any) -> dict[str, Any]:
     ``properties`` / ``items`` / ``anyOf``."""
     if not isinstance(schema, dict):
         return {}
-    # The legacy subset has no ``prefixItems``: fold the positional schemas (plus any trailing
-    # ``items`` rule) into one ``items`` union so no position inherits only the trailing rule.
-    prefix = schema.get("prefixItems")
+    # The legacy subset has no tuples (``prefixItems``, or draft-07 ``items: [...]``): fold the positional
+    # schemas plus any trailing rule into one ``items`` union so no position inherits only the trailing rule.
+    prefix, trailing = schema.get("prefixItems"), schema.get("items")
+    if isinstance(trailing, list):
+        prefix, trailing = trailing, schema.get("additionalItems")
     if isinstance(prefix, list) and prefix:
         branches: list = []
-        for branch in [*prefix, schema.get("items")]:
+        for branch in [*prefix, trailing]:
             if isinstance(branch, dict) and branch not in branches:
                 branches.append(branch)
         if branches:

@@ -289,7 +289,7 @@ _AUTH_MODE_VALS = frozenset({"basic", "bearer", "oauth", "oauth2", "jwt", "tls",
 _PLACEHOLDER_VAL_RE = re.compile(
     r"^(?:<[^<>]{1,64}>|\$\{[^}]{1,128}\}|\$[A-Z_][A-Z0-9_]*|\{[A-Za-z_][\w.]*\}|\$?\{\{[^}]{1,128}\}\}"
     r"|\*{3,}|\[redacted[^\]]*\]|\[redaction-unavailable\]|«redacted[^»]*»|\S{4,6}\.\.\.\S{4}"
-    r"|(?:os\.(?:getenv|environ)|process\.env|\$ENV\{).*)$",
+    r"|(?:os\.(?:getenv|environ)|\$ENV\{|process\.env).*)$",
     re.IGNORECASE,
 )
 

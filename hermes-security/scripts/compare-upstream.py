@@ -15,7 +15,7 @@ def compare(path):
         return {'gates': [], 'notRun': [{'gate': 'paired-upstream-comparison', 'status': 'NOT RUN',
             'command': 'python scripts/compare-upstream.py --pairs /path/to/paired-bundles/pairs.json',
             'reason': 'No paired completed scan bundles supplied.'}]}
-    doc = json.loads(path.read_text())
+    doc = json.loads(path.read_text(encoding='utf-8'))
     pairs = doc.get('pairs', [])
     if not pairs: return compare(None)
     gold = load_gold(); by_id = {r['caseId']: r for r in gold}
@@ -29,7 +29,7 @@ def compare(path):
                 directory = (path.parent / pair[side]).resolve()
                 if not directory.is_relative_to(path.parent.resolve()): raise ValueError('paired path escapes directory')
                 if side == 'upstream':
-                    original = json.loads((directory / 'scan-manifest.json').read_text())
+                    original = json.loads((directory / 'scan-manifest.json').read_text(encoding='utf-8'))
                     if original.get('scan', {}).get('status') != 'completed':
                         raise ValueError('upstream must be a completed v1 scan')
                     bundle = import_codex_bundle(directory)

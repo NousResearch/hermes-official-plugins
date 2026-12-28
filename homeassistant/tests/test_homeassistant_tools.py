@@ -188,13 +188,16 @@ class TestCallServiceVerification:
             return asyncio.run(_async_call_service(domain, service, entity, None))
 
     @pytest.mark.parametrize("post_result", [[], UNRELATED_CHANGED_STATES], ids=["empty", "unrelated"])
-    def test_missing_entity_explains(self, post_result):
+    @pytest.mark.parametrize("target", [{"entity_id": "light.bedroom"}, {"data": {"entity_id": "light.bedroom"}}])
+    def test_missing_entity_explains(self, post_result, target):
         async def fake_api_json(method, path, timeout, payload=None):
             if method == "POST":
                 return post_result
             raise self._err(404, "message='Not Found'")
         with patch.object(ha_tool, "_api_json", side_effect=fake_api_json):
-            result = asyncio.run(_async_call_service("light", "turn_on", "light.bedroom", None))
+            result = json.loads(_handle_call_service({
+                "domain": "light", "service": "turn_on", **target,
+            }))["result"]
         assert result["success"] is False
         assert "does not exist" in result["error"]
         assert "ha_list_entities" in result["error"]

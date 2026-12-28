@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -14,9 +15,24 @@ from .graph_auth import MicrosoftGraphTokenProvider, format_graph_error
 
 
 DEFAULT_GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+MAX_DOWNLOAD_REDIRECTS = 5
 
 Headers = dict[str, str] | None
 Params = dict[str, Any] | None
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """Normalized ``(scheme, host, port)`` for an HTTP(S) URL without userinfo, or ``None``."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host or parts.username is not None or parts.password is not None:
+        return None
+    return scheme, host, (443 if scheme == "https" else 80) if port is None else port
 
 
 class MicrosoftGraphClientError(RuntimeError):
@@ -89,19 +105,35 @@ class MicrosoftGraphClient:
         tmp_target = target.with_suffix(target.suffix + ".part")
 
         async def perform(client: httpx.AsyncClient, request_headers: dict[str, str]):
+            current_url, hop_headers = url, dict(request_headers)
             try:
-                async with client.stream("GET", url, headers=request_headers) as response:
-                    if response.status_code >= 400:
-                        await response.aread()  # small error body -> meaningful message
-                        return response, None
-                    with tmp_target.open("wb") as handle:
-                        async for chunk in response.aiter_bytes(chunk_size=chunk_size):
-                            if chunk:
-                                handle.write(chunk)
-                    return response, response.headers.get("content-type")
-            except httpx.HTTPError:
+                for hop in range(MAX_DOWNLOAD_REDIRECTS + 1):
+                    async with client.stream("GET", current_url, headers=hop_headers) as response:
+                        if response.status_code in _REDIRECT_STATUSES:
+                            location = (response.headers.get("location") or "").strip()
+                            if not location:
+                                await response.aread()
+                                return response, None
+                            if hop >= MAX_DOWNLOAD_REDIRECTS:
+                                break
+                            next_url = self._validate_redirect_url(current_url, location, url)
+                            if not self._is_graph_origin(next_url):
+                                hop_headers = {k: v for k, v in hop_headers.items() if k.lower() != "authorization"}
+                            current_url = next_url
+                            continue
+                        if not (200 <= response.status_code < 300):
+                            await response.aread()  # small error body -> meaningful message
+                            return response, None
+                        with tmp_target.open("wb") as handle:
+                            async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+                                if chunk:
+                                    handle.write(chunk)
+                        return response, response.headers.get("content-type")
+            except Exception:
                 tmp_target.unlink(missing_ok=True)
                 raise
+            raise MicrosoftGraphClientError(
+                f"Microsoft Graph download exceeded {MAX_DOWNLOAD_REDIRECTS} redirects for GET {url}.")
 
         content_type = await self._with_retries("GET", url, "*/*", None, headers, perform, "download")
         os.replace(tmp_target, target)
@@ -123,12 +155,16 @@ class MicrosoftGraphClient:
         kind: str) -> Any:
         """Run ``perform`` (-> ``(response, result)``) under the retry policy. ``kind``
         only labels transport-failure messages. Raises ``MicrosoftGraphAPIError`` once
-        retries are exhausted or the status is not retryable; only 401 forces a token refresh."""
+        retries are exhausted or the status is not retryable; only same-origin 401 forces a token refresh."""
         last_error: Exception | None = None
+        same_origin = self._is_graph_origin(url)
         for attempt in range(self.max_retries + 1):
-            token = await self.token_provider.get_access_token(
-                force_refresh=isinstance(last_error, MicrosoftGraphAPIError) and last_error.status_code == 401)
-            request_headers = {"Authorization": f"Bearer {token}", "Accept": accept, "User-Agent": self.user_agent,
+            auth_headers: dict[str, str] = {}
+            if same_origin:
+                token = await self.token_provider.get_access_token(
+                    force_refresh=isinstance(last_error, MicrosoftGraphAPIError) and last_error.status_code == 401)
+                auth_headers["Authorization"] = f"Bearer {token}"
+            request_headers = {**auth_headers, "Accept": accept, "User-Agent": self.user_agent,
                                **({"Content-Type": "application/json"} if json_body is not None else {}),
                                **(headers or {})}
             exhausted = attempt >= self.max_retries
@@ -141,15 +177,29 @@ class MicrosoftGraphClient:
                     raise MicrosoftGraphClientError(
                         f"Microsoft Graph {kind} failed for {method} {url}: {exc}") from exc
             else:
-                if response.status_code < 400:
+                if 200 <= response.status_code < 300:
                     return result
                 last_error, status = self._build_api_error(method, url, response), response.status_code
-                if exhausted or not (status in (401, 429) or 500 <= status < 600):
+                response_url = str(response.url) if response.request is not None else url
+                response_is_graph = self._is_graph_origin(response_url)
+                if exhausted or not ((status == 401 and response_is_graph) or status == 429 or 500 <= status < 600):
                     raise last_error
                 if status == 401:
                     self.token_provider.clear_cache()
             await self._sleep(self._retry_delay(response, attempt))
         raise MicrosoftGraphClientError(f"Microsoft Graph {kind} exhausted retries for {method} {url}.")
+
+    def _is_graph_origin(self, url: str) -> bool:
+        base_origin, target_origin = _origin(self.base_url), _origin(url)
+        return base_origin is not None and target_origin == base_origin
+
+    def _validate_redirect_url(self, current_url: str, location: str, original_url: str) -> str:
+        next_url = urljoin(current_url, location)
+        origin = _origin(next_url)
+        allowed_schemes = {"https", "http"} if urlsplit(self.base_url).scheme.lower() == "http" else {"https"}
+        if origin is None or origin[0] not in allowed_schemes:
+            raise MicrosoftGraphClientError(f"Refusing disallowed redirect target for GET {original_url}.")
+        return next_url
 
     def _resolve_url(self, path_or_url: str) -> str:
         if path_or_url.startswith(("http://", "https://")):

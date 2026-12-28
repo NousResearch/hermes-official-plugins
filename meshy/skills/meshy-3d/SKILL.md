@@ -150,6 +150,9 @@ user's goal before the first paid call.
    To show a task the user has not downloaded (running or finished), use `::meshy-model{task="<task_id>"}`:
    the card downloads the GLB into the plugin's folder (free) only when the user opens it. A `url=`
    card with a signed Meshy link does not render in current Desktop builds.
+   The card's **Open** button shows the model in the gallery viewer, where the user can check it themselves: clay,
+   normals and x-ray surfaces, wireframe, skeleton, side views, **Model details** (triangles, textures, joints, clips)
+   and frame stepping. Point them there when they want to judge topology, seams, a rig or a clip.
    Every result (refine, remesh, retexture, rig, animation) gets its OWN card with ITS task id, so
    the card's **Next** menu offers what that task supports. **Next** sends a message such as
    `Meshy task <id>: remesh it with meshy_remesh (5 credits) ...`. The cost in that message is the

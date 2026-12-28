@@ -8,8 +8,9 @@
   alive between model calls. Hermes' tools are an SDK MCP server inside the plugin, so Claude Code never runs one, and
   a tool round no longer pays a process start and a history replay (0.5 to 1.0 s offline, growing with history; 0.03 s
   kept). Upstream requests are byte-identical to a fresh process's, so caching and cost do not change. Restarts and
-  replays on any divergence; auxiliary, tool-less, concurrent and over-the-cap calls run one-shot. The inert MCP helper
-  process and its manifest file are gone.
+  replays on any divergence; auxiliary, tool-less, concurrent and over-the-cap calls run one-shot. A one-shot with tools
+  mounts main's inert MCP helper, as per-call always has: Claude Code then has tools of its own in both modes, and from
+  2.1.353 a process with none tells the model it has no tools that run commands or read or write files.
 - Tool calls stream as Claude writes them: the name at once (Hermes shows "Preparing <tool>"), then the arguments (#326).
 
 ### Changed

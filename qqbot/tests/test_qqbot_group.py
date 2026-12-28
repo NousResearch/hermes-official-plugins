@@ -21,6 +21,7 @@ def _adapter(**extra):
     cfg.update(extra)
     adapter = QQAdapter(PlatformConfig(enabled=True, extra=cfg))
     adapter.handle_message = mock.AsyncMock()
+    adapter.set_authorization_check(lambda *_: True)
     return adapter
 
 
@@ -171,6 +172,19 @@ class TestGroupReplyGate:
         event = adapter.handle_message.await_args.args[0]
         assert event.text == "go on"
         assert "earlier line" in event.channel_context
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("verdict", [False, None])
+    async def test_only_an_authorized_sender_adds_to_or_uses_up_the_context(self, verdict):
+        adapter = _adapter()
+        adapter.set_authorization_check(lambda user, *_: True if user == "alice" else verdict)
+        for msg_id, (event_type, member, text) in enumerate([
+                ("GROUP_MESSAGE_CREATE", "alice", "allowed note"), ("GROUP_MESSAGE_CREATE", "bob", "injected"),
+                ("GROUP_AT_MESSAGE_CREATE", "bob", "@bot hi"), ("GROUP_AT_MESSAGE_CREATE", "alice", "@bot sum up")]):
+            await adapter._on_message(event_type, _group(text, member=member, msg_id=str(msg_id)))
+        bob, alice = (call.args[0] for call in adapter.handle_message.await_args_list)
+        assert (bob.source.user_id, bob.text, bob.channel_context) == ("bob", "hi", None)  # core refuses it
+        assert "allowed note" in alice.channel_context and "injected" not in alice.channel_context
 
 
 class TestAtEventAfterGatedFullEvent:

@@ -54,6 +54,11 @@ from gateway.platforms.helpers import cancel_task, platform_http_client, send_ch
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
+try:
+    from gateway.platforms.helpers import authorization_ready
+except ImportError:  # newer than our minimum core, whose check has nothing to wait for
+    async def authorization_ready(adapter: Any) -> bool:
+        return True
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
@@ -1041,7 +1046,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         A non-@ in mention mode is not a turn. It is buffered and attached to
         the next @ as ``channel_context``, leaving the trigger text itself
-        intact for slash commands.
+        intact for slash commands. Only a sender core explicitly authorizes
+        adds to that context or uses it up; core still answers or refuses an @.
         """
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
@@ -1051,6 +1057,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.
         if author.get("bot"):
             return
+        # Awaited before the gated-id check below, which must not be separated from the record.
+        authorized = (await authorization_ready(self)
+                      and self._is_sender_authorized(member, "group", group_openid) is True)
         mentioned = self._addresses_bot(event_type, d)
         if self._requires_mention(group_openid) and not mentioned:
             if not d.get("mentions") and has_mention_tag(content):
@@ -1061,19 +1070,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if mentioned:
                 del self._gated_group_ids[msg_id]  # answered here, so its @-event is a duplicate
         if self._requires_mention(group_openid) and not mentioned:
-            self._group_context.record(
-                group_openid, sender=member, text=content, msg_id=msg_id,
-                attachment_tag=summarize_attachments(d.get("attachments")))
+            if authorized:
+                self._group_context.record(
+                    group_openid, sender=member, text=content, msg_id=msg_id,
+                    attachment_tag=summarize_attachments(d.get("attachments")))
             logger.debug(
-                "[%s] Group %s: buffered non-mention message (event=%s)",
-                self._log_tag, group_openid, event_type)
+                "[%s] Group %s: non-mention message %s (event=%s)",
+                self._log_tag, group_openid, "buffered" if authorized else "dropped, sender not authorized", event_type)
             return
         self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
         text = (self._strip_at_mention(content, self._app_id, d, self._own_group_openids.get(group_openid, ""))
                 if mentioned else content)
         # A slash command is answered by core without a model turn, so buffered lines
         # would be dropped with it. Keep them for the next @ that starts a turn.
-        pending = [] if text.startswith("/") else self._group_context.drain(group_openid)
+        pending = self._group_context.drain(group_openid) if authorized and not text.startswith("/") else []
         channel_context = GroupContextBuffer.format_context_block(pending) if pending else None
         await self._ingest(
             d, msg_id, text, d.get("attachments"), timestamp,

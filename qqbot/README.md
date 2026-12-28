@@ -87,7 +87,7 @@ platforms:
       group_policy: "allowlist"    # open | allowlist | disabled | pairing (pairing admits no groups)
       group_allow_from: ["group_openid_1"]
       group_require_mention: true  # true = reply only when @-ed; false = every group message
-      group_history_limit: 20      # non-@ lines kept until the next @ (0 disables)
+      group_history_limit: 20      # non-@ lines from authorized senders kept until the next @ (0 disables)
       groups:
         "group_openid_1":
           require_mention: false   # this group overrides group_require_mention

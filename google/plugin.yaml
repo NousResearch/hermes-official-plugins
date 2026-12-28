@@ -4,3 +4,11 @@ version: 1.2.2
 requires_hermes: ">=0.23.6"
 description: Google Gemini (Google AI Ultra plan and Gemini API key)
 author: Nous Research
+config_schema:
+  fallback_on_allowance_limit:
+    type: bool
+    default: false
+    label: Use fallback providers when the Google AI Ultra allowance is spent
+    description: >-
+      Off, a turn stops with the allowance notice so you can choose what happens next. On, it continues on the
+      providers in your fallback_providers list, which may bill you. Useful for scheduled jobs.

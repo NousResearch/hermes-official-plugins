@@ -32,28 +32,24 @@ USER_GUIDE_URL = "https://ai.dev/connect"
 UNPAID_SERVICES_TERMS_URL = "https://ai.google.dev/gemini-api/terms"
 GOOGLE_ACCOUNT_CONNECTIONS_URL = "https://myaccount.google.com/connections"
 AVAILABLE_REGIONS_URL = "https://ai.google.dev/gemini-api/docs/available-regions"
+API_KEY_URL = "https://aistudio.google.com/apikey"
+ANTIGRAVITY_URL = "https://antigravity.google/"
 
-
-# Opt-in for users who already route a spent Ultra allowance themselves: with
-# ``providers.google-ai-ultra.fallback_on_allowance_limit: true`` the allowance 429 lets core walk the
-# configured ``fallback_providers`` chain (core still posts its fallback notice). Unset, ``false`` or any
-# non-boolean value keeps the default: the turn pauses on the allowance notice.
+# Opt-in plugin setting: a spent Ultra allowance hands the turn to the user's ``fallback_providers`` (core still
+# posts its fallback notice). Off, the turn pauses on the allowance notice.
 ALLOWANCE_FALLBACK_SETTING = "fallback_on_allowance_limit"
-ULTRA_PROVIDER_ID = "google-ai-ultra"
 
 
 def allowance_fallback_enabled() -> bool:
-    """True only when the user set ``providers.google-ai-ultra.fallback_on_allowance_limit: true``."""
+    """True only when the active profile sets ``plugins.entries.google.settings.fallback_on_allowance_limit: true``."""
     try:
         from hermes_cli.config import load_config_readonly
-        config = load_config_readonly()
-    except Exception:  # an unreadable config keeps the default pause; never fail the request over it
+        value: Any = load_config_readonly()
+    except Exception:  # an unreadable config keeps the pause; never fail the request over it
         return False
-    providers = config.get("providers") if isinstance(config, dict) else None
-    entry = providers.get(ULTRA_PROVIDER_ID) if isinstance(providers, dict) else None
-    return isinstance(entry, dict) and entry.get(ALLOWANCE_FALLBACK_SETTING) is True
-API_KEY_URL = "https://aistudio.google.com/apikey"
-ANTIGRAVITY_URL = "https://antigravity.google/"
+    for segment in ("plugins", "entries", "google", "settings", ALLOWANCE_FALLBACK_SETTING):
+        value = value.get(segment) if isinstance(value, dict) else None
+    return value is True
 
 SHARED_ALLOWANCE_POOL = "google-ai-ultra-monthly"
 FLASH_LITE_POOL = SHARED_ALLOWANCE_POOL  # Backward-compatible alias; all release models share one pool.

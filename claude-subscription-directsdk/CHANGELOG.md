@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With one Claude login, a sign-in refresh that lost a race with another Claude Code process no longer ends the turn at once: when Claude Code still reports the login as signed in and nothing was sent or shown yet, the request is tried once more. A second failure shows the sign-in message as before (#1089).
+
 ## [0.5.11] - 2026-12-26
 
 ### Added

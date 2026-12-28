@@ -1709,8 +1709,7 @@ class Client:
                         # A concurrent process may have won the OAuth refresh. Retry locally once before
                         # any output or upstream use: offline status can be stale, so keep the final login hint.
                         rotate = self._login and pool_has_another_login(self._login)
-                        refresh = 'oauth session expired and could not be refreshed' in native_error.lower()
-                        if (rotate or (first and refresh and not streamed and not assistants)) and login_confirmed_signed_in(resolved, env):
+                        if (rotate or (first and not streamed and not assistants)) and login_confirmed_signed_in(resolved, env):
                             if not rotate:
                                 retry_refresh = True
                                 return True

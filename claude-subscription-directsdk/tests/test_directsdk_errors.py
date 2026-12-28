@@ -209,7 +209,7 @@ if '--settings' in sys.argv:
  if os.environ['OUTCOME'] == 'partial':
   print('{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"started"}}}', flush=True)
  if attempts.read_text() == 'x' or os.environ['OUTCOME'] == 'persistent':
-  os.environ['NATIVE_ERROR'] = 'authentication_failed:Failed to authenticate: OAuth session expired and could not be refreshed'
+  os.environ['NATIVE_ERROR'] = 'authentication_failed:whatever wording Claude Code uses'
 ''' + FAKE, encoding='utf-8')
     seat = tmp_path / 'seat'
     key = f'claude-config-dir:{seat}' if pooled else None

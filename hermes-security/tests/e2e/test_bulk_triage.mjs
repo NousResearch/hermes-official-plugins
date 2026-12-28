@@ -144,6 +144,18 @@ test('the table view keeps the same selection and adds a checkbox column', () =>
   assert.match(text(tree), /1 of 3 selected/)
 })
 
+test('findings-table columns are styled by name, so the checkbox column cannot shift which ones narrow widths hide', () => {
+  const css = source.split('const CSS = `')[1].split('`')[0]
+  const rules = css.match(/[^{}]*\.hs-findings-table[^{}]*\{/g)
+  assert.deepEqual(rules.filter((rule) => /:(nth|first|last)-/.test(rule)), [])
+  for (const onPick of [undefined, () => {}]) {
+    const cells = nodes(plugin.FindingsTable({ rows: rows.slice(0, 1), picked: new Set(), onPick })).filter((n) => ['th', 'td'].includes(n.type))
+    const names = (type) => cells.filter((n) => n.type === type && n.props.className !== 'hs-pick-cell').map((n) => n.props['data-col'])
+    assert.deepEqual(names('th'), ['severity', 'finding', 'repository', 'evidence', 'status'])
+    assert.deepEqual(names('td'), names('th'))
+  }
+})
+
 test('a refused bulk request keeps the selection, shows the reason and never reports success', async () => {
   reset()
   env.states = [{ q: '', status: 'open', severity: '' }, 0, new Set(['hsf_one']), { state: 'closed', note: '', busy: false, error: null, result: null }]

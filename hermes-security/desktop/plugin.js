@@ -438,8 +438,8 @@ details.hs-fold[open]>summary>.hs-fold-chevron{transform:rotate(0)}
 .hs-table-view>.hs-bar{padding:10px 20px;border-top:1px solid var(--ui-stroke-secondary)}
 .hs-table-scroll{flex:1;min-height:0;overflow:auto;padding:0 20px}.hs-findings-table{border-collapse:separate;border-spacing:0;width:100%;table-layout:fixed;text-align:left}
 .hs-findings-table caption{caption-side:top}.hs-findings-table th{position:sticky;top:0;z-index:1;background:var(--hs-raised);padding:11px 12px;border-bottom:1px solid var(--ui-stroke-secondary);font-weight:500;font-size:11px;color:var(--ui-text-tertiary)}
-.hs-findings-table th:first-child{width:105px}.hs-findings-table th:nth-child(3){width:140px}.hs-findings-table th:nth-child(4){width:175px}.hs-findings-table th:nth-child(5){width:110px}
-.hs-findings-table[data-pickable=true] th:nth-child(2){width:105px}.hs-findings-table[data-pickable=true] th:nth-child(4){width:140px}.hs-findings-table[data-pickable=true] th:nth-child(5){width:175px}.hs-findings-table[data-pickable=true] th:nth-child(6){width:110px}
+/* Columns are addressed by name, never by position: the pick column shifts every position. */
+.hs-findings-table th[data-col=severity]{width:105px}.hs-findings-table th[data-col=repository]{width:140px}.hs-findings-table th[data-col=evidence]{width:175px}.hs-findings-table th[data-col=status]{width:110px}
 .hs-findings-table td{padding:14px 12px;border-bottom:1px solid var(--ui-stroke-secondary);font-size:12px;color:var(--ui-text-secondary);vertical-align:middle}
 .hs-findings-table tbody tr:hover{background:var(--chrome-action-hover)}.hs-findings-table tr[data-selected=true]{background:color-mix(in srgb,var(--ui-accent) 10%,transparent)}
 .hs-table-finding{display:block;border:0;background:transparent;color:var(--foreground);font:inherit;text-align:left;padding:0;margin:0 0 7px;font-size:13px;line-height:1.5;font-weight:500;cursor:pointer;overflow-wrap:anywhere}
@@ -450,15 +450,14 @@ details.hs-fold[open]>summary>.hs-fold-chevron{transform:rotate(0)}
 .hs-drawer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 20px;border-bottom:1px solid var(--ui-stroke-secondary);flex:none}
 .hs-drawer-bar h2{margin:0;font-size:12px;font-weight:500;color:var(--ui-text-secondary)}.hs-drawer-bar .hs-btn{padding:5px;min-width:28px;min-height:28px}
 .hs-drawer .hs-back{display:none}.hs-drawer .hs-finding-head{padding-top:18px}
-@container (max-width:1050px){.hs-split[data-kind=findings]>.hs-list{width:340px}.hs-findings-table th:nth-child(3),.hs-findings-table td:nth-child(3){display:none}.hs-findings-table th:nth-child(4){width:160px}.hs-finding-head h2{font-size:21px}}
-@container (max-width:1050px){.hs-findings-table[data-pickable=true] th:nth-child(4),.hs-findings-table[data-pickable=true] td:nth-child(4){display:none}.hs-findings-table[data-pickable=true] th:nth-child(5){width:160px}}
+@container (max-width:1050px){.hs-split[data-kind=findings]>.hs-list{width:340px}.hs-findings-table [data-col=repository]{display:none}.hs-findings-table th[data-col=evidence]{width:160px}.hs-finding-head h2{font-size:21px}}
 .hs-table-view>.hs-pickbar{margin:0 20px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:4px}
 @container (max-width:760px){.hs-list{width:100%;border:0}.hs-detail{display:none;padding:16px}.hs-split[data-selected=true]>.hs-list{display:none}.hs-split[data-selected=true]>.hs-detail{display:block}.hs-back{display:inline-flex}
 .hs-split[data-kind=findings]>.hs-list{width:100%;min-width:0}.hs-split[data-kind=findings]>.hs-detail{display:none;padding:0}.hs-split[data-kind=findings][data-selected=true]>.hs-detail{display:flex}
 .hs-top{padding:16px 16px 0;gap:12px}.hs-tally{order:3;width:100%}.hs-viewbar{padding:0 16px}.hs-nav{gap:16px}.hs-view-switch button{padding:4px 7px;font-size:11px}
 .hs-finding-head{padding:16px 18px}.hs-finding-repo{margin-bottom:10px}.hs-finding-head h2{font-size:20px}.hs-detail-tabs{padding:0 18px;gap:20px}.hs-finding-scroll{padding:18px}
 .hs-table-view>.hs-tools{padding:14px 12px 8px}.hs-table-view>.hs-result-count{margin:0 12px}.hs-table-scroll{padding:0 10px}
-.hs-findings-table th:first-child{width:85px}.hs-findings-table th:nth-child(4),.hs-findings-table td:nth-child(4){display:none}.hs-findings-table th:nth-child(5){width:85px}.hs-findings-table td,.hs-findings-table th{padding:10px 6px}
+.hs-findings-table th[data-col=severity]{width:85px}.hs-findings-table [data-col=evidence]{display:none}.hs-findings-table th[data-col=status]{width:85px}.hs-findings-table td,.hs-findings-table th{padding:10px 6px}
 .hs-table-finding{font-size:12px}.hs-findings-table td code{font-size:10px}.hs-result-count{flex-wrap:wrap}}
 
 `
@@ -702,8 +701,8 @@ export function FindingsTable({ rows, selected, onSelect, picked, onPick, onTogg
     jsx('thead', { children: jsx('tr', { children: [
       pickable ? jsx('th', { scope: 'col', className: 'hs-pick-cell', children: jsx(PickBox, {
         label: `Select all ${rows.length} shown findings`, checked: allPicked, onChange: () => onToggleAll?.() }) }, 'pick') : null,
-      ...['Severity', 'Finding / location', 'Repository', 'Evidence', 'Status'].map((title) =>
-        jsx('th', { scope: 'col', children: title }, title))
+      ...[['severity', 'Severity'], ['finding', 'Finding / location'], ['repository', 'Repository'], ['evidence', 'Evidence'], ['status', 'Status']].map(([col, title]) =>
+        jsx('th', { scope: 'col', 'data-col': col, children: title }, col))
     ] }) }),
     jsx('tbody', { children: rows.map((row) => {
       const f = findingData(row)
@@ -711,14 +710,14 @@ export function FindingsTable({ rows, selected, onSelect, picked, onPick, onTogg
         pickable ? jsx('td', { className: 'hs-pick-cell', children: jsx(PickBox, {
           label: `Select ${f.title || 'this finding'}`, checked: !!picked?.has?.(findingId(f)),
           onChange: () => onPick(findingId(f)) }) }, 'pick') : null,
-        jsx('td', { children: jsx(SevBadge, { level: sevOf(f) }) }),
-        jsxs('td', { children: [
+        jsx('td', { 'data-col': 'severity', children: jsx(SevBadge, { level: sevOf(f) }) }),
+        jsxs('td', { 'data-col': 'finding', children: [
           jsx('button', { type: 'button', className: 'hs-table-finding', onClick: () => onSelect(findingId(f)), children: f.title || 'Untitled finding' }),
           jsx('code', { className: 'hs-truncate hs-muted', children: findingLocation(f) })
         ] }),
-        jsx('td', { children: jsx('span', { className: 'hs-truncate', title: pathOf(f), children: repoName(pathOf(f)) }) }),
-        jsx('td', { children: jsx(EvidenceState, { state: f.evidenceState }) }),
-        jsx('td', { children: label(f.triage?.state || f.triageState || 'open') })
+        jsx('td', { 'data-col': 'repository', children: jsx('span', { className: 'hs-truncate', title: pathOf(f), children: repoName(pathOf(f)) }) }),
+        jsx('td', { 'data-col': 'evidence', children: jsx(EvidenceState, { state: f.evidenceState }) }),
+        jsx('td', { 'data-col': 'status', children: label(f.triage?.state || f.triageState || 'open') })
       ] }, findingId(f))
     }) })
   ] }) })

@@ -610,12 +610,12 @@ class Capture:
         # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
         self.error = {}
         self.events = 0  # all but pings
-        self.part = None  # the newest content block's type
+        self.part = None  # the type of the content block that is open now
 
     def must_flow(self):
-        """Whether the answer is where events follow each other closely: in or right after a text or a tool call.
+        """Whether the answer is where events follow each other closely: inside a text or a tool call.
 
-        Not before the first part, nor while Claude thinks."""
+        Not before, between or after the parts: Claude may be thinking there before its thinking block opens."""
         return self.part in ('text', 'tool_use')
 
     def feed(self, chunk):
@@ -661,6 +661,7 @@ class Capture:
 
     def _block_stop(self, event):
         index = event['index']
+        self.part = None
         if index in self.arguments:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)

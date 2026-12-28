@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before the first block and while Claude thinks nothing changes, nor behind `upstream_url`.
+- An answer that stops halfway while the API keeps sending pings fails after 180 s, so Hermes retries. Pings counted as data, and Hermes waited its own 900 s. In the middle of a text or a tool call they no longer do; before, between and after those parts and while Claude thinks nothing changes, nor behind `upstream_url`.
 
 ## [0.5.11] - 2026-12-26
 

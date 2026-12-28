@@ -721,6 +721,9 @@ class HomeAssistantAdapter(BasePlatformAdapter):
         entity_id: str = event_data.get("entity_id", "")
         if not entity_id or not self._passes_filters(entity_id):
             return
+        if (entity_id.startswith("zone.") and not event_data.get("old_state")
+                and (event_data.get("new_state") or {}).get("state") == "0"):
+            return  # HA creating the zone (every zone, on each HA start), not someone leaving it
         now = time.time()
         if (now - self._last_event_time.get(entity_id, 0)) < self._cooldown_seconds:
             return

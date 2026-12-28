@@ -422,6 +422,20 @@ def test_named_progress_poll_clears_an_early_task_card_miss(api, meshy):
     assert api.task_state(task)["progress"] == 40
 
 
+def test_progress_poll_retries_a_task_without_status(api, meshy):
+    task = meshy.add("text-to-3d-preview", 30, status="IN_PROGRESS", progress=40)
+    query = f"text-to-3d:{task}"
+    assert api.task_state(task)["progress"] == 40
+    del meshy.tasks[task]["status"]
+    poll = api.active(tasks=query)
+    assert poll["done"] == [] and poll["failed"] == [task]
+    assert _status(api.task_state, task).status_code == 502
+
+    meshy.tasks[task].update(status="IN_PROGRESS", progress=65)
+    assert api.active(tasks=query)["tasks"][0]["progress"] == 65
+    assert api.task_state(task)["progress"] == 65
+
+
 def test_progress_chip_reads_only_the_tasks_it_names(api, meshy):
     """One Meshy read per named task on its own route, none when the chip watches nothing (was 17 list calls)."""
     running = meshy.add("text-to-3d-preview", 30, status="IN_PROGRESS", progress=40, prompt="duck")

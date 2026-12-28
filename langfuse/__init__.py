@@ -1016,14 +1016,17 @@ def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, 
 
 def _trace_tags(platform: str) -> list[str]:
     """Stable, content-free root tags so trigger type is filterable (hermes-agent#88502):
-    ``platform:<name>`` and ``trigger:cron|interactive``. A cron run also gets ``cron-job:<id>``:
+    ``platform:<name>`` and ``trigger:cron|interactive``. A kanban worker also gets ``kanban:<task-id>``:
+    Langfuse can group by tag but not by metadata, where the id also is. A cron run gets ``cron-job:<id>``:
     each run opens a fresh session (``cron_<job-id>_<timestamp>``), so the job id is the only stable
     handle across runs. Read from the scheduler's own ``ctx.current_cron_execution()`` rather than
     parsed out of the session id, so legacy job ids and look-alike sessions need no special case."""
     platform = (platform or "").strip().lower()
     cron = _PLUGIN_CTX.current_cron_execution() if _PLUGIN_CTX is not None else None
+    kanban_task = _env("HERMES_KANBAN_TASK")
     return ["hermes", "langfuse", *([f"platform:{platform}"] if platform else []),
-            f"trigger:{'cron' if platform == 'cron' else 'interactive'}", *([f"cron-job:{cron.job_id}"] if cron else [])]
+            f"trigger:{'cron' if platform == 'cron' else 'interactive'}", *([f"cron-job:{cron.job_id}"] if cron else []),
+            *([f"kanban:{kanban_task}"] if kanban_task else [])]
 
 
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,

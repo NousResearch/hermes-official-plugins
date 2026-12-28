@@ -455,6 +455,7 @@ class FeishuAdapterSettings:
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
+    reaction_on_bot_message: bool = False  # True = the working badge goes on the bot's last message, not the user's
     reply_as_card: bool = False  # True = send a finished markdown reply that fits one Card JSON 2.0 card as that card
 
 
@@ -1815,6 +1816,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     supports_code_blocks = True  # Feishu renders fenced code blocks
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     serial_receive_loop = True  # a chat's next message waits on its lock (_handle_message_with_guards)
+    _reaction_on_bot_message = False  # ``extra.reaction_on_bot_message`` (_apply_settings)
     MAX_MESSAGE_LENGTH = 8000
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
@@ -1884,7 +1886,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._init_choice_card_state()
         self._init_model_picker_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
-        self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
+        # Inbound message id -> (message carrying the badge, reaction_id).
+        self._pending_processing_reactions: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._last_bot_messages: OrderedDict[tuple[str, Optional[str]], str] = OrderedDict()
         self._load_seen_message_ids()
 
     @staticmethod
@@ -1979,6 +1983,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
             reply_as_card=_to_boolean(extra.get("reply_as_card", False)),
+            reaction_on_bot_message=_to_boolean(extra.get("reaction_on_bot_message", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -3282,27 +3287,55 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = event.message_id
         if not self._reactions_enabled() or not message_id or message_id in self._pending_processing_reactions:
             return
-        reaction_id = await self._add_reaction(message_id, _FEISHU_REACTION_IN_PROGRESS)
+        target, topic = message_id, None
+        if self._reaction_on_bot_message:
+            # Feishu notifies the author of a message that gets a reaction, so the user's own message is never used.
+            topic = (event.source.chat_id, event.source.thread_id or None)
+            target = self._last_bot_messages.get(topic)
+            if not target:
+                return
+        reaction_id = await self._add_reaction(target, _FEISHU_REACTION_IN_PROGRESS)
         if reaction_id:
             cache = self._pending_processing_reactions
-            cache[message_id] = reaction_id
+            cache[message_id] = (target, reaction_id)
             cache.move_to_end(message_id)
             while len(cache) > _FEISHU_PROCESSING_REACTION_CACHE_SIZE:
                 cache.popitem(last=False)
+        elif topic:
+            self._forget_bot_message(topic, target)  # deleted or withdrawn: wait for the next reply
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         message_id = event.message_id
         if not self._reactions_enabled() or not message_id:
             return
-        start_reaction_id = self._pending_processing_reactions.get(message_id)
+        target, start_reaction_id = self._pending_processing_reactions.get(message_id) or (message_id, None)
         if start_reaction_id:
-            if not await self._remove_reaction(message_id, start_reaction_id):
+            if not await self._remove_reaction(target, start_reaction_id):
                 # Don't stack a second badge on a Typing we couldn't remove (UI would read as both
                 # "working" and "done/failed"); keep the handle so LRU eventually evicts it.
                 return
             self._pending_processing_reactions.pop(message_id, None)
+        elif self._reaction_on_bot_message:
+            return
         if outcome is ProcessingOutcome.FAILURE:
-            await self._add_reaction(message_id, _FEISHU_REACTION_FAILURE)
+            if self._reaction_on_bot_message:  # a message marked failed must not carry the next turn's badge
+                self._forget_bot_message((event.source.chat_id, event.source.thread_id or None), target)
+            await self._add_reaction(target, _FEISHU_REACTION_FAILURE)
+
+    def _remember_bot_message(self, chat_id: str, thread_id: Optional[str], response: Any) -> None:
+        """Note the newest bot message of a chat or topic, for ``reaction_on_bot_message``."""
+        if not self._reaction_on_bot_message or not (message_id := self._extract_response_field(response, "message_id")):
+            return
+        # A send to a user id answers with the chat id that inbound events carry.
+        topic = (getattr(getattr(response, "data", None), "chat_id", None) or chat_id, thread_id or None)
+        self._last_bot_messages[topic] = message_id
+        self._last_bot_messages.move_to_end(topic)
+        while len(self._last_bot_messages) > _FEISHU_PROCESSING_REACTION_CACHE_SIZE:
+            self._last_bot_messages.popitem(last=False)
+
+    def _forget_bot_message(self, topic: tuple[str, Optional[str]], message_id: str) -> None:
+        if self._last_bot_messages.get(topic) == message_id:
+            del self._last_bot_messages[topic]
 
     # --- Webhook server and security ---
     def _record_webhook_anomaly(self, remote_ip: str, status: str) -> None:
@@ -4759,7 +4792,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 content=payload, msg_type=msg_type, reply_in_thread=always_thread, uuid_value=uuid_value,
             )
             request = self._build_reply_message_request(effective_reply_to, body)
-            return await self._run_blocking(self._client.im.v1.message.reply, request)
+            response = await self._run_blocking(self._client.im.v1.message.reply, request)
+            self._remember_bot_message(chat_id, thread_id, response)
+            return response
         if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
         else:
@@ -4768,7 +4803,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=uuid_value,
         )
         request = self._build_create_message_request(receive_id_type, body)
-        return await self._run_blocking(self._client.im.v1.message.create, request)
+        response = await self._run_blocking(self._client.im.v1.message.create, request)
+        self._remember_bot_message(chat_id, thread_id, response)
+        return response
 
     @staticmethod
     def _response_succeeded(response: Any) -> bool:

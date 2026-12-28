@@ -2882,7 +2882,7 @@ def test_processing_failure_skips_cross_mark_when_typing_removal_fails(fake_lark
     _run_processing(adapter, ProcessingOutcome.FAILURE)
     assert tracker.created == ["Typing"]
     assert tracker.deleted == ["r_typing"]
-    assert adapter._pending_processing_reactions["om_msg"] == "r_typing"
+    assert adapter._pending_processing_reactions["om_msg"] == ("om_msg", "r_typing")
 
 class TestQuotedBareMention(unittest.TestCase):
     """「引用一条消息 + 只 @机器人」要答；引用但没 @机器人 / 无引用的裸 @ 仍丢弃。"""

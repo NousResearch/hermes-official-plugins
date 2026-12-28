@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from typing import Any, Awaitable, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, proxy_bypass, urlopen
@@ -96,7 +96,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes_async, cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
+from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
@@ -1573,6 +1573,18 @@ def _tenant_get_request(uri: str, *, queries: Optional[list[tuple[str, str]]] = 
 
 class _ResourceTooLargeError(Exception):
     """An attachment is over ``gateway.max_inbound_media_bytes``, whichever resource type it is requested as."""
+
+    def __init__(self, exc: ValueError, declared: int, limit: int):
+        super().__init__(str(exc))
+        self.size = declared if declared > limit else 0  # 0 reads as "size unknown" in the notice
+        self.limit = limit
+
+
+def _with_attachment_notice(text: str, notices: list[str]) -> str:
+    if not notices:
+        return text
+    block = "[Feishu attachment notice]\n" + "\n".join(f"- {n}" for n in notices)
+    return f"{text}\n\n{block}" if text else block
 
 
 def _sdk_domain(domain_name: str) -> Any:
@@ -3085,9 +3097,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             self._quoted_topics.move_to_end(topic_key)
             while len(self._quoted_topics) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
                 self._quoted_topics.popitem(last=False)
+        reply_notices: list[str] = []
         if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
             r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
-                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,
+                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False, notices=reply_notices,
             )
             if r_urls:
                 media_urls.extend(r_urls)
@@ -3109,6 +3122,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 return
             text = _QUOTED_BARE_MENTION_TEXT
             logger.info("[Feishu] Bare mention inside a quoted reply id=%s parent=%s", message_id, quoted_parent)
+        text = _with_attachment_notice(text, reply_notices)
         if inbound_type != MessageType.COMMAND:
             hint = _build_mention_hint(mentions)
             if hint:
@@ -3497,8 +3511,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = str(getattr(message, "message_id", "") or "")
         logger.info("[Feishu] Received raw message type=%s message_id=%s", raw_type, message_id)
         normalized = self._normalize(raw_type, raw_content, getattr(message, "mentions", None))
+        notices: list[str] = []
         media_urls, media_types = await self._download_feishu_message_resources(
-            message_id=message_id, normalized=normalized,
+            message_id=message_id, normalized=normalized, notices=notices,
         )
         inbound_type = self._resolve_normalized_message_type(normalized, media_types)
         text = normalized.text_content
@@ -3517,23 +3532,32 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if inlined_parts:
             extracted_text = "\n\n".join(inlined_parts)
             text = f"{text}\n\n{extracted_text}" if text else extracted_text
+        if not is_command:
+            text = _with_attachment_notice(text, notices)
         return text, inbound_type, media_urls, media_types, media_text_inlined, list(normalized.mentions)
 
     async def _download_feishu_message_resources(
-        self, *, message_id: str, normalized: FeishuNormalizedMessage,
+        self, *, message_id: str, normalized: FeishuNormalizedMessage, notices: list[str],
     ) -> tuple[list[str], list[str]]:
+        """``notices`` gets a line per attachment skipped for its size."""
         media_urls: list[str] = []
         media_types: list[str] = []
 
-        def _collect(cached_path: str, media_type: str) -> None:
+        async def _collect(label: str, download: Awaitable[tuple[str, str]]) -> None:
+            try:
+                cached_path, media_type = await download
+            except _ResourceTooLargeError as exc:
+                label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
+                notices.append(skipped_attachment_notice("Feishu", label, exc.size, exc.limit))
+                return
             if cached_path:
                 media_urls.append(cached_path)
                 media_types.append(media_type)
 
         for image_key in normalized.image_keys:
-            _collect(*await self._download_feishu_image(message_id=message_id, image_key=image_key))
+            await _collect("image", self._download_feishu_image(message_id=message_id, image_key=image_key))
         for ref in normalized.media_refs:
-            _collect(*await self._download_feishu_message_resource(
+            await _collect(ref.file_name or ref.resource_type, self._download_feishu_message_resource(
                 message_id=message_id, file_key=ref.file_key, resource_type=ref.resource_type,
                 fallback_filename=ref.file_name,
             ))
@@ -3610,14 +3634,16 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             params=request.queries, timeout=config.timeout, stream=True,
             headers={"Authorization": f"Bearer {option.tenant_access_token}", "User-Agent": build_user_agent()},
         ) as raw:
-            declared = raw.headers.get("Content-Length", "")
+            length = raw.headers.get("Content-Length", "")
+            declared = int(length) if length.isdecimal() else 0
             try:
-                validate_inbound_media_size(int(declared) if declared.isdecimal() else 0, max_bytes=max_bytes)
+                validate_inbound_media_size(declared, max_bytes=max_bytes)
                 for chunk in raw.iter_content(64 * 1024):
                     validate_inbound_media_size(body.tell() + len(chunk), max_bytes=max_bytes)
                     body.write(chunk)
             except ValueError as exc:
-                raise _ResourceTooLargeError(str(exc)) from exc
+                if raw.ok:  # an oversized error body is still just an HTTP error
+                    raise _ResourceTooLargeError(exc, declared, max_bytes) from exc
         if 200 <= raw.status_code < 300:
             response = GetMessageResourceResponse({"code": 0})
             response.file, response.file_name = body, Files.parse_file_name(raw.headers)
@@ -3650,7 +3676,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return cached_path, self._normalize_media_type(content_type, default=self._default_image_media_type(ext))
         except _ResourceTooLargeError as exc:
             logger.warning("[Feishu] Skipped image resource %s: %s", image_key, exc)
-            return "", ""
+            raise
         except Exception:
             logger.warning("[Feishu] Failed to cache image resource %s", image_key, exc_info=True)
             return "", ""
@@ -3705,7 +3731,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 return cached_path, media_type
             except _ResourceTooLargeError as exc:
                 logger.warning("[Feishu] Skipped message resource %s/%s: %s", message_id, file_key, exc)
-                break
+                raise
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
         return "", ""
@@ -3940,7 +3966,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         return parent_info[0] if parent_info else None
 
     async def _fetch_reply_media(
-        self, *, reply_to_message_id: str, chat_id: str, is_command: bool = False,
+        self, *, reply_to_message_id: str, chat_id: str, notices: list[str], is_command: bool = False,
     ) -> tuple[list[str], list[str], list[bool], str]:
         parent_info = await self._fetch_parent_message(reply_to_message_id)
         if not parent_info:
@@ -3955,7 +3981,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if not parent_normalized or (not parent_normalized.image_keys and not parent_normalized.media_refs):
             return [], [], [], ""
         media_urls, media_types = await self._download_feishu_message_resources(
-            message_id=reply_to_message_id, normalized=parent_normalized,
+            message_id=reply_to_message_id, normalized=parent_normalized, notices=notices,
         )
         media_text_inlined: list[bool] = []
         inlined_parts: list[str] = []

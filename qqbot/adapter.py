@@ -221,11 +221,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
         self._markdown_support = bool(extra.get("markdown_support", True))
-        at_sender_val = extra.get("at_sender", False)
-        if isinstance(at_sender_val, str):
-            self._at_sender = at_sender_val.strip().lower() in ("true", "1", "yes", "on")
-        else:
-            self._at_sender = bool(at_sender_val)
+        self._at_sender = str(extra.get("at_sender", False)).strip().lower() in {"true", "1", "yes", "on"}
         self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
         self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom"))
         self._group_policy = str(extra.get("group_policy", "pairing")).strip().lower()
@@ -1011,7 +1007,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
             return
-        self._record_msg_sender(msg_id, member)
         await self._ingest(
             d, msg_id, self._strip_at_mention(content), d.get("attachments"), timestamp,
             chat_id=group_openid, qq_chat_type="group", user_id=member,
@@ -1721,20 +1716,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         next_reply_to = self._metadata_reply_to(reply_to, metadata)
         if (
-            getattr(self, "_at_sender", False)
-            and getattr(self, "_markdown_support", False)
+            self._at_sender
+            and self._markdown_support
             and next_reply_to
             and self._guess_chat_type(chat_id) == "group"
         ):
-            sender_id = None
-            if isinstance(metadata, dict):
-                sender_id = metadata.get("user_id") or metadata.get("sender_id")
-            if not sender_id:
-                sender_id = self._msg_id_to_sender.get(next_reply_to)
-            if sender_id:
-                at_tag = f'<qqbot-at-user id="{sender_id}" />'
-                if at_tag not in content and "<qqbot-at-user" not in content:
-                    content = f"{at_tag}\n{content}"
+            sender_id = self._msg_id_to_sender.get(next_reply_to)
+            if sender_id and "<qqbot-at-user" not in content:
+                content = f'<qqbot-at-user id="{sender_id}" />\n{content}'
 
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
 
@@ -2145,10 +2134,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     def format_message(self, content: str) -> str:
         """Pass markdown through when supported, else strip it (as BlueBubbles/SMS do)."""
-        if self._markdown_support:
-            return content
-        cleaned = re.sub(r"<qqbot-at-user\s+id=[\"'][^\"']+[\"']\s*/>\s*", "", content)
-        return strip_markdown(cleaned)
+        return content if self._markdown_support else strip_markdown(content)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         chat_type = self._guess_chat_type(chat_id)

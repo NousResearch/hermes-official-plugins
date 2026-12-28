@@ -12,7 +12,12 @@ from pathlib import Path
 NATIVE = r'''
 import json, os, pathlib, subprocess, sys
 argv = sys.argv
-pathlib.Path(os.environ['REPORT']).write_text(json.dumps(json.loads(argv[argv.index('--mcp-config') + 1])))
+mcp = json.loads(argv[argv.index('--mcp-config') + 1])
+server = mcp['mcpServers']['hermes']
+helper = subprocess.run([server['command'], *server['args']], text=True, capture_output=True, timeout=30,
+                        input=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}) + '\n')
+listed = [row['name'] for row in json.loads(helper.stdout)['result']['tools']] if helper.returncode == 0 else None
+pathlib.Path(os.environ['REPORT']).write_text(json.dumps({'helper': server['args'][0], 'listed': listed}))
 for line in sys.stdin:
     break
 usage = {'input_tokens': 1, 'output_tokens': 1}
@@ -28,7 +33,7 @@ def test_requests_work_after_the_frozen_copy_is_deleted(profile, tmp_path, monke
     # on sys.path, or the flat-import fallback would load from it and mask the bug.
     repo = str(Path(__file__).resolve().parents[1])
     monkeypatch.setattr(sys, 'path', [entry for entry in sys.path if str(Path(entry or '.').resolve()) != repo])
-    for name in ('directsdk', 'directsdk_setup', 'admission', 'model_catalog'):
+    for name in ('directsdk', 'directsdk_setup', 'admission', 'model_catalog', 'inert_mcp'):
         monkeypatch.delitem(sys.modules, name, raising=False)
     package = sys.modules[type(profile).__module__]
     copy = Path(package.__file__).resolve().parent
@@ -55,5 +60,6 @@ def test_requests_work_after_the_frozen_copy_is_deleted(profile, tmp_path, monke
         assert result.choices[0].message.content == 'OK'
     finally:
         client.close()
-    # A one-shot mounts no MCP server, so nothing it starts points into the deleted copy.
-    assert json.loads(report.read_text()) == {'mcpServers': {}}
+    seen = json.loads(report.read_text())
+    assert copy not in Path(seen['helper']).parents
+    assert seen['listed'] == ['probe']

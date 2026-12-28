@@ -358,7 +358,7 @@ def _message_events(db, index: dict, after_id: int, upto_id: Optional[int],
             if msg.get("role", "") not in {"user", "assistant"}:
                 continue
             content = _extract_message_content(msg)
-            if not content:
+            if not content and not _extract_attachments(msg):
                 continue
             events.append(QueueEvent(msg_id * _CURSOR_SLOTS, "message", key, {
                 "role": msg.get("role", ""), "content": content[:500],

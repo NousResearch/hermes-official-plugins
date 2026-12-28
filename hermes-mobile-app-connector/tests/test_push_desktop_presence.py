@@ -907,13 +907,23 @@ class PresenceSettingsTests(PresenceTestCase):
         self.viewers = [viewer(idle_seconds=500)]
         self.assertIs(self.reply()["hermes"]["desktop_active"], True)
 
-    def test_quiet_native_deliveries_is_off_unless_switched_on(self):
-        for value, quiet in [(None, False), (False, False), (True, True), ("true", True), (" Yes ", True),
-                             ("on", True), ("1", True), ("false", False), ("no", False), (1, True), (0, False),
-                             (2, False), (1.0, False), ([True], False)]:
+    def test_quiet_cron_deliveries_is_a_list_of_targets_and_empty_unless_set(self):
+        for value, targets in [(None, set()), ([], set()), (["native"], {"native"}), ([" Local ", "TELEGRAM"], {"local", "telegram"}),
+                               ("native, local", {"native", "local"}), ("", set()), (True, set()), (1, set()),
+                               ({"native": True}, set()), (["native", 3, None, " "], {"native"})]:
             with self.subTest(value=value):
-                self.configure(**({} if value is None else {"quiet_native_deliveries": value}))
-                self.assertIs(self.adapter._quiet_native_deliveries(), quiet)
+                self.configure(**({} if value is None else {"quiet_cron_deliveries": value}))
+                self.assertEqual(self.adapter._quiet_cron_deliveries(), targets)
+
+    def test_a_cron_run_is_quiet_only_when_every_target_is_listed(self):
+        quiet = self.adapter._quiet_cron_run
+        for platforms, listed, expected in [
+            ({"telegram"}, {"native"}, "telegram"), ({"telegram", "discord"}, {"native"}, "discord, telegram"),
+            ({"telegram", "webhook"}, {"native"}, None), ({"webhook"}, {"webhook"}, "webhook"),
+            (set(), {"native"}, None), (set(), {"local"}, "local"), ({"local", "telegram"}, {"native"}, "telegram"),
+            ({"telegram"}, set(), None), (set(), set(), None)]:
+            with self.subTest(platforms=platforms, listed=listed):
+                self.assertEqual(quiet(platforms, frozenset(listed)), expected)
 
     def test_quiet_while_active_is_off_unless_switched_on(self):
         for value, quiet in [(None, False), (False, False), (True, True), ("true", True), (" Yes ", True),

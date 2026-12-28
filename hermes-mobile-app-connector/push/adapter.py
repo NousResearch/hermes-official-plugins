@@ -419,7 +419,7 @@ _MAX_LOGGED_CLIENTS = 16
 DEFAULT_ACTIVE_SECONDS = 300
 # The push platform's own settings the hooks read (``platforms.push`` in config.yaml, its
 # ``extra``), by the Hermes home whose adapter was configured with them: the hooks run without it.
-_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active", "quiet_native_deliveries")
+_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active", "quiet_cron_deliveries")
 _platform_settings = {}
 _platform_settings_stat = {}
 _platform_settings_explicit = {}
@@ -627,23 +627,39 @@ def _active_seconds(settings=None):
     return DEFAULT_ACTIVE_SECONDS
 
 
-def _setting_on(value):
-    """A boolean push setting: True, 1, or a string such as "true"/"yes"/"on"/"1"; anything else is off."""
+def _quiet_while_active(settings=None):
+    """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
+    value = (_presence_settings() if settings is None else settings).get("quiet_while_active")
     if isinstance(value, str):
         return value.strip().lower() in {"true", "yes", "on", "1"}
     # The integer 1 is on, as the string "1" is; any other number is off, as "2" or "1.0" is.
     return value is True or (type(value) is int and value == 1)
 
 
-def _quiet_while_active(settings=None):
-    """``quiet_while_active``: whether a reply the user is at the computer to see is not pushed at all."""
-    return _setting_on((_presence_settings() if settings is None else settings).get("quiet_while_active"))
+def _quiet_cron_deliveries(settings=None):
+    """``quiet_cron_deliveries``: the delivery targets whose cron runs send no push of their own, as a
+    lower-cased frozenset. Entries are platform names, ``native`` (every ``NATIVELY_NOTIFYING`` platform)
+    and ``local``; a list or a comma-separated string. Empty (the default) keeps every push."""
+    value = (_presence_settings() if settings is None else settings).get("quiet_cron_deliveries")
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)):
+        return frozenset()
+    return frozenset(item.strip().lower() for item in value if isinstance(item, str) and item.strip())
 
 
-def _quiet_native_deliveries(settings=None):
-    """``quiet_native_deliveries``: whether a cron run whose every delivery target notifies natively
-    (``NATIVELY_NOTIFYING``: Telegram, Discord, Slack, ...) sends no push of its own. Off by default."""
-    return _setting_on((_presence_settings() if settings is None else settings).get("quiet_native_deliveries"))
+def _quiet_cron_run(platforms, quiet=None):
+    """The targets a cron run is kept quiet for, or ``None`` when it pushes. *platforms* are its
+    resolved delivery platforms; ``local`` only keeps the output, so it counts only when nothing else
+    is delivered to (a ``deliver: local`` job reaches here with no platforms)."""
+    quiet = _quiet_cron_deliveries() if quiet is None else quiet
+    targets = set(platforms) - {"local"}
+    if not quiet:
+        return None
+    if not targets:
+        return "local" if "local" in quiet else None
+    covered = all(p in quiet or ("native" in quiet and p in NATIVELY_NOTIFYING) for p in targets)
+    return ", ".join(sorted(targets)) if covered else None
 
 
 def _active_at_computer(viewer, active_seconds):
@@ -1386,10 +1402,11 @@ def _on_session_end(*args, **kwargs):
                 return  # The addressed delivery emits this job's notification.
             if "bot-chat" in lowered:
                 return  # The Bot Chat turn emits this job's notification.
-            if lowered and lowered <= NATIVELY_NOTIFYING and _quiet_native_deliveries():
-                # Opt-in: every target's own app already notifies, so a push would double it.
-                logger.info("Cron job %s delivers only to natively notifying platforms (%s); "
-                            "no push (quiet_native_deliveries)", job_id or "?", ", ".join(sorted(lowered)))
+            quiet_for = _quiet_cron_run(lowered)
+            if quiet_for:
+                # Opt-in: every target is listed (its own app notifies, or the output is only kept locally).
+                logger.info("Cron job %s delivers only to %s; no push (quiet_cron_deliveries)",
+                            job_id or "?", quiet_for)
                 return
         if _autonomous_silence(body):
             return

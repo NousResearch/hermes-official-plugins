@@ -875,7 +875,9 @@ class GeminiNativeClient:
         self._request_timeout = (
             httpx.Timeout(connect=15.0, read=1200.0, write=30.0, pool=30.0) if timeout is None else timeout
         )
-        self._http = http_client or httpx.Client(timeout=self._request_timeout)
+        # ``_client`` is where Hermes looks for a client's sockets: without it ``/stop`` and the stale-stream
+        # kill find nothing to shut down, and a silent request holds its worker until the read timeout.
+        self._http = self._client = http_client or httpx.Client(timeout=self._request_timeout)
 
     def close(self) -> None:
         self.is_closed = True

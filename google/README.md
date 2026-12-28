@@ -33,6 +33,7 @@ In Hermes Desktop, open **Settings → Providers → Accounts** and select **Sig
 - **Check status:** `hermes auth status google-ai-ultra`
 - **Sign out on this device (keeps Google grant):** `hermes auth logout google-ai-ultra`
 - **Disconnect Google Account (revokes grant at Google):** `hermes auth disconnect google-ai-ultra`
+- **Named profiles** use the default profile's Google sign-in until they have their own. Give one its own account with `hermes -p <profile> auth add google-ai-ultra`; it then stops using the shared one. Signing out of a named profile never removes the default profile's sign-in.
 - **Google AI plans:** [https://ai.dev/ultra](https://ai.dev/ultra)
 - **End-user guide:** [https://ai.dev/connect](https://ai.dev/connect)
 - **Data terms:** Requests run under the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services).

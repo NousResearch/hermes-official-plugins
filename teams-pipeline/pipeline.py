@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -286,7 +287,7 @@ class TeamsMeetingPipeline:
             transcript_artifact, transcript_text = await fetch_preferred_transcript_text(self.graph_client, resolved_meeting)
             if transcript_artifact and transcript_text:
                 artifacts.append(transcript_artifact)
-                if len(transcript_text.strip()) < self.config.transcript_min_chars:
+                if len(_transcript_content(transcript_text)) < self.config.transcript_min_chars:
                     transcript_text = None
         if transcript_text:
             return self._persist_job(job, selected_artifact_strategy="transcript_first"), transcript_text
@@ -499,6 +500,26 @@ def _meeting_ids_from_notification(notification: dict[str, Any]) -> tuple[str, s
     meeting_id = meeting_id or transcript_id or recording_id or TeamsPipelineStore.build_notification_receipt_key(notification)
     extra_metadata = {k: v for k, v in (("transcript_id", transcript_id), ("recording_id", recording_id)) if v}
     return str(meeting_id), organizer_user_id, extra_metadata
+
+
+def _transcript_content(text: str) -> str:
+    """Measure spoken text without changing the original transcript sent to sinks."""
+    text = text.strip().lstrip("\ufeff")
+    if not re.match(r"WEBVTT(?:\s|$)", text):
+        return text
+
+    cues = []
+    for block in re.split(r"\n[ \t]*\n", text.replace("\r\n", "\n")):
+        lines = block.strip().splitlines()
+        if not lines or lines[0].split()[0] == "NOTE":
+            continue
+        # A cue may have an identifier before its timing line.
+        for index, line in enumerate(lines[:2]):
+            if "-->" in line:
+                payload = " ".join(lines[index + 1:])
+                cues.append(html.unescape(re.sub(r"<[^>]*>", "", payload)).strip())
+                break
+    return " ".join(filter(None, cues))
 
 
 def _build_summary_prompt(meeting_ref: TeamsMeetingRef, transcript_text: str, artifacts: list[MeetingArtifact]) -> str:

@@ -451,7 +451,7 @@ The adapter receives and caches the following media types from users:
 | **Video** | .mp4, .mov, .avi, .mkv, .webm, .m4v, .3gp | Downloaded and cached as documents |
 | **Files** | .pdf, .doc, .docx, .xls, .xlsx, .ppt, .pptx, and more | Downloaded and cached as documents |
 
-Attachments larger than `gateway.max_inbound_media_bytes` in `config.yaml` (default 128 MiB, `0` disables the limit) are skipped.
+Attachments larger than `gateway.max_inbound_media_bytes` in `config.yaml` (default 128 MiB, `0` disables the limit) are skipped. The rest of the message still goes through, with a note so the agent can tell you what was left out.
 
 Media from rich-text (post) messages is also extracted and cached — both inline images/files inside the post body and attachments the composer sends in the top-level `files` list (a caption plus a file in one bubble). Every attachment is collected; folder entries are skipped, and each one leaves an `[Attachment: <name>]` marker in the text.
 

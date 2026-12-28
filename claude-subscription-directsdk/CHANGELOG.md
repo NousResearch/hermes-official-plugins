@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Hermes is told the moment Claude starts thinking, so the chat says "Thinking" instead of "Waiting for" until the summary arrives. Anthropic sends that summary only when the thinking is over, seconds later. Needs a Hermes version that reads the new mark; older ones behave as before.
+
 ## [0.5.12] - 2026-12-27
 
 ### Added

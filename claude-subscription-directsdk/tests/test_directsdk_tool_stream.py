@@ -148,3 +148,18 @@ def test_refusal_names_its_request_id_in_the_log_and_the_message(tmp_path, caplo
     assert result.choices[0].message.refusal == 'Flagged (request_id=req_fixture01)'
     [record] = [r for r in caplog.records if 'refused' in r.getMessage()]
     assert all(part in record.getMessage() for part in ('model=sonnet', 'request_id=req_fixture01', 'category=cyber'))
+
+
+def test_thinking_is_announced_before_its_summary(tmp_path):
+    # Anthropic opens the block at once and sends the summary when the thinking is over: Hermes needs the first mark.
+    turn = reply([], 'end_turn')
+    turn[1:] = [{'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': ''}},
+                {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Plan.'}},
+                {'type': 'content_block_stop', 'index': 0},
+                {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}},
+                {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': 'Hi.'}},
+                {'type': 'content_block_stop', 'index': 1}, *turn[-2:]]
+    with upstream(tmp_path, turn) as (client, _):
+        deltas = [c.choices[0].delta.model_dump() for c in client.create(**REQUEST, stream=True)]
+    marks = [k for d in deltas for k in ('reasoning_started', 'reasoning_content', 'content') if d.get(k)]
+    assert marks == ['reasoning_started', 'reasoning_content', 'content']

@@ -1647,6 +1647,10 @@ class Client:
                             yield self._chunk(kwargs['model'], {'content': delta['text']})
                         elif delta.get('type') == 'thinking_delta':
                             yield self._chunk(kwargs['model'], {'reasoning_content': delta['thinking']})
+                        elif (native.get('content_block') or {}).get('type') in ('thinking', 'redacted_thinking'):
+                            # The summary arrives only once the thinking is over; Hermes says "Thinking" from here.
+                            # An older Hermes ignores the field and sees the same empty chunk as below.
+                            yield self._chunk(kwargs['model'], {'reasoning_started': True})
                         elif native['type'] not in ('message_stop', 'ping'):
                             # The model is working but has nothing to show: tool-call arguments (input_json_delta),
                             # thinking signatures, block boundaries. Hermes' stale detector only sees chunks, so

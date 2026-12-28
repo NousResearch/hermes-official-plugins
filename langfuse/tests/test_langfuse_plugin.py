@@ -1512,6 +1512,42 @@ class TestCaptureModes:
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert self._exported_tool_output(mod, monkeypatch, json.dumps({"output": json.dumps(inner)}))["output"] == inner
 
+    @pytest.mark.parametrize(("args", "exported"), [
+        ({"credentials": {"account": "prod", "blob": "opaque-value-1"}, "token": ["opaque-value-2"], "user": "alice"},
+         {"credentials": "[REDACTED]", "token": "[REDACTED]", "user": "alice"}),
+        ({"headers": {"X-Api-Key": "opaque-value-3"}},
+         {"headers": {"X-Api-Key": "[REDACTED]"}}),
+        ({"url": "https://x.test", "body": '{"token": ["opaque-value-5"]}'},
+         {"url": "https://x.test", "body": {"token": "[REDACTED]"}}),
+        # The text mask alone breaks this one's JSON.
+        ({"argv": ["cmd", "--token", "opaque-value-6"], "credentials": ["opaque-value-7"]},
+         {"argv": ["cmd", "--token", "[REDACTED]"], "credentials": "[REDACTED]"}),
+    ])
+    def test_sanitized_mode_masks_structured_secrets_in_every_copy_of_tool_arguments(self, monkeypatch, args, exported):
+        """The same arguments leave in the generation output, the tool input, a subagent's tool history
+        and Anthropic content blocks; ``full`` keeps the raw string."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        raw = json.dumps(args)
+        started, ended = [], []
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
+        monkeypatch.setattr(mod, "_start_child_observation", lambda state, **kw: started.append(kw))
+        monkeypatch.setattr(mod, "_end_observation", lambda obs, **kw: ended.append(kw))
+        mod._TRACE_STATE[mod._trace_key("s", "s", turn_id="t")] = mod.TraceState(
+            trace_id="t", root_span=None, subagents={"kid": object()})
+
+        call = SimpleNamespace(id="c", type="function", function=SimpleNamespace(name="x", arguments=raw))
+        assert mod._serialize_tool_call(call)["function"]["arguments"] == exported
+        mod.on_pre_tool_call(tool_name="x", args=args, task_id="s", session_id="s", turn_id="t")
+        assert started[0]["input_value"] == exported
+        mod.on_subagent_stop(parent_turn_id="t", child_session_id="kid", tool_call_history=[{"arguments": raw}])
+        assert ended[0]["metadata"]["tool_calls"] == [{"arguments": exported}]
+        block = {"type": "tool_use", "name": "x", "input": args}
+        assert mod._serialize_message({"role": "assistant", "content": [block]})["content"][0]["input"] == exported
+
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        assert mod._serialize_tool_call(call)["arguments"] == raw
+
     @pytest.mark.parametrize(("text", "secret"), [
         ("text password=MySecretPass99 more", "MySecretPass99"),
         ("text passwd=MySecretPass99 more", "MySecretPass99"),

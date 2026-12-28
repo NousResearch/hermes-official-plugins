@@ -1515,6 +1515,8 @@ class TestCaptureModes:
 
     @pytest.mark.parametrize(("text", "secret"), [
         ("see https://example.com api_key=UrlCoexistVal99 more", "UrlCoexistVal99"),
+        ("https://example.com,api_key=UrlCommaVal99", "UrlCommaVal99"),
+        ("https://example.com;api_key=UrlSemiVal99", "UrlSemiVal99"),
         ("https://example.com\npassword=UrlCoexistPass99", "UrlCoexistPass99"),
         ("https://example.com\ndb_password=UrlCoexistDb99", "UrlCoexistDb99"),
         ("https://example.com\nclient_secret=UrlCoexistSec99", "UrlCoexistSec99"),
@@ -1540,6 +1542,8 @@ class TestCaptureModes:
         "sorted(items, key=itemgetter(0))",
         "sorted(items, key=operator.itemgetter)",
         "sorted(items, key=getSortOrder)",
+        "login(password=password, token=token)",
+        "call(token=self.token, password=cfg.password)",
         "max_tokens=4096",
         "token_url=https://auth.example.com/token",
         "app.token.url=https://auth.example.com/token",

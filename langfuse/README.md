@@ -164,9 +164,10 @@ mode.
 
 The active mode is recorded on every trace as `metadata.capture_mode`. `sanitized` is pattern-based
 defense in depth, not a DLP guarantee: it masks named secret assignments (including mid-line forms
-and payloads that also contain URLs), while natural-language prose (for example, `"my password is ..."`)
-and unlabeled random tokens remain out of scope. Use `metadata` when zero content export is required
-(such as personal sessions or shared Langfuse projects).
+and payloads that also contain URLs), while generic JSON `{"key": ...}` fields, CLI credential flags
+such as `curl -u` / `curl -b` / `mysql -p`, natural-language prose (for example,
+`"my password is ..."`), and unlabeled random tokens remain out of scope. Use `metadata` when zero
+content export is required (such as personal sessions or shared Langfuse projects).
 
 ## Disable or remove
 

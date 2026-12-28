@@ -34,7 +34,8 @@ async def test_a_gap_is_not_an_event_but_a_change_across_it_is():
     app = web.Application()
     app.router.add_get("/api/states", states)
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
-        adapter = _adapter(str(server.make_url("")), watch_entities=["sensor.washer", "lock.car", "button.bell"])
+        adapter = _adapter(str(server.make_url("")), report_unavailable=False,
+                           watch_entities=["sensor.washer", "lock.car", "button.bell"])
         adapter._rest_session = session
         await adapter._remember_current_states()
     assert set(adapter._last_reading) == {"sensor.washer"}
@@ -55,10 +56,17 @@ async def test_a_gap_is_not_an_event_but_a_change_across_it_is():
 
 
 @pytest.mark.asyncio
-async def test_report_unavailable_alerts_when_a_chosen_device_goes_offline():
-    adapter = _adapter(watch_domains=["switch"], watch_entities=[{"sensor.freezer": {"report_unavailable": True}}])
+@pytest.mark.parametrize("extra", [
+    {"watch_domains": [{"switch": {"report_unavailable": False}}], "watch_entities": ["sensor.freezer"]},
+    {"report_unavailable": False, "watch_domains": ["switch"],
+     "watch_entities": [{"sensor.freezer": {"report_unavailable": True}}]},
+], ids=["default-on", "off-with-one-device-on"])
+async def test_going_offline_alerts_unless_turned_off(extra):
+    adapter = _adapter(**extra)
+    adapter._last_reading["sensor.freezer"] = {"state": "-18"}
     texts = await _messages(
         adapter,
+        ("sensor.freezer", None, "-18"),  # announced again, unchanged
         ("sensor.freezer", "-18", "unavailable"), ("sensor.freezer", "unavailable", "-18"),
         ("switch.lamp", "on", "unavailable"), ("switch.lamp", "unavailable", "on"),
     )

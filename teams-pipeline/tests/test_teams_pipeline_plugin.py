@@ -112,8 +112,8 @@ def test_runtime_config_keeps_pipeline_teams_delivery_overrides():
     ({"team_id": "team-2", "channel_id": "channel-2"}, "/teams/team-2/channels/channel-2/messages"),
     ({"chat_id": "summary-chat"}, "/chats/summary-chat/messages"),
 ])
-async def test_summary_is_posted_to_the_pipeline_target(tmp_path, override, url):
-    """Through core's Teams writer, which merges the platform settings in again."""
+async def test_summary_is_posted_to_the_pipeline_target(tmp_path, monkeypatch, override, url):
+    """Through core's Teams writer, which merges the platform settings and the TEAMS_* variables in again."""
     import httpx
     from plugins.platforms.teams.summary_writer import TeamsSummaryWriter
     from teams_pipeline_plugin.models import TeamsMeetingPipelineJob, TeamsMeetingRef, TeamsMeetingSummaryPayload
@@ -121,6 +121,9 @@ async def test_summary_is_posted_to_the_pipeline_target(tmp_path, override, url)
     from teams_pipeline_plugin.runtime import build_pipeline_runtime_config
     from teams_pipeline_plugin.store import TeamsPipelineStore
 
+    for name in ("CHAT_ID", "TEAM_ID", "CHANNEL_ID", "INCOMING_WEBHOOK_URL", "GRAPH_ACCESS_TOKEN"):
+        monkeypatch.setenv(f"TEAMS_{name}", f"env-{name}")
+    monkeypatch.setenv("TEAMS_DELIVERY_MODE", "incoming_webhook" if url.startswith("/") else "graph")
     teams = PlatformConfig(enabled=True, extra={
         "delivery_mode": "graph", "chat_id": "platform-chat", "incoming_webhook_url": "https://hook.example/platform",
         "incoming_webhook_urls": ["https://hook.example/platform-list"], "meeting_pipeline": {"teams_delivery": override}})

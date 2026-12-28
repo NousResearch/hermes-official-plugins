@@ -11,6 +11,7 @@ import contextlib
 import importlib
 import socket
 import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -19,9 +20,10 @@ import pytest
 class _Span:
     def __init__(self, children=None):
         self._children = children
+        self.updates = []
 
     def update(self, **kw):
-        pass
+        self.updates.append(kw)
 
     def set_trace_io(self, **kw):
         pass
@@ -114,3 +116,17 @@ def test_host_label_follows_the_served_profiles_opt_in(traced):
     _open_turn(mod, session="s3")
     assert [r["metadata"].get("host") for r in roots] == [socket.gethostname(), None, socket.gethostname()]
     assert [c["metadata"].get("host") for c in children] == [socket.gethostname(), None, socket.gethostname()]
+
+
+@pytest.mark.parametrize("first_chunk_at", [1_760_000_000.25, None])
+def test_generation_exports_the_first_stream_chunk_as_completion_start(traced, first_chunk_at):
+    """Langfuse derives time to first token from this; a call that was not streamed has none."""
+    mod, _, _, _, _ = traced
+    _open_turn(mod)
+    (state,) = mod._TRACE_STATE.values()
+    (generation,) = state.generations.values()
+    mod.on_post_llm_call(task_id="s1", session_id="s1", turn_id="s1:t1", api_request_id="s1:t1:api:1",
+                         api_call_count=1, first_chunk_at=first_chunk_at)
+    (update,) = generation.updates
+    expected = datetime.fromtimestamp(first_chunk_at, tz=timezone.utc) if first_chunk_at else None
+    assert update.get("completion_start_time") == expected

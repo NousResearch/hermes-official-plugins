@@ -297,6 +297,11 @@ the list refuses the tasks that pick none, with a message naming it.
 > Listing a profile lets this profile's subagents use that profile's credentials, credential pool,
 > `SOUL.md` and terminal policy. Only list profiles whose keys and terminal access you are happy for
 > this profile's agent to use.
+>
+> The subagent's **tools** come from the delegating agent, not from the listed profile. A profile you
+> limited to web search still gets the terminal and file tools of the agent that delegates to it, and a tool
+> only the listed profile has is not added. To hand work to a profile with exactly its own tools, assign it a
+> kanban card instead.
 
 ### From the command line
 

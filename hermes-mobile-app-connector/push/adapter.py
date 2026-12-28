@@ -1548,13 +1548,8 @@ _GROUP_ROOM_PLATFORM = "bot_room"
 
 def _group_room_pass(body):
     """Whether a group-room member's reply is the room's ``(pass)``, which the room hides.
-
-    Hermes' own rule decides, so the push and the room cannot disagree; a release without
-    it gets the same pattern."""
-    try:
-        from gateway.hosted_room_discussion import is_pass_text
-    except ImportError:
-        return re.fullmatch(r"\(?\s*pass\s*\)?\.?", body.strip(), re.IGNORECASE) is not None
+    Hermes' own rule decides, so the push and the room cannot disagree."""
+    from gateway.hosted_room_discussion import is_pass_text
     return is_pass_text(body)
 
 

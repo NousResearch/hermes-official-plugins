@@ -121,6 +121,14 @@ class HermesTurnHookTests(unittest.TestCase):
         self.finish("20261019_090000_abcdef", "desktop", "The build passed.\n\n[SILENT]")
         self.assertEqual([p["body"] for p in self.sent], ["The build passed."])
 
+    def test_a_group_room_members_pass_notifies_nobody(self):
+        """The room hides a member's ``(pass)`` and publishes no message for it, by the rule asked here."""
+        for body in ("(pass)", " (Pass) ", "pass", "(pass)."):
+            self.finish("room-member", "bot_room", body)
+        self.finish("room-member", "bot_room", "I'd pass on that plan: it breaks checkout.")
+        self.finish("20261019_090000_abcdef", "desktop", "(pass)")
+        self.assertEqual([p["body"] for p in self.sent], ["I'd pass on that plan: it breaks checkout.", "(pass)"])
+
     def test_a_local_cron_run_notifies_with_its_job_name(self):
         from cron.execution_identity import enter_cron_execution, exit_cron_execution
         from cron.jobs import create_job

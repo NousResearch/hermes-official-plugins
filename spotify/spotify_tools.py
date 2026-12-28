@@ -349,7 +349,9 @@ _handle_spotify_playlists = _dispatcher("spotify_playlists", "list", {
     "list": lambda c, a, act: tool_result(c.request("GET", "/me/playlists", params={"limit": _limit(a), "offset": _offset(a)})),
     "get": lambda c, a, act: tool_result(c.request("GET", _playlist_path(a), params={"market": a.get("market")})),
     # get embeds only the first 100 items and takes no paging params; items pages past that.
-    "items": lambda c, a, act: tool_result(c.request("GET", _playlist_path(a, "/items"), params=_page_params(a))),
+    "items": lambda c, a, act: tool_result(c.request(
+        "GET", _playlist_path(a, "/items"),
+        params={**_page_params(a), "additional_types": "track,episode"})),
     "create": lambda c, a, act: tool_result(c.request("POST", "/me/playlists", json_body={
         "name": _nonblank(a.get("name"), "name is required for action='create'"), "public": _coerce_bool(a.get("public")),
         "collaborative": _coerce_bool(a.get("collaborative")), "description": a.get("description")})),

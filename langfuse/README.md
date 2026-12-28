@@ -163,11 +163,11 @@ mode.
 | `full` | Raw content, truncated only. Explicit opt-in: traces will contain whatever passed through the conversation, including injected memory and file contents. |
 
 The active mode is recorded on every trace as `metadata.capture_mode`. `sanitized` is pattern-based
-defense in depth, not a DLP guarantee: it masks named secret assignments (including mid-line forms
-and payloads that also contain URLs), while generic JSON `{"key": ...}` fields, CLI credential flags
-such as `curl -u` / `curl -b` / `mysql -p`, natural-language prose (for example,
-`"my password is ..."`), and unlabeled random tokens remain out of scope. Use `metadata` when zero
-content export is required (such as personal sessions or shared Langfuse projects).
+defense in depth, not a DLP guarantee. It masks named secrets wherever they appear, with or without a
+link nearby (`password=...`, `token: ...`, `my password is ...`), and the credential arguments of
+`curl` (`-u`, `-b`) and the MySQL clients (`-p`). It does **not** catch a secret nothing names, such as a
+bare random token, and a `{"key": "..."}` field is masked only when its value looks generated. For
+personal sessions or shared Langfuse projects, prefer `metadata`.
 
 ## Disable or remove
 

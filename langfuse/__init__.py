@@ -318,6 +318,34 @@ def _redact_bare_match(m: re.Match[str]) -> str:
     return f"{key}{sep}{quote}***{quote}"
 
 
+def _looks_random(value: str) -> bool:
+    """Generated-key shape: 16+ characters mixing upper case, lower case and digits, or 32+ hex digits.
+    A field called just ``key`` usually holds a name (sort key, cache key, object path)."""
+    return bool(re.fullmatch(r"(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_+=-]{16,}|[0-9a-fA-F]{32,}", value))
+
+
+# Secrets written without ``name=value`` (#1122), as (gate words, pattern): prose such as "my password is
+# hunter22", and the credential arguments of curl and the MySQL clients. ``head`` is kept, ``val`` masked.
+_CURL = r"(?P<head>\bcurl\b[^\r\n]{0,500}?\s"
+_UNASSIGNED_SECRETS = (
+    (("password", "passphrase", "token", "secret", "key"), re.compile(
+        r"(?P<head>\b(?:password|passphrase|token|secret|api[ _-]?key)(?:[ \t]+is[ \t]*:?|[ \t]*:)[ \t]+)"
+        r"(?=[^\s\"'\\]*\d)(?=[^\s\"'\\]*[A-Za-z])(?P<val>[^\s\"'`\\<>(){}\[\],;]{8,})", re.IGNORECASE)),
+    (("curl",), re.compile(_CURL + r"(?:-u|--user|-U|--proxy-user)(?:[ \t]+|=)?\\?[\"']?[^\s:\"'\\]{1,128}:)(?P<val>[^\s\"'\\]+)")),
+    (("curl",), re.compile(_CURL + r"(?:-b|--cookie)(?:[ \t]+|=)?\\?[\"'][^\s=\"'\\]{1,128}=)(?P<val>[^\r\n\"'\\]+)")),
+    (("curl",), re.compile(_CURL + r"(?:-b|--cookie)(?:[ \t]+|=)?[^\s=\"'\\]{1,128}=)(?P<val>[^\s\"'\\]+)")),
+    # Not ``docker run --name mysql -p3306:3306``.
+    (("mysql", "mariadb"), re.compile(
+        r"(?P<head>\b(?:mysql|mariadb)(?:dump|admin|-dump|-admin)?\b[^\r\n|;&]{0,500}?\s-p\\?[\"']?)"
+        r"(?!\d{1,5}(?::\d{1,5})?(?:\s|$))(?P<val>[^\s\"'\\]+)")),
+)
+_JSON_KEY_FIELD_RE = re.compile(r"(?P<head>(?P<q>\\?[\"'])key(?P=q)\s*:\s*(?P=q))(?P<val>[A-Za-z0-9_+=-]{16,})(?=(?P=q))", re.IGNORECASE)
+
+
+def _mask_unassigned(m: re.Match[str]) -> str:
+    return m.group(0) if _PLACEHOLDER_VAL_RE.fullmatch(m.group("val")) else m.group("head") + "***"
+
+
 def _redact_egress_assignments(text: str, redact_core) -> str:
     if not text:
         return text
@@ -335,6 +363,12 @@ def _redact_egress_assignments(text: str, redact_core) -> str:
             text = re.sub(re.escape(sentinel) + r"(\d+)\x00", lambda m: urls[int(m.group(1))], rescrubbed)
     if "=" in text:
         text = _BARE_ASSIGN_RE.sub(_redact_bare_match, text)
+    low = text.lower()
+    for words, pattern in _UNASSIGNED_SECRETS:
+        if any(word in low for word in words):
+            text = pattern.sub(_mask_unassigned, text)
+    if "key" in low:
+        text = _JSON_KEY_FIELD_RE.sub(lambda m: m.group("head") + "***" if _looks_random(m.group("val")) else m.group(0), text)
     return text
 
 

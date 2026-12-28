@@ -1608,7 +1608,9 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
     metadata = {"child_role": child_role, **{k: v for k, v in (("status", child_status), ("duration_ms", duration_ms)) if v},
                 **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_tool_payload(tool_call_history)}
                    if isinstance(tool_call_history, list) else {})}
-    _end_observation(observation, output=_capture_content(child_summary), metadata=metadata)
+    failed = child_status in ("failed", "error", "timeout")
+    _end_observation(observation, output=_capture_content(child_summary), metadata=metadata,
+                     level="ERROR" if failed else None, status_message=child_status if failed else None)
 
 
 def _core_ships_langfuse() -> bool:

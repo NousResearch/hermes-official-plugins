@@ -646,11 +646,15 @@ def parse_existing_memory_entries(path: Path) -> list[str]:
 
 def extract_markdown_entries(text: str) -> list[str]:
     entries: list[str] = []
-    headings: list[str] = []
+    headings: list[tuple[int, str]] = []
     paragraph_lines: list[str] = []
 
     def context_prefix() -> str:
-        filtered = [h for h in headings if h and not re.search(r"\b(MEMORY|USER|SOUL|AGENTS|TOOLS|IDENTITY)\.md\b", h, re.IGNORECASE)]
+        filtered = [
+            h for _, h in headings
+            if h and not re.search(r"\b(MEMORY|USER|SOUL|AGENTS|TOOLS|IDENTITY)\.md\b",
+                                   h, re.IGNORECASE)
+        ]
         return " > ".join(filtered)
 
     def flush_paragraph() -> None:
@@ -683,10 +687,9 @@ def extract_markdown_entries(text: str) -> list[str]:
         if heading_match:
             flush_paragraph()
             level = len(heading_match.group(1))
-            text_value = heading_match.group(2).strip()
-            while len(headings) >= level:
+            while headings and headings[-1][0] >= level:
                 headings.pop()
-            headings.append(text_value)
+            headings.append((level, heading_match.group(2).strip()))
             continue
 
         bullet_match = re.match(r"^\s*(?:[-*]|\d+\.)\s+(.*\S)\s*$", line)

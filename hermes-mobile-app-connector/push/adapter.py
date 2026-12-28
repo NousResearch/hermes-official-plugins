@@ -1502,7 +1502,8 @@ def _on_session_end(*args, **kwargs):
     source = "desktop" if present else _turn_source(fields, platform, facts)
     if (started is not None and platform in _TERMINALS and source in _TERMINALS
             and facts is not _UNKNOWN and turn_origin is None
-            and (facts[0] is None or _normalized_kind(facts[0].get("kind")) in _TERMINALS)):
+            and facts[0] is not None
+            and _normalized_kind(facts[0].get("kind")) in _TERMINALS):
         # Even after a long turn, keep Desktop as the relay's filter category
         # (including Never), without changing the actual platform.
         source = "desktop"

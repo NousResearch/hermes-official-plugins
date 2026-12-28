@@ -34,7 +34,7 @@ def location_text_content(payload: dict[str, Any]) -> str:
     latitude = _location_coordinate(payload, "latitude", "lat")
     lines = [f"Location: {name}"] if name else []
     if longitude and latitude:
-        lines.append(f"Coordinates: {longitude},{latitude}")
+        lines.append(f"Longitude: {longitude}, latitude: {latitude}")
         marker_url = f"https://uri.amap.com/marker?position={longitude},{latitude}"
         if name:
             marker_url += f"&name={quote(name, safe='')}"

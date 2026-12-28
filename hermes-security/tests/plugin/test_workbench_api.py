@@ -958,7 +958,7 @@ def test_bulk_triage_refuses_a_body_it_cannot_apply_and_writes_nothing(populated
     before = client.get(PREFIX + '/findings/' + fid).json()['triage']
     for body in [{}, {'state': 'closed'}, {'findingIds': [], 'state': 'closed'}, {'findingIds': 'hsf', 'state': 'closed'},
                  {'findingIds': [fid], 'state': 'nope'}, {'findingIds': [fid], 'state': 'closed', 'extra': 1},
-                 {'findingIds': [fid], 'state': 'closed', 'note': 5}, {'findingIds': [5], 'state': 'closed'}]:
+                 {'findingIds': [fid], 'state': 'closed', 'note': 5}, {'findingIds': [fid, 5], 'state': 'closed'}]:
         response = client.post(PREFIX + '/findings/bulk-triage', json=body)
         assert response.status_code == 400, (body, response.text)
     too_many = client.post(PREFIX + '/findings/bulk-triage', json={'findingIds': [fid] * (BULK_TRIAGE_LIMIT + 1), 'state': 'closed'})
@@ -966,9 +966,8 @@ def test_bulk_triage_refuses_a_body_it_cannot_apply_and_writes_nothing(populated
     assert client.get(PREFIX + '/findings/' + fid).json()['triage'] == before
 
 
-def test_bulk_delete_stops_an_open_scan_then_takes_the_single_delete_path(populated, tmp_path, monkeypatch):
+def test_bulk_delete_takes_the_single_delete_path_and_keeps_an_open_scan(populated, tmp_path, monkeypatch):
     import types
-    from hermes_security.errors import Conflict
     module, client, root, sid, fid, secret = populated
     events = []
     monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
@@ -977,65 +976,31 @@ def test_bulk_delete_stops_an_open_scan_then_takes_the_single_delete_path(popula
     stopped = settled(module, service.start_scan(path=str(other))['scanId'])
     assert client.post(PREFIX + '/scans/' + stopped + '/cancel').status_code == 200
     running = settled(module, service.start_scan(path=str(other))['scanId'])
-    assert client.get(PREFIX + '/scans/' + running).json()['status'] == 'awaiting_analysis'
     events.clear()  # the cancel above is its own broadcast; the batch below is what this asserts
+    missing = 'scan_' + '0' * 24
     response = client.post(PREFIX + '/scans/bulk-delete',
-                           json={'scanIds': [sid, stopped, 'scan_' + '0' * 24, running], 'confirm': 4})
+                           json={'scanIds': [running, sid, stopped, missing], 'confirm': 4})
     assert response.status_code == 200, response.text
     body = response.json()
-    deleted = {row['scanId']: row for row in body['deleted']}
-    assert list(deleted) == [sid, stopped, running]
-    assert body['total'] == 4
-    # Only the scan that was still open went through the stop path.
-    assert deleted[running]['stopped'] is True
-    assert deleted[sid]['stopped'] is False and deleted[stopped]['stopped'] is False
-    assert [row['scanId'] for row in body['failed']] == ['scan_' + '0' * 24]
+    assert [row['scanId'] for row in body['deleted']] == [sid, stopped] and body['total'] == 4
+    # The open scan is refused as a single delete refuses it, keeps running, and does not stop the batch.
+    assert body['failed'][0] == {'scanId': running, 'error': 'stop the scan before deleting it'}
+    assert [row['scanId'] for row in body['failed']] == [running, missing]
+    assert client.get(PREFIX + '/scans/' + running).json()['status'] == 'awaiting_analysis'
     assert secret not in response.text
-    assert events == [('hermes-security', 'scan.updated', {'scanId': scan_id}) for scan_id in (sid, stopped, running)]
-    # Same consequence as one delete: the scan is gone, its findings went with it, and the
-    # open scan is no longer there to resume.
+    assert events == [('hermes-security', 'scan.updated', {'scanId': scan_id}) for scan_id in (sid, stopped)]
     assert client.get(PREFIX + '/scans/' + sid).status_code == 404
-    assert client.get(PREFIX + '/scans/' + running).status_code == 404
     assert all(row['scan_id'] != sid for row in client.get(PREFIX + '/findings').json()['items'])
-    assert client.get(PREFIX + '/summary').json()['scans'] == 0
 
 
-def test_a_scan_that_cannot_be_stopped_is_reported_and_left_alone(populated, tmp_path, monkeypatch):
-    module, client, root, sid, fid, secret = populated
-    service = module.get_service()
-    # The dashboard loads the package under its own hashed name, so the error class the
-    # service catches is the one in its module, not the one a plain import would give.
-    Conflict = sys.modules[type(service).__module__].Conflict
-    other = tmp_path / 'third'; other.mkdir(); (other / 'c.py').write_text('z = 3\n')
-    stuck = settled(module, service.start_scan(path=str(other))['scanId'])
-    good = settled(module, service.start_scan(path=str(other))['scanId'])
-    assert client.post(PREFIX + '/scans/' + good + '/cancel').status_code == 200
-    real = service.cancel
-
-    def refuse(scan_id):
-        if scan_id == stuck:
-            raise Conflict('the scan is busy with another action')
-        return real(scan_id)
-
-    monkeypatch.setattr(service, 'cancel', refuse)
-    response = client.post(PREFIX + '/scans/bulk-delete', json={'scanIds': [stuck, good], 'confirm': 2})
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert [row['scanId'] for row in body['deleted']] == [good]
-    assert body['failed'] == [{'scanId': stuck, 'error': 'the scan is busy with another action'}]
-    # The one that could not be stopped is still there, untouched, and the batch still ran.
-    assert client.get(PREFIX + '/scans/' + stuck).json()['status'] == 'awaiting_analysis'
-    assert client.get(PREFIX + '/scans/' + good).status_code == 404
-
-
-def test_bulk_delete_requires_a_stated_count_and_stops_nothing_when_refused(populated, tmp_path):
+def test_bulk_delete_requires_a_stated_count_and_deletes_nothing_when_refused(populated, tmp_path):
     from hermes_security.service import BULK_DELETE_LIMIT
     module, client, root, sid, fid, secret = populated
     service = module.get_service()
     other = tmp_path / 'fourth'; other.mkdir(); (other / 'd.py').write_text('w = 4\n')
     open_scan = settled(module, service.start_scan(path=str(other))['scanId'])
     for body in [{}, {'scanIds': []}, {'scanIds': [], 'confirm': 0}, {'scanIds': [sid]}, {'scanIds': [sid], 'confirm': 2},
-                 {'scanIds': 'x', 'confirm': 1}, {'scanIds': [sid], 'confirm': 1, 'extra': 1}, {'scanIds': [5], 'confirm': 1},
+                 {'scanIds': 'x', 'confirm': 1}, {'scanIds': [sid], 'confirm': 1, 'extra': 1}, {'scanIds': [sid, 5], 'confirm': 2},
                  {'scanIds': [open_scan], 'confirm': 0}]:
         response = client.post(PREFIX + '/scans/bulk-delete', json=body)
         assert response.status_code == 400, (body, response.text)

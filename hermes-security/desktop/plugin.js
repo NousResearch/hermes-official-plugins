@@ -1468,9 +1468,9 @@ export async function deleteScans(ids) {
 }
 export function deleteScansCopy(count, running = 0) {
   const label = `${count} ${count === 1 ? 'scan' : 'scans'}`
-  // A running scan cannot be deleted until it stops, so the dialog says it will stop first.
+  // The backend refuses a running scan, so the dialog says it stays.
   const stop = running > 0
-    ? ` ${running === 1 ? 'One of them is' : `${running} of them are`} still running and will be stopped first.`
+    ? ` ${running === 1 ? 'One of them is' : `${running} of them are`} still running and will be kept.`
     : ''
   return { title: `Delete ${label}?`, confirmLabel: `Delete ${label}`,
     description: `${stop.trim()}${stop ? ' ' : ''}Their findings, notes and downloads are removed. This cannot be undone.` }
@@ -2023,8 +2023,8 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
       host.notify?.({ kind: 'error', message: `Could not change the selected findings: ${errorText(e)}` })
     }
   }
-  // Ask first, in the host's ConfirmDialog; open scans are stopped by the backend, and the
-  // dialog says how many of the picked ones that touches.
+  // Ask first, in the host's ConfirmDialog; the backend keeps open scans, and the dialog
+  // says how many of the picked ones that is.
   const askRemove = () => {
     const ids = pickedIds
     if (!ids.length || removal.busy) return
@@ -2034,9 +2034,8 @@ export function BrowserView({ kind, selected, setSelected, onFinding, newScan, s
   const finishRemove = (ids, result) => {
     const failed = list(result.failed)
     const gone = list(result.deleted).map((row) => row.scanId)
-    const stopped = list(result.deleted).filter((row) => row.stopped).length
     setRemoval({ busy: false, error: failed.length ? `${failed.length} could not be deleted: ${failed[0].error}` : null,
-      result: `${gone.length} of ${ids.length} deleted${stopped ? ` (${stopped} stopped first)` : ''}` })
+      result: `${gone.length} of ${ids.length} deleted` })
     setPicked(new Set())
     if (gone.includes(selected)) setSelected(null)
     host.notify?.({ kind: failed.length ? 'error' : 'success', message: failed.length

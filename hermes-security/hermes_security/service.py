@@ -1211,21 +1211,19 @@ class SecurityService:
             raise ValidationError('invalid triage state')
         if note is not None and not isinstance(note, str):
             raise ValidationError('triage note must be text')
+        if not all(isinstance(finding_id, str) for finding_id in finding_ids):
+            raise ValidationError('every findingId must be text')
         self._safe(note)
-        updated, failed, seen = [], [], set()
-        for finding_id in finding_ids:
-            if not isinstance(finding_id, str):
-                raise ValidationError('every findingId must be text')
-            if finding_id in seen:
-                continue
-            seen.add(finding_id)
+        updated, failed = [], []
+        unique = list(dict.fromkeys(finding_ids))
+        for finding_id in unique:
             try:
                 self.store.set_triage(finding_id, state, note=note)
             except NotFound as exc:
                 failed.append({'findingId': finding_id, 'error': exc.message})
             else:
                 updated.append(finding_id)
-        return {'state': state, 'note': note, 'updated': updated, 'failed': failed, 'total': len(seen)}
+        return {'state': state, 'note': note, 'updated': updated, 'failed': failed, 'total': len(unique)}
 
     def patch_preview(self, finding_id):
         row = self.get_finding(finding_id)
@@ -1275,35 +1273,25 @@ class SecurityService:
         return result
 
     def delete_scans(self, scan_ids):
-        """Stop then delete several scans, one at a time, through the existing paths.
+        """Delete several scans, one at a time, through the single-delete path.
 
-        A scan that is still open is stopped first with ``cancel`` — the same stop the
-        page offers — because a single delete refuses an open scan. Everything after
-        that is the single-delete path: findings, triage and saved files go the same
-        way. A scan that cannot be stopped or deleted is reported in ``failed`` and the
-        rest of the batch carries on. Single delete keeps refusing an open scan.
+        An open scan is refused exactly as a single delete refuses it: it is reported in
+        ``failed``, keeps running, and the rest of the batch carries on.
         """
         if not isinstance(scan_ids, (list, tuple)) or not scan_ids:
             raise ValidationError('scanIds must be a non-empty list')
         if len(scan_ids) > BULK_DELETE_LIMIT:
             raise ValidationError('at most %d scans per bulk action' % BULK_DELETE_LIMIT)
-        deleted, failed, seen = [], [], set()
-        for scan_id in scan_ids:
-            if not isinstance(scan_id, str):
-                raise ValidationError('every scanId must be text')
-            if scan_id in seen:
-                continue
-            seen.add(scan_id)
+        if not all(isinstance(scan_id, str) for scan_id in scan_ids):
+            raise ValidationError('every scanId must be text')
+        deleted, failed = [], []
+        unique = list(dict.fromkeys(scan_ids))
+        for scan_id in unique:
             try:
-                scan = self._scan(scan_id)
-                stopped = False
-                if not scan['sealed_at'] and scan['status'] in self.store.OPEN_STATUSES:
-                    self.cancel(scan_id)
-                    stopped = True
-                deleted.append({**self.delete_scan(scan_id), 'stopped': stopped})
+                deleted.append(self.delete_scan(scan_id))
             except (NotFound, Conflict) as exc:
                 failed.append({'scanId': scan_id, 'error': exc.message})
-        return {'deleted': deleted, 'failed': failed, 'total': len(seen)}
+        return {'deleted': deleted, 'failed': failed, 'total': len(unique)}
 
     def clone_repository(self, url):
         """Clone (or update) a remote repository into the profile so it can be scanned."""

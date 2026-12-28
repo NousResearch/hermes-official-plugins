@@ -196,3 +196,29 @@ test('partial daily detail is labeled instead of shown as missing', () => {
     assert.ok(p.text().includes('0 sessions'));
   });
 });
+
+for (const [name, hash, href] of [
+  ['subject card', '', '#/subjects/stable-subject'],
+  ['daily log card', '', '#/days/2026-10-01'],
+  ['daily log subject badge', '#/days/2026-10-01', '#/subjects/stable-subject'],
+]) {
+  test(`${name} leaves open-in-new-tab shortcuts to the browser`, () => withPage({ hash }, async p => {
+    const link = p.query(`a[href="${href}"]`);
+    assert.ok(link);
+    for (const modifier of ['ctrlKey', 'metaKey']) {
+      const click = new p.w.MouseEvent('click', { bubbles: true, cancelable: true, [modifier]: true });
+      let defaultPrevented;
+      // Inspect the plugin's handler after React, then suppress jsdom's
+      // fragment navigation: jsdom does not implement opening a new tab.
+      p.w.document.addEventListener('click', event => {
+        defaultPrevented = event.defaultPrevented;
+        event.preventDefault();
+      }, { once: true });
+      await act(async () => { link.dispatchEvent(click); });
+      assert.equal(defaultPrevented, false, modifier);
+      assert.equal(p.w.location.hash, hash);
+    }
+    await p.click(`a[href="${href}"]`);
+    assert.equal(p.w.location.hash, href);
+  }));
+}

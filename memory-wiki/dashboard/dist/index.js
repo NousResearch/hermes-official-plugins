@@ -244,15 +244,17 @@
     if (!sessions?.length) return /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t("No sessions found."));
     return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, sessions.map((session) => /* @__PURE__ */ React.createElement("div", { key: session.id, title: session.id, className: "block rounded-md border border-border/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-medium" }, session.title || session.id), session.source && /* @__PURE__ */ React.createElement(Badge, { tone: "secondary" }, sourceLabel(session.source)), /* @__PURE__ */ React.createElement("span", { className: "text-xs text-muted-foreground" }, formatTime(session.last_active, locale, t("Unknown")))), session.preview && /* @__PURE__ */ React.createElement("p", { className: "mt-2 line-clamp-2 text-sm text-muted-foreground" }, session.preview))));
   }
+  function followHashLink(event, go) {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    go(event.currentTarget.hash);
+  }
   function LinkCard({ href, go, children, className }) {
     return /* @__PURE__ */ React.createElement(
       "a",
       {
         href,
-        onClick: (e) => {
-          e.preventDefault();
-          go(href);
-        },
+        onClick: (e) => followHashLink(e, go),
         className: cn("block rounded-lg outline-none ring-offset-background focus-visible:ring-2 focus-visible:ring-ring", className)
       },
       children
@@ -320,10 +322,7 @@
     const { data: day, loading, error, retry } = useResource(`${API}/days/${encodeURIComponent(date)}`, "daily_log");
     if (loading) return /* @__PURE__ */ React.createElement(LoadingState, null);
     if (error !== null || !day) return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement(BackButton, { go }), /* @__PURE__ */ React.createElement(ErrorState, { message: "Failed to load daily log", detail: error, retry }));
-    return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement(BackButton, { go }), /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, /* @__PURE__ */ React.createElement("h1", { className: "text-3xl font-semibold tracking-tight" }, formatDate(day.date, locale)), day.truncated && /* @__PURE__ */ React.createElement("p", { role: "status", className: "text-sm text-muted-foreground" }, t("Partial results: some activity was not loaded.")), /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, count(day.session_count, "session"), " \xB7 ", count(day.message_count, "message"), " \xB7 ", t("active until"), " ", formatTime(day.last_active_max, locale, t("Unknown"))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-1.5" }, day.subjects.map((subject) => /* @__PURE__ */ React.createElement("a", { key: subject.slug, href: subjectHash(subject.slug), onClick: (e) => {
-      e.preventDefault();
-      go(subjectHash(subject.slug));
-    } }, /* @__PURE__ */ React.createElement(Badge, { tone: "secondary" }, subject.name))))), /* @__PURE__ */ React.createElement("div", { className: "grid gap-6 xl:grid-cols-[1fr_1fr]" }, /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("What we did"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement("ul", { className: "space-y-2 text-sm text-muted-foreground" }, day.work_items.map((item, idx) => /* @__PURE__ */ React.createElement("li", { key: `${item.session_id}-${item.timestamp}-${idx}` }, /* @__PURE__ */ React.createElement("span", { className: "font-medium text-foreground/80" }, t(item.kind)), ": ", activityText(item)))), !day.work_items.length && /* @__PURE__ */ React.createElement("p", null, t("No activity found.")))), /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("Sessions"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement(SessionList, { sessions: day.sessions })))));
+    return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement(BackButton, { go }), /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, /* @__PURE__ */ React.createElement("h1", { className: "text-3xl font-semibold tracking-tight" }, formatDate(day.date, locale)), day.truncated && /* @__PURE__ */ React.createElement("p", { role: "status", className: "text-sm text-muted-foreground" }, t("Partial results: some activity was not loaded.")), /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, count(day.session_count, "session"), " \xB7 ", count(day.message_count, "message"), " \xB7 ", t("active until"), " ", formatTime(day.last_active_max, locale, t("Unknown"))), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-1.5" }, day.subjects.map((subject) => /* @__PURE__ */ React.createElement("a", { key: subject.slug, href: subjectHash(subject.slug), onClick: (e) => followHashLink(e, go) }, /* @__PURE__ */ React.createElement(Badge, { tone: "secondary" }, subject.name))))), /* @__PURE__ */ React.createElement("div", { className: "grid gap-6 xl:grid-cols-[1fr_1fr]" }, /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("What we did"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement("ul", { className: "space-y-2 text-sm text-muted-foreground" }, day.work_items.map((item, idx) => /* @__PURE__ */ React.createElement("li", { key: `${item.session_id}-${item.timestamp}-${idx}` }, /* @__PURE__ */ React.createElement("span", { className: "font-medium text-foreground/80" }, t(item.kind)), ": ", activityText(item)))), !day.work_items.length && /* @__PURE__ */ React.createElement("p", null, t("No activity found.")))), /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("Sessions"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement(SessionList, { sessions: day.sessions })))));
   }
   function MemoryWikiPage() {
     const [route, go] = useHashRoute();

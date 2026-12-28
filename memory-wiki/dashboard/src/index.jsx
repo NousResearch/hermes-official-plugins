@@ -199,8 +199,13 @@ function SessionList({ sessions }) {
     {session.preview && <p className="mt-2 line-clamp-2 text-sm text-muted-foreground">{session.preview}</p>}
   </div>)}</div>;
 }
+function followHashLink(event, go) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  go(event.currentTarget.hash);
+}
 function LinkCard({ href, go, children, className }) {
-  return <a href={href} onClick={e => { e.preventDefault(); go(href); }}
+  return <a href={href} onClick={e => followHashLink(e, go)}
     className={cn("block rounded-lg outline-none ring-offset-background focus-visible:ring-2 focus-visible:ring-ring", className)}>{children}</a>;
 }
 function SubjectCard({ subject, go }) {
@@ -305,7 +310,7 @@ function DayView({ date, go }) {
   return <PageShell><BackButton go={go} /><div className="space-y-2"><h1 className="text-3xl font-semibold tracking-tight">{formatDate(day.date, locale)}</h1>
     {day.truncated && <p role="status" className="text-sm text-muted-foreground">{t("Partial results: some activity was not loaded.")}</p>}
     <p className="text-sm text-muted-foreground">{count(day.session_count, "session")} · {count(day.message_count, "message")} · {t("active until")} {formatTime(day.last_active_max, locale, t("Unknown"))}</p>
-    <div className="flex flex-wrap gap-1.5">{day.subjects.map(subject => <a key={subject.slug} href={subjectHash(subject.slug)} onClick={e => { e.preventDefault(); go(subjectHash(subject.slug)); }}><Badge tone="secondary">{subject.name}</Badge></a>)}</div></div>
+    <div className="flex flex-wrap gap-1.5">{day.subjects.map(subject => <a key={subject.slug} href={subjectHash(subject.slug)} onClick={e => followHashLink(e, go)}><Badge tone="secondary">{subject.name}</Badge></a>)}</div></div>
     <div className="grid gap-6 xl:grid-cols-[1fr_1fr]"><Card><CardHeader><CardTitle className="text-base">{t("What we did")}</CardTitle></CardHeader><CardContent>
       <ul className="space-y-2 text-sm text-muted-foreground">{day.work_items.map((item, idx) => <li key={`${item.session_id}-${item.timestamp}-${idx}`}><span className="font-medium text-foreground/80">{t(item.kind)}</span>: {activityText(item)}</li>)}</ul>
       {!day.work_items.length && <p>{t("No activity found.")}</p>}

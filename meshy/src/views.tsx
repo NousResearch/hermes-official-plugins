@@ -20,8 +20,10 @@ import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState }
 
 import { cardChat, type ChatSender, recordedChat } from './chat.ts'
 import { canRender, formatOf, mtlLibOf, mtlTextures, siblingPath } from './formats.ts'
+import type { CameraPreset, SurfaceMode } from './inspect.ts'
+import { CameraMenu, DetailsPanel, I, SurfacePicker, Timeline, useWide } from './inspector.tsx'
 import type { Locality } from './scope.ts'
-import { createStage, dataUrlToBuffer, type ModelStats, type Stage } from './stage.ts'
+import { type CameraView, createStage, dataUrlToBuffer, type ModelStats, type Stage } from './stage.ts'
 import { TaskCard } from './task-card.tsx'
 import {
   bestLocalForTask,
@@ -293,6 +295,17 @@ export function ModelViewer({
   const [playing, setPlaying] = useState(true)
   const [loop, setLoop] = useState(true)
   const [clipTime, setClipTime] = useState({ time: 0, duration: 0 })
+  const [surface, setSurface] = useState<SurfaceMode>('material')
+  const [skeleton, setSkeleton] = useState(false)
+  const [showDetails, setShowDetails] = useState(false)
+  const [speed, setSpeed] = useState(1)
+  const [keepView, setKeepView] = useState(false)
+  const [rigged, setRigged] = useState(false)
+  // The view left behind by the previous model's stage; used by the next one when "Keep view" is on.
+  const lastView = useRef<CameraView | null>(null)
+  const keepRef = useRef(keepView)
+  keepRef.current = keepView
+  const wide = useWide(hostRef, 620)
   const key = source.kind === 'file' ? source.path : source.url
 
   useEffect(() => {
@@ -303,7 +316,7 @@ export function ModelViewer({
     const bg = getComputedStyle(el).getPropertyValue('--meshy-stage-bg').trim() || '#1b1d22'
     let stage: Stage
     try {
-      stage = createStage(el, bg)
+      stage = createStage(el, bg, { fitHome: !compact })
     } catch {
       // No WebGL in this window (GPU blocklisted or disabled): say so here instead of failing the whole card.
       setState({ phase: 'error', message: 'This window has no WebGL, so the 3D preview cannot run. Download or open the file instead.' })
@@ -313,9 +326,14 @@ export function ModelViewer({
     // A new model gets a new stage: carry the toolbar's current view settings over to it.
     stage.setAutoRotate(spin)
     stage.setGrid(grid)
+    stage.setWireframe(wire)
+    stage.setSurface(surface)
+    stage.setSkeleton(skeleton)
+    stage.setSpeed(speed)
     let live = true
     setState({ phase: 'loading' })
     setStats(null)
+    setRigged(false)
     setClip(0)
     setPlaying(true)
     fetchSource(rest, source)
@@ -331,6 +349,10 @@ export function ModelViewer({
         }
         const s = await stage.load(bytes, { name: payload.name || (source.kind === 'file' ? source.path : source.url), siblings })
         if (live) {
+          if (keepRef.current && lastView.current) {
+            stage.setCameraView(lastView.current)
+          }
+          setRigged((stage.details()?.joints ?? 0) > 0)
           setStats(s)
           setState({ phase: 'ready' })
         }
@@ -343,13 +365,19 @@ export function ModelViewer({
     return () => {
       live = false
       stageRef.current = null
+      if (keepRef.current) {
+        lastView.current = stage.cameraView() ?? lastView.current
+      }
       stage.dispose()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
 
   useEffect(() => stageRef.current?.setAutoRotate(spin), [spin])
-  useEffect(() => stageRef.current?.setWireframe(wire), [wire, stats])
+  useEffect(() => stageRef.current?.setWireframe(wire), [wire])
+  useEffect(() => stageRef.current?.setSurface(surface), [surface])
+  useEffect(() => stageRef.current?.setSkeleton(skeleton), [skeleton])
+  useEffect(() => stageRef.current?.setSpeed(speed), [speed])
   useEffect(() => stageRef.current?.setGrid(grid), [grid])
   const clips = stats?.animations ?? []
   useEffect(() => stageRef.current?.setLoop(loop), [loop, stats])
@@ -381,6 +409,24 @@ export function ModelViewer({
     setPlaying(!playing)
   }
 
+  // A turning model would leave the chosen view at once.
+  const look = (move: (stage: Stage) => void) => {
+    setSpin(false)
+    stageRef.current?.setAutoRotate(false)
+    if (stageRef.current) {
+      move(stageRef.current)
+    }
+  }
+
+  const seekTo = (seconds: number, pause: boolean) => {
+    if (pause) {
+      stageRef.current?.setPlaying(false)
+      setPlaying(false)
+    }
+    stageRef.current?.seek(seconds)
+    setClipTime(prev => ({ ...prev, time: seconds }))
+  }
+
   const toggle = (on: boolean, set: (v: boolean) => void, icon: string, label: string) => (
     <Button
       aria-label={label}
@@ -395,19 +441,50 @@ export function ModelViewer({
     </Button>
   )
 
-  return (
-    <div data-meshy-phase={state.phase} style={{ ...V.viewer, height }}>
-      <div ref={hostRef} style={V.stage} />
-      {state.phase === 'loading' && (
-        <div style={V.overlay}>
-          <Codicon name="loading" spinning /> Loading {source.kind === 'remote' ? source.label : 'model'}…
-        </div>
-      )}
-      {state.phase === 'error' && (
-        <div style={{ ...V.overlay, ...V.error }}>
-          <Codicon name="error" /> {state.message}
-        </div>
-      )}
+  const clipMenu = clips.length > 1 && (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button data-meshy-clips size="sm" title="Animation clip" variant="ghost">
+          <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {clipLabel(clips[clip] ?? '')}
+          </span>
+          <Codicon name="chevron-down" size={12} />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" style={{ minWidth: 160 }}>
+        {clips.map((name, i) => (
+          <DropdownMenuItem data-meshy-clip={i} key={`${i}-${name}`} onSelect={() => pickClip(i)} title={name}>
+            <span style={{ flex: 1 }}>{clipLabel(name)}</span>
+            {i === clip && <Codicon name="check" />}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+
+  const folderButton = source.kind === 'file' && (
+    <Button
+      aria-label="Show in folder"
+      onClick={() => void os.revealPath(source.path)}
+      size="icon"
+      title="Show in folder"
+      variant="ghost"
+    >
+      <Codicon name="folder-opened" />
+    </Button>
+  )
+
+  const statsLine = stats && (
+    <div data-meshy-stats style={compact ? V.stats : { ...V.stats, position: 'static' }}>
+      {file ? `${file.name} · ${fmtBytes(file.bytes)} · ` : ''}
+      {fmtCount(stats.triangles)} tris · {fmtCount(stats.vertices)} verts
+      {clips.length ? ` · ${clips.length} clip${clips.length === 1 ? '' : 's'}` : ''}
+      {compact ? '' : ` · ${stats.meshes} mesh${stats.meshes === 1 ? '' : 'es'} · ${stats.materials} material${stats.materials === 1 ? '' : 's'}`}
+    </div>
+  )
+
+  const compactControls = (
+    <>
       <div style={V.toolbar}>
         {clips.length > 0 && (
           <Button
@@ -424,43 +501,14 @@ export function ModelViewer({
           </Button>
         )}
         {clips.length > 0 && toggle(loop, setLoop, 'debug-restart', loop ? 'Loop (on)' : 'Loop (off: play once)')}
-        {clips.length > 1 && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button data-meshy-clips size="sm" title="Animation clip" variant="ghost">
-                <span style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {clipLabel(clips[clip] ?? '')}
-                </span>
-                <Codicon name="chevron-down" size={12} />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" style={{ minWidth: 160 }}>
-              {clips.map((name, i) => (
-                <DropdownMenuItem data-meshy-clip={i} key={`${i}-${name}`} onSelect={() => pickClip(i)} title={name}>
-                  <span style={{ flex: 1 }}>{clipLabel(name)}</span>
-                  {i === clip && <Codicon name="check" />}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        {clipMenu}
         {toggle(spin, setSpin, 'sync', 'Auto-rotate')}
         {toggle(wire, setWire, 'symbol-structure', 'Wireframe')}
         {toggle(grid, setGrid, 'symbol-numeric', 'Grid')}
         <Button aria-label="Reset view" onClick={() => stageRef.current?.resetView()} size="icon" title="Reset view" variant="ghost">
           <Codicon name="screen-normal" />
         </Button>
-        {source.kind === 'file' && (
-          <Button
-            aria-label="Show in folder"
-            onClick={() => void os.revealPath(source.path)}
-            size="icon"
-            title="Show in folder"
-            variant="ghost"
-          >
-            <Codicon name="folder-opened" />
-          </Button>
-        )}
+        {folderButton}
       </div>
       {clips.length > 0 && clipTime.duration > 0 && (
         <div style={V.scrub}>
@@ -484,14 +532,67 @@ export function ModelViewer({
           </span>
         </div>
       )}
-      {stats && (
-        <div data-meshy-stats style={V.stats}>
-          {file ? `${file.name} · ${fmtBytes(file.bytes)} · ` : ''}
-          {fmtCount(stats.triangles)} tris · {fmtCount(stats.vertices)} verts
-          {clips.length ? ` · ${clips.length} clip${clips.length === 1 ? '' : 's'}` : ''}
-          {compact ? '' : ` · ${stats.meshes} mesh${stats.meshes === 1 ? '' : 'es'} · ${stats.materials} material${stats.materials === 1 ? '' : 's'}`}
+      {statsLine}
+    </>
+  )
+
+  const fullControls = (
+    <>
+      <div style={I.bar}>
+        <SurfacePicker mode={surface} onPick={setSurface} wide={wide} />
+        <div style={I.group}>
+          {clipMenu}
+          {toggle(wire, setWire, 'symbol-structure', surface === 'material' ? 'Wireframe' : 'Wireframe over the surface')}
+          {rigged && toggle(skeleton, setSkeleton, 'person', 'Skeleton')}
+          {toggle(grid, setGrid, 'symbol-numeric', 'Grid')}
+          {toggle(spin, setSpin, 'sync', 'Auto-rotate')}
+          <CameraMenu
+            keep={keepView}
+            onFrame={() => look(s => s.frame())}
+            onKeep={setKeepView}
+            onReset={() => look(s => s.resetView())}
+            onView={(preset: CameraPreset) => look(s => s.viewFrom(preset))}
+          />
+          {toggle(showDetails, setShowDetails, 'info', 'Model details')}
+          {folderButton}
+        </div>
+      </div>
+      <div style={I.bottom}>
+        {stats && showDetails && (
+          <DetailsPanel metric={/^(glb|gltf)$/.test(formatOf(file?.name ?? '') || 'glb')} read={() => stageRef.current?.details() ?? null} stats={stats} />
+        )}
+        {clips.length > 0 && clipTime.duration > 0 && (
+          <Timeline
+            duration={clipTime.duration}
+            loop={loop}
+            onLoop={setLoop}
+            onPlay={flipPlaying}
+            onSeek={seekTo}
+            onSpeed={setSpeed}
+            playing={playing}
+            speed={speed}
+            time={clipTime.time}
+          />
+        )}
+        {statsLine}
+      </div>
+    </>
+  )
+
+  return (
+    <div data-meshy-phase={state.phase} style={{ ...V.viewer, height }}>
+      <div ref={hostRef} style={V.stage} />
+      {state.phase === 'loading' && (
+        <div style={V.overlay}>
+          <Codicon name="loading" spinning /> Loading {source.kind === 'remote' ? source.label : 'model'}…
         </div>
       )}
+      {state.phase === 'error' && (
+        <div style={{ ...V.overlay, ...V.error }}>
+          <Codicon name="error" /> {state.message}
+        </div>
+      )}
+      {compact ? compactControls : fullControls}
     </div>
   )
 }
@@ -990,6 +1091,14 @@ export function Gallery({
   const [configured, setConfigured] = useState(true)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | 'image' | 'model'>('all')
+  // Docked beside a chat the pane is often too narrow for both columns: show the list until something is picked,
+  // then give its room to the viewer. The header button brings it back; in a wide pane it hides the list on request.
+  const paneRef = useRef<HTMLDivElement>(null)
+  const roomy = useWide(paneRef, 720)
+  const [listShown, setListShown] = useState<boolean | null>(null)
+  const showList = !selected || (listShown ?? roomy)
+  const leaveList = () => setListShown(shown => (shown ? null : shown))
+  useEffect(leaveList, [selectedKey])
   const q = query.trim().toLowerCase()
   const matches = (...texts: Array<null | string | undefined>) => !q || texts.some(t => (t ?? '').toLowerCase().includes(q))
 
@@ -1075,8 +1184,8 @@ export function Gallery({
     selected && selected.kind === s.kind && (s.kind === 'file' ? selected.kind === 'file' && selected.path === s.path : selected.kind === 'remote' && selected.url === s.url)
 
   return (
-    <div data-meshy-gallery style={V.gallery}>
-      <aside style={V.list}>
+    <div data-meshy-gallery ref={paneRef} style={V.gallery}>
+      <aside style={showList ? (roomy || !selected ? V.list : { ...V.list, width: '100%' }) : { ...V.list, display: 'none' }}>
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
           <div style={V.listHead}>
             <span>Meshy assets</span>
@@ -1087,6 +1196,11 @@ export function Gallery({
               <Button aria-label="Refresh" onClick={refresh} size="icon" title="Refresh" variant="ghost">
                 <Codicon name="refresh" />
               </Button>
+              {selected && !roomy && (
+                <Button aria-label="Back to the model" data-meshy-list-close onClick={leaveList} size="icon" title="Back to the model" variant="ghost">
+                  <Codicon name="close" />
+                </Button>
+              )}
             </span>
           </div>
           <input
@@ -1126,6 +1240,7 @@ export function Gallery({
               explicitSelection.current = true
               setSelected(s)
               setSelTask(f.task ? { task: f.task, title: f.name } : null)
+              leaveList()
             }
             const viewable = f.kind === 'image' || (f.viewable ?? canRender(f.path))
             return (
@@ -1156,6 +1271,7 @@ export function Gallery({
                     explicitSelection.current = false
                     setSelected(s)
                     setSelTask({ task: m.task_id, title: m.prompt || m.task_type })
+                    leaveList()
                   }
                 }}
                 title={m.prompt ? `${m.prompt}\n${m.task_id}` : m.task_id}
@@ -1182,9 +1298,20 @@ export function Gallery({
           <div title="Viewing does not save an asset. Use Download or ask Hermes to save it. Expired entries without local copies are hidden.">Download to keep assets · API links normally expire after 3 days.</div>
         </div>
       </aside>
-      <section style={V.main}>
+      <section style={selected && showList && !roomy ? { ...V.main, display: 'none' } : V.main}>
         {selected && (
           <div data-meshy-gallery-head style={V.mainHead}>
+            <Button
+              aria-label={showList ? 'Hide the asset list' : 'Show the asset list'}
+              aria-pressed={showList}
+              data-meshy-list-toggle
+              onClick={() => setListShown(!showList)}
+              size="icon"
+              title={showList ? 'Hide the asset list' : 'Show the asset list'}
+              variant="ghost"
+            >
+              <Codicon name="list-unordered" />
+            </Button>
             <span style={V.cardTitle}>{selected.kind === 'file' ? selected.path.split(/[\\/]/).pop() : selected.label}</span>
             <span style={V.spacer} />
             {selTask && selected.media === 'image' && <ImageNext chat={chat} task={selTask.task} source={selected} imageIndex={imageIndex} />}

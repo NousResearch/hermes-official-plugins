@@ -31,6 +31,7 @@ import {
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 
+import { CAMERA_PRESETS, type CameraPreset, createInspector, fitDistance, type Inspector, type ModelDetails, type SurfaceMode } from './inspect.ts'
 import { type ParseOptions, parseModel } from './parse-model.ts'
 
 export interface ModelStats {
@@ -39,8 +40,19 @@ export interface ModelStats {
   meshes: number
   materials: number
   sizeMeters: [number, number, number]
+  /** Side of one grid square, in the same units as the size. */
+  gridSquare: number
   /** Animation clip names, in file order (rigged/animated Meshy GLBs carry walk, run, ...). */
   animations: string[]
+}
+
+/** A view that carries over to a model of another size and shape: the angle, and closeness and pan relative to a full fit. */
+export interface CameraView {
+  dir: [number, number, number]
+  /** Camera distance ÷ the distance that just fits the whole model. */
+  zoom: number
+  /** Look-at point from the model's centre, in model sizes. */
+  pan: [number, number, number]
 }
 
 export interface Stage {
@@ -48,8 +60,23 @@ export interface Stage {
   load: (bytes: ArrayBuffer, options?: ParseOptions) => Promise<ModelStats>
   setAutoRotate: (on: boolean) => void
   setWireframe: (on: boolean) => void
+  /** Material (the model's own), clay, normals or x-ray. Kept for a model loaded later. */
+  setSurface: (mode: SurfaceMode) => void
+  /** Bones and joints over the model; nothing is drawn for a model without a rig. */
+  setSkeleton: (on: boolean) => void
   setGrid: (on: boolean) => void
   resetView: () => void
+  /** Look at the model from one side, fitted to the viewport. */
+  viewFrom: (preset: CameraPreset) => void
+  /** Fit the model as posed now, keeping the current viewing direction. */
+  frame: () => void
+  /** The current camera, or null before a model is loaded. */
+  cameraView: () => CameraView | null
+  setCameraView: (view: CameraView) => void
+  /** Texture, rig and draw facts; null before a model is loaded. */
+  details: () => ModelDetails | null
+  /** Playback speed (1 = as authored); applies to later clips too. */
+  setSpeed: (speed: number) => void
   /** Clip names of the loaded model (empty for a static mesh). */
   listClips: () => string[]
   /** Switch to a clip by name or index; it loops. Returns the index now playing, or -1. */
@@ -77,6 +104,7 @@ export function cssHex(value: string, fallback = '#1b1d22'): string {
       return fallback
     }
     g.fillStyle = fallback
+    g.fillRect(0, 0, 1, 1) // theme tints are mostly transparent: over nothing, a white tint would read back as white
     g.fillStyle = value
     g.fillRect(0, 0, 1, 1)
     const [r, gr, b] = g.getImageData(0, 0, 1, 1).data
@@ -86,7 +114,8 @@ export function cssHex(value: string, fallback = '#1b1d22'): string {
   }
 }
 
-export function createStage(host: HTMLElement, background: string): Stage {
+/** `fitHome`: open on a view that shows the whole model whatever the pane's shape (cards keep their fixed framing). */
+export function createStage(host: HTMLElement, background: string, { fitHome = false } = {}): Stage {
   const renderer = new WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true })
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))
   renderer.outputColorSpace = SRGBColorSpace
@@ -119,6 +148,14 @@ export function createStage(host: HTMLElement, background: string): Stage {
   scene.add(grid)
 
   let model: Object3D | null = null
+  let inspector: Inspector | null = null
+  let surface: SurfaceMode = 'material'
+  let wireframe = false
+  let skeleton = false
+  let speed = 1
+  let modelRadius = 1
+  /** The model as first framed. Saved views are measured against it, not the pose of the moment, so A → B → A lands where it began. */
+  const framed = new Box3()
   let clips: AnimationClip[] = []
   let mixer: AnimationMixer | null = null
   let action: AnimationAction | null = null
@@ -128,9 +165,13 @@ export function createStage(host: HTMLElement, background: string): Stage {
   let dirty = true
   let home = { pos: camera.position.clone(), target: new Vector3() }
   let frame = 0
+  const fit = (box: Box3, dir: Vector3) => fitDistance(box, dir, camera.fov, camera.aspect, 1.12, fitHome ? 1.32 : 1.12)
   let disposed = false
 
   const resize = () => {
+    if (!host.clientWidth || !host.clientHeight) {
+      return // hidden (the asset list took the pane): keep the last shape, or the saved view would be measured against 1:1
+    }
     const w = Math.max(1, host.clientWidth)
     const h = Math.max(1, host.clientHeight)
     renderer.setSize(w, h, false)
@@ -183,6 +224,9 @@ export function createStage(host: HTMLElement, background: string): Stage {
     if (!model) {
       return
     }
+    // First: it puts the model's own materials back, which the walk below frees.
+    inspector?.dispose()
+    inspector = null
     mixer?.stopAllAction()
     if (mixer) {
       mixer.uncacheRoot(model)
@@ -217,17 +261,43 @@ export function createStage(host: HTMLElement, background: string): Stage {
     // Sit the model on the grid, centred; scale the grid to the model's footprint.
     root.position.sub(new Vector3(center.x, box.min.y, center.z))
     const radius = Math.max(size.x, size.y, size.z) || 1
+    modelRadius = radius
+    framed.copy(box).translate(new Vector3(-center.x, -box.min.y, -center.z))
     grid.scale.setScalar(radius / 2)
     const dist = radius / (2 * Math.tan((camera.fov * Math.PI) / 360)) * 1.35
     const target = new Vector3(0, size.y / 2, 0)
+    const homeDir = new Vector3(0.75, 0.45, 1).normalize()
     camera.near = radius / 100
     camera.far = radius * 100
-    camera.position.copy(target).add(new Vector3(0.75, 0.45, 1).normalize().multiplyScalar(dist))
+    camera.position.copy(target).addScaledVector(homeDir, fitHome ? fit(box, homeDir) : dist)
     camera.updateProjectionMatrix()
     controls.target.copy(target)
     controls.update()
     home = { pos: camera.position.clone(), target: target.clone() }
     return size
+  }
+
+  const placeCamera = (position: Vector3, target: Vector3) => {
+    // One undamped update drops the spin left over from a drag, which would otherwise carry the new view off.
+    controls.enableDamping = false
+    controls.update()
+    camera.position.copy(position)
+    controls.target.copy(target)
+    controls.update()
+    controls.enableDamping = true
+    dirty = true
+  }
+
+  const fitFrom = (dir: Vector3) => {
+    if (!inspector) {
+      return
+    }
+    const box = inspector.bounds()
+    if (box.isEmpty()) {
+      return
+    }
+    const target = box.getCenter(new Vector3())
+    placeCamera(dir.clone().normalize().multiplyScalar(fit(box, dir)).add(target), target)
   }
 
   const playClipAt = (index: number): number => {
@@ -264,6 +334,7 @@ export function createStage(host: HTMLElement, background: string): Stage {
       clips = parsed.clips
       if (clips.length) {
         mixer = new AnimationMixer(model)
+        mixer.timeScale = speed
         // Play-once: hold the last pose and let the UI flip back to "paused".
         // Only the CURRENT clip ends playback: a clip fading out after a switch also fires `finished`.
         mixer.addEventListener('finished', (e: { action?: unknown }) => {
@@ -278,6 +349,7 @@ export function createStage(host: HTMLElement, background: string): Stage {
         mixer.update(0)
       }
       const size = frameModel(model)
+      inspector = createInspector(model)
       dirty = true
       clock.getDelta()
       const stats: ModelStats = {
@@ -286,6 +358,7 @@ export function createStage(host: HTMLElement, background: string): Stage {
         meshes: 0,
         materials: 0,
         sizeMeters: [size.x, size.y, size.z],
+        gridSquare: grid.scale.x * (4 / 16),
         animations: clips.map((c, i) => c.name || `Clip ${i + 1}`)
       }
       const mats = new Set<string>()
@@ -303,6 +376,8 @@ export function createStage(host: HTMLElement, background: string): Stage {
         }
       })
       stats.materials = mats.size
+      inspector.setSurface(surface, wireframe)
+      inspector.setSkeleton(skeleton)
       return stats
     },
     setAutoRotate(on) {
@@ -310,14 +385,18 @@ export function createStage(host: HTMLElement, background: string): Stage {
       dirty = true
     },
     setWireframe(on) {
-      model?.traverse(node => {
-        const mesh = node as Mesh
-        if (mesh.isMesh) {
-          for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-            ;(m as Material & { wireframe?: boolean }).wireframe = on
-          }
-        }
-      })
+      wireframe = on
+      inspector?.setSurface(surface, wireframe)
+      dirty = true
+    },
+    setSurface(mode) {
+      surface = mode
+      inspector?.setSurface(surface, wireframe)
+      dirty = true
+    },
+    setSkeleton(on) {
+      skeleton = on
+      inspector?.setSkeleton(on)
       dirty = true
     },
     setGrid(on) {
@@ -325,10 +404,45 @@ export function createStage(host: HTMLElement, background: string): Stage {
       dirty = true
     },
     resetView() {
-      camera.position.copy(home.pos)
-      controls.target.copy(home.target)
-      controls.update()
-      dirty = true
+      placeCamera(home.pos, home.target)
+    },
+    viewFrom(preset) {
+      const row = CAMERA_PRESETS.find(p => p.id === preset)
+      if (row) {
+        fitFrom(new Vector3(...row.dir))
+      }
+    },
+    frame() {
+      fitFrom(camera.position.clone().sub(controls.target))
+    },
+    cameraView() {
+      if (!inspector) {
+        return null
+      }
+      const offset = camera.position.clone().sub(controls.target)
+      return {
+        dir: offset.clone().normalize().toArray(),
+        zoom: offset.length() / fit(framed, offset),
+        pan: controls.target.clone().sub(framed.getCenter(new Vector3())).divideScalar(modelRadius).toArray()
+      }
+    },
+    setCameraView(view) {
+      if (!inspector) {
+        return
+      }
+      const dir = new Vector3(...view.dir)
+      const target = new Vector3(...view.pan).multiplyScalar(modelRadius).add(framed.getCenter(new Vector3()))
+      placeCamera(target.clone().addScaledVector(dir, view.zoom * fit(framed, dir)), target)
+    },
+    details() {
+      dirty = true // an image that finished decoding since the last frame shows now
+      return inspector ? inspector.details(clips) : null
+    },
+    setSpeed(value) {
+      speed = value
+      if (mixer) {
+        mixer.timeScale = value
+      }
     },
     listClips() {
       return clips.map((c, i) => c.name || `Clip ${i + 1}`)
@@ -365,7 +479,8 @@ export function createStage(host: HTMLElement, background: string): Stage {
       // Stop everything (ends a crossfade; stop() rewinds), then place this clip at full weight.
       mixer.stopAllAction()
       action.play()
-      action.time = Math.max(0, Math.min(duration, seconds))
+      // At exactly its end a looping clip wraps to its first pose; stop just short so the last pose can be inspected.
+      action.time = Math.max(0, Math.min(loop ? duration - 1e-4 : duration, seconds))
       action.setEffectiveWeight(1)
       action.paused = !playing
       mixer.update(0)

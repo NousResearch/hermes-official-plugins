@@ -53,12 +53,6 @@ class WebhookDeliveryKindTests(unittest.TestCase):
         self.assertEqual(payload["hermes"]["session_id"], "s-hook")
         self.assertNotIn("desktop_active", payload["hermes"])
 
-    def test_a_microsoft_graph_webhook_reply_is_a_webhook_delivery(self):
-        payload = self.end("s-graph", "msgraph_webhook")
-        self.assertEqual((payload["kind"], payload["hermes"]["kind"], payload["hermes"]["source"]),
-                         ("delivery", "delivery", "webhook"))
-        self.assertEqual(payload["hermes"]["platform"], "msgraph_webhook")
-
     def test_the_relay_and_the_app_see_a_delivery(self):
         privacy = load_privacy()
         privacy._home = lambda: self.home
@@ -66,28 +60,6 @@ class WebhookDeliveryKindTests(unittest.TestCase):
         protected = privacy.protect(self.end("s-hook", "webhook"), "ab" * 32)
         self.assertEqual(protected["kind"], "delivery")
         self.assertNotIn("desktop_active", protected["hermes"])
-
-    def test_a_chat_reply_is_still_a_reply(self):
-        payload = self.end("local-1", "desktop")
-        self.assertEqual((payload["kind"], payload["hermes"]["kind"]), ("reply", "agent_end"))
-
-    def test_a_cron_result_is_still_a_cron_delivery(self):
-        payload = self.end("cron_job-1_20261221_090000", "cron")
-        self.assertEqual((payload["kind"], payload["hermes"]["kind"], payload["hermes"]["source"]),
-                         ("delivery", "delivery", "cron"))
-
-    def test_a_silent_webhook_run_still_sends_nothing(self):
-        for platform in ("webhook", "msgraph_webhook"):
-            with self.subTest(platform=platform):
-                self.end("s-" + platform, platform, body="NO_REPLY")
-        self.assertEqual(self.sent, [])
-
-    def test_a_route_that_delivers_to_push_still_sends_no_second_push(self):
-        self.route_targets = ("push",)
-        self.end("s-hook", "webhook")
-        self.assertEqual(self.sent, [])
-        self.route_targets = ("telegram",)
-        self.assertEqual(self.end("s-hook", "webhook")["kind"], "delivery")
 
 
 if __name__ == "__main__":

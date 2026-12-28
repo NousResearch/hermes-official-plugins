@@ -223,17 +223,6 @@ def test_store_persists_subscription_event_and_job_state(tmp_path):
     assert sink["page_id"] == "page-1"
 
 
-def test_vtt_content_counts_spoken_words_across_cues():
-    from teams_pipeline_plugin.pipeline import _transcript_content
-
-    text = (
-        "\ufeffWEBVTT\r\n\r\nNOTE metadata\r\n\r\n"
-        "00:00:00.000 --> 00:00:01.000\r\n<v Alice>Research &amp; development</v>\r\n\r\n"
-        "2\r\n00:00:01.000 --> 00:00:02.000\r\n<v Bob>Send the draft\r\nby Friday.</v>"
-    )
-    assert _transcript_content(text) == "Research & development Send the draft by Friday."
-
-
 @pytest.mark.anyio
 class TestTeamsMeetingPipeline:
     async def test_transcript_first_path_persists_state_and_skips_recording(self, tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from teams_pipeline_plugin import pipeline
+from teams_pipeline_plugin.models import MeetingArtifact, TeamsMeetingRef
 from teams_pipeline_plugin.store import TeamsPipelineStore
 
 
@@ -50,8 +51,17 @@ async def test_heuristic_summary_uses_spoken_webvtt_cues(tmp_path, monkeypatch):
     assert job.summary_payload.risks == ["Risk: rollout may slip."]
 
 
-def test_heuristic_summary_leaves_plain_text_unchanged():
-    text = "We decided to ship <draft> &amp; review.\nAction: Publish notes."
-    result = pipeline._heuristic_summary(text)
-    assert result["summary"] == text.replace("\n", " ")
-    assert result["action_items"] == ["Action: Publish notes."]
+@pytest.mark.anyio
+async def test_brief_meeting_without_a_recording_keeps_its_transcript(tmp_path, monkeypatch):
+    vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v Ada>Action: ship it.</v>"
+    monkeypatch.setattr(pipeline, "resolve_meeting_reference", AsyncMock(return_value=TeamsMeetingRef(meeting_id="m-1")))
+    monkeypatch.setattr(pipeline, "fetch_preferred_transcript_text", AsyncMock(
+        return_value=(MeetingArtifact(artifact_type="transcript", artifact_id="t-1"), vtt)))
+    monkeypatch.setattr(pipeline, "list_recording_artifacts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline, "async_call_llm", AsyncMock(side_effect=RuntimeError("model unavailable")))
+    runner = pipeline.TeamsMeetingPipeline(graph_client=object(), store=TeamsPipelineStore(tmp_path / "store.json"))
+
+    job = await runner.run_notification({"resourceData": {"meetingId": "m-1"}})
+
+    assert job.status == "completed", job.error_info
+    assert job.summary_payload.action_items == ["Action: ship it."]

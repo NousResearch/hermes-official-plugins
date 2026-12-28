@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import logging
 import re
@@ -282,15 +281,27 @@ class TeamsMeetingPipeline:
     ) -> tuple[TeamsMeetingPipelineJob, str | None]:
         """Phase 2: transcript first, then the recording->STT fallback (appends chosen artifacts)."""
         transcript_text: str | None = None
+        short_text: str | None = None
         if self.config.transcript_preferred:
             job = self._persist_job(job, status="fetching_transcript")
             transcript_artifact, transcript_text = await fetch_preferred_transcript_text(self.graph_client, resolved_meeting)
             if transcript_artifact and transcript_text:
                 artifacts.append(transcript_artifact)
-                if len(_transcript_content(transcript_text)) < self.config.transcript_min_chars:
-                    transcript_text = None
+                if len(_spoken_text(transcript_text).strip()) < self.config.transcript_min_chars:
+                    transcript_text, short_text = None, transcript_text
         if transcript_text:
             return self._persist_job(job, selected_artifact_strategy="transcript_first"), transcript_text
+        try:
+            return await self._transcript_from_recording(job, resolved_meeting, artifacts)
+        except TeamsPipelineRetryableError:
+            if not short_text:
+                raise
+            # A brief meeting with no usable recording: its few words are all there is.
+            return self._persist_job(job, selected_artifact_strategy="transcript_first"), short_text
+
+    async def _transcript_from_recording(
+        self, job: TeamsMeetingPipelineJob, resolved_meeting: TeamsMeetingRef, artifacts: list[MeetingArtifact]
+    ) -> tuple[TeamsMeetingPipelineJob, str]:
         if self.config.transcript_required:
             raise TeamsPipelineRetryableError(f"Transcript unavailable for meeting {resolved_meeting.meeting_id}.")
         if not self.config.transcription_fallback:
@@ -502,26 +513,6 @@ def _meeting_ids_from_notification(notification: dict[str, Any]) -> tuple[str, s
     return str(meeting_id), organizer_user_id, extra_metadata
 
 
-def _transcript_content(text: str) -> str:
-    """Measure spoken text without changing the original transcript sent to sinks."""
-    text = text.strip().lstrip("\ufeff")
-    if not re.match(r"WEBVTT(?:\s|$)", text):
-        return text
-
-    cues = []
-    for block in re.split(r"\n[ \t]*\n", text.replace("\r\n", "\n")):
-        lines = block.strip().splitlines()
-        if not lines or lines[0].split()[0] == "NOTE":
-            continue
-        # A cue may have an identifier before its timing line.
-        for index, line in enumerate(lines[:2]):
-            if "-->" in line:
-                payload = " ".join(lines[index + 1:])
-                cues.append(html.unescape(re.sub(r"<[^>]*>", "", payload)).strip())
-                break
-    return " ".join(filter(None, cues))
-
-
 def _build_summary_prompt(meeting_ref: TeamsMeetingRef, transcript_text: str, artifacts: list[MeetingArtifact]) -> str:
     artifact_lines = [f"- {artifact.artifact_type}:{artifact.artifact_id}:{artifact.display_name or ''}" for artifact in artifacts]
     return (
@@ -555,8 +546,8 @@ _VTT_TIMESTAMP = r"(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}"
 _VTT_TIMING_LINE = re.compile(rf"{_VTT_TIMESTAMP}[ \t]+-->[ \t]+{_VTT_TIMESTAMP}(?:[ \t]|$)")
 
 
-def _transcript_for_heuristic_summary(text: str) -> str:
-    """Render WebVTT cues for the line-based summary; leave plain STT text alone."""
+def _spoken_text(text: str) -> str:
+    """The spoken lines of a WebVTT transcript, one per cue; any other text unchanged."""
     vtt = text.removeprefix("\ufeff")
     if not re.match(r"^WEBVTT(?:[ \t\r\n]|$)", vtt):
         return text
@@ -576,7 +567,7 @@ def _transcript_for_heuristic_summary(text: str) -> str:
 
 
 def _heuristic_summary(transcript_text: str) -> dict[str, Any]:
-    transcript_text = _transcript_for_heuristic_summary(transcript_text)
+    transcript_text = _spoken_text(transcript_text)
     lines = [line.strip(" -*\t") for line in transcript_text.splitlines() if line.strip()]
     lowered = [line.lower() for line in lines]
     return {

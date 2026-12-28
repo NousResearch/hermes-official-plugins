@@ -33,7 +33,8 @@ class TestEnsureTypingTicket:
     """Tests for _ensure_typing_ticket — the fix for stuck typing indicator."""
 
     @pytest.mark.asyncio
-    async def test_refreshes_when_ticket_expired(self, weixin_adapter):
+    @pytest.mark.parametrize("wall, monotonic", [(1900, 701), (2601, 101)], ids=["clock-set-back", "machine-slept"])
+    async def test_refreshes_when_ticket_expired(self, weixin_adapter, wall, monotonic):
         """When the cached ticket has expired, fetch a new one via getConfig."""
         with patch("weixin_plugin.adapter.time") as clock, patch(
             "weixin_plugin.adapter._get_config", new_callable=AsyncMock
@@ -41,9 +42,8 @@ class TestEnsureTypingTicket:
             clock.time.return_value = 2000
             clock.monotonic.return_value = 100
             weixin_adapter._typing_cache.set("user-123", "old-ticket")
-            # The wall clock moved backward during a long turn.
-            clock.time.return_value = 1900
-            clock.monotonic.return_value = 701
+            clock.time.return_value = wall
+            clock.monotonic.return_value = monotonic
             mock_get.return_value = {"typing_ticket": "fresh-ticket-xyz"}
             ticket = await weixin_adapter._ensure_typing_ticket("user-123")
 

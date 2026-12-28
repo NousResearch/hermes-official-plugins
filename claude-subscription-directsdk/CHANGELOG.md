@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `gateway_handles_login` (off by default): with an `upstream_url` gateway that supplies the Claude credential itself, the Desktop model picker lists Claude's models although this machine has no Claude login. Since 0.5.5 the provider disappeared there (#1048).
+
 ### Fixed
 
 - Loading the plugin no longer runs `claude --version`. The probe's credential scrub imported core's child-environment policy while Hermes was still loading plugins, so provider keys that plugins declare (`NOVITA_API_KEY`, `DEEPINFRA_API_KEY` and others) stayed off its blocklist for the whole process, in the desktop backend, the TUI and cron.

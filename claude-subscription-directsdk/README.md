@@ -180,6 +180,7 @@ hermes config set $S.upstream_ca_file /etc/ssl/corp-root.pem
 ```
 
 - `upstream_url` replaces `https://api.anthropic.com` for every relay the plugin opens: turns, `/usage` and the picker handshake (the picker is then Claude Code's generic list rather than the account's own). It must be `https://` (`http://` only for a loopback host) with no `user:password@`, query or fragment. **The Claude login's bearer token goes to this host**: one warning per profile and route names it in the log.
+- `gateway_handles_login` (boolean, off by default) is for a gateway that supplies the Claude credential itself, so there is no Claude login on this machine: the Desktop model picker then keeps listing Claude's models. It changes only what is listed; `upstream_url` alone never counts as signed in (#1048).
 - `upstream_proxy` is an `http://host:port` CONNECT proxy for that hop; TLS still ends at the upstream host. Its credentials are a secret: put `user:password` in `CLAUDE_SUBSCRIPTION_DIRECTSDK_PROXY_AUTH` in the profile's `.env`. With this setting the `HTTPS_PROXY` variables are not used for the relay.
 - `upstream_ca_file` adds a PEM bundle to the system roots; certificate and hostname checks stay on. The warning then says the TLS is inspected.
 - Gateway auth headers go in `ANTHROPIC_CUSTOM_HEADERS` in the profile's `.env`; Claude Code sends them and the relay forwards them. Only the profile Hermes was started for can keep its inherited gateway headers. Other profiles use only their own headers, even when they share the subscription login.

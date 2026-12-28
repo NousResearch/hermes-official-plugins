@@ -846,6 +846,12 @@ async def _async_call_service(
     domain: str, service: str, entity_id: Optional[str] = None, data: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload = _build_service_payload(entity_id, data)
+    # A service can also take a single target in data. Exclude selectors like
+    # "all", lists, and entity references belonging to a different domain.
+    target = payload.get("entity_id")
+    if not entity_id and isinstance(target, str) and _ENTITY_ID_RE.fullmatch(target):
+        if domain == "homeassistant" or target.startswith(f"{domain}."):
+            entity_id = target
     # Read the baseline so verification can detect a synchronous change that the service
     # response omitted, even if the target is already in the requested state by then.
     baseline = None

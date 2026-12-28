@@ -26,6 +26,7 @@ def _call_build_outbound_payload(content: str) -> tuple[str, str]:
     object is sufficient.
     """
     inst = object.__new__(_adapter.FeishuAdapter)
+    inst._reply_as_card = False
     return inst._build_outbound_payload(content)
 
 

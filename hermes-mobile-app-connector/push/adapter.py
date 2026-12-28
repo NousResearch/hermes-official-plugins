@@ -1028,7 +1028,9 @@ def _notification_kind(content, metadata):
     text = str(content).strip().lower()
     # The whole notice, in any of core's languages. A status report that merely starts like
     # one ("♻️ 网关已上线 30 天，流量报告如下。") stays a delivery and keeps its history.
-    if text in _lifecycle_notices():
+    # Every notice opens with one of these signs; only such a text is worth reading all the
+    # language files for (a second or more, once per process).
+    if text.startswith(("⚠", "♻")) and text in _lifecycle_notices():
         return "system"
     if text.startswith(("⚠️ gateway ", "gateway shutting down", "gateway restarting",
                         "⚠️ hermes is shutting down", "⚠️ hermes is restarting")):

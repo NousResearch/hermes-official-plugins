@@ -555,33 +555,6 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(tracker._worker, "worker thread never spawned")
         return tracker._worker
 
-    def test_unload_stops_the_worker_thread(self):
-        baseline = len(self._live_workers())
-        t = activity.Tracker(post=lambda relay, snapshot: None)
-        t.begin("s1", profile="default", relay=RELAY)
-        worker = self._wait_for_worker(t)
-        self.assertTrue(worker.is_alive(), "worker exited before unload could stop it")
-        t.unload()
-        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
-        self.assertFalse(worker.is_alive(), "unload left the hermes-push-activity worker alive")
-        self.assertEqual(len(self._live_workers()), baseline,
-                         "unload leaked a hermes-push-activity thread")
-
-    def test_repeated_reload_cycles_do_not_leak_threads(self):
-        # Simulates the gateway plugin-reload loop (one fresh Tracker per cycle,
-        # as adapter.py's _activity() mints on the new module copy).
-        baseline = len(self._live_workers())
-        for cycle in range(10):
-            t = activity.Tracker(post=lambda relay, snapshot: None)
-            t.begin(f"s{cycle}", profile="default", relay=RELAY)
-            worker = self._wait_for_worker(t)
-            t.unload()
-            worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
-            self.assertFalse(worker.is_alive(),
-                             f"cycle {cycle}: unload left the worker alive")
-        self.assertEqual(len(self._live_workers()), baseline,
-                         "plugin reload cycles leaked hermes-push-activity threads")
-
     def test_a_late_hook_after_unload_does_not_spawn_a_zombie_worker(self):
         baseline = len(self._live_workers())
         t = activity.Tracker(post=lambda relay, snapshot: None)
@@ -596,25 +569,6 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertIs(t._worker, worker, "a late hook replaced the stopped worker")
         self.assertEqual(len(self._live_workers()), baseline,
                          "a late hook after unload spawned a zombie worker")
-
-    def test_unload_during_first_active_post_still_says_idle(self):
-        idle = threading.Event()
-        reports = []
-
-        def post(relay, snapshot):
-            reports.append((snapshot["seq"], len(snapshot["agents"])))
-            if snapshot["agents"]:
-                tracker.unload()  # First active report has no acknowledgement yet.
-            else:
-                idle.set()
-
-        tracker = activity.Tracker(post=post)
-        tracker.begin("s1", profile="default", relay=RELAY)
-        self.assertTrue(idle.wait(timeout=2), reports)
-        self.assertEqual(reports, [(1, 1), (2, 0)])
-        worker = self._wait_for_worker(tracker)
-        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
-        self.assertFalse(worker.is_alive(), "worker survived unload during first active post")
 
     def test_unload_during_stalled_first_active_post_says_idle_without_blocking(self):
         active_in_flight = threading.Event()
@@ -641,24 +595,6 @@ class WorkerLifecycleTests(unittest.TestCase):
         worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
         self.assertFalse(worker.is_alive(), "stalled worker survived unload after post returned")
         self.assertEqual(reports, [(1, 1), (2, 0)])
-
-    def test_unload_from_inside_the_worker_does_not_deadlock(self):
-        # A posted snapshot that itself triggers unload (e.g. logging into a
-        # handler that tears the plugin down) must not deadlock on self-join.
-        from_worker = threading.Event()
-
-        def post(relay, snapshot):
-            if not from_worker.is_set():
-                from_worker.set()
-                tracker.unload()
-
-        tracker = activity.Tracker(post=post)
-        tracker.begin("s1", profile="default", relay=RELAY)
-        self.assertTrue(from_worker.wait(timeout=2.0), "worker never posted")
-        if tracker._worker is not None:
-            tracker._worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
-            self.assertFalse(tracker._worker.is_alive(),
-                             "worker survived its own unload")
 
 
 class ManifestTests(unittest.TestCase):

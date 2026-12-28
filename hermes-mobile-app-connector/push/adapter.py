@@ -923,19 +923,20 @@ def _store_delivery(content, metadata):
         store.sessions.create(NewSession(session_id=session_id, source=source))
         store.messages.append(session_id, NewMessage(role="assistant", content=str(content)))
         title = (_first_string(metadata, ("subtitle", "job_name", "job", "name"))
-                 or ("Scheduled delivery" if is_cron else "Push delivery"))
+                 or ("Scheduled delivery" if is_cron else "Push delivery"))[:80]
         try:
             from persistence.conversation.sessions import TitleConflict
             # Session titles are unique, so a repeat delivery takes its lineage's
-            # next "#N"; retrying covers a concurrent delivery claiming it first.
+            # next "#N". Concurrent deliveries can keep claiming it first, so the
+            # last try is a suffix no other session has.
             for attempt in range(3):
                 try:
                     store.sessions.set_title(session_id, title)
                     break
                 except TitleConflict:
-                    if attempt == 2:
-                        raise
                     title = store.sessions.next_title_in_lineage(title)
+            else:
+                store.sessions.set_title(session_id, f"{title} ({session_id[-8:]})")
         except Exception:
             # Duplicate/invalid titles (e.g. TitleConflict) must not discard a saved route.
             logger.debug("Push delivery title unavailable", exc_info=True)
@@ -997,7 +998,9 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         try:
             # Persist before the preview is truncated and before the shared
             # relay worker loses the producer's profile context.
-            hermes.update(_store_delivery(content, meta))
+            # The wrapper is stripped by now, so pass on the job name it carried.
+            wrapped_name = "Device update" if device_result else cron_result["name"].strip() if cron_result else ""
+            hermes.update(_store_delivery(content, {"name": wrapped_name, **meta}))
         except Exception:
             logger.warning("Could not save push delivery history", exc_info=True)
     if hermes:

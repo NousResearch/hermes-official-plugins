@@ -219,7 +219,7 @@ def normalize_spotify_uri(value: str, expected_type: Optional[str] = None) -> st
 def normalize_spotify_uris(
     values: Iterable[str], expected_type: Optional[str] = None, *, deduplicate: bool = True
 ) -> list[str]:
-    """Keep first-seen order, retaining repeats when inserting playlist entries."""
+    """Normalize each value in order; a playlist or play list keeps its repeats with ``deduplicate=False``."""
     uris = [normalize_spotify_uri(str(value), expected_type) for value in values]
     if deduplicate:
         uris = list(dict.fromkeys(uris))

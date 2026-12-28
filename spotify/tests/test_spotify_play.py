@@ -38,6 +38,11 @@ def test_uris_start_first_track_in_its_album_and_queue_the_rest(monkeypatch):
     assert out["success"] and out["queued"] == ["spotify:track:bbb", "spotify:track:ccc"]
 
 
+def test_a_track_listed_twice_is_queued_twice(monkeypatch):
+    _, out = _play(monkeypatch, uris=["spotify:track:aaa", "spotify:track:bbb", "spotify:track:aaa"], device_id="dev")
+    assert out["queued"] == ["spotify:track:bbb", "spotify:track:aaa"]
+
+
 def test_context_uri_requests_pass_through_unchanged(monkeypatch):
     client, _ = _play(monkeypatch, context_uri="spotify:album:xyz", offset={"position": 2})
     # The device lookup comes first: without a device_id the guard asks for one.

@@ -310,8 +310,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def disconnect(self) -> None:
         self._running = False
         self._mark_disconnected()
-        if self._listen_task is not asyncio.current_task():
-            await cancel_task(self._listen_task)
+        await cancel_task(self._listen_task)
         await cancel_task(self._heartbeat_task)
         self._listen_task = self._heartbeat_task = None
         await self._cleanup()

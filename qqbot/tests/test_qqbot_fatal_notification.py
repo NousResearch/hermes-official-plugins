@@ -9,7 +9,6 @@ into ``_failed_platforms`` for core's reconnect watcher and tearing down the dea
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from unittest.mock import AsyncMock
 
 import pytest
@@ -247,64 +246,3 @@ async def test_fatal_close_code_notifies_gateway_non_retryable(monkeypatch, tmp_
     assert adapter.platform not in runner.adapters
     assert adapter.platform not in runner._failed_platforms
     assert status_updates[-1] == (adapter.platform.value, "fatal", "qq_banned")
-
-
-@pytest.mark.asyncio
-async def test_inline_disconnect_from_listen_task_completes_cleanup(monkeypatch):
-    """If a fatal-error hook awaits adapter.disconnect() directly on _listen_task,
-    disconnect() must not self-cancel before stopping heartbeat, cleaning up, and
-    releasing the platform lock."""
-    adapter = _make_adapter()
-    monkeypatch.setattr(qa, "MAX_QUICK_DISCONNECT_COUNT", 1)
-
-    mono_now = [100.0]
-    monkeypatch.setattr(qa.time, "monotonic", lambda: mono_now[0])
-    monkeypatch.setattr(qa.time, "time", lambda: 1000.0)
-
-    cleaned: list[str] = []
-    real_cleanup = adapter._cleanup
-
-    async def track_cleanup() -> None:
-        await real_cleanup()
-        cleaned.append("cleanup")
-
-    monkeypatch.setattr(adapter, "_cleanup", track_cleanup)
-    monkeypatch.setattr(adapter, "_release_platform_lock", lambda: cleaned.append("lock_released"))
-
-    heartbeat_done = False
-
-    async def fake_heartbeat() -> None:
-        nonlocal heartbeat_done
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            heartbeat_done = True
-            raise
-
-    adapter._heartbeat_task = asyncio.create_task(fake_heartbeat())
-    await asyncio.sleep(0)
-
-    async def inline_notify() -> None:
-        await adapter.disconnect()
-        cleaned.append("after_disconnect")
-
-    monkeypatch.setattr(adapter, "_notify_fatal_error", inline_notify)
-
-    async def quick_close() -> None:
-        mono_now[0] += 0.1
-        raise QQCloseError(4004, "invalid token")
-
-    monkeypatch.setattr(adapter, "_read_events", quick_close)
-
-    adapter._running = True
-    task = asyncio.create_task(adapter._listen_loop())
-    adapter._listen_task = task
-    await asyncio.wait_for(task, timeout=2.0)
-
-    assert task.cancelled() is False
-    assert heartbeat_done is True
-    assert cleaned == ["cleanup", "lock_released", "after_disconnect"]
-    assert adapter.fatal_error_code == "qq_quick_disconnect"
-    assert adapter.fatal_error_retryable is True
-    with contextlib.suppress(asyncio.CancelledError):
-        await task

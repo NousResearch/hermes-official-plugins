@@ -53,15 +53,15 @@ WeChat groups usually cannot invite it, so DMs are the reliable channel.
 
 ## Quoted replies
 
-The adapter uses structured reply fields only for a single iLink `ref_msg` with a server-side
-reference ID and usable text. It puts the body, title, or indexed excerpt (up to 200 characters)
-in `MessageEvent.reply_to_text` and the ID in `reply_to_message_id`. `reply_to_is_own_message`
-is true only when the quoted author explicitly matches the bot account. The new message stays
-separate so the gateway can identify quoted cron reports as past deliveries.
+A quote is put in front of the message text, for example `[引用: 「<excerpt>」]`, so it also reaches the
+agent when the message arrives during a running turn. The quote is the body, title, or indexed
+excerpt (up to 200 characters). A quoted cron report is marked as a past report, not a new
+instruction. Only the first text item is read.
 
-A quote without an ID stays inline. Only the first text item is read; if multiple items have
-quotes, the first text item’s quote stays inline. Cores missing any of the three fields also receive
-inline quotes such as `[引用: 「<excerpt>」]`.
+A slash command has to start the text, so its quote goes in `MessageEvent.reply_to_text` and
+`reply_to_message_id` instead. That needs a single iLink `ref_msg` with a server-side reference ID
+and usable text. `reply_to_is_own_message` is true only when the quoted author explicitly matches
+the bot account. Without an ID, or on a core missing any of the three fields, the quote stays inline.
 
 | `ref_msg` without usable text | inline fallback |
 |---|---|

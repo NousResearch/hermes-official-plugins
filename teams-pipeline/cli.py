@@ -15,7 +15,7 @@ from .meetings import (
     enrich_meeting_with_call_record, fetch_preferred_transcript_text, list_recording_artifacts, resolve_meeting_reference)
 from .pipeline import TeamsMeetingPipeline
 from .runtime import build_pipeline_runtime
-from .store import TeamsPipelineStore, resolve_teams_pipeline_store_path
+from .store import TeamsPipelineStore, TeamsPipelineStoreError, resolve_teams_pipeline_store_path
 from .subscriptions import (
     build_graph_client, maintain_graph_subscriptions, sync_graph_subscription_record, utc_timestamp)
 from .graph_auth import MicrosoftGraphConfigError, MicrosoftGraphTokenProvider
@@ -48,6 +48,9 @@ def teams_pipeline_command(args: argparse.Namespace) -> int:
         return 0
     except MicrosoftGraphConfigError:
         print(_graph_setup_hint())
+        return 1
+    except TeamsPipelineStoreError as exc:
+        print(exc)
         return 1
 
 

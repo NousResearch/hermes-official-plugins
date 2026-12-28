@@ -42,7 +42,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, getproxies, urlopen
+from urllib.request import Request, getproxies, proxy_bypass, urlopen
 
 # aiohttp/websockets are independent optional deps — import outside lark_oapi
 # so they remain available for tests and webhook mode even if lark_oapi is missing.
@@ -1244,10 +1244,13 @@ def _env_websocket_proxy(uri: str) -> "Optional[str]":
     from websockets.exceptions import InvalidProxy
     from websockets.uri import get_proxy, parse_proxy, parse_uri
 
-    proxies = [get_proxy(parse_uri(uri))]
-    if proxies[0]:
-        proxies.append(getproxies().get("https"))  # macOS lists SOCKS first even next to an HTTPS proxy
-    for proxy in filter(None, proxies):
+    target = parse_uri(uri)
+    if proxy_bypass(f"{target.host}:{target.port}"):
+        return None
+    configured = getproxies()
+    # macOS lists SOCKS first even next to an HTTPS proxy; ``get_proxy`` never looks at ``ALL_PROXY``.
+    proxies = list(filter(None, (get_proxy(target), configured.get("https"), configured.get("all"))))
+    for proxy in proxies:
         if "://" not in proxy:  # ``HTTPS_PROXY=127.0.0.1:7890``: requests accepts it too
             proxy = f"http://{proxy}"
         try:
@@ -1256,7 +1259,7 @@ def _env_websocket_proxy(uri: str) -> "Optional[str]":
             continue
         if not scheme.startswith("socks") or importlib.util.find_spec("python_socks") is not None:
             return proxy
-    if proxies[0]:
+    if proxies:
         logger.warning(
             "[Feishu] The configured proxy cannot carry the WebSocket (SOCKS needs python-socks); connecting directly")
     return None

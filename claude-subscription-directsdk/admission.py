@@ -33,6 +33,9 @@ MAX_BREAKPOINTS = 4
 # (180 s, native 2.1.263-2.1.286). Behind this relay native widens its watchdog to 300 s, the same as Hermes'
 # compression floor and stall detector, so a silent upstream surfaced as a stall instead of this error.
 UPSTREAM_IDLE_SECONDS = 180
+# Longest wait for the upstream to accept the connection and finish TLS. A cancel cannot interrupt this stage (the
+# socket is not ours to close yet), and the request's own timeout can be half an hour.
+CONNECT_SECONDS = 30
 # Probe a quiet upstream socket so a dead path fails in ~30 s instead of waiting on TCP retransmits.
 KEEPALIVE = (('TCP_KEEPIDLE', 15), ('TCP_KEEPALIVE', 15), ('TCP_KEEPINTVL', 5), ('TCP_KEEPCNT', 3))
 GZIP_HOSTS = ('api.anthropic.com',)
@@ -600,12 +603,14 @@ class Capture:
         self.unparsed = []
         # (id, native name, raw arguments) of each call whose streamed arguments did not parse.
         self.unparsed_calls = []
+        # The error Anthropic sent inside a 200 stream: its headers were out before the fault (overload, limit).
+        self.error = {}
 
     def feed(self, chunk):
         self.pending += self.decoder.decode(chunk)
         while match := re.search(r'\r?\n\r?\n', self.pending):
             frame, self.pending = self.pending[:match.start()], self.pending[match.end():]
-            data = '\n'.join(line[5:].lstrip(' ') for line in frame.splitlines() if line.startswith('data:'))
+            data = '\n'.join(line[5:].lstrip(' ') for line in frame.split('\n') if line.startswith('data:'))
             if data:
                 self.event(json.loads(data))
 
@@ -617,6 +622,7 @@ class Capture:
             'content_block_stop': self._block_stop,
             'message_delta': self._delta,
             'message_stop': self._stop,
+            'error': self._error,
         }.get(event['type'])
         if handler:
             handler(event)
@@ -659,6 +665,19 @@ class Capture:
     def _delta(self, event):
         self.message.update(event.get('delta', {}))
         self.message['usage'].update(event.get('usage', {}))
+
+    def _error(self, event):
+        if isinstance(event.get('error'), dict):
+            self.error = event['error']
+
+    def whole(self, body):
+        """An unstreamed answer: how native asks again when a stream broke before its first byte."""
+        try:
+            message = json.loads(body)
+        except ValueError:
+            return
+        if isinstance(message, dict) and message.get('stop_reason') and isinstance(message.get('content'), list):
+            self.message, self.complete = message, True
 
     def _stop(self, event):
         for index in sorted(self.unparsed, reverse=True):
@@ -800,6 +819,8 @@ class Admission:
 
     def error_text(self):
         """The upstream's own message for a non-200 answer, '' when none was captured."""
+        if self.capture.error:
+            return str(self.capture.error.get('message') or self.capture.error.get('type') or '')
         text = self.error_body.decode('utf-8', errors='replace')
         try:
             message = json.loads(text)['error']['message']
@@ -864,18 +885,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def _connect_upstream(self):
         gate, target = self.server.admission, self.server.admission.upstream
+        timeout = min(gate.timeout, CONNECT_SECONDS)
         if target.scheme == 'https':
             if gate.proxy:
                 proxy_host, proxy_port, tunnel_headers = gate.proxy
-                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(proxy_host, proxy_port, timeout=timeout, context=gate.context or ssl.create_default_context())
                 conn.set_tunnel(target.hostname, target.port or 443, headers=tunnel_headers)
             else:
-                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=gate.timeout, context=gate.context or ssl.create_default_context())
+                conn = http.client.HTTPSConnection(target.hostname, target.port, timeout=timeout, context=gate.context or ssl.create_default_context())
         else:
-            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=gate.timeout)
+            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
         try:
             conn.connect()
             sock = conn.sock
+            sock.settimeout(gate.timeout)
             keepalive(sock)
             with gate.lock:
                 if gate.cancelled:
@@ -907,7 +930,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(error, dict) or error.get('type') != 'authentication_error':
             return False
         gate.auth_retry_used = True
-        gate.error_body = b''  # The retry's own answer is the one Hermes reports.
+        gate.error_body = b''  # The retry's own answer is the one Hermes reports, or none if it never gets one.
+        gate.status = gate.request_id = None
         gate.failure_source = None
         return True
 
@@ -1027,6 +1051,10 @@ class Handler(BaseHTTPRequestHandler):
             idle = min(gate.timeout, UPSTREAM_IDLE_SECONDS)
             if not response.isclosed():
                 upstream_socket.settimeout(idle)
+            if response.status == 200 and (response.getheader('Content-Type') or '').startswith('application/json'):
+                stage = 'upstream_read'
+                prefix = response.read()
+                gate.capture.whole(prefix)
             while True:
                 stage = 'upstream_read'
                 try:

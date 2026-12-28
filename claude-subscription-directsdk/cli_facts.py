@@ -61,6 +61,16 @@ def npm_modules(exe):
     return None
 
 
+def shim_modules(exe):
+    """The ``node_modules`` folder of the Claude Code that npm's Windows shim ``exe`` (``claude.cmd``) starts, or None:
+    the package beside the shim (a global install) or above its ``.bin`` (a project's)."""
+    shim = Path(os.path.abspath(exe))
+    if shim.suffix.lower() not in ('.cmd', '.ps1'):
+        return None
+    modules = shim.parent.parent if shim.parent.name == '.bin' else shim.parent / 'node_modules'
+    return modules if modules.joinpath(*PACKAGE_PARTS).is_dir() else None
+
+
 def identity(resolved):
     """The installed binary a resolved command runs: its real path, mtime and size, plus any fixed arguments, and
     the npm package's manifest when it lives in one. Stat-only. None when the binary cannot be read."""

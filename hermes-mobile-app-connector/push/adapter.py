@@ -294,6 +294,7 @@ def _cron_delivery_platforms(job_id="", *, from_execution=False):
 # follows it in the same turn finalization and says whether the turn completed:
 # session id -> (turn id, reply). Bounded, for a turn whose end never came.
 _replies = {}
+# When each running turn a terminal submitted started: (session id, turn id) -> monotonic time.
 _terminal_starts = {}
 _TERMINALS = frozenset({"cli", "tui"})
 _replies_lock = threading.Lock()
@@ -387,6 +388,11 @@ def _well_formed_client(client):
 
 def _normalized_kind(kind):
     return kind.strip().lower() if isinstance(kind, str) else None
+
+
+def _terminal_client(client):
+    """Whether *client* (``turn_client()``) names a terminal, the CLI or the TUI."""
+    return isinstance(client, dict) and _normalized_kind(client.get("kind")) in _TERMINALS
 
 
 def _client_source(client):
@@ -1247,10 +1253,11 @@ def _on_api_request(*args, **kwargs):
     """``pre_api_request``: an LLM call starts. Show the turn on the Live Activity
     and note a gateway session for the prompts it may put to the user."""
     fields = _hook_fields(args, kwargs)
-    # Terminals have no idle heartbeat. Approximate submission by the first
-    # request only: retries and tool calls aren't evidence of fresh input.
+    # Terminals have no idle heartbeat. Approximate submission by the first request of a turn
+    # its terminal is named for: retries and tool calls aren't evidence of fresh input, and a
+    # turn that names no client may be a /goal or /loop tick nobody typed.
     if (str(fields.get("platform")).lower() in _TERMINALS and fields.get("turn_id")
-            and fields.get("session_id") and _plugin_session_fact("turn_origin") is None):
+            and fields.get("session_id") and _terminal_client(_plugin_session_fact("turn_client"))):
         key = _activity_turn(args, kwargs)
         with _replies_lock:
             _terminal_starts.setdefault(key, time.monotonic())
@@ -1500,16 +1507,12 @@ def _on_session_end(*args, **kwargs):
     # reported as present, so each device's choice for Desktop replies applies to it too.
     present, turn_origin = _unattributed_turn_presence(platform, facts, active_seconds)
     source = "desktop" if present else _turn_source(fields, platform, facts)
-    if (started is not None and platform in _TERMINALS and source in _TERMINALS
-            and facts is not _UNKNOWN and turn_origin is None
-            and facts[0] is not None
-            and _normalized_kind(facts[0].get("kind")) in _TERMINALS):
-        # Even after a long turn, keep Desktop as the relay's filter category
-        # (including Never), without changing the actual platform.
+    if started is not None and facts is not _UNKNOWN and _terminal_client(facts[0]):
+        # A reply to what the user typed in a terminal follows each device's Desktop Messages
+        # choice too; ``platform`` still names the terminal.
         source = "desktop"
         present = time.monotonic() - started < active_seconds or any(
-            _active_at_computer(viewer, active_seconds) for viewer in facts[1]
-        )
+            _active_at_computer(viewer, active_seconds) for viewer in facts[1])
     hermes = {
         **_origin_metadata({**fields, "platform": platform, "source": source}),
         "kind": "agent_end",

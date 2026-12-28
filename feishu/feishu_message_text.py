@@ -11,12 +11,40 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import Any, Mapping, Optional
 from urllib.parse import quote
 
 FALLBACK_LOCATION_TEXT = "[Location]"
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+")
+_MENTION_WITH_SPACING_RE = re.compile(r"[ \t]*(@_user_\d+)[ \t]*")
+
+
+def normalize_feishu_text(
+    text: str, mentions_map: Optional[Mapping[str, Any]] = None, *, keep_layout: bool = False,
+) -> str:
+    """Resolve mention placeholders and tidy whitespace.
+
+    ``keep_layout`` (typed text, code blocks) keeps indentation, inner spacing and blank lines, and drops an
+    unresolved mention with its own spacing. Otherwise every line is collapsed (labels, card and forward
+    summaries).
+    """
+    refs = mentions_map or {}
+
+    def _sub(match: re.Match[str]) -> str:
+        ref = refs.get(match.group(0))
+        return " " if ref is None else f"@{ref.name or ref.open_id or 'user'}"
+
+    cleaned = text or ""
+    if keep_layout:
+        cleaned = _MENTION_WITH_SPACING_RE.sub(lambda m: m.group(0) if m.group(1) in refs else " ", cleaned)
+    cleaned = _MENTION_PLACEHOLDER_RE.sub(_sub, cleaned)
+    cleaned = cleaned.replace("@_all", "@all").replace("\r\n", "\n").replace("\r", "\n")
+    if keep_layout:
+        return "\n".join(line.rstrip() for line in cleaned.split("\n")).strip()
+    lines = (_WHITESPACE_RE.sub(" ", line).strip() for line in cleaned.split("\n"))
+    return "\n".join(line for line in lines if line)
 
 
 def location_text_content(payload: dict[str, Any]) -> str:

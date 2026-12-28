@@ -852,11 +852,14 @@ def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
                 # Keep late native requests behind the consumed admission until it exits.
                 admission.close()
             finally:
-                _draining.discard(process)
-                shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
-                reader.join(timeout=5)
-                err_drain.join(timeout=5)
-                _close_pipes(process, reader, 'stdin', 'stdout')
+                try:
+                    shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open
+                    reader.join(timeout=5)
+                    err_drain.join(timeout=5)
+                    _close_pipes(process, reader, 'stdin', 'stdout')
+                finally:
+                    # Keep the hand-off tracked through the bounded pipe cleanup.
+                    _draining.discard(process)
 
     threading.Thread(target=drain, daemon=True, name='directsdk-drain').start()
 

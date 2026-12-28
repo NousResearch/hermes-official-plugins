@@ -260,8 +260,12 @@ def read_from_hermes(hermes: str) -> tuple:
         return [], "hermes config get delegation.backends.model_map.options --json", warnings
     if got.returncode == 0:
         try:
-            found = parse_options_json(json.loads(got.stdout.strip() or "null"), warnings)
+            options = json.loads(got.stdout.strip() or "null")
+            found = parse_options_json(options, warnings)
             mode = run("config", "get", "delegation.backend").stdout.strip()
+            if mode == "model_map" and any(isinstance(o, dict) and _text(o.get("model")) and not (
+                    _text(o.get("provider")) or _text(o.get("base_url"))) for o in options):
+                raise ValueError("a route names a model alias; only `--show` prints what it runs on")
             if mode and mode != "model_map":
                 warnings.append(f"delegation mode is {mode!r}, so delegate_task offers no routes yet; switch with "
                                 "`hermes config set delegation.backend model_map` (or /delegation model_map)")

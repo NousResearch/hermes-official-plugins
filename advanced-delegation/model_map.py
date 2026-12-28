@@ -27,6 +27,9 @@ Settings live in ``delegation.backends.model_map`` of config.yaml::
               description: Private; runs on this machine.
               base_url: http://localhost:8080/v1
               model: qwen3-coder
+            - name: coder
+              description: Writes and debugs code.
+              model: coder                  # a model_aliases name supplies its own provider and model
             - name: daybreak
               description: Sol with reduced guardrails; security work.
               provider: openai-codex        # Daybreak needs the ChatGPT/Codex subscription route
@@ -55,6 +58,8 @@ import logging
 from typing import Any, Mapping, Optional
 
 from agent.delegation_provider import DelegationProvider
+
+from .store import resolved
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +95,7 @@ def _entry_problem(entry: Any) -> str:
     if not _text(entry, "model"):
         return "needs a model"
     if not (_text(entry, "provider") or _text(entry, "base_url")):
-        return "needs a provider or a base_url"
+        return "needs a provider or a base_url, unless its model is a name from model_aliases"
     daybreak = entry.get(DAYBREAK_KEY)
     if daybreak not in (None, True, False):
         return f"has {DAYBREAK_KEY}: {daybreak!r}; use true or false"
@@ -119,6 +124,7 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         return {}
     options: dict[str, dict[str, Any]] = {}
     for i, entry in enumerate(raw):
+        entry = resolved(entry) if isinstance(entry, Mapping) else entry
         problem = _entry_problem(entry)
         if problem:
             _warn_once("%s.options[%d] %s; skipped.", SETTINGS_PATH, i, problem)

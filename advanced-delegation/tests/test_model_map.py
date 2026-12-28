@@ -94,7 +94,8 @@ def test_malformed_and_duplicate_options_are_skipped_with_one_warning_each_namin
     assert params["option"]["enum"] == ["ok"]
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 6  # one per skipped entry, not repeated by the later route_task
-    assert "delegation.backends.model_map.options[4] needs a provider or a base_url; skipped." in warnings
+    assert ("delegation.backends.model_map.options[4] needs a provider or a base_url, unless its model "
+            "is a name from model_aliases; skipped.") in warnings
     assert "delegation.backends.model_map.options[6] repeats option 'ok'; skipped." in warnings
 
 
@@ -158,6 +159,26 @@ def test_pickers_show_the_user_facing_name_and_one_line_summary(provider):
     assert provider.display_name == "Model routes"
     assert provider.summary and "\n" not in provider.summary
 
+def test_a_route_on_a_model_alias_follows_it_and_never_falls_back_to_the_parent(provider, tmp_path):
+    from agent.delegation_provider import DelegationRouteError
+    config_file = tmp_path / "os-home" / ".hermes" / "config.yaml"  # HERMES_HOME from the conftest fixture
+    options = [{"name": "coder", "description": "Codes.", "model": "Coder", "api_key": "route-key"}]
+    config = _config(options=options, default="coder")
+    task = {"goal": "g", "index": 0}
+
+    def alias(text):
+        config_file.write_text(f"model_aliases:\n  coder: {{{text}}}\n", encoding="utf-8")
+
+    alias("model: m1, provider: openrouter")
+    assert provider.route_task(task, config) == {"model": "m1", "provider": "openrouter", "label": "coder"}
+    alias("model: m2, base_url: 'http://localhost:8080/v1', api_key: alias-key")
+    assert provider.route_task(task, config) == {
+        "model": "m2", "base_url": "http://localhost:8080/v1", "api_key": "alias-key",
+        "label": "coder"}
+    config_file.write_text("model_aliases: {}\n", encoding="utf-8")
+    assert provider.task_parameters(config) == {}
+    with pytest.raises(DelegationRouteError, match="'coder'"):
+        provider.route_task(task, config)
 
 
 # --- daybreak ---------------------------------------------------------------------------------

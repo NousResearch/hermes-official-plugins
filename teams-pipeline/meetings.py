@@ -210,13 +210,26 @@ async def download_transcript_text(
 
 
 async def fetch_preferred_transcript_text(client: MicrosoftGraphClient, meeting_ref: TeamsMeetingRef) -> tuple[MeetingArtifact | None, str | None]:
-    transcript = select_preferred_transcript(await list_transcript_artifacts(client, meeting_ref))
-    if transcript is None:
+    transcripts = [
+        candidate for candidate in await list_transcript_artifacts(client, meeting_ref)
+        if candidate.artifact_type == "transcript"
+    ]
+    ranked = sorted(transcripts, key=_transcript_sort_key, reverse=True)
+    if not ranked:
         return None, None
-    try:
-        return transcript, await download_transcript_text(client, meeting_ref, transcript)
-    except TeamsMeetingArtifactNotFoundError:
-        return None, None
+
+    preferred_call_id = str(ranked[0].metadata.get("callId") or "").strip()
+    candidates = (
+        [t for t in ranked if str(t.metadata.get("callId") or "").strip() == preferred_call_id]
+        if preferred_call_id
+        else [ranked[0]]
+    )
+    for transcript in candidates:
+        try:
+            return transcript, await download_transcript_text(client, meeting_ref, transcript)
+        except TeamsMeetingArtifactNotFoundError:
+            continue
+    return None, None
 
 
 async def download_recording_artifact(

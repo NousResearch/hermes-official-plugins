@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
@@ -133,11 +132,7 @@ def test_build_pipeline_runtime_skips_sender_when_adapter_layer_is_unavailable(m
         "teams_pipeline_plugin.runtime.TeamsPipelineStore",
         lambda path: {"path": path},
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "plugins.platforms.teams.adapter",
-        ModuleType("plugins.platforms.teams.adapter"),
-    )
+    monkeypatch.setitem(sys.modules, "plugins.platforms.teams.summary_writer", None)  # import raises ImportError
 
     runtime = build_pipeline_runtime(gateway_config)
 

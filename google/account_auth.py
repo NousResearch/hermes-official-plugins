@@ -1222,7 +1222,7 @@ def google_oauth_config(
     """Build the direct Desktop OAuth + PKCE + ES256 DPoP config for Google AI Ultra sign-in."""
     cid = str(client_id or "").strip() or desktop_client_id()
     extra_authorize: dict[str, str] = {}
-    if force_consent:
+    if force_consent or (store is not None and any(_grant_needs_renewal(acct) for acct in store.list_accounts())):
         extra_authorize["prompt"] = "consent"
     if login_hint:
         extra_authorize["login_hint"] = str(login_hint).strip()
@@ -1335,6 +1335,11 @@ def _is_grant_expired(record: GoogleAccountRecord, *, now: Optional[float] = Non
         return False
     current = time.time() if now is None else float(now)
     return current >= float(exp)
+
+
+def _grant_needs_renewal(record: GoogleAccountRecord) -> bool:
+    """True when signing in again has to yield a new grant: none is stored, or it ends within a day."""
+    return not record.refresh_token or _is_grant_expired(record, now=time.time() + 86_400)
 
 
 def _format_grant_remaining(record: GoogleAccountRecord, *, now: Optional[float] = None) -> str:

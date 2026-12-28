@@ -661,6 +661,9 @@ class Request:
 
     def cancel(self):
         self.cancelled.set()
+        self.stop_attempt()
+
+    def stop_attempt(self):
         # Read once, under the lock the hand-over to a kept session takes: it may clear the relay meanwhile.
         with self.lock:
             admission = self.admission
@@ -1977,6 +1980,19 @@ class Client:
             stream.close()
 
     def _run(self, request, kwargs, body, manifest, names, system, frames, facts=None):
+        try:
+            for first in (True, False):
+                retry = yield from self._attempt(request, kwargs, body, manifest, names, system, frames, facts, first)
+                if not retry:
+                    return
+                if request.cancelled.is_set():
+                    raise RuntimeError('Claude request cancelled')
+        finally:
+            with self._lock:
+                self._requests.discard(request)
+
+    def _attempt(self, request, kwargs, body, manifest, names, system, frames, facts, first):
+        retry_refresh = False
         hermes_names = {native: hermes for hermes, native in names.items()}
         native, state, stepping, slot = None, {}, False, None
         try:
@@ -2155,7 +2171,12 @@ class Client:
                         native = None
                         continue
                 try:
-                    if (yield from self._step(request, native, state, kwargs, hermes_names, session, session_id, resolved, env, frames, timeout)) != 'diverged':
+                    stepped = yield from self._step(request, native, state, kwargs, hermes_names, session, session_id, resolved, env,
+                                                    frames, timeout, first)
+                    if stepped == 'retry_refresh':
+                        retry_refresh = True
+                        return True
+                    if stepped != 'diverged':
                         break
                     # The relay refused the kept native's request before upstream (rows that do not line up, not the
                     # previous request extended, not per-call's bytes). Replay instead.
@@ -2186,7 +2207,10 @@ class Client:
             try:
                 if native is not None:
                     native.stop_watch()  # a kept process between steps holds no watchdog thread
-                request.cancel()
+                if retry_refresh:
+                    request.stop_attempt()
+                else:
+                    request.cancel()
                 if native is not None and outcome not in ('kept', 'handed_off'):
                     if request.settling is not None and request.process is native.process and unreaped(native.process):
                         # The caller has its cancel error now; the slot frees when this native has exited.
@@ -2200,9 +2224,11 @@ class Client:
                     # A kept process gave its slot back in _keep (idempotent here); a handed-off one-shot frees it on exit.
                     slot.release()
                 with self._lock:
-                    self._requests.discard(request)
                     if stepping and outcome != 'kept':
                         self._stepping = False
+                if retry_refresh:
+                    with request.lock:
+                        request.process = request.admission = None
 
     def _per_call_request(self, request, env, resolved, upstream, kwargs, body, manifest, system, frames, timeout, session_id, facts=None):
         """The request a per-call step sends for ``frames``, from a one-shot whose relay keeps it and sends nothing
@@ -2296,7 +2322,7 @@ class Client:
                 shutil.rmtree(root, ignore_errors=True)
             raise
 
-    def _step(self, request, native, state, kwargs, hermes_names, session, session_id, resolved, env, frames, timeout):
+    def _step(self, request, native, state, kwargs, hermes_names, session, session_id, resolved, env, frames, timeout, first=False):
         """Stream one model step. ``state['outcome']`` is set before the final chunk: 'kept', 'handed_off' or 'done'.
         Returns 'diverged' when the relay refused a kept native's request before it went upstream."""
         admission = native.admission
@@ -2304,7 +2330,7 @@ class Client:
         rate_limit = rejected_reset = rejected_window = None
         tool_stream = _ToolStream(hermes_names)
         native_error = native_error_code = None
-        parked = unfinished = hung = False
+        parked = unfinished = hung = streamed = False
         while True:
             # A finished answer waits for native's result line only so long.
             wait = min(timeout, RESULT_GRACE_S) if not results and _answered(admission, stopped, native_error) else timeout
@@ -2331,6 +2357,7 @@ class Client:
                     native_error, native_error_code = detail, event.get('error')
                 else:
                     assistants.append(event['message'])
+                    stopped = stopped or admission.capture.unstreamed
             elif kind == 'result':
                 # Native's verdict on the step: the answer is complete, and its exit is never waited for.
                 results.append(event)
@@ -2348,6 +2375,8 @@ class Client:
                     rejected_reset, rejected_window = reset, window_headers
             elif kind == 'stream_event':
                 event = event['event']
+                if event['type'] != 'ping':
+                    streamed = True
                 if event['type'] == 'message_stop':
                     stopped = True
                     # A session's tool step ends here: native now asks for each call over MCP and Hermes answers next
@@ -2436,10 +2465,12 @@ class Client:
                 home = env.get('HOME') or env.get('USERPROFILE')
                 login = env.get('CLAUDE_CONFIG_DIR') or str((Path(home) if home else Path.home()) / '.claude')
                 native.err_drain.join(timeout=1)
-                # Only a pooled row with another login to rotate to: one bad refresh must not kill the row. A single
-                # login, pooled or not, keeps the sign-in hint (benched, core reports it as a rate limit).
-                if (self._login and pool_has_another_login(self._login)
-                        and login_confirmed_signed_in(resolved, env)):
+                # A concurrent process may have won the OAuth refresh. Retry locally once before
+                # any output or upstream use: offline status can be stale, so keep the final login hint.
+                rotate = self._login and pool_has_another_login(self._login)
+                if (rotate or (first and not streamed and not assistants)) and login_confirmed_signed_in(resolved, env):
+                    if not rotate:
+                        return 'retry_refresh'
                     raise ClaudeAPIError(
                         f'Native authentication error (login verified signed in; native: {native_error}; '
                         f'cli: {resolved[0]}; login: {login}){_stderr_tail(native.stderr)}', 401)

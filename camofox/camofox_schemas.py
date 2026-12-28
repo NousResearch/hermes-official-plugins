@@ -24,8 +24,14 @@ BROWSER_NAVIGATE = {
 
 BROWSER_SNAPSHOT = {
     "name": "browser_snapshot",
-    "description": "Get a text-based snapshot of the current page's accessibility tree. Returns interactive elements with ref IDs (like @e1, @e2) for browser_click and browser_type. Snapshots over 15000 chars are truncated; when that happens the complete snapshot is saved to a file and the output includes its path so you can page through the rest with read_file. Requires browser_navigate first. Note: browser_navigate already returns a snapshot — use this to refresh after interactions that change the page.",
-    "parameters": {"type": "object", "properties": {}, "required": []}
+    "description": "Get a text-based snapshot of the current page's accessibility tree. Returns interactive elements with ref IDs (like @e1, @e2) for browser_click and browser_type. If browser_navigate or browser_snapshot returns next_offset, pass it as offset to continue the cached tree. A read_file path covers only the current window. Omit offset to refresh after interactions. Requires browser_navigate first.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "offset": {"type": "integer", "minimum": 0, "description": "Character offset from next_offset."}
+        },
+        "required": []
+    }
 }
 
 BROWSER_CLICK = {

@@ -232,7 +232,7 @@ def _pb_play(client: SpotifyClient, args: dict, action: str) -> str:
         return tool_error(guard)
     offset = args.get("offset")
     payload_offset = {k: v for k, v in offset.items() if v is not None} if isinstance(offset, dict) else None
-    uris = normalize_spotify_uris(_as_list(args.get("uris")), "track") if args.get("uris") else None
+    uris = normalize_spotify_uris(_as_list(args.get("uris")), "track", deduplicate=False) if args.get("uris") else None
     if uris and not args.get("context_uri"):
         return _pb_play_tracks(client, args, action, uris)
     context_uri = None
@@ -290,7 +290,7 @@ _handle_spotify_playback = _dispatcher("spotify_playback", "get_state", {
     "previous": _pb_device_cmd("POST", "/me/player/previous"),
     "seek": _pb_required_param("/me/player/seek", "position_ms", int),
     "set_repeat": lambda c, a, act: _pb_cmd(c, a, act, "PUT", "/me/player/repeat", state=_pb_repeat_state(a)),
-    "set_shuffle": lambda c, a, act: _pb_cmd(c, a, act, "PUT", "/me/player/shuffle", state=str(_coerce_bool(a.get("state"))).lower()),
+    "set_shuffle": _pb_required_param("/me/player/shuffle", "state", lambda v: str(_coerce_bool(v)).lower()),
     "set_volume": _pb_required_param("/me/player/volume", "volume_percent", lambda v: max(0, min(100, int(v)))),
     "recently_played": _pb_recently_played,
 }, prepare_with_client=_prepare_default_device("spotify_playback"))
@@ -331,7 +331,7 @@ def _handle_spotify_search(args: dict, **kw) -> str:
     search_types = [value.lower() for value in raw_types if value.lower() in _SEARCH_TYPES]
     if not search_types:
         return tool_error("types must contain one or more of: album, artist, playlist, track, show, episode, audiobook")
-    params = {"q": query, "type": ",".join(search_types), "limit": _limit(args, 10), "offset": _offset(args),
+    params = {"q": query, "type": ",".join(search_types), "limit": min(10, _limit(args, 10)), "offset": _offset(args),
               "market": args.get("market"), "include_external": args.get("include_external")}
     try:
         return tool_result(client.request("GET", "/search", params=params))
@@ -354,7 +354,7 @@ _handle_spotify_playlists = _dispatcher("spotify_playlists", "list", {
         "name": _nonblank(a.get("name"), "name is required for action='create'"), "public": _coerce_bool(a.get("public")),
         "collaborative": _coerce_bool(a.get("collaborative")), "description": a.get("description")})),
     "add_items": lambda c, a, act: tool_result(c.request("POST", _playlist_path(a, "/items"), json_body={
-        "uris": normalize_spotify_uris(_as_list(a.get("uris"))), "position": a.get("position")})),
+        "uris": normalize_spotify_uris(_as_list(a.get("uris")), deduplicate=False), "position": a.get("position")})),
     "remove_items": lambda c, a, act: tool_result(c.request("DELETE", _playlist_path(a, "/items"), json_body={
         "items": [{"uri": u} for u in normalize_spotify_uris(_as_list(a.get("uris")))], "snapshot_id": a.get("snapshot_id")})),
     "update_details": lambda c, a, act: tool_result(c.request("PUT", _playlist_path(a), json_body={
@@ -436,7 +436,9 @@ SPOTIFY_DEVICES_SCHEMA = _schema("spotify_devices", "List Spotify Connect device
 SPOTIFY_QUEUE_SCHEMA = _schema("spotify_queue", "Inspect the user's Spotify queue or add an item to it.", {"action": _enum("get", "add"), **_strs("uri", "device_id")})
 SPOTIFY_SEARCH_SCHEMA = _schema(
     "spotify_search", "Search the Spotify catalog for tracks, albums, artists, playlists, shows, or episodes.",
-    {"query": COMMON_STRING, "types": _STR_ARRAY, "type": COMMON_STRING, "limit": _INT, "offset": _INT, **_strs("market", "include_external")}, ("query",),
+    {"query": COMMON_STRING, "types": _STR_ARRAY, "type": COMMON_STRING,
+     "limit": _idesc("Results per type (1-10). Use offset for the next page."),
+     "offset": _INT, **_strs("market", "include_external")}, ("query",),
 )
 SPOTIFY_PLAYLISTS_SCHEMA = _schema("spotify_playlists", "List, inspect, create, update, and modify Spotify playlists.", {
     "action": _enum("list", "get", "items", "create", "add_items", "remove_items", "update_details", "upload_cover"),

@@ -1833,3 +1833,48 @@ class TestQQBotErrorCodeClassification:
         assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
         assert adapter._send_retry_is_final(result) is True
 
+
+# ---------------------------------------------------------------------------
+# Opt-in group at_sender mention
+# ---------------------------------------------------------------------------
+
+
+class TestQQBotGroupAtSender:
+    """``at_sender`` mentions only the member whose message is being answered, and only when enabled."""
+
+    @staticmethod
+    async def _sent(extra, chat_type="group", reply_to="MSG_1", content="hi"):
+        from qqbot_plugin.adapter import QQAdapter
+        adapter = QQAdapter(_make_config(app_id="a", client_secret="b", group_policy="open", **extra))
+        adapter._ensure_connected = mock.AsyncMock(return_value=True)
+        bodies = []
+
+        async def fake_post_message(path, body):
+            bodies.append(body)
+            return mock.MagicMock(success=True, message_id="sent_1")
+
+        adapter._post_message = fake_post_message
+        with mock.patch("gateway.platforms.base.BasePlatformAdapter.handle_message", mock.AsyncMock()):
+            await adapter._handle_group_message(
+                {"group_openid": "CHAT"}, "MSG_1", "@bot hello", {"member_openid": "USER_1"}, "")
+        adapter._chat_type_map["CHAT"] = chat_type
+        await adapter.send(chat_id="CHAT", content=content, reply_to=reply_to)
+        return [b["markdown"]["content"] if "markdown" in b else b["content"] for b in bodies]
+
+    @pytest.mark.asyncio
+    async def test_enabled_mentions_the_asker_once_on_the_first_chunk(self):
+        sent = await self._sent({"at_sender": True}, content="段落说明文字。\n" * 600)
+        assert len(sent) > 1
+        assert sent[0].startswith('<qqbot-at-user id="USER_1" />\n')
+        assert not any("<qqbot-at-user" in chunk for chunk in sent[1:])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("extra", "chat_type", "reply_to"), [
+        ({}, "group", "MSG_1"),  # off by default
+        ({"at_sender": True}, "c2c", "MSG_1"),  # private chat
+        ({"at_sender": True}, "group", None),  # proactive send
+        ({"at_sender": True}, "group", "MSG_UNKNOWN"),  # never a guess at some other member
+        ({"at_sender": True, "markdown_support": False}, "group", "MSG_1"),  # the tag needs markdown
+    ])
+    async def test_no_mention_otherwise(self, extra, chat_type, reply_to):
+        assert await self._sent(extra, chat_type, reply_to) == ["hi"]

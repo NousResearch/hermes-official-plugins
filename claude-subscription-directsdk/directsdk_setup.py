@@ -837,7 +837,8 @@ def login_evidence(env=None):
     ``(False, None)``: a setup-token in the child's env, or the ``oauthAccount`` Claude Code writes to its
     ``.claude.json`` at sign-in and removes at sign-out (on every OS: the macOS Keychain holds only the token).
     Account metadata only; no token is read. A profile running on pooled logins answers for the pool: core serves
-    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says."""
+    its next healthy login (read from the pool file, no subprocess), whatever the profile's own login says.
+    With no local login, ``gateway_handles_login`` answers for a profile whose ``upstream_url`` gateway signs in."""
     try:
         from agent.credential_pool_plugin import external_process_pool_key
     except ImportError:  # a core without the external-process pool seam
@@ -855,8 +856,13 @@ def login_evidence(env=None):
     try:
         account = json.loads(state.read_text(encoding="utf-8")).get("oauthAccount")
     except (OSError, ValueError, AttributeError):
-        return False, None
-    return (True, f"Claude login in {folder or _config_dir(child)}") if isinstance(account, dict) and account else (False, None)
+        account = None
+    if isinstance(account, dict) and account:
+        return True, f"Claude login in {folder or _config_dir(child)}"
+    # The user's own statement, never inferred from the URL (#1048): a gateway may still need a local login.
+    if _setting("gateway_handles_login") is True and _setting("upstream_url"):
+        return True, "sign-in handled by the upstream_url gateway (gateway_handles_login)"
+    return False, None
 
 
 def apply_traffic_policy(env, telemetry=None):

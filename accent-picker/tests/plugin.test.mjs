@@ -62,6 +62,7 @@ function enablePlugin(plugin, storage, disk, { readDelayMs = 5 } = {}) {
         return text === null ? { ok: false } : { ok: true, text }
       },
       writeText: async (_folder, _name, text) => {
+        if (text === '' && disk.resetGate) await disk.resetGate
         disk.text = text
       }
     },
@@ -125,6 +126,23 @@ test('reset then quick disable writes empty accent.txt immediately and stays res
   enablePlugin(plugin, storage, disk)
   await sleep(20)
   assert.equal(getOverride(), null)
+})
+
+test('a slow reset cannot erase a later pick flushed on disable', async () => {
+  const { plugin } = loadBundle()
+  let finishReset
+  const disk = { text: '#112233', resetGate: new Promise(resolve => { finishReset = resolve }) }
+  const storage = new Map([['accent', disk.text]])
+  const p = enablePlugin(plugin, storage, disk)
+
+  p.reset()
+  p.persist('#abcdef')
+  p.dispose()
+  finishReset()
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.equal(storage.get('accent'), '#abcdef')
+  assert.equal(disk.text, '#abcdef')
 })
 
 test('explicit null in storage takes priority over a stale accent.txt after an abrupt quit', async () => {

@@ -24,6 +24,7 @@ import collections
 import concurrent.futures
 import contextvars
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -41,8 +42,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode
+from urllib.request import Request, getproxies, proxy_bypass, urlopen
 
 # aiohttp/websockets are independent optional deps — import outside lark_oapi
 # so they remain available for tests and webhook mode even if lark_oapi is missing.
@@ -79,6 +80,8 @@ lark = FeishuWSClient = None  # type: ignore[assignment]
 globals().update({name: None for _, names in _LARK_SDK_IMPORTS for name in names})
 FEISHU_AVAILABLE = False
 _lark_import_lock = threading.Lock()
+_lark_submit_lock = threading.Lock()
+_lark_pending: concurrent.futures.Future[bool] | None = None
 
 FEISHU_WEBSOCKET_AVAILABLE = websockets is not None
 FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
@@ -95,7 +98,9 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
+from .adapter_model_picker import FeishuModelPickerMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
+from .feishu_message_text import location_text_content
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
 from hermes_constants import get_hermes_home
@@ -855,6 +860,8 @@ def normalize_feishu_message(
         return _normalize_share_chat_message(payload)
     if normalized_type in {"interactive", "card"}:
         return _normalize_interactive_message(normalized_type, payload)
+    if normalized_type == "location":
+        return FeishuNormalizedMessage(raw_type="location", text_content=location_text_content(payload))
     return FeishuNormalizedMessage(raw_type=normalized_type, text_content="")
 
 
@@ -1225,6 +1232,41 @@ _WS_STUCK_BUSY_LIMIT_SECONDS = 1800.0  # ... but a wedged session must not keep 
 _WS_CONNECT_PER_IP_TIMEOUT = 4.0
 
 
+def _env_websocket_proxy(uri: str) -> "Optional[str]":
+    """The proxy the standard proxy environment (``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY``) picks for *uri*.
+
+    ``lark_oapi`` 1.9 passes ``proxy=None`` to ``websockets>=15`` so the WS dial never uses a proxy,
+    while its REST calls do. Behind a TUN/Fake-IP proxy the endpoint resolves to an address only the
+    proxy can route, so that direct dial times out in the handshake. None (the direct dial) when no
+    proxy applies, or when ``websockets`` cannot use the configured one: a SOCKS proxy needs the
+    optional ``python-socks``, and that setup connected directly before. The caller only asks when
+    the SDK passed ``proxy``, i.e. on ``websockets>=15``.
+    """
+    import importlib.util
+    from websockets.exceptions import InvalidProxy
+    from websockets.uri import get_proxy, parse_proxy, parse_uri
+
+    target = parse_uri(uri)
+    if proxy_bypass(f"{target.host}:{target.port}"):
+        return None
+    configured = getproxies()
+    # macOS lists SOCKS first even next to an HTTPS proxy; ``get_proxy`` never looks at ``ALL_PROXY``.
+    proxies = list(filter(None, (get_proxy(target), configured.get("https"), configured.get("all"))))
+    for proxy in proxies:
+        if "://" not in proxy:  # ``HTTPS_PROXY=127.0.0.1:7890``: requests accepts it too
+            proxy = f"http://{proxy}"
+        try:
+            scheme = parse_proxy(proxy).scheme
+        except InvalidProxy:
+            continue
+        if not scheme.startswith("socks") or importlib.util.find_spec("python_socks") is not None:
+            return proxy
+    if proxies:
+        logger.warning(
+            "[Feishu] The configured proxy cannot carry the WebSocket (SOCKS needs python-socks); connecting directly")
+    return None
+
+
 async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, Any]") -> Any:
     """Dial each resolved IP behind the WS endpoint instead of whichever the resolver listed first.
 
@@ -1339,6 +1381,12 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             # A bare URI (the SDK's call shape) dials through the per-IP failover; anything else
             # (extra positionals, an already-pinned host) passes through untouched.
             if len(args) == 1 and isinstance(args[0], str):
+                # The SDK's explicit ``proxy=None`` opts out of proxies for the WS dial; honor the
+                # proxy environment instead, and let the proxy resolve the endpoint (no IP failover).
+                if "proxy" in kwargs and kwargs["proxy"] is None:
+                    kwargs["proxy"] = _env_websocket_proxy(args[0])
+                if kwargs.get("proxy") is not None:
+                    return real_connect(*args, **kwargs)
                 return _connect_with_ip_failover(args[0], real_connect, kwargs)
             return real_connect(*args, **kwargs)
 
@@ -1468,6 +1516,14 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         adapter._ws_thread_loop = None
 
 
+def _forget_lark_import(done: concurrent.futures.Future[bool]) -> None:
+    """Release the completed future, including any exception traceback, even if all waiters left."""
+    global _lark_pending
+    with _lark_submit_lock:
+        if _lark_pending is done:
+            _lark_pending = None
+
+
 def _load_lark_oapi() -> bool:
     """Import and bind the Feishu SDK after an explicit connection request."""
     if FEISHU_AVAILABLE:
@@ -1530,6 +1586,10 @@ def _tenant_get_request(uri: str, *, queries: Optional[list[tuple[str, str]]] = 
     return builder.token_types({AccessTokenType.TENANT}).build()
 
 
+class _ResourceTooLargeError(Exception):
+    """An attachment is over ``gateway.max_inbound_media_bytes``, whichever resource type it is requested as."""
+
+
 def _sdk_domain(domain_name: str) -> Any:
     return LARK_DOMAIN if domain_name == "lark" else FEISHU_DOMAIN
 
@@ -1564,8 +1624,12 @@ def _sdk_build(request_cls: Any, **fields: Any) -> Any:
     return builder.build()
 
 
-class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
+class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
     """Feishu/Lark bot adapter."""
+    _CARD_ACTION_ROUTES = (
+        ("hermes_model_picker_action", "_handle_model_picker_card_action"),
+        *FeishuChoiceCardsMixin._CARD_ACTION_ROUTES,
+    )
     # Answers /p/<profile>/... on the default listener for a served secondary (shared_ingress).
     serves_profile_prefix: bool = True
 
@@ -1610,6 +1674,8 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
         # is routed through the reply API using this anchor.
         self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
+        # (thread_id, sender open_id) pairs whose session already received the topic root.
+        self._quoted_topics: collections.OrderedDict[tuple[str, Optional[str]], None] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -1635,6 +1701,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self._update_prompt_counter = prompt_id_counter()
         self._slash_confirm_state: dict[str, dict[str, str]] = {}
         self._init_choice_card_state()
+        self._init_model_picker_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
         self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
         self._load_seen_message_ids()
@@ -1804,6 +1871,25 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         except TypeError:
             executor.shutdown(wait=False)
 
+    async def _ensure_sdk_loaded(self) -> bool:
+        """Join an import that outlived a cancelled connect, even from a replacement adapter."""
+        global _lark_pending
+        if FEISHU_AVAILABLE:
+            return True
+        # The worker holds _lark_import_lock throughout the import. Never take it on
+        # the event loop, or occupy more shared executor threads waiting for it.
+        with _lark_submit_lock:
+            pending = _lark_pending
+            submit = pending is None or pending.done()
+            if submit:
+                pending = self._get_sdk_executor().submit(contextvars.copy_context().run, _load_lark_oapi)
+                _lark_pending = pending
+        if submit:
+            # A completed future invokes its callback inline, so register outside the lock.
+            pending.add_done_callback(_forget_lark_import)
+        # Cancelling a caller must leave the import available to the next connect.
+        return await asyncio.shield(asyncio.wrap_future(pending))
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
         self._sdk_executor_closing = False  # re-arm the SDK executor after a prior disconnect
@@ -1819,7 +1905,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         if self._connection_mode == "webhook" and not (self._verification_token or self._encrypt_key):
             logger.error("[Feishu] Webhook mode requires FEISHU_VERIFICATION_TOKEN or FEISHU_ENCRYPT_KEY.")
             return False
-        if not await asyncio.to_thread(_load_lark_oapi):
+        if not await self._ensure_sdk_loaded():
             logger.error("[Feishu] lark-oapi not installed")
             return False
 
@@ -2012,11 +2098,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     raise
                 logger.warning("[Feishu] Invalid post payload rejected by API; falling back to plain text")
                 response = await _send_plain(chunk)
-            if (
-                msg_type == "post"
-                and not self._response_succeeded(response)
-                and _POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or ""))
-            ):
+            if msg_type == "post" and self._is_post_rejection(response):
                 logger.warning("[Feishu] Post payload rejected by API response; falling back to plain text")
                 response = await _send_plain(chunk)
             return self._finalize_send_result(response, "send failed")
@@ -2083,7 +2165,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         try:
             msg_type, payload = self._build_outbound_payload(content)
             result = await _update(msg_type, payload)
-            if not result.success and msg_type == "post" and _POST_CONTENT_INVALID_RE.search(result.error or ""):
+            if msg_type == "post" and self._is_post_rejection(result.raw_response):
                 logger.warning("[Feishu] Invalid post update payload rejected by API; falling back to plain text")
                 result = await _update(
                     "text", json.dumps({"text": _strip_markdown_to_plain_text(content)}, ensure_ascii=False),
@@ -3002,6 +3084,21 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
             or getattr(message, "root_id", None) or None
         )
+        # Feishu stamps every message in a topic with the topic root as parent/root; that is
+        # thread membership, not the user quoting the root. Quote it on this sender's first turn
+        # (the root may predate the bot joining the topic, so nothing else carries it), then stop:
+        # the topic history holds it. A bare "@bot" always keeps it, since the root is its subject,
+        # and a command forgets the topic because /new may have emptied that history.
+        topic_key = (thread_id, getattr(sender_id, "open_id", None))
+        if thread_id and inbound_type == MessageType.COMMAND:
+            self._quoted_topics.pop(topic_key, None)
+        elif thread_id and (text or media_urls):
+            if topic_key in self._quoted_topics and reply_to_message_id == getattr(message, "root_id", None):
+                reply_to_message_id = None
+            self._quoted_topics[topic_key] = None
+            self._quoted_topics.move_to_end(topic_key)
+            while len(self._quoted_topics) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+                self._quoted_topics.popitem(last=False)
         if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
             r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
                 reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,
@@ -3504,7 +3601,47 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         request = self._build_message_resource_request(
             message_id=message_id, file_key=file_key, resource_type=resource_type,
         )
-        return await self._run_blocking(self._client.im.v1.message_resource.get, request)
+        return await self._run_blocking(self._get_message_resource, request)
+
+    def _get_message_resource(self, request: Any) -> Any:
+        """The SDK's ``message_resource.get``, streamed: the SDK buffers any size before returning."""
+        import requests
+        from gateway.platforms.base import get_inbound_media_max_bytes, validate_inbound_media_size
+        from lark_oapi.api.im.v1 import GetMessageResourceResponse
+        from lark_oapi.core.model import RequestOption
+        from lark_oapi.core.token import verify
+        from lark_oapi.core.utils import Files
+        from lark_oapi.core.utils.user_agent import build_user_agent
+
+        config, option = self._client.config, RequestOption()
+        verify(config, request, option)
+        max_bytes = get_inbound_media_max_bytes()
+        body = io.BytesIO()
+        # requests, like the SDK: httpx ignores REQUESTS_CA_BUNDLE and CIDR entries in NO_PROXY.
+        with requests.get(
+            f"{config.domain}/open-apis/im/v1/messages/{quote(request.message_id, safe='')}"
+            f"/resources/{quote(request.file_key, safe='')}",
+            params=request.queries, timeout=config.timeout, stream=True,
+            headers={"Authorization": f"Bearer {option.tenant_access_token}", "User-Agent": build_user_agent()},
+        ) as raw:
+            declared = raw.headers.get("Content-Length", "")
+            try:
+                validate_inbound_media_size(int(declared) if declared.isdecimal() else 0, max_bytes=max_bytes)
+                for chunk in raw.iter_content(64 * 1024):
+                    validate_inbound_media_size(body.tell() + len(chunk), max_bytes=max_bytes)
+                    body.write(chunk)
+            except ValueError as exc:
+                raise _ResourceTooLargeError(str(exc)) from exc
+        if 200 <= raw.status_code < 300:
+            response = GetMessageResourceResponse({"code": 0})
+            response.file, response.file_name = body, Files.parse_file_name(raw.headers)
+        else:
+            try:
+                response = GetMessageResourceResponse(json.loads(body.getvalue()))
+            except ValueError:
+                response = GetMessageResourceResponse({"msg": f"HTTP {raw.status_code}"})
+        response.raw = raw
+        return response
 
     async def _download_feishu_image(self, *, message_id: str, image_key: str) -> tuple[str, str]:
         if not self._client or not message_id:
@@ -3525,6 +3662,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             ext = self._guess_extension(filename, content_type, ".jpg", allowed=_IMAGE_EXTENSIONS)
             cached_path = await cache_image_from_bytes_async(raw_bytes, ext=ext)
             return cached_path, self._normalize_media_type(content_type, default=self._default_image_media_type(ext))
+        except _ResourceTooLargeError as exc:
+            logger.warning("[Feishu] Skipped image resource %s: %s", image_key, exc)
+            return "", ""
         except Exception:
             logger.warning("[Feishu] Failed to cache image resource %s", image_key, exc_info=True)
             return "", ""
@@ -3561,10 +3701,11 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     ext = self._guess_extension(filename, content_type, ".jpg", allowed=_IMAGE_EXTENSIONS)
                     kind, cached_path = "image", await cache_image_from_bytes_async(raw_bytes, ext=ext)
                     media_type = media_type or self._default_image_media_type(ext)
-                elif request_type == "audio" or media_type.startswith("audio/"):
+                elif resource_type == "audio" or media_type.startswith("audio/"):
                     ext = self._guess_extension(filename, content_type, ".ogg", allowed=_AUDIO_EXTENSIONS)
                     kind, cached_path = "audio", await cache_audio_from_bytes_async(raw_bytes, ext=ext)
-                    media_type = media_type or f"audio/{ext.lstrip('.') or 'ogg'}"
+                    if not media_type.startswith("audio/"):
+                        media_type = f"audio/{ext.lstrip('.') or 'ogg'}"
                 elif media_type.startswith("video/"):
                     if not Path(filename).suffix:
                         filename = f"{filename}.mp4"
@@ -3576,6 +3717,9 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     media_type = media_type or self._guess_document_media_type(filename)
                 logger.info("[Feishu] Cached message %s resource at %s", kind, cached_path)
                 return cached_path, media_type
+            except _ResourceTooLargeError as exc:
+                logger.warning("[Feishu] Skipped message resource %s/%s: %s", message_id, file_key, exc)
+                break
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
         return "", ""
@@ -4204,16 +4348,31 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         self, *, chat_id: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]], caption: Optional[str],
         key_msg_type: str, key_payload: dict[str, str], media_tag: dict[str, str],
     ) -> Any:
-        """Send an uploaded image/file key: as a captioned ``post`` or as a bare key message."""
+        """Send an uploaded image/file key: as a captioned ``post`` or as a bare key message.
+
+        A refused captioned post goes out as the bare key message, then the caption as text.
+        """
+        async def _send(msg_type: str, payload: str) -> Any:
+            return await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+
         if caption:
-            msg_type = "post"
-            payload = self._build_media_post_payload(caption=caption, media_tag=media_tag)
-        else:
-            msg_type = key_msg_type
-            payload = json.dumps(key_payload, ensure_ascii=False)
-        return await self._feishu_send_with_retry(
-            chat_id=chat_id, msg_type=msg_type, payload=payload, reply_to=reply_to, metadata=metadata,
-        )
+            response = await _send("post", self._build_media_post_payload(caption=caption, media_tag=media_tag))
+            if not self._is_post_rejection(response):
+                return response
+            logger.warning("[Feishu] Captioned post rejected by API; sending the attachment and caption separately")
+        response = await _send(key_msg_type, json.dumps(key_payload, ensure_ascii=False))
+        if caption and self._response_succeeded(response):
+            # The attachment is on screen: a caption failure must not make the caller send it again.
+            try:
+                sent = await _send("text", json.dumps({"text": _strip_markdown_to_plain_text(caption)}, ensure_ascii=False))
+                error = "" if self._response_succeeded(sent) else f"[{getattr(sent, 'code', '?')}] {getattr(sent, 'msg', '')}"
+            except Exception as exc:
+                error = describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc)
+            if error:
+                logger.error("[Feishu] Attachment delivered but its caption was not: %s", error)
+        return response
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
         """Fetch the newest message_id in a thread, for reply-based routing."""
@@ -4261,6 +4420,17 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             self._remember_thread_anchor(thread_id, anchor)
         return anchor
 
+    async def _is_p2p_chat(self, chat_id: str) -> bool:
+        """True only when *chat_id* is positively known to be a direct (p2p) chat.
+
+        Checks ``raw_mode == "p2p"`` rather than ``type == "dm"`` because
+        ``get_chat_info`` falls back to ``type="dm"`` without ``raw_mode`` on lookup
+        errors, which must not disable ``reply_in_thread`` in group chats.
+        """
+        if chat_id.startswith(("ou_", "feishu_user_id:")):
+            return True
+        return (await self.get_chat_info(chat_id)).get("raw_mode") == "p2p"
+
     async def _send_raw_message(
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
         uuid_value: Optional[str] = None,
@@ -4294,9 +4464,13 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
             )
             thread_id = None
         if effective_reply_to:
-            # ``reply_in_thread`` setting: thread every reply even when the trigger was a
-            # top-level group message (root message creates a fresh thread on reply).
-            always_thread = bool(thread_id) or bool(getattr(self, "_reply_in_thread", False))
+            # ``reply_in_thread`` setting: thread every group reply even when the trigger was a
+            # top-level message (root message creates a fresh thread on reply). Direct messages
+            # stay flat so DMs never open topic threads.
+            always_thread = bool(thread_id) or (
+                bool(getattr(self, "_reply_in_thread", False))
+                and not await self._is_p2p_chat(chat_id)
+            )
             body = self._build_reply_message_body(
                 content=payload, msg_type=msg_type, reply_in_thread=always_thread, uuid_value=uuid_value,
             )
@@ -4315,6 +4489,15 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
     @staticmethod
     def _response_succeeded(response: Any) -> bool:
         return bool(response and getattr(response, "success", lambda: False)())
+
+    @classmethod
+    def _is_post_rejection(cls, response: Any) -> bool:
+        """Feishu refused a ``post`` payload: the format message, or the generic field-validation code
+        (99992402, "field validation failed"). Topic routing with that code is settled in the retry helper."""
+        return not cls._response_succeeded(response) and (
+            getattr(response, "code", None) == _FEISHU_THREAD_ROUTE_INVALID_CODE
+            or bool(_POST_CONTENT_INVALID_RE.search(str(getattr(response, "msg", "") or "")))
+        )
 
     @staticmethod
     def _extract_response_field(response: Any, field_name: str) -> Any:

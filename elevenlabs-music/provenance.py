@@ -130,7 +130,9 @@ def read_all() -> list[dict[str, Any]]:
         path = data_dir() / FILE_NAME
         with open(path, "rb") as handle:
             size = handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, size - _TAIL_BYTES))
+            # Include the preceding byte so discarding through the first newline
+            # keeps a complete record starting exactly at the window boundary.
+            handle.seek(max(0, size - _TAIL_BYTES - 1))
             raw = handle.read()
     except (OSError, ImportError, RuntimeError, ValueError):
         return []

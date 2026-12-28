@@ -41,6 +41,7 @@ const ZH = {
   "Search subjects…": "搜索主题…", "Search subjects": "搜索主题", "Searching…": "正在搜索…",
   "No subjects match your search.": "没有匹配的主题。", "No subjects yet — run a few sessions first.": "暂无主题——先进行几次会话。",
   "No daily logs yet.": "暂无每日记录。", "No sessions found.": "未找到会话。",
+  "Partial results: some activity was not loaded.": "结果不完整：部分活动未加载。",
   "No snippets found.": "暂无原文片段。", "No activity found.": "暂无活动记录。",
   "Loading memory wiki…": "正在加载记忆百科…", "Failed to load memory wiki": "记忆百科加载失败",
   "Failed to load subject": "主题加载失败", "Failed to load daily log": "每日记录加载失败",
@@ -302,6 +303,7 @@ function DayView({ date, go }) {
   if (loading) return <LoadingState />;
   if (error !== null || !day) return <PageShell><BackButton go={go} /><ErrorState message="Failed to load daily log" detail={error} retry={retry} /></PageShell>;
   return <PageShell><BackButton go={go} /><div className="space-y-2"><h1 className="text-3xl font-semibold tracking-tight">{formatDate(day.date, locale)}</h1>
+    {day.truncated && <p role="status" className="text-sm text-muted-foreground">{t("Partial results: some activity was not loaded.")}</p>}
     <p className="text-sm text-muted-foreground">{count(day.session_count, "session")} · {count(day.message_count, "message")} · {t("active until")} {formatTime(day.last_active_max, locale, t("Unknown"))}</p>
     <div className="flex flex-wrap gap-1.5">{day.subjects.map(subject => <a key={subject.slug} href={subjectHash(subject.slug)} onClick={e => { e.preventDefault(); go(subjectHash(subject.slug)); }}><Badge tone="secondary">{subject.name}</Badge></a>)}</div></div>
     <div className="grid gap-6 xl:grid-cols-[1fr_1fr]"><Card><CardHeader><CardTitle className="text-base">{t("What we did")}</CardTitle></CardHeader><CardContent>

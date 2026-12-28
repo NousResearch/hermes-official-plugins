@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -27,6 +28,24 @@ def _pconfig():
         extra={"app_id": "app-123", "client_secret": "client-secret"},
         enabled=True,
     )
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://cdn.example/photo.PNG?signature=abc", MEDIA_TYPE_IMAGE),
+    ("https://cdn.example/movie.mp4#t=10", MEDIA_TYPE_VIDEO),
+    ("https://cdn.example/report.pdf?preview=cover.jpg", MEDIA_TYPE_FILE),
+])
+async def test_url_upload_uses_path_for_type_and_preserves_url(url, expected):
+    from qqbot_plugin.send import _qqbot_deliver_one_media
+
+    with (
+        patch("qqbot_plugin.send._qqbot_upload_url", return_value={"file_info": "ref"}) as upload,
+        patch("qqbot_plugin.send._qqbot_send_media_message", return_value={"id": "m1"}),
+    ):
+        result = await _qqbot_deliver_one_media(None, {}, "chat", url, False)
+
+    assert result["success"]
+    assert upload.await_args.args[4:] == (url, expected)
 
 
 class TestQqbotMediaFileType:
@@ -164,6 +183,26 @@ async def test_standalone_text_payload(endpoint, extra, expected):
 
     assert result["message_id"] == "text-mid"
     assert posted == [expected]
+
+
+@pytest.mark.plugin_registry
+@pytest.mark.asyncio
+async def test_standalone_long_text_reaches_qq_in_full():
+    posted = []
+
+    def post(url, payload):
+        if "getAppAccessToken" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"access_token": "at-1"})
+        posted.append(payload["content"])
+        return SimpleNamespace(status_code=200, json=lambda: {"id": str(len(posted))})
+
+    message = "a" * 4000 + "important tail"
+    with patch.dict("sys.modules", {"httpx": _token_client(post)}):
+        result = await _send_to_platform(Platform("qqbot"), _pconfig(), "channel-1", message)
+
+    assert result["success"] is True
+    assert all(len(chunk) <= 4000 for chunk in posted)
+    assert "".join(re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in posted) == message
 
 
 class TestSendQqbotMedia:

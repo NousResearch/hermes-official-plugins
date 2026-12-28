@@ -58,21 +58,29 @@ def read_cache(home: Optional[Path] = None) -> GrokBotCache:
     folder = next((home / d / _CACHE_DIR for d in USER_DATA_DIRS if (home / d / _CACHE_DIR).is_dir()), None)
     if folder is None:
         return cache
-    slices: dict[str, Path] = {}
+    slices: dict[str, dict[str, Path]] = {}
+    roster_account = None
     for path in sorted(folder.glob("*.blob")):
         sid = _slice_id(path)
         if sid and sid.startswith(_PREFIX + "account."):
             # account.<id>.<kind...>; the id is URL-encoded (a "." in it is %2E), so split first
             parts = sid[len(_PREFIX):].split(".", 2)
             if len(parts) == 3:
-                slices[unquote(parts[2])] = path
-    roster = _value(slices["roster.last-roster"]) if "roster.last-roster" in slices else None
+                account, kind = unquote(parts[1]), unquote(parts[2])
+                slices.setdefault(account, {})[kind] = path
+                if kind == "roster.last-roster":
+                    # Keep the same last roster, but only consult its account's chat.
+                    roster_account = account
+    if roster_account is None:
+        return cache
+    account_slices = slices[roster_account]
+    roster = _value(account_slices["roster.last-roster"])
     names: dict[str, str] = {}
     for row in (roster or {}).get("rows", []) if isinstance(roster, dict) else []:
         if isinstance(row, dict) and str(row.get("name") or "").strip() and not row.get("isGroup"):
             names[str(row.get("id"))] = str(row["name"]).strip()
     cache.bots = list(names.values())
-    for kind, path in slices.items():
+    for kind, path in account_slices.items():
         if not kind.startswith("transcript.replicas.") or kind.rsplit(".", 1)[-1] not in names:
             continue
         seen: dict[str, str] = {}

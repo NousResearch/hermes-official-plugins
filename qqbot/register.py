@@ -153,6 +153,7 @@ def _send_target_kwargs(supported: set) -> dict[str, Any]:
 # PlatformEntry fields newer than some cores this plugin may load on (PlatformEntry raises TypeError on
 # unknown keys), so each is passed only when the running core has it.
 _OPTIONAL_ENTRY_KWARGS: dict[str, Any] = {
+    "standalone_max_message_length": QQAdapter.MAX_MESSAGE_LENGTH,
     "dashboard_description": "Connect Hermes to a QQ Bot from the QQ Open Platform.",
     "docs_url": "https://q.qq.com",
     "dashboard_env_vars": ("QQ_APP_ID", "QQ_CLIENT_SECRET", "QQ_ALLOWED_USERS"),

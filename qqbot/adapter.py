@@ -3,9 +3,12 @@ events, REST (``api.sgroup.qq.com``) for outbound messages and media uploads.
 
 config.yaml ``platforms.qq.extra``: app_id / client_secret (or QQ_APP_ID /
 QQ_CLIENT_SECRET), markdown_support, dm_policy + allow_from, group_policy +
-group_allow_from (open | allowlist | disabled | pairing), and optional ``stt``
-{provider, baseUrl, apiKey, model} (or QQ_STT_* env vars). Voice transcription
-tries QQ's free ``asr_refer_text`` first, then the configured STT provider.
+group_allow_from (open | allowlist | disabled | pairing),
+group_require_mention (default true; per-group ``groups.{openid}.require_mention``),
+and optional ``stt`` {provider, baseUrl, apiKey, model} (or QQ_STT_* env vars).
+Voice transcription tries QQ's free ``asr_refer_text`` first, then the configured
+STT provider. Group replies in mention mode wait for an @; other group lines are
+kept as context for that next reply.
 """
 
 from __future__ import annotations
@@ -17,9 +20,9 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -51,6 +54,11 @@ from gateway.platforms.helpers import cancel_task, platform_http_client, send_ch
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
+try:
+    from gateway.platforms.helpers import authorization_ready
+except ImportError:  # newer than our minimum core, whose check has nothing to wait for
+    async def authorization_ready(adapter: Any) -> bool:
+        return True
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
@@ -62,6 +70,11 @@ from .constants import (
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
+from .group_activation import (
+    GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
+    detect_mentioned, has_mention_tag, history_limit, per_group_require_mention, resolve_require_mention,
+    strip_bot_mention)
+from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
@@ -221,10 +234,19 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
         self._markdown_support = bool(extra.get("markdown_support", True))
+        self._at_sender = str(extra.get("at_sender", False)).strip().lower() in {"true", "1", "yes", "on"}
         self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
         self._allow_from = _coerce_list(extra.get("allow_from") or extra.get("allowFrom"))
         self._group_policy = str(extra.get("group_policy", "pairing")).strip().lower()
         self._group_allow_from = _coerce_list(extra.get("group_allow_from") or extra.get("groupAllowFrom"))
+        # Mention mode replies only when @-ed. Always mode needs the QQ console
+        # permission that actually delivers GROUP_MESSAGE_CREATE.
+        self._group_require_mention = config_flag(extra.get("group_require_mention"), True)
+        self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
+        self._group_mode_runtime_overrides: dict[str, bool] = {}
+        self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
+        self._own_group_openids: dict[str, str] = {}  # group_openid -> this bot's member_openid there
+        self._group_context = GroupContextBuffer(limit=history_limit(extra.get("group_history_limit", 20)))
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
@@ -250,6 +272,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._dedup_state_path = get_hermes_home() / "qqbot_seen_message_ids.json"
         self._load_seen_message_ids()
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
+        self._msg_id_to_sender: dict[str, str] = {}  # msg_id -> sender openid (at_sender correlation)
         self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
@@ -410,9 +433,9 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         last_loop_wall = time.time()
 
         async def reconnect() -> None:
-            nonlocal backoff_idx, quick_disconnect_count
+            nonlocal backoff_idx
             if await self._reconnect(backoff_idx):
-                backoff_idx = quick_disconnect_count = 0
+                backoff_idx = 0
             else:
                 backoff_idx += 1
                 if backoff_idx == MAX_RECONNECT_ATTEMPTS:
@@ -445,6 +468,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 code = exc.code
                 logger.warning("[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
 
+                desc = self._FATAL_CLOSE_CODES.get(code)
+                if desc:
+                    self._fail_pending("Connection closed")
+                    logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
+                    self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
+                    await self._notify_fatal_error()
+                    return
+
                 # Quick disconnect detection (permission issues, misconfiguration)
                 duration = time.monotonic() - connect_time
                 if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
@@ -453,6 +484,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         "[%s] Quick disconnect (%.1fs), count: %d", self._log_tag, duration, quick_disconnect_count
                     )
                     if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
+                        self._fail_pending("Connection closed")
                         logger.error(
                             "[%s] Too many quick disconnects. "
                             "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
@@ -460,18 +492,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         self._set_fatal_error(
                             "qq_quick_disconnect", "Too many quick disconnects — check bot permissions", retryable=True
                         )
+                        await self._notify_fatal_error()
                         return
                 else:
                     quick_disconnect_count = 0
 
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection closed")
-
-                desc = self._FATAL_CLOSE_CODES.get(code)
-                if desc:
-                    logger.error("[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc)
-                    self._set_fatal_error(f"qq_{desc}", f"Bot is {desc}", retryable=False)
-                    return
 
                 if code == 4008:
                     logger.info("[%s] Rate limited (4008), waiting %ds", self._log_tag, RATE_LIMIT_DELAY)
@@ -494,6 +521,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except Exception as exc:
                 if not self._running:
                     return
+                if connect_time > 0 and time.monotonic() - connect_time >= QUICK_DISCONNECT_THRESHOLD:
+                    quick_disconnect_count = 0
                 logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")
@@ -702,10 +731,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # ── Inbound message handling ──
 
+    def _record_msg_sender(self, msg_id: str, sender_id: str) -> None:
+        """Bound-cache inbound msg_id -> sender openid for opt-in group at_sender lookups."""
+        if not msg_id or not sender_id:
+            return
+        if len(self._msg_id_to_sender) >= 500:
+            for stale_key in list(self._msg_id_to_sender.keys())[:100]:
+                self._msg_id_to_sender.pop(stale_key, None)
+        self._msg_id_to_sender[msg_id] = sender_id
+
     async def handle_message(self, event: MessageEvent) -> None:
-        """Cache the last message ID per chat, then delegate to base."""
+        """Cache the last message ID and sender per chat, then delegate to base."""
         if event.message_id and event.source.chat_id:
             self._last_msg_id[event.source.chat_id] = event.message_id
+        self._record_msg_sender(event.message_id, event.source.user_id)
         await super().handle_message(event)
 
     def _load_seen_message_ids(self) -> None:
@@ -751,14 +790,29 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not isinstance(d, dict):
             return
         msg_id = str(d.get("id", ""))
-        if not msg_id or await self._is_duplicate_message(msg_id):
+        # Full-scope bots get an @ twice under one id, each in its own task. When the full event came
+        # first and is gated as a non-@, the @-event must still start the turn, not count as a
+        # duplicate, so the full event is marked here, before its first await.
+        if (event_type == GROUP_MESSAGE_CREATE and msg_id not in self._seen_message_ids
+                and self._requires_mention(str(d.get("group_openid", ""))) and not self._addresses_bot(event_type, d)):
+            self._gated_group_ids[msg_id] = str(d.get("group_openid", ""))
+            while len(self._gated_group_ids) > DEDUP_MAX_SIZE:
+                self._gated_group_ids.popitem(last=False)
+        gated = event_type == GROUP_AT_MESSAGE_CREATE and self._gated_group_ids.pop(msg_id, None)
+        if not msg_id or (not gated and await self._is_duplicate_message(msg_id)):
             logger.debug("[%s] Duplicate or missing message id: %s", self._log_tag, msg_id)
             return
         handler = self._INBOUND_HANDLERS.get(event_type)
-        if handler:
-            author = d.get("author") if isinstance(d.get("author"), dict) else {}
-            await getattr(self, handler)(
-                d, msg_id, str(d.get("content", "")).strip(), author, str(d.get("timestamp", "")))
+        if not handler:
+            return
+        author = d.get("author") if isinstance(d.get("author"), dict) else {}
+        content = str(d.get("content", "")).strip()
+        timestamp = str(d.get("timestamp", ""))
+        if event_type in {GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE}:
+            await self._handle_group_message(
+                d, msg_id, content, author, timestamp, event_type=event_type)
+            return
+        await getattr(self, handler)(d, msg_id, content, author, timestamp)
 
     # ── Inline-keyboard interactions (INTERACTION_CREATE) ──
 
@@ -981,16 +1035,90 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         await self._ingest(
             d, msg_id, content, attachments_raw, timestamp, verbose=True,
-            chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid, chat_type="dm")
+            chat_id=user_openid, qq_chat_type="c2c", user_id=user_openid,
+            user_name=str(author.get("username", "")).strip() or None, chat_type="dm")
 
-    async def _handle_group_message(self, d, msg_id, content, author, timestamp) -> None:
+    async def _handle_group_message(
+        self, d, msg_id, content, author, timestamp,
+        event_type: str = GROUP_AT_MESSAGE_CREATE,
+    ) -> None:
+        """Reply to an @, or to every group message when mention mode is off.
+
+        A non-@ in mention mode is not a turn. It is buffered and attached to
+        the next @ as ``channel_context``, leaving the trigger text itself
+        intact for slash commands. Only a sender core explicitly authorizes
+        adds to that context or uses it up; core still answers or refuses an @.
+        """
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
         if not group_openid or not self._is_group_allowed(group_openid, member):
             return
+        # Full-push mode delivers other bots' messages, and this bot's own replies, as
+        # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.
+        if author.get("bot"):
+            return
+        # Awaited before the gated-id check below, which must not be separated from the record.
+        authorized = (await authorization_ready(self)
+                      and self._is_sender_authorized(member, "group", group_openid) is True)
+        mentioned = self._addresses_bot(event_type, d)
+        if self._requires_mention(group_openid) and not mentioned:
+            if not d.get("mentions") and has_mention_tag(content):
+                await self._learn_own_openid(group_openid)
+                mentioned = self._addresses_bot(event_type, d)
+            if msg_id not in self._gated_group_ids:
+                return  # its @-event already claimed it while this task was waiting
+            if mentioned:
+                del self._gated_group_ids[msg_id]  # answered here, so its @-event is a duplicate
+        if self._requires_mention(group_openid) and not mentioned:
+            if authorized:
+                self._group_context.record(
+                    group_openid, sender=member, text=content, msg_id=msg_id,
+                    attachment_tag=summarize_attachments(d.get("attachments")))
+            logger.debug(
+                "[%s] Group %s: non-mention message %s (event=%s)",
+                self._log_tag, group_openid, "buffered" if authorized else "dropped, sender not authorized", event_type)
+            return
+        self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
+        text = (self._strip_at_mention(content, self._app_id, d, self._own_group_openids.get(group_openid, ""))
+                if mentioned else content)
+        # A slash command is answered by core without a model turn, so buffered lines
+        # would be dropped with it. Keep them for the next @ that starts a turn.
+        pending = self._group_context.drain(group_openid) if authorized and not text.startswith("/") else []
+        channel_context = GroupContextBuffer.format_context_block(pending) if pending else None
         await self._ingest(
-            d, msg_id, self._strip_at_mention(content), d.get("attachments"), timestamp,
-            chat_id=group_openid, qq_chat_type="group", user_id=member, chat_type="group")
+            d, msg_id, text, d.get("attachments"), timestamp,
+            chat_id=group_openid, qq_chat_type="group", user_id=member,
+            user_name=(str(author.get("member_nickname", "")).strip()
+                       or str(author.get("username", "")).strip() or None), chat_type="group",
+            channel_context=channel_context)
+
+    def _requires_mention(self, group_openid: str) -> bool:
+        return resolve_require_mention(
+            group_openid, global_default=self._group_require_mention,
+            per_group=self._group_mode_overrides,
+            runtime_overrides=self._group_mode_runtime_overrides)
+
+    def _addresses_bot(self, event_type: str, d: dict[str, Any]) -> bool:
+        own_openid = self._own_group_openids.get(str(d.get("group_openid", "")), "")
+        return detect_mentioned(event_type, d, str(d.get("content", "")), self._app_id, own_openid)
+
+    async def _learn_own_openid(self, group_openid: str) -> None:
+        """Ask QQ once per group for this bot's own ``member_openid``, the id an @ of it carries in ``content``."""
+        if group_openid in self._own_group_openids:
+            return
+        try:
+            state = await self._api_request("GET", self._rest_path("group", group_openid, "bot_state"))
+            own_openid = str(state.get("member_openid") or "")
+        except Exception as exc:
+            logger.warning("[%s] Group %s: cannot tell whether an @ is for this bot: %s", self._log_tag, group_openid, exc)
+            return
+        if own_openid:
+            self._own_group_openids[group_openid] = own_openid
+
+    def _set_group_mode_override(self, group_openid: str, require_mention: bool) -> None:
+        """In-memory mention gate for one group. Highest priority, not persisted."""
+        if group_openid:
+            self._group_mode_runtime_overrides[str(group_openid)] = bool(require_mention)
 
     async def _handle_guild_message(self, d, msg_id, content, author, timestamp) -> None:
         channel_id = str(d.get("channel_id", ""))
@@ -1022,12 +1150,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return
         await self._ingest(
             d, msg_id, content, d.get("attachments"), timestamp,
-            chat_id=guild_id, qq_chat_type="dm", user_id=author_id, chat_type="dm",
+            chat_id=guild_id, qq_chat_type="dm", user_id=author_id,
+            user_name=str(author.get("username", "")).strip() or None, chat_type="dm",
             is_bot=bool(author.get("bot")))
 
     _INBOUND_HANDLERS = {
         "C2C_MESSAGE_CREATE": "_handle_c2c_message",
         "GROUP_AT_MESSAGE_CREATE": "_handle_group_message",
+        "GROUP_MESSAGE_CREATE": "_handle_group_message",
         "GUILD_MESSAGE_CREATE": "_handle_guild_message",
         "GUILD_AT_MESSAGE_CREATE": "_handle_guild_message",
         "DIRECT_MESSAGE_CREATE": "_handle_dm_message"}
@@ -1041,9 +1171,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _ingest(
         self, d: dict[str, Any], msg_id: str, content: str, attachments: Any, timestamp: str, *,
-        chat_id: str, qq_chat_type: str, verbose: bool = False, **source_kwargs: Any) -> None:
+        chat_id: str, qq_chat_type: str, verbose: bool = False,
+        channel_context: Optional[str] = None, **source_kwargs: Any) -> None:
         """Shared inbound tail: fold attachment transcripts/file info and quoted context
-        into the text, drop empty events, remember the QQ chat kind and dispatch."""
+        into the text, drop empty events, remember the QQ chat kind and dispatch.
+
+        ``channel_context`` is prior group chatter for an @. It is not part of
+        ``text``, so a bare @ that only flushes that context still starts a turn.
+        """
         att = await self._process_attachments(attachments)
         text = content
         voice_transcripts = att["voice_transcripts"]
@@ -1056,11 +1191,19 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.info("[%s] After processing: images=%d, voice=%d", self._log_tag, len(image_urls), len(voice_transcripts))
 
         quoted = await self._process_quoted_context(d)
-        text = self._merge_quote_into(text, quoted["quote_block"])
+        # A slash command must start the text, so its quote rides in channel_context, which core
+        # prepends after command dispatch. Any other quote stays in the text: that is all core
+        # carries into a running turn, and a quote-only @ has no text of its own.
+        context = channel_context or ""
+        if text.startswith("/"):
+            if quoted["quote_block"]:
+                context = self._append_block(context, quoted["quote_block"])
+        else:
+            text = self._merge_quote_into(text, quoted["quote_block"])
         if quoted["image_urls"]:
             image_urls = image_urls + quoted["image_urls"]
             image_media_types = image_media_types + quoted["image_media_types"]
-        if not text.strip() and not image_urls:
+        if not text.strip() and not image_urls and not context:
             return
 
         changed = self._chat_type_map.pop(chat_id, None) != qq_chat_type
@@ -1069,6 +1212,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._save_chat_type_map()  # only write when it changed
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
+            channel_context=context or None,
             message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
             message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
             timestamp=self._parse_qq_timestamp(timestamp),
@@ -1684,8 +1828,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not content or not content.strip():
             return SendResult(success=True)
 
-        chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
         next_reply_to = self._metadata_reply_to(reply_to, metadata)
+        if (
+            self._at_sender
+            and self._markdown_support
+            and next_reply_to
+            and self._guess_chat_type(chat_id) == "group"
+        ):
+            sender_id = self._msg_id_to_sender.get(next_reply_to)
+            if sender_id and "<qqbot-at-user" not in content:
+                content = f'<qqbot-at-user id="{sender_id}" />\n{content}'
+
+        chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
 
         async def _send_one(chunk: str) -> SendResult:
             nonlocal next_reply_to
@@ -2128,8 +2282,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             pass
 
     @staticmethod
-    def _strip_at_mention(content: str) -> str:
-        return re.sub(r"^@\S+\s*", "", content.strip())
+    def _strip_at_mention(
+        content: str, app_id: str = "", payload: Optional[dict[str, Any]] = None, own_openid: str = "",
+    ) -> str:
+        """Drop the ``<@!id>`` tags that address this bot, or else a leading ``@name`` prefix."""
+        return strip_bot_mention(content, bot_mention_ids(payload or {}, app_id, own_openid))
 
     def _entry_matches(self, entries: list[str], target: str) -> bool:
         normalized_target = str(target).strip().lower()

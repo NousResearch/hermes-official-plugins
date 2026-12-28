@@ -25,6 +25,7 @@ def post(stream):
             if not stream:
                 message = json.loads(reply.read())
                 out({"type": "assistant", "message": message})
+                if os.environ.get("LOST_RESULT"): os._exit(9)
                 return True, ""
             got = False
             for raw in reply:
@@ -137,6 +138,14 @@ def test_an_unstreamed_retry_is_a_whole_answer(ask):
     assert answer.choices[0].message.content == "the paid answer"
     assert answer.usage.completion_tokens == 900
     assert ask.posts == [True, False]
+
+
+def test_an_unstreamed_answer_is_kept_when_claude_dies_before_its_result_line(ask):
+    """No message_stop follows an unstreamed answer, so nothing else says that native has passed it on."""
+    body = json.dumps(UNSTREAMED).encode()
+    broken = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+    answer = ask(broken, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body), LOST_RESULT="1")
+    assert answer.choices[0].message.content == "the paid answer" and ask.posts == [True, False]
 
 
 @pytest.mark.parametrize("mark", ["\u2028", "\u2029", "\x85"])

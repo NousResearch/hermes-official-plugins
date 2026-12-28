@@ -94,7 +94,7 @@ def _profile_cli(*args: str) -> subprocess.CompletedProcess:
     home = get_hermes_home()
     env = dict(os.environ, HERMES_HOME=str(home), HOME=str(Path.home()), USERPROFILE=str(Path.home()))
     argv = [sys.executable, "-P", "-m", "hermes_cli.main", "profile", *args]
-    return subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
+    return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, env=env)
 
 
 def _profile_home(profile: str) -> Optional[Path]:
@@ -780,9 +780,16 @@ def print_import_report(report: dict[str, Any], dry_run: bool, from_setup: bool 
             continue
         print(_color(f"  {label}:", col))
         for item in group_items:
-            tail = ("→ " + str(item.get("destination") or "").replace(str(Path.home()), "~")
-                    if status == "imported" else f" {item.get('reason', '')}")
+            destination = str(item.get("destination") or "").replace(str(Path.home()), "~")
+            if status != "imported":
+                tail = f" {item.get('reason', '')}"
+            elif item.get("kind") == "hooks":  # several hooks land on one list: name the hook too
+                tail = f"{item.get('source')} → {destination}"
+            else:
+                tail = f"→ {destination}"
             print(f"      {item.get('kind', 'unknown'):<22s} {tail}")
+            for note in item.get("notes") or ():
+                print(_color(f"          ⚠ {note}", "yellow"))
         print()
     if stripped := report.get("stripped_secrets"):
         print(_color("  ⚷ Secrets stripped (never imported):", "yellow"))

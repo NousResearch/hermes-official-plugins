@@ -94,6 +94,12 @@ def test_repeat_validates_state(client):
     assert client.calls == [("PUT", "/me/player/repeat", {"state": "track", "device_id": None}, None)]
 
 
+def test_missing_shuffle_state_does_not_disable_shuffle(client):
+    result = spotify_tools._handle_spotify_playback({"action": "set_shuffle", "device_id": "dev"})
+    assert client.calls == []
+    assert _error(result) == "state is required for action='set_shuffle'"
+
+
 def test_shuffle_accepts_boolean_like_state(client):
     spotify_tools._handle_spotify_playback({"action": "set_shuffle", "state": "on"})
     spotify_tools._handle_spotify_playback({"action": "set_shuffle", "state": False})
@@ -153,7 +159,7 @@ def test_search_validates_query_and_types(client):
 def test_search_builds_params_and_clamps(client):
     spotify_tools._handle_spotify_search({"query": " miles davis ", "types": ["TRACK", "artist"], "limit": 99})
     assert client.calls[-1] == ("GET", "/search", {
-        "q": "miles davis", "type": "track,artist", "limit": 50, "offset": 0,
+        "q": "miles davis", "type": "track,artist", "limit": 10, "offset": 0,
         "market": None, "include_external": None}, None)
 
 

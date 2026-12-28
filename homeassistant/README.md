@@ -161,7 +161,9 @@ platforms:
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |
 | `ws_heartbeat_seconds` | `30` | WebSocket ping interval. Raise it if your instance does not answer a ping in time (the adapter then reconnects in a loop); `0` turns the ping off |
 | `notification_id` | `hermes_agent` | Persistent-notification ID for agent replies; set to an empty string to create a new notification per reply |
-| `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); the destination is that platform's home channel |
+| `deliver` | `homeassistant` | Default cross-platform target for forwarded events (e.g. `whatsapp`, `telegram`); the destination is that platform's home channel unless `deliver_chat_id` is set |
+| `deliver_chat_id` | *(home channel)* | Chat on the `deliver` platform that gets the alerts instead of its home channel. Quote it: `"-1001234567890"` |
+| `deliver_thread_id` | *(none)* | Forum topic / thread in that chat (or in the home channel when `deliver_chat_id` is unset) |
 | `deliver_mode` | `broadcast` | `broadcast` = send the alert to the target chat; `session` = inject the event into that chat's session, so the agent reasons inside its own history (one turn per event) |
 
 #### Cross-platform delivery (`deliver`)
@@ -181,8 +183,14 @@ platforms:
         - sensor.front_door_battery
         - binary_sensor.motion_drive:
             deliver: telegram       # route this entity to Telegram instead
+            deliver_chat_id: "-1001234567890"   # optional: this chat, not the home channel
+            deliver_thread_id: "35"             # optional: this forum topic
             deliver_mode: session   # optional per-entry delivery mode
 ```
+
+An entry that sets `deliver`, `deliver_chat_id` or `deliver_thread_id` decides the whole destination:
+it does not take the chat or topic from a broader entry. An entry with an id but no `deliver` keeps the
+inherited platform.
 
 `deliver_mode: session` integrates with the target chat's agent session: the event is
 injected there with a source tag and an explicit silence contract, and the agent answers

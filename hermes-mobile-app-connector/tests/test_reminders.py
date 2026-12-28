@@ -69,6 +69,14 @@ def test_going_back_to_an_older_app_cancels_work_it_cannot_do(tmp_path):
     assert store.result(plain["id"])["status"] == "pending"
 
 
+@pytest.mark.parametrize("offset", ["+05:60", "-0461"])
+def test_reminder_rejects_out_of_range_offset_minutes(tmp_path, offset):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="due"):
+        store.request("reminders.create", {"title": "Milk", "due": f"2026-10-12T09:00:00{offset}"},
+                      idempotency_key="bad-offset")
+
+
 def test_reminder_updates_are_checked_writes(tmp_path):
     store = paired(tmp_path)
     with pytest.raises(bridge.BridgeError, match="idempotency_key"):

@@ -44,21 +44,20 @@ def opens_spy(monkeypatch):
     return observed
 
 
-def _fake_playwright(monkeypatch):
+def _fake_playwright(monkeypatch, domain=".google.com"):
     """Install a ``playwright.sync_api`` whose context mimics ``storage_state`` (plain open at umask)."""
 
     class _Context:
-        def new_page(self):
-            return types.SimpleNamespace(goto=lambda *a, **k: None)
+        def close(self):
+            pass
 
         def storage_state(self, path=None):
-            state = {"cookies": [{"name": "SID", "value": "secret"}], "origins": []}
+            state = {"cookies": [{"name": "SID", "domain": domain, "value": "secret"}], "origins": []}
             if path is not None:
                 Path(path).write_text(json.dumps(state), encoding="utf-8")
             return state
 
-    browser = types.SimpleNamespace(new_context=_Context, close=lambda: None)
-    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(launch=lambda **k: browser))
+    pw = types.SimpleNamespace(chromium=types.SimpleNamespace(launch_persistent_context=lambda *a, **k: _Context()))
 
     class _SyncPlaywright:
         def __enter__(self):
@@ -82,7 +81,8 @@ def _writers(home: Path, monkeypatch):
     node = NodeServer(token_path=home / "meetings" / "node_token.json")
     registry = NodeRegistry(path=home / "meetings" / "nodes.json")
     _fake_playwright(monkeypatch)
-    monkeypatch.setattr(meet_cli, "chromium_executable", lambda: None)
+    monkeypatch.setattr(meet_cli, "_sign_in_browser", lambda pw: "/bin/true")
+    monkeypatch.setattr(meet_cli, "_COOKIE_FLUSH_S", 0)
     monkeypatch.setattr("builtins.input", lambda *_: "")
     return [
         ("meet node token", node.ensure_token, node.token_path),
@@ -108,6 +108,30 @@ def test_every_credential_file_is_created_0600_before_any_byte_lands(monkeypatch
                 assert mode == _PRIVATE, f"{label}: temp file {path} created 0o{mode:o}, not 0600"
     finally:
         os.umask(old_umask)
+
+
+@pytest.mark.platforms("posix")
+def test_auth_signs_in_outside_automation_and_keeps_no_empty_session(monkeypatch):
+    """Google refuses a sign-in inside a Playwright-driven browser (#703): the window is a plain process,
+    and a window nobody signed in to must not replace a saved session."""
+    from google_meet_plugin import cli as meet_cli
+
+    started = []
+    real_popen = meet_cli.subprocess.Popen
+    monkeypatch.setattr(meet_cli.subprocess, "Popen", lambda argv, **kw: started.append(argv) or real_popen(["true"], **kw))
+    monkeypatch.setattr(meet_cli, "_sign_in_browser", lambda pw: "/usr/bin/google-chrome")
+    monkeypatch.setattr(meet_cli, "_COOKIE_FLUSH_S", 0)
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+
+    _fake_playwright(monkeypatch)
+    assert meet_cli._cmd_auth() == 0
+    saved = meet_cli._auth_state_path().read_bytes()
+    _fake_playwright(monkeypatch, domain="example.com")
+    assert meet_cli._cmd_auth() == 1
+
+    assert meet_cli._auth_state_path().read_bytes() == saved
+    assert not [a for argv in started for a in argv if "automation" in a or "remote-debugging" in a]
+    assert os.listdir(meet_cli._auth_state_path().parent) == ["auth.json"]  # no profile left behind
 
 
 @pytest.fixture

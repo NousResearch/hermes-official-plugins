@@ -132,7 +132,7 @@ Read off the code at this commit (paths are in this directory):
 
 | What | Goes to | Where in the code |
 |---|---|---|
-| The Meet URL, the guest name, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. The bot turns Chromium's fake camera off before joining and again once admitted, and in transcribe mode the fake microphone too, so the call sees no video and hears nothing; in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_mute_local_av`, `_ensure_mic_on` |
+| The Meet URL, the guest name, the join notice if you set one, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. The bot turns Chromium's fake camera off before joining and again once admitted, and in transcribe mode the fake microphone too, so the call sees no video and hears nothing; in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_mute_local_av`, `_ensure_mic_on` |
 | Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. `hermes meet join` on the CLI uses them automatically; the agent's `meet_join` tool joins as a guest by default and passes the local auth file path only when opted in with `use_saved_auth=true` (rejected for remote nodes; file contents are never sent to the model) | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (`use_saved_auth`) |
 | Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
 | Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
@@ -157,6 +157,38 @@ plugins:
 Leave it blank to use Meet's default. If the bot cannot select the requested language,
 `meet_status` reports `captionLanguageError` and the bot uses Meet's current language.
 
+## Joining with a Google account
+
+Google sometimes turns guests away before the host sees a knock (`leaveReason: denied`); no setting here can
+change that. A signed-in bot is the more reliable way in:
+
+```bash
+hermes meet auth        # needs a desktop; opens an ordinary Chrome (or Chromium) window with an empty profile
+```
+
+Sign in by hand, wait for your account page, then press Enter in the terminal. The session is saved to
+`workspace/meetings/auth.json` and the window's profile is deleted. `hermes meet join` uses it by itself; ask
+the agent to join with your saved Google account (`use_saved_auth=true`). The bot then appears as that account,
+so a separate Google account for it is a good idea.
+
+## Join notice
+
+The bot joins without telling anyone. To have it post one message in the meeting chat after it is let
+in, set the text (up to 500 characters) in the profile that runs Chromium; for a remote node, that is
+the node's Hermes profile.
+
+```yaml
+plugins:
+  entries:
+    google-meet:
+      settings:
+        join_notice: "Hi, this is a note-taking bot. It saves the live captions of this call."
+```
+
+Blank, the default, posts nothing. `meet_status` reports `joinNoticeAt` once the message shows in the
+chat, or `joinNoticeError` when the chat is off for guests or the message did not show up. The bot stays
+in the call either way and never posts the message twice.
+
 ## Known limitations
 
 - **Meet's UI is matched in English.** The bot opens Meet with `hl=en`; the waiting-room, caption,
@@ -171,7 +203,7 @@ Leave it blank to use Meet's default. If the bot cannot select the requested lan
 ## Safety
 
 - URL gate: only `https://meet.google.com/abc-defg-hij`, `/new`, `/lookup/<id>`.
-- No calendar scanning, no auto-dial, no auto-consent announcement.
+- No calendar scanning, no auto-dial. No automatic announcement unless you set a [join notice](#join-notice).
 - Node server uses bearer-token auth; no key exchange, no TLS termination
   built in — run it on a LAN or behind a reverse proxy you trust.
 - One active meeting per (gateway, node) pair. A second `meet_join` leaves the first.

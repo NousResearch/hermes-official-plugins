@@ -157,6 +157,10 @@ _LONE_CR_RE = re.compile(r"\r(?!\n)")
 _INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!`)(`+)(?!`)[^`\n|]+?(?<!`)\1(?!`)")
 # A pipe not escaped by a backslash (an even run of backslashes before it).
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+# A pipe right after two or more backslashes: the cell count above reads that pipe as unescaped, but
+# a table parser reads any pipe directly after a backslash as escaped, so the guard and the renderer
+# disagree on the column count and the client drops the extra cells.  Closed by refusing the card.
+_BACKSLASH_PIPE_RE = re.compile(r"(?<!\\)\\\\+\|")
 
 
 def _cell_count(row: str) -> int:
@@ -192,7 +196,7 @@ def _card_markup_ambiguous(text: str) -> bool:
     link reference definition, more tables than one markdown element holds or a row wider than its
     table, or a code fence run after a container prefix or left open.  Such a reply keeps the plain
     post/text path."""
-    if _LONE_CR_RE.search(text) or _card_markup_unrenderable(text):
+    if _LONE_CR_RE.search(text) or _BACKSLASH_PIPE_RE.search(text) or _card_markup_unrenderable(text):
         return True
     return bool(_LINK_REFERENCE_DEF_RE.search(text)) or _tables_ambiguous(text) or _code_segments(text) is None
 

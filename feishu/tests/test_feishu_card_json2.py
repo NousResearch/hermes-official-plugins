@@ -399,6 +399,9 @@ def test_raw_html_image_markdown_and_lone_cr_keep_the_plain_path():
         "# Report\n\nrun `x\n\n<!-- OVERDUE -->\n\nthen ` done",
         "# Report\n\n| a | b | c |\n|---|---|---|\n| `x | <!-- OVERDUE --> | y` |",
         "# Report\n\n```py OVERDUE\nprint(1)\n```",
+        # A pipe right after a backslash run: the guard counts cells by backslash pairs, the table
+        # parser treats any pipe after a backslash as escaped, so the last cell would be dropped.
+        "| Path | Size\\\\| Note |\n|---|---|\n| srv | 5 GB | OVERDUE |",
     ]
     for text in plain:
         on = _Chat()

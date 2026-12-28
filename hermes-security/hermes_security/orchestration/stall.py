@@ -12,7 +12,7 @@ packet plan.
 """
 from datetime import datetime, timezone
 
-from .next_step import STALE_DISPATCH_SECONDS, _covers
+from .next_step import is_live
 
 STALL_SECONDS = 15 * 60
 OPEN = {'created', 'running', 'awaiting_analysis', 'finalizing'}
@@ -29,20 +29,6 @@ def _parse(stamp):
         return datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
-
-
-def live_dispatch(dispatches, attempts, now):
-    """True while an unanswered dispatch could still answer (the ``next_step`` rule)."""
-    accepted_ids = [row['attempt_id'] for row in attempts if row.get('status') == 'accepted']
-    for row in dispatches:
-        if row.get('status') != 'running':
-            continue
-        if any(_covers(row['attempt_id'], attempt_id) for attempt_id in accepted_ids):
-            continue
-        started = _parse(row.get('dispatched_at'))
-        if started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS:
-            return True
-    return False
 
 
 def derive_idle(scan, last_event, dispatches, attempts, now):
@@ -62,11 +48,12 @@ def derive_idle(scan, last_event, dispatches, attempts, now):
     if 'snapshot_digest' in scan and not scan['snapshot_digest']:
         return {'since': since,
                 'why': scan.get('reason') or 'The target has no inventory snapshot; resume preparation before reviewing.'}
-    if live_dispatch(dispatches, attempts, now):
+    accepted_ids = [row['attempt_id'] for row in attempts if row.get('status') == 'accepted']
+    if any(is_live(row, accepted_ids, now) for row in dispatches):
         return None
     started = _parse(since)
     if started and (now - started).total_seconds() >= STALL_SECONDS:
-        return {'since': since, 'why': WAITING_ON['dispatch']}
+        return {'since': since, 'why': 'Nothing has happened for a while and no worker is running.'}
     return None
 
 

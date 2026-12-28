@@ -169,7 +169,7 @@ It is read for the active profile on every spawn, so it applies to the next requ
 hermes config set plugins.entries.claude-subscription-directsdk-experimental.settings.max_concurrent 6
 ```
 
-**Extra usage** (`extra_usage`, `allow` | `notify` | `ask` | `stop`, default `notify`). What a request does once Claude Code reports that this account has passed its plan limit and is drawing paid extra usage (#43). Claude Code sends that signal with every request (`rate_limit_event`: `isUsingOverage`, `resetsAt`); the policy keeps it in memory per process, per Claude login (the plan-limit history above is a separate, read-only record).
+**Extra usage** (`extra_usage`, `allow` | `notify` | `ask` | `stop`, default `notify`). What a request does once Claude Code reports that this account has passed its plan limit and is drawing paid extra usage (#43). Claude Code sends that signal with every request (`rate_limit_event`: `isUsingOverage`, `resetsAt`); the policy keeps it per Claude login, in memory. Under `ask` and `stop`, the profile's Hermes processes (gateway, Desktop, CLI, cron) share it through a small file per login in `plugin-data/claude-subscription-directsdk/extra-usage/`, so the limit one of them reaches stops the others too. The file holds percentages and times; its name is a one-way hash of the login. Other profiles keep their own. (The plan-limit history above is a separate, read-only record.)
 
 - `allow`: nothing changes.
 - `notify`: requests continue; one warning per limit window goes to the log (`hermes logs`).

@@ -84,6 +84,13 @@ def _run_as_on_a_machine_without_claude_code():
 _run_as_on_a_machine_without_claude_code()
 
 
+@pytest.fixture(autouse=True)
+def _no_extra_usage_state_from_an_earlier_test():
+    """The state a profile's processes share is on disk, in the one home the tests without a ``profile`` run in."""
+    shutil.rmtree(os.path.join(os.environ["HERMES_HOME"], "plugin-data", "claude-subscription-directsdk", "extra-usage"),
+                  ignore_errors=True)
+
+
 @pytest.fixture
 def profile(tmp_path, monkeypatch):
     import providers

@@ -9,6 +9,7 @@
                               ``profile_routes``/``profiles``, or the number shown
 ``/delegation <mode> --now``  save it AND apply it to this chat now
 ``/delegation preset [NAME] [--now]`` list/pick or select a saved model-route preset
+``/delegation --show``        print the saved mode and every route (as ``hermes delegation config --show``)
 
 Saving for the next session is the default because the mode is part of the chat's cached prompt: the
 ``delegate_task`` schema carries the mode's per-task choices (``option`` / ``profile``), and swapping it
@@ -39,7 +40,7 @@ _ALIASES = {
     "profile_routes": "profile_routes", "3": "profile_routes", "profiles": "profile_routes",
     "profile": "profile_routes",
 }
-USAGE = "/delegation [default | model_map | profile_routes] [--now]"
+USAGE = "/delegation [default | model_map | profile_routes] [--now] | /delegation --show"
 AskChoice = Callable[[str, list], Optional[str]]
 _WHEN = [{"value": "next", "label": "Next session (recommended)",
           "description": "Saved now; /new starts a chat that uses it. This chat keeps its prompt cache."},
@@ -144,6 +145,8 @@ def handle(raw_args: str = "", session_key: str = "", ask_choice: Optional[AskCh
     section = store.delegation_section()
     saved = store.current_mode(section)
     words = (raw_args or "").split()
+    if words == ["--show"]:
+        return store.describe(section)
     if words and words[0].lower() == "preset":
         return _preset(words[1:], section, session_key, ask_choice, api)
     mode, now, unknown = _parse(raw_args or "")

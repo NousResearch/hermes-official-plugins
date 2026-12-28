@@ -274,3 +274,15 @@ def test_without_core_api_a_refused_write_is_reported_not_raised(home, monkeypat
     monkeypatch.setattr("hermes_cli.config.get_managed_system", lambda: "nix")
     reply = str(_run("model_map"))
     assert "not switched" in reply.lower() and "nix" in reply.lower() and "backend" not in _saved(home)
+
+
+def test_show_prints_every_route_with_its_worker_role(home):
+    """``/delegation --show`` prints the routes as ``hermes delegation config --show`` does, a route's role included,
+    and changes nothing."""
+    checker = {"name": "checker", "description": "Fact-checks one claim.", "provider": "openrouter", "model": "m",
+               "toolsets": ["file"], "role": "project:fact-checker"}
+    _write(home, {"backend": "model_map", "backends": {"model_map": {"options": [*ROUTES, checker]}}})
+    before = _saved(home)
+    text = str(_run("--show"))
+    assert "openrouter · m · tools file · role project:fact-checker" in text and "fast" in text
+    assert _saved(home) == before

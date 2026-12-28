@@ -324,3 +324,18 @@ def test_route_instructions_and_toolset_cap_ride_the_route_and_degrade_on_an_old
                     provider.route_task(task, _config(options=[option]))
     warnings = [r.getMessage() for r in caplog.records if "does not support route" in r.getMessage()]
     assert len([w for w in warnings if "instructions" in w]) == 1 and len([w for w in warnings if "toolsets" in w]) == 1
+
+
+def test_route_role_rides_the_route_and_refuses_on_a_core_without_roles(provider, monkeypatch):
+    """A route's ``role`` reaches core's route verbatim (core resolves, approves and narrows it); on a core that
+    does not know roles the task is refused, never run without the role (a role can narrow tools)."""
+    from agent import delegation_provider as dp
+    checker = {"name": "checker", "description": "Fact-checks one claim.", "provider": "openrouter", "model": "m",
+               "role": "project:fact-checker"}
+    task = {"goal": "g", "index": 0, "option": "checker"}
+    monkeypatch.setattr(dp, "ROUTE_KEYS", dp.ROUTE_KEYS | {"role"})
+    assert provider.route_task(task, _config(options=[checker]))["role"] == "project:fact-checker"
+    assert "role" not in provider.route_task(task, _config(options=[{**checker, "role": " "}]))
+    monkeypatch.setattr(dp, "ROUTE_KEYS", dp.ROUTE_KEYS - {"role"})
+    with pytest.raises(dp.DelegationRouteError, match="worker role"):
+        provider.route_task(task, _config(options=[checker]))

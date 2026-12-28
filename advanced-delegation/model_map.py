@@ -63,8 +63,9 @@ PARAMETER = "option"
 #: Entry keys copied into the route (same meaning as the matching core route fields).
 ROUTE_FIELDS = ("provider", "model", "base_url", "api_key", "api_mode", "reasoning_effort", "service_tier")
 DAYBREAK_KEY = "daybreak"
-#: A route's standing instructions and toolset cap (core route keys ``instructions`` / ``toolsets``).
-PERSONA_FIELDS = ("instructions", "toolsets")
+#: A route's standing instructions, toolset cap and reviewed worker role (core route keys ``instructions`` /
+#: ``toolsets`` / ``role``; core resolves the role, checks its approval and narrows the cap again).
+PERSONA_FIELDS = ("instructions", "toolsets", "role")
 _warned: set[str] = set()
 
 
@@ -134,7 +135,7 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
         # instructions mean none (core reads them that way too); a malformed value still goes to core, which refuses.
         for key in PERSONA_FIELDS:
             value = entry.get(key)
-            if value is None or (key == "instructions" and isinstance(value, str) and not value.strip()):
+            if value is None or (key in ("instructions", "role") and isinstance(value, str) and not value.strip()):
                 continue
             route[key] = list(value) if isinstance(value, list) else value
         options[name] = {"description": _text(entry, "description"), "route": route,
@@ -198,6 +199,13 @@ def _fit_route_to_core(name: str, route: Mapping[str, Any]) -> dict[str, Any]:
         raise DelegationRouteError(
             f"Option {name!r} limits its tools (toolsets), which this Hermes does not support yet, so it is not run "
             f"with every tool. Update Hermes or pick another option.")
+    if "role" in route and "role" not in ROUTE_KEYS:
+        # A role can narrow the tools as well as brief the subagent, so dropping it could widen the subagent.
+        _warn_once("%s option %r: this Hermes does not support worker roles yet; tasks on it are refused rather "
+                   "than run without the role. Update Hermes or remove its role.", SETTINGS_PATH, name)
+        raise DelegationRouteError(
+            f"Option {name!r} names worker role {route['role']!r}, which this Hermes does not support yet, so it is "
+            f"not run without it. Update Hermes or pick another option.")
     if "instructions" in route and "instructions" not in ROUTE_KEYS:
         _warn_once("%s option %r: this Hermes does not support route instructions yet; its subagents start "
                    "without them. Update Hermes to use them.", SETTINGS_PATH, name)

@@ -1,8 +1,10 @@
 """Possible duplicates: wider detection, explicit same-bug-or-different verdicts, and the step that asks for them."""
+import random
+
 import pytest
 
 from hermes_security.domain.validate import public_problems, validate_worker_result
-from hermes_security.orchestration.reducer import conservation_check, possible_duplicates, reduce_candidates
+from hermes_security.orchestration.reducer import LIVE, _spans, conservation_check, possible_duplicates, reduce_candidates
 from test_next_step import attempt, derive, dispatch
 from test_schemas import worker
 
@@ -318,3 +320,78 @@ def test_a_malformed_maybe_duplicate_of_is_refused_with_an_echoable_path(value, 
     payload['candidates'][0].setdefault('provenance', {})['maybeDuplicateOf'] = value
     problems = public_problems(validate_worker_result(payload))
     assert problems and all(p.startswith(path + ':') for p in problems)
+
+
+def every_pair(rows, distinct=()):
+    """The reference: possible_duplicates as it was when it compared every pair of live candidates."""
+    live = [r for r in rows if r.get('evidenceState') in LIVE and r.get('locations')]
+    ids = [r.get('candidateId') or r.get('findingId') for r in live]
+    judged = {tuple(pair) for pair in distinct}
+    judged.update(tuple(sorted((cid, other))) for cid, r in zip(ids, live) for other in r.get('provenance', {}).get('distinctFrom') or [])
+    pairs = []
+    for i, a in enumerate(live):
+        for j, b in enumerate(live[i + 1:], i + 1):
+            if tuple(sorted((ids[i], ids[j]))) in judged:
+                continue
+            overlaps = [(pa, [max(sa, sb), min(ea, eb)]) for pa, sa, ea in _spans(a) for pb, sb, eb in _spans(b)
+                        if pa == pb and sa <= eb and sb <= ea]
+            if overlaps:
+                path, lines = min(overlaps, key=lambda o: (o[0] or '', o[1]))
+                pairs.append({'candidateIds': sorted([ids[i], ids[j]]), 'path': path, 'lines': lines})
+    return sorted(pairs, key=lambda p: (p['path'], p['lines'], p['candidateIds']))
+
+
+def random_rows(rng, paths):
+    ids = ['cand_%d' % n for n in range(rng.randint(2, 12))]   # fewer ids than rows: some repeat
+    rows = []
+    for _ in range(rng.randint(0, 16)):
+        locations = []
+        for _ in range(rng.choice([0, 1, 1, 2, 3, 5])):
+            start = rng.randint(0, 12)
+            place = {'path': rng.choice(paths), 'startLine': rng.choice([start, start, None]), 'endLine': start + rng.randint(0, 6),
+                     'role': rng.choice(['root_control', 'sink', 'caller', None])}
+            for key in ('path', 'startLine', 'endLine', 'role'):
+                if place[key] is None and rng.random() < .5 or key == 'endLine' and rng.random() < .2:
+                    del place[key]
+            locations.append(place)
+        made = {rng.choice(['candidateId', 'candidateId', 'findingId']): rng.choice(ids), 'locations': locations,
+                'evidenceState': rng.choice([*sorted(LIVE), *sorted(LIVE), 'rejected', 'inconclusive'])}
+        if rng.random() < .5:
+            made['provenance'] = {'distinctFrom': rng.choice([None, rng.sample(ids, 1), rng.sample(ids, 2)])}
+        rows.append(made)
+    return rows, [sorted(rng.sample(ids, 2)) for _ in range(rng.randint(0, 3))]
+
+
+def outcome(find, *args):
+    try:
+        return find(*args)
+    except TypeError:   # a pair without a path cannot be ordered against one that has it
+        return TypeError
+
+
+@pytest.mark.parametrize('paths', [['a.py', 'b.py', 'c.py', 'd.py', 'e.py', 'f.py'], ['a.py', ''], [None], [None, '', 'a.py']])
+def test_same_file_lookup_reports_exactly_what_comparing_every_pair_did(paths):
+    found = 0
+    for seed in range(1500):
+        rows, distinct = random_rows(random.Random(seed), paths)
+        expected = outcome(every_pair, rows, distinct)
+        assert outcome(possible_duplicates, rows, distinct) == expected, seed
+        found += bool(expected)
+    assert found > 200
+
+
+def test_candidates_in_different_files_are_never_compared():
+    compared = []
+
+    class Path(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            compared.append((str(self), str(other)))
+            return str.__eq__(self, other)
+
+    rows = [row('cand_%02d' % n, [loc(Path('f%02d.py' % n), 1, 9), loc(Path('g%02d.py' % n), 1, 9, 'sink')]) for n in range(40)]
+    rows.append(row('cand_twin', [loc(Path('f00.py'), 3, 4)]))
+    assert [p['candidateIds'] for p in possible_duplicates(rows)] == [['cand_00', 'cand_twin']]
+    # Inside the one pair that shares f00.py every span is still checked; no other pair is looked at.
+    assert {name for pair in compared for name in pair} <= {'f00.py', 'g00.py'}

@@ -1,7 +1,7 @@
 name: xchat
 label: X Chat (encrypted DMs)
 kind: platform
-version: 0.1.4
+version: 0.1.5
 description: >
   X Chat gateway adapter for Hermes Agent.
   Connects the agent to X's end-to-end encrypted direct messages via the
@@ -12,7 +12,8 @@ description: >
   arrive through a polling loop over the conversation-events endpoint, or
   live over the X Activity API stream when an app Bearer token is set (the
   poll then runs as a slow backstop); outbound replies are encrypted,
-  signed, and POSTed back.
+  signed, and POSTed back. Runs on Linux, macOS and x64 Windows; X publishes
+  no Windows ARM64 build of the Chat XDK, so use WSL2 there.
 
   One-time onboarding runs through `hermes xchat setup`: it stores the
   OAuth2 user token, shows which account Hermes will run as, adds that

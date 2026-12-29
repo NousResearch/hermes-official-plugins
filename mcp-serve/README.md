@@ -6,7 +6,7 @@
 
 Part of [Hermes Official Plugins](https://github.com/NousResearch/hermes-official-plugins). Formerly built into Hermes core as `hermes mcp serve`.
 
-Run Hermes as an MCP server. Any MCP client (Claude Code, Claude Desktop, Cursor, Codex, your own harness) launches `hermes mcp-serve` over stdio and gets your Hermes messaging conversations as tools: list and read conversations across Telegram, Discord, Slack, WhatsApp, Signal, Matrix and the rest, poll or wait for new messages, send messages, and see approval requests. With `--tools` it also gets Hermes' own web, vision, image generation, skills and text-to-speech tools.
+Run Hermes as an MCP server. Any MCP client (Claude Code, Claude Desktop, Cursor, Codex, your own harness) launches `hermes mcp-serve` over stdio and gets your Hermes messaging conversations as tools: list and read conversations across Telegram, Discord, Slack, WhatsApp, Signal, Matrix and the rest, poll or wait for new messages, and send messages. With `--tools` it also gets Hermes' own web, vision, image generation, skills and text-to-speech tools.
 
 ## Install
 
@@ -31,7 +31,7 @@ hermes plugins install NousResearch/hermes-official-plugins#mcp-serve
 
 Use `["-p", "<profile>", "mcp-serve"]` to serve another profile's conversations; the plugin must be installed in that profile too (`hermes -p <profile> plugins install mcp-serve`).
 
-**Coming from `hermes mcp serve`?** Change the client's `args` from `["mcp", "serve"]` to `["mcp-serve"]`. The ten tool names and existing parameters still work. On a Hermes without the old command, `hermes mcp serve` prints this new spelling and the install line.
+**Coming from `hermes mcp serve`?** Change the client's `args` from `["mcp", "serve"]` to `["mcp-serve"]`. The tool names and existing parameters still work, except `permissions_list_open` and `permissions_respond`, which were removed (see [Tools](#tools)). On a Hermes without the old command, `hermes mcp serve` prints this new spelling and the install line.
 
 ## Tools
 
@@ -44,9 +44,10 @@ Use `["-p", "<profile>", "mcp-serve"]` to serve another profile's conversations;
 | `events_poll` / `events_wait` | New messages since a cursor, which survives a restart; `events_wait` long-polls |
 | `messages_send` | Send to `platform:chat_id` (or a channel name), through Hermes' own send path |
 | `channels_list` | Targets you can send to |
-| `permissions_list_open` / `permissions_respond` | Approval requests seen during this session |
 
-Messages come from the profile's `state.db`. Events count from server start (history up to launch is baselined), but the `state.db` poll thread only runs once a client calls `events_poll` or `events_wait`, so a client that only reads, sends, answers approvals or uses `--tools` costs nothing while idle. Older history is read with `messages_read`. Reading needs no running gateway; `messages_send` does, since the platform connections live there.
+Messages come from the profile's `state.db`. Events count from server start (history up to launch is baselined), but the `state.db` poll thread only runs once a client calls `events_poll` or `events_wait`, so a client that only reads, sends or uses `--tools` costs nothing while idle. Older history is read with `messages_read`. Reading needs no running gateway; `messages_send` does, since the platform connections live there.
+
+Command approvals are answered in the chat that asked for them, not over MCP: the gateway keeps pending approvals in its own process, which this server cannot reach. The former `permissions_list_open` and `permissions_respond` tools always showed an empty list, so they were removed.
 
 ## Send attachments
 
@@ -99,7 +100,7 @@ Adds these Hermes tools next to the bridge, using this profile's configured prov
 { "command": "hermes", "args": ["mcp-serve", "--tools-only"] }
 ```
 
-Serves the same curated Hermes tool surface as `--tools` **instead of** the conversation bridge: no `messages_send`, no `permissions_*`, no conversation reads, and no `state.db` poller starts. Useful when a client should get Hermes' free web/vision/skills/TTS without the messaging-as-you surface. Everything under `--tools` above still applies (allowlist, no local files, profile choices, hooks, redaction).
+Serves the same curated Hermes tool surface as `--tools` **instead of** the conversation bridge: no `messages_send`, no conversation reads, and no `state.db` poller starts. Useful when a client should get Hermes' free web/vision/skills/TTS without the messaging-as-you surface. Everything under `--tools` above still applies (allowlist, no local files, profile choices, hooks, redaction).
 
 ## Options
 

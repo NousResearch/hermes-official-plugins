@@ -5,6 +5,19 @@ from pathlib import Path
 
 from push_plugin import load_push_adapter
 
+# The keys gateway/run_shutdown.py and run_notifications*.py send verbatim as lifecycle notices.
+LIFECYCLE_NOTICE_KEYS = ("gateway.shutdown.notice_shutdown", "gateway.shutdown.notice_restart",
+                         "gateway.startup.online", "gateway.startup.restarted")
+
+
+def _core_i18n():
+    """Hermes core's agent.i18n, or None where core is not importable."""
+    try:
+        from agent import i18n
+    except ImportError:
+        return None
+    return i18n
+
 
 class NotificationTextTests(unittest.TestCase):
     def setUp(self):
@@ -13,6 +26,11 @@ class NotificationTextTests(unittest.TestCase):
         self.adapter, _ = load_push_adapter(Path(directory.name))
         self.protected = []
         self.adapter.privacy.protect = lambda payload, key: self.protected.append(payload) or payload
+        # _build_payload persists unaddressed deliveries through _store_delivery; without this
+        # stub the suite writes push_delivery_* sessions into the running profile's session
+        # store every time the tests run inside a Hermes home.
+        self.adapter._store_delivery = lambda content, meta: \
+            {"session_id": "push_delivery_test", "source": "push"}
 
     def test_markup_goes_and_the_words_and_lines_stay(self):
         text = self.adapter._plain_notification_text(
@@ -42,6 +60,10 @@ class RoutineWrapperTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.adapter, _ = load_push_adapter(Path(directory.name))
+        # Same isolation as NotificationTextTests: keep test payloads out of the
+        # running profile's session store.
+        self.adapter._store_delivery = lambda content, meta: \
+            {"session_id": "push_delivery_test", "source": "push"}
 
     def wrapped(self, name, body, footer=True):
         text = f"Cronjob Response: {name}\n(job_id: d37d2cfcb38f)\n-------------\n\n{body}"
@@ -98,6 +120,47 @@ class AddressedKindTests(unittest.TestCase):
         payload = self.adapter._build_payload("Hi", metadata={"kind": "reply"})
         self.assertEqual(payload["hermes"]["kind"], "reply")
 
+
+class LifecycleNoticeCatalogTests(unittest.TestCase):
+    """A lifecycle notice is recognised by its whole text in core's own catalog, in every
+    language core ships; a report that merely starts like one is still a delivery."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.adapter, _ = load_push_adapter(Path(directory.name))
+        self.adapter._turn_session_env = lambda key: ""
+        self.stored = []
+        self.adapter._store_delivery = lambda content, meta: self.stored.append(content) or \
+            {"session_id": "push_delivery_x", "source": "push"}
+
+    def test_every_notice_in_every_language_is_system_and_never_stored(self):
+        i18n = _core_i18n()
+        if i18n is None:
+            self.skipTest("needs Hermes core's agent.i18n")
+        for lang in i18n.supported_languages():
+            for key in LIFECYCLE_NOTICE_KEYS:
+                with self.subTest(lang=lang, key=key):
+                    payload = self.adapter._build_payload(i18n.t(key, lang), chat_id="push")
+                    self.assertEqual(payload["kind"], "system")
+                    self.assertEqual(payload["hermes"]["kind"], "system")
+        self.assertEqual(self.stored, [])
+        # An ordinary report never pays for reading every language file.
+        self.adapter._lifecycle_notices.cache_clear()
+        self.adapter._build_payload("Nightly report: all green.", chat_id="push")
+        self.assertEqual(self.adapter._lifecycle_notices.cache_info().currsize, 0)
+
+    def test_reports_that_only_resemble_a_notice_are_stored_as_deliveries(self):
+        for text in ("♻️ 网关已上线，系统已稳定运行一周",
+                     "♻️ 网关已上线——补丁测试，可直接忽略。",
+                     "♻️ 网关已上线 30 天，流量报告如下。",
+                     "⚠️ Hermes 正在关闭闲置连接。"):
+            with self.subTest(text=text):
+                payload = self.adapter._build_payload(text, chat_id="push")
+                self.assertEqual(payload["kind"], "delivery")
+                self.assertEqual(payload["hermes"]["kind"], "delivery")
+                self.assertEqual(self.stored.pop(), text)
+        self.assertEqual(self.stored, [])
 
 if __name__ == "__main__":
     unittest.main()

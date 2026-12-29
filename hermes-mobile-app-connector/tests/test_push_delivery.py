@@ -168,7 +168,7 @@ class WebhookSilenceTests(unittest.TestCase):
                 self.end(platform, "")
         self.assertEqual(self.sent, [])
         self.end("webhook", "The build failed on main.")
-        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("reply", "The build failed on main.")])
+        self.assertEqual([(p["kind"], p["body"]) for p in self.sent], [("delivery", "The build failed on main.")])
 
 class EventLoopTests(unittest.TestCase):
     """An addressed message is built (session store reads and writes) off the gateway's event loop."""
@@ -224,6 +224,14 @@ class NotifyOutcomeTests(unittest.TestCase):
         self.assertIn("delivery failed", sent["error"])
         self.assertIn("delivery failed", standalone["error"])
 
+    def test_only_confirmed_sends_carry_delivery_evidence(self):
+        for answer in ({"status": "sent", "sent": 0}, {"status": "sent", "sent": True},
+                       {"status": "sent"}, {"status": "unknown", "sent": 1}, None):
+            with self.subTest(answer=answer):
+                for result in self.deliver(answer):
+                    self.assertTrue(result["success"])
+                    self.assertIsNone(result.get("raw_response"))
+
     def test_a_muted_filtered_or_duplicate_send_succeeds(self):
         for status in ["sent", "muted", "filtered", "skipped"]:
             with self.subTest(status=status):
@@ -233,6 +241,9 @@ class NotifyOutcomeTests(unittest.TestCase):
                                                      "pruned": 1, "filtered": 2, "preview": "private"})
                 self.assertTrue(sent["success"])
                 self.assertTrue(standalone["success"])
+                evidence = {"status": "sent", "sent": 1} if count else None
+                self.assertEqual(sent.get("raw_response"), evidence)
+                self.assertEqual(standalone.get("raw_response"), evidence)
                 expected = f"Push relay: status={status} sent={count} failed=0 pruned=1 filtered=2"
                 self.assertEqual([(r.levelname, r.getMessage()) for r in logs.records], [("INFO", expected)] * 2)
 
@@ -263,6 +274,180 @@ class BackgroundDeliveryTests(unittest.TestCase):
         self.assertIsNone(logs.records[0].exc_info)
         self.assertNotIn("secret-key", logs.output[0])
 
+
+class ConfigRelaySettingsTests(unittest.TestCase):
+    """Relay settings set only under ``platforms.push`` in config.yaml reach reply, approval and Live Activity hooks."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.adapter, self.constants = load_push_adapter(self.home)
+        self.secrets = {}
+        secret_mod = types.ModuleType("agent.secret_scope")
+        secret_mod.get_secret = lambda name, default=None: self.secrets.get(name, default)
+        self.addCleanup(self.adapter._on_unload)
+        patches = [
+            patch.dict(sys.modules, {"hermes_constants": self.constants,
+                                     "agent": types.ModuleType("agent"),
+                                     "agent.secret_scope": secret_mod}),
+            patch.dict("os.environ", {"HERMES_HOME": str(self.home)}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        # Drop any host gateway.platforms._shared so read_secret reads our stubbed scope.
+        saved_shared = sys.modules.pop("gateway.platforms._shared", None)
+        if saved_shared is not None:
+            self.addCleanup(sys.modules.__setitem__, "gateway.platforms._shared", saved_shared)
+
+    def _write_config(self, body):
+        (self.home / "config.yaml").write_text(body, encoding="utf-8")
+
+    def test_config_only_platforms_push_delivers_replies_approvals_and_live_activity(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-relay.example/\n"
+            "    install_key: config-install-key\n"
+        )
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-relay.example", "config-install-key"))
+        self.assertTrue(self.adapter.check_requirements())
+        self.assertEqual(self.adapter._env_enablement(), {"home_channel": {"chat_id": "device", "name": "Push"}})
+
+        posted = []
+        self.adapter._post_notify = lambda url, key, payload: posted.append((url, key, payload)) or (200, '{"status":"sent"}')
+
+        # Reply hook -> _deliver_in_background() with no explicit relay arg.
+        finish_turn(self.adapter, "sess-1", "All done.", "desktop")
+        # Approval hook -> _deliver_in_background() with no explicit relay arg.
+        self.adapter._SESSION_PROMPT_HOOKS = False
+        self.adapter._on_human_input_request(
+            kind="approval", request_id="r1", session_id="sess-1",
+            session_key="agent:main:local:dm:sess-1", platform="local", prompt="rm -rf build",
+        )
+        self.adapter._delivery_queue.join()
+        self.assertEqual(
+            [(url, key, payload["kind"]) for url, key, payload in posted],
+            [("https://config-relay.example", "config-install-key", "reply"),
+             ("https://config-relay.example", "config-install-key", "approval")],
+        )
+
+        # Live Activity hook -> tracker.begin(..., relay=_relay_settings()).
+        activity_posts = []
+        tracker = self.adapter.activity.Tracker(post=lambda relay, snap: activity_posts.append((relay, snap)))
+        tracker._kick = lambda: None
+        self.adapter._activity = lambda: tracker
+        self.adapter._activity_begin({"session_id": "sess-1", "platform": "ios", "turn_id": "t1"})
+        tracker.flush()
+        self.assertEqual([relay for relay, _ in activity_posts], [("https://config-relay.example", "config-install-key")])
+
+    def test_config_only_platforms_push_delivers_gateway_session_prompts(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-relay.example\n"
+            "    install_key: config-install-key\n"
+        )
+        env = {"HERMES_SESSION_PLATFORM": "local", "HERMES_SESSION_ID": "stored-1",
+               "HERMES_SESSION_KEY": "agent:main:local:dm:live-1", "HERMES_SESSION_PROFILE": "default"}
+        self.adapter._session_env = lambda name: env.get(name, "")
+        self.adapter._SESSION_PROMPT_HOOKS = True
+        posted = []
+        self.adapter._post_notify = lambda url, key, payload: posted.append((url, key, payload)) or (200, '{"status":"sent"}')
+        self.adapter._watch_prompts({"session_id": "stored-1", "platform": "desktop"})
+        self.adapter._on_session_prompt(
+            session_id="live-1", kind="approval", prompt_id="appr-1",
+            params={"command": "ls", "description": "List"},
+        )
+        self.adapter._delivery_queue.join()
+        self.assertEqual(
+            [(url, key, payload["kind"], payload["hermes"]["request_id"]) for url, key, payload in posted],
+            [("https://config-relay.example", "config-install-key", "approval", "appr-1")],
+        )
+
+    def test_platforms_push_precedence_partial_merge_and_standalone_fallback(self):
+        self._write_config(
+            "platforms:\n"
+            "  push:\n"
+            "    relay_url: https://config-wins.example/\n"
+            "    install_key: config-key\n"
+        )
+        self.secrets.update({
+            "HERMES_MOBILE_PUSH_RELAY_URL": "https://env.example/",
+            "HERMES_MOBILE_PUSH_INSTALL_KEY": "env-key",
+        })
+        # config.yaml wins over env; also works without gateway.config_loader.
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-wins.example", "config-key"))
+        with patch.dict(sys.modules, {"gateway.config_loader": None}):
+            self.assertEqual(self.adapter._relay_settings(), ("https://config-wins.example", "config-key"))
+
+        # Partial config.yaml (URL only) merges with env key.
+        self._write_config("platforms:\n  push:\n    relay_url: https://config-only-url.example\n")
+        self.assertEqual(self.adapter._relay_settings(), ("https://config-only-url.example", "env-key"))
+
+        # Malformed config.yaml fails closed to env without raising.
+        self._write_config("platforms: [unclosed\n")
+        self.assertEqual(self.adapter._relay_settings(), ("https://env.example", "env-key"))
+
+
+class DeliveryWorkerTests(unittest.TestCase):
+    """The delivery thread ends with its queue, so a plugin reload leaves none behind."""
+
+    def setUp(self):
+        self.sent = []
+        self.workers = []
+
+    def load_adapter(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        adapter, _ = load_push_adapter(Path(directory.name))
+        adapter._post_notify = self.post
+        return adapter
+
+    def post(self, relay_url, install_key, payload):
+        self.workers.append(threading.current_thread())
+        self.sent.append(payload["number"])
+        return 200, '{"sent": 1}'
+
+    def send(self, adapter, number):
+        adapter._deliver_in_background({"kind": "approval", "number": number}, relay=("https://relay.example", "key"))
+
+    def assert_workers_end(self):
+        for worker in set(self.workers):
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "the delivery thread is still running")
+
+    def test_repeated_reloads_leave_no_worker_behind(self):
+        for number in range(3):
+            adapter = self.load_adapter()
+            self.send(adapter, number)
+            adapter._delivery_queue.join()
+            adapter._on_unload()
+        self.assertEqual(self.sent, [0, 1, 2])
+        self.assert_workers_end()
+
+    def test_a_full_queue_still_goes_out_when_unload_meets_a_slow_post(self):
+        adapter = self.load_adapter()
+        posting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_post(*args):
+            posting.set()
+            release.wait(10)
+            return self.post(*args)
+        adapter._post_notify = slow_post
+        self.send(adapter, 0)
+        self.assertTrue(posting.wait(5))
+        last = adapter._delivery_queue.maxsize + 1
+        for number in range(1, last + 1):
+            self.send(adapter, number)
+        adapter._on_unload()
+        release.set()
+        adapter._delivery_queue.join()
+        self.assertEqual(self.sent, [0, *range(2, last + 1)], "only the oldest waiting one is dropped")
+        self.assertEqual(len(set(self.workers)), 1)
+        self.assert_workers_end()
 
 def _hermes_redactor():
     try:
@@ -310,7 +495,8 @@ class PreviewRedactionTests(unittest.TestCase):
 class HermesRedactionTests(unittest.TestCase):
     def test_hermes_redactor_masks_a_bearer_token_in_an_approval(self):
         adapter = load_module("adapter.py")
-        token = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        # Constructed at runtime so static secret scanners do not flag a fake test token (#761).
+        token = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
         body = adapter._approval_preview({"command": f"curl -H 'Authorization: Bearer {token}' https://api"})
         self.assertNotIn(token, body)
         self.assertIn("curl", body)
@@ -377,7 +563,7 @@ class RelayTransportTests(unittest.TestCase):
         sent = []
         response = unittest.mock.MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = b'{"status": "sent"}'
+        response.read1.side_effect = [b'{"status": "sent"}', b""]
         with patch.object(self.adapter.pairing, "open_relay_request", lambda request, timeout: sent.append(request) or response):
             self.assertEqual(self.adapter._post_notify("https://relay.example", "key", {"body": "Hi"}),
                              (200, '{"status": "sent"}'))
@@ -409,6 +595,21 @@ class RelayTransportTests(unittest.TestCase):
                 self.assertTrue(accepts("https://relay.example"))
                 self.assertFalse(accepts("http://relay.example"))
                 self.assertIn("https://", detail)
+
+    def test_the_install_key_is_declared_shareable_only_where_hermes_knows_it(self):
+        # One install key serves every profile of a multiplexed gateway, unlike a bot token.
+        registered = {}
+        context = types.SimpleNamespace(register_platform=lambda **kwargs: registered.update(kwargs))
+        entry = types.ModuleType("gateway.platform_registry")
+        for fields in [{"name": str}, {"name": str, "credential_exclusive": bool}]:
+            registered.clear()
+            entry.PlatformEntry = dataclasses.make_dataclass("PlatformEntry", list(fields.items()))
+            with self.subTest(fields=list(fields)), patch.dict(sys.modules, {"gateway.platform_registry": entry}):
+                self.adapter.register(context)
+                if "credential_exclusive" not in fields:
+                    self.assertNotIn("credential_exclusive", registered)
+                    continue
+                self.assertIs(registered["credential_exclusive"], False)
 
 
 def _gateway_stubs():

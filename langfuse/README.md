@@ -61,7 +61,8 @@ via `HERMES_LANGFUSE_MAX_CHARS`).
 Root traces carry `platform:<name>` and `trigger:cron|interactive` tags (cron runs also
 `cron-job:<job-id>`), and their metadata names the Hermes `profile` the turn ran for, so scheduled
 runs and profiles sharing one project can be filtered apart. Kanban worker turns also carry
-`kanban_task_id` / `kanban_run_id`, so a trace joins back to its board card.
+`kanban_task_id` / `kanban_run_id`, so a trace joins back to its board card, and a `kanban:<task-id>`
+tag, so a dashboard widget can group tokens or latency by card.
 
 Each profile traces into its own Langfuse **environment**, named after the profile (`default` for the
 default profile), so a multiplexed gateway's profiles no longer share one bucket. `HERMES_LANGFUSE_ENV`
@@ -84,6 +85,16 @@ hermes config set plugins.entries.langfuse.settings.host_label true
 
 In the Desktop app it is a switch on the plugin's page under **Settings → Plugins**. It is read every
 turn for the profile the turn runs for, so no restart is needed.
+
+### Slack channel label (opt-in)
+
+To filter traces by Slack channel, a profile can add the channel ID as a `slack_channel_id` metadata key
+on every observation of a turn sent in a channel, and of the subagents that turn spawns. Direct messages,
+group ones included, never get it. The ID goes to your Langfuse project, so it is off until you turn it on:
+
+```bash
+hermes config set plugins.entries.langfuse.settings.slack_channel_label true
+```
 
 ### End-user attribution (opt-in)
 
@@ -163,8 +174,11 @@ mode.
 | `full` | Raw content, truncated only. Explicit opt-in: traces will contain whatever passed through the conversation, including injected memory and file contents. |
 
 The active mode is recorded on every trace as `metadata.capture_mode`. `sanitized` is pattern-based
-defense in depth, not a DLP guarantee. For personal sessions or shared Langfuse projects, prefer
-`metadata`.
+defense in depth, not a DLP guarantee. It masks named secrets wherever they appear, with or without a
+link nearby (`password=...`, `token: ...`, `my password is ...`), and the credential arguments of
+`curl` (`-u`, `-b`) and the MySQL clients (`-p`). It does **not** catch a secret nothing names, such as a
+bare random token, and a `{"key": "..."}` field is masked only when its value looks generated. For
+personal sessions or shared Langfuse projects, prefer `metadata`.
 
 ## Disable or remove
 

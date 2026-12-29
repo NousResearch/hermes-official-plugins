@@ -34,7 +34,7 @@ from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
 from ._i18n import t
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
-    cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async,
+    cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async, t as gateway_t,
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
@@ -353,17 +353,18 @@ class TypingTicketCache:
 
     def __init__(self, ttl_seconds: float = 600.0):
         self._ttl_seconds = ttl_seconds
-        self._cache: dict[str, tuple[str, float]] = {}
+        self._cache: dict[str, tuple[str, float, float]] = {}
 
     def get(self, user_id: str) -> Optional[str]:
         entry = self._cache.get(user_id)
-        if entry and time.time() - entry[1] < self._ttl_seconds:
+        # The wall clock can be set back and the monotonic one stops while the machine sleeps: the older age counts.
+        if entry and max(time.monotonic() - entry[1], time.time() - entry[2]) < self._ttl_seconds:
             return entry[0]
         self._cache.pop(user_id, None)
         return None
 
     def set(self, user_id: str, ticket: str) -> None:
-        self._cache[user_id] = (ticket, time.time())
+        self._cache[user_id] = (ticket, time.monotonic(), time.time())
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:
@@ -608,7 +609,10 @@ async def _download_and_decrypt_media(
 
 
 def _walk_markdown_lines(content: str):
-    """Yield ``(rstripped line, is_fence, in_code_block)`` per line; ``in_code_block`` is the state *before* a fence toggles it."""
+    """Yield ``(line, is_fence, in_code_block)`` per line, preserving whitespace in code bodies.
+
+    ``in_code_block`` is the state before a fence toggles it.
+    """
     fence = ""
     for raw_line in content.splitlines():
         line = raw_line.rstrip()
@@ -616,7 +620,7 @@ def _walk_markdown_lines(content: str):
         if fence:
             # Only a bare run of the same marker, at least as long, closes the block.
             closing = stripped.startswith(fence) and not stripped.strip(fence[0])
-            yield line, closing, True
+            yield line if closing else raw_line, closing, True
             if closing:
                 fence = ""
         else:
@@ -790,6 +794,12 @@ def _cron_header(account_id: str, chat_id: str, ref_id: str) -> str:
     return lookup_marker(f"weixin:{chat_id}", ref_id, "cron_delivery") or ""
 
 
+def _quoted_message_id(ref: dict[str, Any]) -> str:
+    # A blank msg_id must not shadow a usable svr_id.
+    item = ref.get("message_item") or {}
+    return str(item.get("msg_id") or "").strip() or str(ref.get("svr_id") or "").strip()
+
+
 def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str = "", replies: Optional[_Replies] = None) -> str:
     """``[引用: …]`` prefix for one item's ``ref_msg``, or ``""`` when there is no quote.
 
@@ -803,12 +813,8 @@ def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str =
     ref = item.get("ref_msg") or {}
     ref_item = ref.get("message_item") or {}
     title = str(ref.get("title") or "").strip()
-    # Normalise both id candidates *before* choosing: a blank ``msg_id`` must not shadow a
-    # usable ``svr_id`` just because the whitelist runs first.
-    ref_id = next(
-        (c for c in (str(ref_item.get("msg_id") or "").strip(), str(ref.get("svr_id") or "").strip()) if c),
-        "",
-    )
+    ref_id = _quoted_message_id(ref)
+
     def render(body: str, prefix: str) -> str:
         # Core only draws the pointer when *both* reply_to_text and reply_to_message_id are set
         # (gateway/run_inbound.py `_prepend_inbound_reply_context`). A quote with no id therefore
@@ -853,6 +859,18 @@ def _quoted_prefix(item: dict[str, Any], *, account_id: str = "", chat_id: str =
         ref_item.get("type"), "yes" if ref_id else "no", "yes" if title else "no",
     )
     return f"[引用: msg {ref_id}]" if ref_id else "[引用: 内容不可用]"
+
+
+def _is_plaintext_approval_reply(item_list: list[dict[str, Any]], text: str) -> bool:
+    """True for a message that is only one of the words the gateway takes as an approval answer (English and the
+    active language). The gateway still decides what the answer does."""
+    if len(item_list) != 1 or item_list[0].get("type") != ITEM_TEXT or item_list[0].get("ref_msg"):
+        return False
+    words = {"👍", "👎"}
+    for choice in ("approve", "deny", "always", "session"):
+        key = f"approval.inputs.{choice}"
+        words.update(word.strip().lower() for raw in (gateway_t(key, lang="en"), gateway_t(key)) for word in raw.split(","))
+    return text.strip().lower() in words
 
 
 def _extract_text(item_list: list[dict[str, Any]], *, account_id: str = "", chat_id: str = "",
@@ -1338,11 +1356,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         text = _extract_text(item_list)
         words = text.split(maxsplit=1)
         is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
-        # Identical approval commands can answer different prompts. When creation time is
-        # unavailable, the delivery-ID check above is the only dedup for these commands.
-        created_at = message.get("create_time_ms") if is_approval_command else None
-        has_creation_time = type(created_at) is int and created_at > 0
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
+        is_approval_reply = (
+            _is_plaintext_approval_reply(item_list, text) and self._approval_pending(sender_id, chat_type, effective_chat_id))
+        # Identical approval answers can answer different prompts. When creation time is
+        # unavailable, the delivery-ID check above is the only dedup for them.
+        created_at = message.get("create_time_ms") if is_approval_command or is_approval_reply else None
+        has_creation_time = type(created_at) is int and created_at > 0
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
                 return
@@ -1357,16 +1377,25 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Secondary content-fingerprint dedup: upstream re-sends identical text under new message_ids.
         # Authorized traffic only: a DM rejected while the sender is still unpaired must not put its
         # text in the TTL cache, or the same text sent again after pairing is approved is dropped here.
-        if dm_approved and text and (not is_approval_command or has_creation_time):
+        if dm_approved and text:
             dedup_chat_id = sender_id if chat_type == "dm" else effective_chat_id
-            dedup_material = json.dumps(
-                [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created_at if has_creation_time else None,
-                 _inbound_media_refs(item_list)],
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            fingerprint = f"content:v2:{hashlib.md5(dedup_material.encode()).hexdigest()}"
-            if self._dedup.is_duplicate(fingerprint):
+
+            def _fingerprint(created: Optional[int]) -> str:
+                dedup_material = json.dumps(
+                    [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created,
+                     _inbound_media_refs(item_list),
+                     # Distinct quoted messages can render the same preview.
+                     [_quoted_message_id(item["ref_msg"]) for item in item_list if item.get("ref_msg")]],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                return f"content:v2:{hashlib.md5(dedup_material.encode()).hexdigest()}"
+
+            if is_approval_reply:
+                # Remember the bare text too: iLink's re-send of this answer may land after the prompt is gone.
+                self._dedup.is_duplicate(_fingerprint(None))
+            is_answer = is_approval_command or is_approval_reply
+            if (not is_answer or has_creation_time) and self._dedup.is_duplicate(_fingerprint(created_at if has_creation_time else None)):
                 logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
                 return
         if chat_type == "dm" and self._dm_policy == "pairing":
@@ -1439,10 +1468,16 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             source=source, raw_message=message, message_id=message_id or None, media_urls=media_paths,
             media_types=media_types, timestamp=datetime.now(), **voice_kwargs, **reply_kwargs)
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
-        if event.message_type == MessageType.TEXT:
+        if event.message_type == MessageType.TEXT and not is_approval_reply:
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
+
+    def _approval_pending(self, sender_id: str, chat_type: str, chat_id: str) -> bool:
+        """True while the agent run of this chat is blocked on an approval prompt."""
+        from tools.approval import has_blocking_approval  # lazy: keep adapter light
+        source = self.build_source(chat_id=chat_id, chat_type=chat_type, user_id=sender_id, user_name=sender_id)
+        return has_blocking_approval(self._event_session_key(MessageEvent(text="", source=source)))
 
     def _is_dm_sender_approved(self, sender_id: str, chat_id: str) -> bool:
         """Under pairing policy, True only when the gateway's own authorization check (allowlists, allow-all, the

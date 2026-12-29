@@ -78,7 +78,8 @@ _STATUS_FIELDS = (
     ("lastAudioOutAt", "last_audio_out_at", None), ("lastBargeInAt", "last_barge_in_at", None),
     ("leaveReason", "leave_reason", None), ("micState", "mic_state", None),
     ("captionLanguage", "caption_language", None), ("captionLanguageError", "caption_language_error", None),
-    ("captionError", "caption_error", None))
+    ("captionError", "caption_error", None),
+    ("joinNoticeAt", "join_notice_at", None), ("joinNoticeError", "join_notice_error", None))
 
 
 class _BotState:
@@ -387,6 +388,7 @@ def _config_from_env() -> _BotConfig:
         auth_state=env("HERMES_MEET_AUTH_STATE", "").strip(),
         guest_name=env("HERMES_MEET_GUEST_NAME", "Hermes Agent"),
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
+        join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
         realtime=env("HERMES_MEET_MODE", "transcribe").strip().lower() == "realtime",
         # HERMES_MEET_REALTIME_KEY is resolved by process_manager.start() via the parent's
@@ -513,6 +515,43 @@ def _set_caption_language(page, language: str) -> bool:
     return True
 
 
+_CHAT_BOX = 'textarea[aria-label*="message" i], div[contenteditable="true"][aria-label*="message" i]'
+_CHAT_MAX_CHARS = 500  # Meet's limit for one message
+
+
+def _post_join_notice(page, text: str) -> bool | None:
+    """Post *text* in the meeting chat. True: it shows in the chat; False: sent, but never seen there (do not
+    send it again); None: the chat box is not available (yet), nothing was sent. English only, like the rest."""
+    toggle = page.get_by_role("button", name="Chat with everyone", exact=False)
+    box = _visible(page.locator(_CHAT_BOX))
+    if box is None:  # clicking the toggle while the panel is open would close it
+        button = _visible(toggle)
+        if button is None or not _quiet(lambda: (button.click(timeout=3_000), True)):
+            return None
+        for _ in range(6):  # the panel slides in
+            time.sleep(0.5)
+            box = _visible(page.locator(_CHAT_BOX))
+            if box is not None:
+                break
+        else:
+            return None
+    if not _quiet(lambda: (box.fill(text, timeout=2_000), True)):
+        return None
+    _quiet(box.press, "Enter", timeout=2_000)
+    shown = False
+    for _ in range(10):
+        time.sleep(0.5)
+        # Sent: the box is empty again and the text is in the panel.
+        left = _quiet(box.evaluate, "el => (el.value ?? el.innerText).trim()")
+        if left == "" and _visible(page.get_by_text(text)) is not None:
+            shown = True
+            break
+    button = _visible(toggle)
+    if button is not None:
+        _quiet(button.click, timeout=2_000)  # close the panel again
+    return shown
+
+
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
     """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
     'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
@@ -586,6 +625,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     realtime = bool(rt.get("enabled"))
     language = getattr(cfg, "caption_language", "")
     language_attempts = 0
+    notice = " ".join(getattr(cfg, "join_notice", "").split())[:_CHAT_MAX_CHARS]
+    notice_attempts, next_notice = 0, 0.0
     captions_attempts = 0
     captions_clicked = False
     while not stop_flag["stop"]:
@@ -621,6 +662,17 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
                           leave_reason="denied")
                 return
+        if state.in_call and notice and now >= next_notice:
+            notice_attempts, next_notice = notice_attempts + 1, now + 10.0
+            posted = _quiet(_post_join_notice, page, notice)
+            if posted:
+                state.set(join_notice_at=now)
+            elif posted is False:
+                state.set(join_notice_error="Sent the join notice, but it did not show up in the meeting chat")
+            elif notice_attempts >= 3:
+                state.set(join_notice_error="Join notice not posted: the meeting chat is not available")
+            if posted is not None or notice_attempts >= 3:
+                notice = ""
         if state.in_call and (not state.captions_on or language) and (now - last_captions_check) > 5.0:
             last_captions_check = now
             captions = _enable_captions(page)
@@ -726,6 +778,7 @@ def run_bot() -> int:
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state
+    exit_details = {}
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(
@@ -737,7 +790,7 @@ def run_bot() -> int:
             try:
                 page.goto(_force_english_ui(cfg.url), wait_until="domcontentloaded", timeout=30_000)
             except Exception as e:
-                state.set(error=f"navigate failed: {e}", exited=True)
+                exit_details["error"] = f"navigate failed: {e}"
                 return 4
             _join(page, cfg, state, keep_mic=rt["enabled"])
             if not cfg.caption_language:
@@ -751,11 +804,12 @@ def run_bot() -> int:
             context.close()
             browser.close()
             _teardown_realtime(rt)
-            state.set(in_call=False, captioning=False, exited=True)
             return 0
     except Exception as e:
-        state.set(error=f"unhandled: {e}", exited=True)
+        exit_details["error"] = f"unhandled: {e}"
         return 1
+    finally:
+        state.set(in_call=False, captioning=False, lobby_waiting=False, exited=True, **exit_details)
 
 
 def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:

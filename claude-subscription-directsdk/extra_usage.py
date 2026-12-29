@@ -1,6 +1,9 @@
 """Extra-usage policy (#43): what a turn does when the Claude account has spilled past its plan limits
 into paid extra usage. Per profile (`extra_usage` setting), state in memory per process, keyed by the
-account a child signs in with. Nothing is written to disk.
+account a child signs in with. Under ``ask``/``stop`` the profile's processes (gateway, Desktop, CLI, cron)
+also tell each other: a small file per login, named by a one-way hash (#398). Another process's answer only
+makes this one ask Claude Code again (a free usage check). It never stands in for the check, since the plan can fill up
+or another account can sign in to the same folder in between.
 
 Modes: ``allow`` (do nothing), ``notify`` (default: warn once per limit window when native reports
 ``isUsingOverage``), ``ask`` (refuse until the user allows this window), ``stop`` (refuse until the
@@ -9,9 +12,11 @@ the next one. Under ``ask``/``stop`` a check that cannot tell refuses too.
 """
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -36,6 +41,8 @@ _TIMED_OUT = "did not answer in time"  # directsdk_setup._ask_usage's reason for
 _lock = threading.Lock()
 _state = {}  # account key -> cached observation & evaluated policy state
 _notified = set()  # (account key, resets_at) already warned about
+_FIELDS = {"using_overage", "raw_using", "resets_at", "observed_at", "until", "window", "raw_window", "overage_allowed",
+           "windows", "full_snapshot", "threshold"}  # of one _state entry
 _windows = {}  # account key -> (epoch seen, the last event's plan windows); shown by /usage only, never a policy input
 # Account-wide plan windows, by the name core's credential pool reads (``anthropic-ratelimit-unified-
 # representative-claim``); get_usage names them by kind.
@@ -123,6 +130,55 @@ def _record(key, using, resets_at, now=None, window=None, *,
         }
 
 
+def _shared_path(key):
+    """Where this profile's processes share the login's answer, or None when Hermes' home is unavailable."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        return None
+    home = get_hermes_home()
+    # Never bring back a deleted profile's home.
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] + ".json"
+    return home / "plugin-data" / "claude-subscription-directsdk" / "extra-usage" / name if home.is_dir() else None
+
+
+def share(key, setting):
+    """Publish this process's answer for the login. Best effort: without the file each process learns on its own."""
+    path = _shared_path(key) if setting is not None and mode(setting) in ("ask", "stop") else None
+    with _lock:
+        known = _state.get(key)
+    if path is None or known is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.stem, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(known, handle)
+            os.replace(temp, path)
+        except BaseException:
+            os.unlink(temp)
+            raise
+    except OSError as error:
+        logger.debug("claude-subscription-directsdk: extra-usage state not shared: %s", error)
+
+
+def _adopt_shared(key):
+    """Take over a refusal another of the profile's processes published, or its end, when it is newer than this
+    process's own answer. It is marked ``unverified``: ``admit`` asks Claude Code before acting on it."""
+    path = _shared_path(key)
+    try:
+        shared = json.loads(path.read_text(encoding="utf-8")) if path else None
+        newer = isinstance(shared, dict) and shared.keys() == _FIELDS and shared["observed_at"] <= time.time()
+        with _lock:
+            own = _state.get(key, {})
+            if newer and shared["observed_at"] > own.get("observed_at", 0) \
+                    and (shared["using_overage"] or own.get("using_overage")):
+                _state[key] = {**shared, "unverified": True}
+    except (OSError, ValueError, TypeError):
+        pass  # none yet, or not one of ours
+
+
 def _standing(key):
     """The account's recorded spill while its limit has not reset, else None."""
     with _lock:
@@ -148,10 +204,14 @@ def observe(key, summary, setting=None):
     using = raw_using
     if not using and enforcing_reserve and overage_allowed:
         using = threshold < 100 and used is not None and used >= threshold
-    if not using and enforcing_reserve and _standing(key):
-        return  # a turn sent before the limit was reached: it must not lift the refusal
+    if enforcing_reserve and not using:
+        _adopt_shared(key)
+        if _standing(key):
+            return  # a turn sent before the limit was reached: it must not lift the refusal
     _record(key, using, resets_at, window=window, raw_using=raw_using,
             overage_allowed=overage_allowed, windows=windows, full_snapshot=False, threshold=threshold)
+    if using:
+        share(key, setting)
     if not raw_using or setting is None or mode(setting) != "notify":
         return
     with _lock:
@@ -221,6 +281,7 @@ def _any_limit_full(limits):
 def observe_usage(key, limits, threshold=100.0):
     """Feed a ``get_usage`` ``rate_limits`` body and return ``(using_overage, resets_at)``: spilling means extra
     usage is on and an account-wide plan window is full. ``threshold`` below 100 stops before the wall (#398)."""
+    _adopt_shared(key)  # so a refusal another process holds is weighed below, not overwritten
     extra = limits.get("extra_usage") if isinstance(limits.get("extra_usage"), dict) else {}
     windows = []
     for entry in limits.get("limits") if isinstance(limits.get("limits"), list) else ():
@@ -235,6 +296,8 @@ def observe_usage(key, limits, threshold=100.0):
     using, resets_at, window = _spilling_window(windows, overage_allowed, threshold)
     known = _standing(key) if overage_allowed and not using else None
     if known and _any_limit_full(limits):
+        with _lock:
+            _state[key] = {name: known[name] for name in _FIELDS} | {"observed_at": time.time()}
         return True, known["resets_at"]  # spilling on one model's own limit, which the account-wide windows do not show
     _record(key, using, resets_at, window=window, raw_using=False,
             overage_allowed=overage_allowed, windows=windows, full_snapshot=True, threshold=threshold)
@@ -285,10 +348,11 @@ def admit(key, setting, probe):
     if current == "ask" and allowed and allowed > now:
         return
     reserve = reserve_percent(setting)
+    _adopt_shared(key)
     with _lock:
         known = _state.get(key)
     decision = None
-    if known is not None:
+    if known is not None and not known.get("unverified"):
         candidate = _evaluate_cached(known, reserve)
         if candidate is not None:
             observed_at = known.get("observed_at")
@@ -310,6 +374,7 @@ def admit(key, setting, probe):
                 f"again, or run `hermes config set plugins.entries.{PLUGIN_ID}.settings.{MODE_SETTING} notify` to "
                 f"send without this check.")
         observe_usage(key, limits, threshold=reserve)
+        share(key, setting)
         with _lock:
             known = _state[key]
         using, resets_at, window = known["using_overage"], known["resets_at"], known["window"]

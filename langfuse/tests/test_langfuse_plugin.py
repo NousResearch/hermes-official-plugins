@@ -1252,6 +1252,26 @@ class TestCostTotal:
         sys.modules.pop("langfuse_plugin", None)
         return importlib.import_module("langfuse_plugin")
 
+    def test_mixed_cache_write_tiers_match_total(self):
+        from agent.usage_pricing import CostResult
+
+        if not hasattr(CostResult, "breakdown"):
+            pytest.skip("core predates per-kind usage charges")
+        details, costs = self._fresh_plugin()._usage_and_cost(
+            {"model": "claude-sonnet-4-6"}, provider="anthropic", api_mode="anthropic_messages",
+            model="claude-sonnet-4-6", base_url="",
+            usage={
+                "input_tokens": 1000,
+                "output_tokens": 500,
+                "cache_write_tokens": 3000,
+                "cache_write_by_ttl": [["5m", 1000], ["1h", 2000]],
+            },
+        )
+
+        assert details["cache_creation_input_tokens"] == 3000
+        assert costs["cache_creation_input_tokens"] == pytest.approx(0.01575)
+        assert costs["total"] == pytest.approx(0.02625)
+
     def test_response_path_totals_the_breakdown(self):
         mod = self._fresh_plugin()
 
@@ -1492,6 +1512,114 @@ class TestCaptureModes:
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert self._exported_tool_output(mod, monkeypatch, json.dumps({"output": json.dumps(inner)}))["output"] == inner
 
+    @pytest.mark.parametrize(("args", "exported"), [
+        ({"credentials": {"account": "prod", "blob": "opaque-value-1"}, "token": ["opaque-value-2"], "user": "alice"},
+         {"credentials": "[REDACTED]", "token": "[REDACTED]", "user": "alice"}),
+        ({"headers": {"X-Api-Key": "opaque-value-3"}},
+         {"headers": {"X-Api-Key": "[REDACTED]"}}),
+        ({"url": "https://x.test", "body": '{"token": ["opaque-value-5"]}'},
+         {"url": "https://x.test", "body": {"token": "[REDACTED]"}}),
+        # The text mask alone breaks this one's JSON.
+        ({"argv": ["cmd", "--token", "opaque-value-6"], "credentials": ["opaque-value-7"]},
+         {"argv": ["cmd", "--token", "[REDACTED]"], "credentials": "[REDACTED]"}),
+    ])
+    def test_sanitized_mode_masks_structured_secrets_in_every_copy_of_tool_arguments(self, monkeypatch, args, exported):
+        """The same arguments leave in the generation output, the tool input, a subagent's tool history
+        and Anthropic content blocks; ``full`` keeps the raw string."""
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        raw = json.dumps(args)
+        started, ended = [], []
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
+        monkeypatch.setattr(mod, "_start_child_observation", lambda state, **kw: started.append(kw))
+        monkeypatch.setattr(mod, "_end_observation", lambda obs, **kw: ended.append(kw))
+        mod._TRACE_STATE[mod._trace_key("s", "s", turn_id="t")] = mod.TraceState(
+            trace_id="t", root_span=None, subagents={"kid": object()})
+
+        call = SimpleNamespace(id="c", type="function", function=SimpleNamespace(name="x", arguments=raw))
+        assert mod._serialize_tool_call(call)["function"]["arguments"] == exported
+        mod.on_pre_tool_call(tool_name="x", args=args, task_id="s", session_id="s", turn_id="t")
+        assert started[0]["input_value"] == exported
+        mod.on_subagent_stop(parent_turn_id="t", child_session_id="kid", tool_call_history=[{"arguments": raw}])
+        assert ended[0]["metadata"]["tool_calls"] == [{"arguments": exported}]
+        block = {"type": "tool_use", "name": "x", "input": args}
+        assert mod._serialize_message({"role": "assistant", "content": [block]})["content"][0]["input"] == exported
+
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        assert mod._serialize_tool_call(call)["arguments"] == raw
+
+    @pytest.mark.parametrize(("text", "secret"), [
+        ("text password=MySecretPass99 more", "MySecretPass99"),
+        ("text passwd=MySecretPass99 more", "MySecretPass99"),
+        ("text pwd=MySecretPass99 more", "MySecretPass99"),
+        ("text secret=MySecretVal99 more", "MySecretVal99"),
+        ("text token=MySecretTok99 more", "MySecretTok99"),
+        ("text key=Zq7Fake9Value3Xy more", "Zq7Fake9Value3Xy"),
+        ("text apikey=MyApiKeyVal99 more", "MyApiKeyVal99"),
+        ('text password="my secret pass 99" more', "my secret pass 99"),
+        ("text password='my secret pass 99' more", "my secret pass 99"),
+        ('{"command": "password=MySecretPass99 ./run.sh"}', "MySecretPass99"),
+        ('{"msg": "password=\\"MySecretPass99\\""}', "MySecretPass99"),
+        ('{"key": "Zq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
+        ("the token: Zq7Fake9Value3Xy", "Zq7Fake9Value3Xy"),
+        ("my password is hunter22 ok", "hunter22"),
+        ("curl -u user:Zq7Fake9Value3Xy https://example.com", "Zq7Fake9Value3Xy"),
+        ("curl https://example.com -b 'session=Zq7Fake9Value3Xy; a=b'", "Zq7Fake9Value3Xy"),
+        ('{"command": "mysql -u root -pZq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
+        ("see https://example.com api_key=UrlCoexistVal99 more", "UrlCoexistVal99"),
+        ("https://example.com,api_key=UrlCommaVal99", "UrlCommaVal99"),
+        ("https://example.com;api_key=UrlSemiVal99", "UrlSemiVal99"),
+        ("https://example.com\npassword=UrlCoexistPass99", "UrlCoexistPass99"),
+        ("https://example.com\ndb_password=UrlCoexistDb99", "UrlCoexistDb99"),
+        ("https://example.com\nclient_secret=UrlCoexistSec99", "UrlCoexistSec99"),
+        ("https://example.com\naccess_token=UrlCoexistTok99", "UrlCoexistTok99"),
+        ("https://example.com\nspring.datasource.password=UrlCoexistSpring99", "UrlCoexistSpring99"),
+        ('https://example.com\npassword = "UrlCoexistSpaced99"', "UrlCoexistSpaced99"),
+        ("https://example.com\npassword: UrlCoexistYaml99", "UrlCoexistYaml99"),
+        ("https://example.com\n12|  password: UrlCoexistGutter99", "UrlCoexistGutter99"),
+        ("see https://example.com/v1?api_key=UrlQuerySecret99&page=2 api_key=InlineSecret88", "InlineSecret88"),
+    ])
+    def test_sanitized_mode_masks_named_secrets_anywhere_in_text(self, monkeypatch, text, secret):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        out = mod._capture_content(text)
+        assert secret not in out and "UrlQuerySecret99" not in out, out
+        assert ("https://example.com" in out) == ("https://example.com" in text), out
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
+        assert mod._capture_content(text) == text
+
+    @pytest.mark.parametrize("text", [
+        "sorted(items, key=len)",
+        "sorted(items, key=str)",
+        "sorted(items, key=lambda x: x[1])",
+        "sorted(items, key=itemgetter(0))",
+        "sorted(items, key=operator.itemgetter)",
+        "sorted(items, key=getSortOrder)",
+        "login(password=password, token=token)",
+        "call(token=self.token, password=cfg.password)",
+        "max_tokens=4096",
+        "token_url=https://auth.example.com/token",
+        "app.token.url=https://auth.example.com/token",
+        "text password=true more",
+        "text password=none more",
+        'text password="" more',
+        "text password=$PASSWORD more",
+        "text password=<your-key> more",
+        'text api_key=os.getenv("API_KEY") more',
+        "text auth=oauth more",
+        "PWD=/home/alice/project",
+        'The fields "password=" and "token=" are required.',
+        "https://example.com/docs",
+        '{"key": "user_id_2024_q3"}',
+        "the token: is missing, password is required",
+        "curl -u $USER:$TOKEN -b cookies.txt https://example.com",
+        "docker run --name mysql -p3306:3306 mysql; mysql -u root -p mydb",
+    ])
+    def test_sanitized_mode_preserves_benign_assignments_and_code(self, monkeypatch, text):
+        mod = self._fresh_plugin()
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "sanitized")
+        assert mod._capture_content(text) == text
+
 
 # ---------------------------------------------------------------------------
 # api_request_error hook
@@ -1525,6 +1653,22 @@ class TestApiRequestErrorHook:
         state.generations[gen_key] = gen
         mod._TRACE_STATE[task_key] = state
         return gen, root
+
+    def test_turn_response_ends_root_after_tool_generation(self, monkeypatch):
+        mod = self._fresh_plugin()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: object())
+        turn = dict(task_id="t", session_id="s", turn_id="s:t:turn1")
+        key = mod._trace_key(**turn)
+        gen, root = self._seed_state(mod, key)
+
+        mod.on_post_llm_call(**turn, api_call_count=1, api_request_id="req",
+                             assistant_tool_call_count=1)
+        assert gen.ended and not root.ended
+
+        # The turn finalizer supplies a response, not another API call number.
+        mod.on_post_llm_call(**turn, assistant_response="Stopped at the iteration limit")
+        assert root.ended
+        assert key not in mod._TRACE_STATE
 
     def test_retryable_error_closes_generation_keeps_turn(self, monkeypatch):
         mod = self._fresh_plugin()
@@ -1609,6 +1753,7 @@ class TestApiRequestErrorHook:
         gen, root = self._seed_state(mod, task_key)
         tool, _ = self._seed_state(mod, "unused")
         mod._TRACE_STATE[task_key].tools["call_1"] = tool
+        mod._TRACE_STATE[task_key].session_id = "s"
 
         # An interrupted turn never reaches post_llm_call; the session boundary closes it.
         mod.on_session_finalize(session_id="s", reason="session_boundary")
@@ -1667,6 +1812,7 @@ class TestSessionFinalizeHook:
 
         s1, r1 = self._state(mod)
         s2, r2 = self._state(mod)
+        s1.session_id, s2.session_id = "sess-a", "sess-b"
         mod._TRACE_STATE["session:sess-a:turn:1"] = s1
         mod._TRACE_STATE["session:sess-b:turn:1"] = s2
 
@@ -1677,6 +1823,84 @@ class TestSessionFinalizeHook:
         assert r1.ended is True
         assert r2.ended is False
         assert not flushes  # session rotation must not wait for network export
+
+    @pytest.mark.parametrize(("ending_id", "live_id"), [
+        ("user-1", "user-10"),
+        ("team", "team:alice"),
+        ("team", "team:turn:2"),
+    ])
+    def test_finalize_does_not_close_prefix_colliding_sessions(self, monkeypatch, ending_id, live_id):
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        roots = []
+        client = MagicMock()
+        client.create_trace_id.side_effect = lambda seed="": f"trace-{seed}"
+        client.start_observation.side_effect = lambda **kw: (roots.append(MagicMock()), roots[-1])[1]
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        mod._TRACE_STATE.clear()
+
+        def request(sid: str, call_n: int):
+            mod.on_pre_llm_request(
+                task_id=sid, session_id=sid, turn_id=f"{sid}:t1", api_call_count=call_n,
+                messages=[{"role": "user", "content": "hi"}], model="m",
+            )
+
+        request(ending_id, 1)
+        request(live_id, 1)
+        live_root = roots[1]
+        live_gen = live_root.start_observation.return_value
+
+        mod.on_session_finalize(session_id=ending_id, task_id=ending_id, turn_id=f"{ending_id}:t1")
+
+        assert roots[0].end.called is True
+        assert live_root.end.called is False
+        gen_errors = [c.kwargs for c in live_gen.update.call_args_list if c.kwargs.get("level") == "ERROR"]
+        assert gen_errors == []
+
+        # Subsequent LLM request in the still-live turn must reuse the existing root.
+        request(live_id, 2)
+        assert len(roots) == 2
+
+    def test_finalize_does_not_close_fork_sharing_session_with_different_task_id(self, monkeypatch):
+        """Background forks (e.g. /btw, background review) share the parent's session_id under
+        their own task_id; finalizing the parent session must leave the fork's trace open."""
+        from unittest.mock import MagicMock
+
+        mod = self._fresh_plugin()
+        roots = []
+        client = MagicMock()
+        client.create_trace_id.side_effect = lambda seed="": f"trace-{seed}"
+        client.start_observation.side_effect = lambda **kw: (roots.append(MagicMock()), roots[-1])[1]
+        monkeypatch.setattr(mod, "_LANGFUSE_CLIENT", client)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+        mod._TRACE_STATE.clear()
+
+        mod.on_pre_llm_request(
+            task_id="sess-parent", session_id="sess-parent", turn_id="sess-parent:t1", api_call_count=1,
+            messages=[{"role": "user", "content": "hi"}], model="m",
+        )
+        mod.on_pre_llm_request(
+            task_id="fork-uuid-1", session_id="sess-parent", turn_id="fork-uuid-1:t1", api_call_count=1,
+            messages=[{"role": "user", "content": "btw"}], model="m",
+        )
+        fg_root, fork_root = roots[0], roots[1]
+        fork_gen = fork_root.start_observation.return_value
+
+        mod.on_session_finalize(session_id="sess-parent", task_id="sess-parent", turn_id="sess-parent:t1")
+
+        assert fg_root.end.called is True
+        assert fork_root.end.called is False
+        gen_errors = [c.kwargs for c in fork_gen.update.call_args_list if c.kwargs.get("level") == "ERROR"]
+        assert gen_errors == []
+
+        # Subsequent LLM request in the fork must reuse its existing root, not open a duplicate.
+        mod.on_pre_llm_request(
+            task_id="fork-uuid-1", session_id="sess-parent", turn_id="fork-uuid-1:t1", api_call_count=2,
+            messages=[{"role": "user", "content": "btw"}], model="m",
+        )
+        assert len(roots) == 2
 
     def test_finalize_without_session_closes_all(self, monkeypatch):
         mod = self._fresh_plugin()
@@ -1771,7 +1995,7 @@ class TestSessionFinalizeHook:
         monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
         mod._TRACE_STATE.clear()
         key = mod._trace_key("", "live", turn_id="turn")
-        mod._TRACE_STATE[key] = mod.TraceState(trace_id="t", root_span=_Obs(),
+        mod._TRACE_STATE[key] = mod.TraceState(trace_id="t", root_span=_Obs(), session_id="live",
                                                generations={"1": _Obs()})
         finish = {
             "success": lambda: mod.on_post_llm_call(session_id="live", turn_id="turn", api_call_count=1,
@@ -1846,6 +2070,22 @@ class TestSubagentTracing:
         assert spans[0].kw["name"] == "Subagent: researcher"
         assert spans[0].kw["metadata"]["child_subagent_id"] == "sub-1"
         assert "child-sess-1" in state.subagents
+
+    @pytest.mark.parametrize(("status", "level"), [
+        ("failed", "ERROR"), ("error", "ERROR"), ("timeout", "ERROR"), ("interrupted", "WARNING"),
+        ("cancelled", "WARNING"), ("completed", None)])
+    def test_subagent_failure_level(self, monkeypatch, status, level):
+        mod = self._fresh_plugin()
+        spans = []
+        self._state(mod, monkeypatch, "task:task-9:turn:turn-7", spans)
+        mod.on_subagent_start(parent_turn_id="turn-7", child_session_id="child-1")
+        mod.on_subagent_stop(parent_turn_id="turn-7", child_session_id="child-1", child_status=status)
+
+        span, = spans
+        assert span.ended
+        assert span.updates["metadata"]["status"] == status
+        assert span.updates.get("level") == level
+        assert span.updates.get("status_message") == (status if level else None)
 
     def test_stop_ends_span_and_records_outcome(self, monkeypatch):
         mod = self._fresh_plugin()
@@ -2778,7 +3018,52 @@ class TestChildObservationsInheritTraceAttributes:
         mod.on_pre_tool_call(tool_name="terminal", args={"command": "ls"}, tool_call_id="c1",
                              task_id="sess-p", session_id="sess-p", turn_id="sess-p:turn1")
 
-        assert [name for name, _ in children] == ["LLM call 1", "Tool: terminal"]
+        assert [name for name, _ in children] == ["LLM call", "Tool: terminal"]
         assert opened[0]["session_id"] == "sess-p" and opened[0]["tags"][:2] == ["hermes", "langfuse"]
         for _, attrs in children:
             assert attrs == opened[0]  # exactly the root's session / trace name / tags
+
+
+class TestGenerationNamesAreLowCardinality:
+    def test_generation_name_is_constant_and_the_call_index_lives_in_metadata(self, monkeypatch):
+        """Langfuse evaluators, dashboards and saved views target observations by name, and its trace
+        guidance says run-specific values belong in metadata. ``LLM call {n}`` gave one operation a
+        new name per agent-loop step, so a filter on "the model call" matched only one index."""
+        import contextlib
+
+        sys.modules.pop("langfuse_plugin", None)
+        mod = importlib.import_module("langfuse_plugin")
+        generations: list = []
+
+        @contextlib.contextmanager
+        def _propagate(**kw):
+            yield
+
+        class _Span:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): pass
+            def start_observation(self, **kw):
+                if kw.get("as_type") == "generation":
+                    generations.append(kw)
+                return _Span()
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw): return _Span()
+            def flush(self): pass
+
+        monkeypatch.setattr(mod, "propagate_attributes", _propagate)
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+
+        for n in (1, 2, 7):
+            mod.on_pre_llm_request(
+                task_id="sess-n", session_id="sess-n", model="m", provider="p", api_mode="chat",
+                api_call_count=n, turn_id="sess-n:turn1", api_request_id=f"sess-n:turn1:api:{n}",
+                request_messages=[{"role": "user", "content": "hi"}])
+
+        assert len(generations) == 3
+        # Invariant: one operation, one name, whatever the loop index.
+        assert len({g["name"] for g in generations}) == 1
+        # The index is still queryable, as metadata.
+        assert [g["metadata"]["api_call_count"] for g in generations] == [1, 2, 7]

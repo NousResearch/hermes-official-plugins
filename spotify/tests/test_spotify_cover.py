@@ -111,6 +111,36 @@ def test_a_data_url_with_a_bad_payload_is_reported():
 # -- the request ---------------------------------------------------------------
 
 
+def test_upload_cover_preserves_phone_photo_orientation(monkeypatch):
+    from PIL import Image
+
+    photo = Image.new("RGB", (80, 40), "white")
+    photo.paste("black", (0, 0, 40, 40))
+    exif = photo.getexif()
+    exif[274] = 6  # Display 90 degrees clockwise: left half becomes top half.
+    buffer = io.BytesIO()
+    photo.save(buffer, format="JPEG", exif=exif)
+    payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    client = _FakeClient()
+    _playlists(monkeypatch, client, playlist_id="3lK9HyA9p04GNo4UcjuKvP",
+               image_url=f"data:image/jpeg;base64,{payload}")
+    content = client.calls[0][4]
+    with Image.open(io.BytesIO(base64.b64decode(content))) as uploaded:
+        assert uploaded.size == (40, 80)
+        assert uploaded.getpixel((20, 20))[0] < 10
+        assert uploaded.getpixel((20, 60))[0] > 245
+
+
+@pytest.mark.parametrize("image_format", ["PNG", "WEBP"])
+def test_a_readable_image_with_damaged_orientation_data_is_accepted(image_format):
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buffer, format=image_format, exif=b"Exif\x00\x00damaged")
+    assert spotify_cover.encode_cover_jpeg(buffer.getvalue())
+
+
 def test_upload_cover_puts_the_base64_body(monkeypatch):
     client = _FakeClient()
     payload = base64.b64encode(_png()).decode("ascii")

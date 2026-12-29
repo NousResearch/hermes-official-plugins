@@ -2,9 +2,8 @@
 
 Formerly built into hermes-agent core as ``hermes mcp serve`` (``mcp_serve.py``). Any MCP client
 (Claude Code, Claude Desktop, Cursor, Codex, ...) can list and read your messaging conversations, poll
-live events, send messages and answer approvals; ``--tools`` adds a curated slice of Hermes' own tools, and
-``--tools-only`` serves that slice **without** the messaging bridge. The bridge's ten tool names, schemas
-and descriptions are unchanged; MCP clients configured with ``["mcp", "serve"]`` change their args to
+live events and send messages; ``--tools`` adds a curated slice of Hermes' own tools, and
+``--tools-only`` serves that slice **without** the messaging bridge. MCP clients configured with ``["mcp", "serve"]`` change their args to
 ``["mcp-serve"]``.
 
 Wiring goes only through the public plugin API (``ctx.register_cli_command``); the server module loads

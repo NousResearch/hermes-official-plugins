@@ -5,8 +5,14 @@ stalled when the agent has work it should be doing but nothing has moved for a
 while, when the agent reported it could not go on, or when the next step is
 blocked. Workers still running ("wait") are never stalled; a worker silent past
 the dispatch limit turns the step back into "dispatch" and so counts here.
+
+``derive`` needs the scan's next step; ``derive_idle`` answers the same question
+for a page of rows from stored facts only, since a next step rebuilds the whole
+packet plan.
 """
 from datetime import datetime, timezone
+
+from .next_step import is_live
 
 STALL_SECONDS = 15 * 60
 OPEN = {'created', 'running', 'awaiting_analysis', 'finalizing'}
@@ -23,6 +29,32 @@ def _parse(stamp):
         return datetime.strptime(stamp, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
+
+
+def derive_idle(scan, last_event, dispatches, attempts, now):
+    """A lightweight list-row stall verdict from stored facts alone.
+
+    Rebuilding the next step reads the target's whole inventory. Keep explicit
+    blocks, preparation waits, and live-worker waits without doing that work;
+    the detail endpoint still supplies phase-specific wording.
+    """
+    if scan.get('sealed_at') or scan.get('status') not in OPEN or (scan.get('reason') or '').startswith('paused:'):
+        return None
+    since = (last_event or {}).get('created_at')
+    if last_event and last_event.get('kind') == 'scan.blocked':
+        return {'since': since, 'why': last_event.get('message') or 'The agent could not continue.'}
+    if scan.get('dependencies_pending'):
+        return None
+    if 'snapshot_digest' in scan and not scan['snapshot_digest']:
+        return {'since': since,
+                'why': scan.get('reason') or 'The target has no inventory snapshot; resume preparation before reviewing.'}
+    accepted_ids = [row['attempt_id'] for row in attempts if row.get('status') == 'accepted']
+    if any(is_live(row, accepted_ids, now) for row in dispatches):
+        return None
+    started = _parse(since)
+    if started and (now - started).total_seconds() >= STALL_SECONDS:
+        return {'since': since, 'why': 'Nothing has happened for a while and no worker is running.'}
+    return None
 
 
 def derive(scan, next_step, last_event, now):

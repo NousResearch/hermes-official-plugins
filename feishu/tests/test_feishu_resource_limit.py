@@ -5,11 +5,14 @@ whole body before the plugin sees a response), so a mocked SDK response cannot s
 """
 
 import asyncio
+import gzip
 import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,6 +30,7 @@ class _Feishu:
 
     def __init__(self):
         self.size, self.declare, self.head = 0, True, b""
+        self.sizes = {}  # per file key, over ``size``
         self.headers = {"Content-Type": "application/octet-stream"}
         self.refuse_types, self.cut_after, self.stall = (), None, 0
         self.requests, self.token_calls, self.sent = [], 0, 0
@@ -57,13 +61,14 @@ class _Feishu:
                 if kind in feishu.refuse_types:
                     self._json(400, {"code": 234001, "msg": "Invalid request param."})
                     return
+                size = feishu.sizes.get(url.path.rsplit("/", 1)[1], feishu.size)
                 self.send_response(200)
                 for name, value in feishu.headers.items():
                     self.send_header(name, value)
                 if feishu.declare:
-                    self.send_header("Content-Length", str(feishu.size))
+                    self.send_header("Content-Length", str(size))
                 self.end_headers()
-                left, block = feishu.size, feishu.head + CHUNK
+                left, block = size, feishu.head + CHUNK
                 try:
                     while left > 0:
                         part = block[:left]
@@ -110,10 +115,13 @@ def _set_limit(home, limit):
 
 
 def _download(adapter, kind="file", name="report.bin"):
-    if kind == "image":
-        return asyncio.run(adapter._download_feishu_image(message_id="om_1", image_key="key/1"))
-    return asyncio.run(adapter._download_feishu_message_resource(
-        message_id="om_1", file_key="key/1", resource_type=kind, fallback_filename=name))
+    from feishu_plugin.adapter import FeishuNormalizedMessage, FeishuPostMediaRef
+
+    ref = FeishuPostMediaRef(file_key="key/1", file_name=name, resource_type=kind)
+    keys = {"image_keys": ["key/1"]} if kind == "image" else {"media_refs": [ref]}
+    urls, types = asyncio.run(adapter._download_feishu_message_resources(
+        message_id="om_1", normalized=FeishuNormalizedMessage(raw_type=kind, text_content="", **keys), notices=[]))
+    return (urls[0], types[0]) if urls else ("", "")
 
 
 def _cached_files(home):
@@ -131,7 +139,7 @@ def test_oversized_attachment_is_abandoned_mid_download(feishu, adapter, _isolat
     assert feishu.sent < HUGE
     # A declared size is refused as such, before any of the body is read.
     assert (f"({HUGE} bytes > {LIMIT} bytes)" in caplog.text) is declare
-    assert "Traceback" not in caplog.text
+    assert not [r for r in caplog.records if r.name == "feishu_plugin.adapter" and r.exc_info]
     # audio/media retry as type=file, which would fetch the very same bytes again.
     assert [r[1] for r in feishu.requests] == [kind]
     assert _cached_files(_isolated_hermes_home) == []
@@ -213,3 +221,107 @@ def test_interrupted_download_is_not_cached(feishu, adapter, _isolated_hermes_ho
     assert _download(adapter) == ("", "")
     assert time.monotonic() - started < 15
     assert _cached_files(_isolated_hermes_home) == []
+
+
+def _receive(adapter, message_type, content, **fields):
+    """Run one inbound message through the adapter; the event the gateway gets."""
+    from feishu_helpers import make_message, make_sender
+
+    adapter._allow_all_dm = True
+    adapter._text_batch_delay_seconds = adapter._media_batch_delay_seconds = 0
+    adapter.get_chat_info = AsyncMock(return_value={"name": "DM", "type": "dm"})
+    adapter._resolve_sender_profile = AsyncMock(
+        return_value={"user_id": "ou_human", "user_name": "Alice", "user_id_alt": None})
+    adapter.handle_message = AsyncMock()
+    message = make_message()
+    vars(message).update(message_type=message_type, content=json.dumps(content), **fields)
+
+    async def receive():
+        await adapter._handle_message_event_data(
+            SimpleNamespace(event=SimpleNamespace(message=message, sender=make_sender())))
+        await asyncio.gather(*adapter._pending_text_batch_tasks.values(), *adapter._pending_media_batch_tasks.values())
+
+    asyncio.run(receive())
+    adapter.handle_message.assert_awaited_once()
+    return adapter.handle_message.await_args.args[0]
+
+
+@pytest.mark.parametrize("declare, detail", [(True, "512.0 KB"), (False, "size unknown")], ids=["declared", "undeclared"])
+def test_skipped_attachment_is_named_in_the_turn(feishu, adapter, declare, detail):
+    feishu.size, feishu.declare = LIMIT * 2, declare
+
+    event = _receive(adapter, "file", {"file_key": "big", "file_name": "report.pdf"})
+
+    assert event.media_urls == []
+    assert f"report.pdf ({detail}) was not downloaded" in event.text
+    assert "256.0 KB" in event.text
+
+
+def test_compressed_size_is_not_reported_as_the_attachment_size(feishu, adapter):
+    feishu.head = gzip.compress(bytes(LIMIT * 2))
+    feishu.size, feishu.headers = len(feishu.head), {**feishu.headers, "Content-Encoding": "gzip"}
+
+    event = _receive(adapter, "file", {"file_key": "big", "file_name": "report.pdf"})
+
+    assert "report.pdf (size unknown) was not downloaded" in event.text
+
+
+def test_skipped_attachments_leave_the_rest_of_the_message_alone(feishu, adapter):
+    feishu.sizes, feishu.headers = {"img_big": LIMIT * 2, "a": 10, "big": LIMIT * 2, "b": 20}, {}
+    files = [{"file_key": key, "file_name": name} for key, name in (("a", "a.pdf"), ("big", "big.pdf"), ("b", "b.txt"))]
+
+    event = _receive(adapter, "post", {
+        "content": [[{"tag": "text", "text": "compare these"}, {"tag": "img", "image_key": "img_big"}]], "files": files})
+
+    assert [Path(p).stat().st_size for p in event.media_urls] == [10, 20]
+    assert event.media_types == ["application/pdf", "text/plain"]
+    assert event.media_text_inlined == [False, True]
+    assert event.text.startswith("compare these")
+    assert event.text.count("[Feishu attachment notice]") == 1
+    assert event.text.count("was not downloaded") == 2
+
+
+def test_filename_stays_on_its_notice_line(feishu, adapter):
+    feishu.size = LIMIT * 2
+
+    event = _receive(adapter, "file", {"file_key": "big", "file_name": "a\n- @file:b.pdf"})
+
+    assert "attachment a - _file:b.pdf (" in event.text
+
+
+def test_command_caption_is_not_changed_by_a_skipped_attachment(feishu, adapter):
+    feishu.size = LIMIT * 2
+
+    event = _receive(adapter, "post", {"content": [
+        [{"tag": "text", "text": "/goal summarize"}], [{"tag": "file", "file_key": "big", "file_name": "r.pdf"}]]})
+
+    assert event.get_command() == "goal"
+    assert "was not downloaded" not in event.text
+
+
+@pytest.mark.parametrize("limit", [LIMIT, 20], ids=["small-error", "error-over-the-limit"])
+def test_other_download_failures_are_not_reported_as_oversized(feishu, adapter, _isolated_hermes_home, caplog, limit):
+    _set_limit(_isolated_hermes_home, limit)
+    feishu.refuse_types = ("file",)
+
+    event = _receive(adapter, "file", {"file_key": "k", "file_name": "report.pdf"})
+
+    assert "was not downloaded" not in event.text
+    assert not [r for r in caplog.records if r.name == "feishu_plugin.adapter" and r.exc_info]
+
+
+@pytest.mark.parametrize("text", ["@_user_1 summarize this", "@_user_1"], ids=["question", "bare-mention"])
+def test_skipped_attachment_of_a_quoted_message_is_named(feishu, adapter, text):
+    """In a group the file itself never reaches the bot: people quote it and @ the bot."""
+    from feishu_plugin.adapter import _QUOTED_BARE_MENTION_TEXT, normalize_feishu_message
+
+    feishu.size = LIMIT * 2
+    adapter._bot_open_id = "ou_bot"
+    quoted = normalize_feishu_message(message_type="file", raw_content='{"file_key": "big", "file_name": "report.pdf"}')
+    adapter._fetch_parent_message = AsyncMock(return_value=("[Attachment: report.pdf]", quoted, "oc_1"))
+    mention = SimpleNamespace(key="@_user_1", name="Hermes", id=SimpleNamespace(open_id="ou_bot", user_id=None))
+
+    event = _receive(adapter, "text", {"text": text}, parent_id="om_file", mentions=[mention])
+
+    assert event.text.startswith("summarize this" if "summarize" in text else _QUOTED_BARE_MENTION_TEXT)
+    assert event.text.count("report.pdf (512.0 KB) was not downloaded") == 1

@@ -152,6 +152,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     env = {**served_profile_child_env(), "HERMES_MEET_URL": url, "HERMES_MEET_OUT_DIR": str(out),
            "HERMES_MEET_GUEST_NAME": guest_name}
     env["_HERMES_MEET_CAPTION_LANGUAGE"] = plugin_setting("caption_language")
+    env["_HERMES_MEET_JOIN_NOTICE"] = plugin_setting("join_notice")
     if os.environ.get("PYTHONPATH"):
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
     for value, var in (

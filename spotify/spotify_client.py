@@ -27,6 +27,8 @@ class SpotifyAPIError(SpotifyError):
         self.status_code, self.response_body, self.path = status_code, response_body, None
 
 
+# Spotify leaves podcast episodes out of playlist and player reads unless the caller asks for them.
+WITH_EPISODES = {"additional_types": "track,episode"}
 _empty_204 = lambda message: {"status_code": 204, "empty": True, "message": message}
 
 
@@ -87,12 +89,12 @@ class SpotifyClient:
     # -- player: reads return an explanatory payload instead of a bare 204 --------
 
     def get_playback_state(self, *, market: Optional[str] = None) -> Any:
-        return self.request("GET", "/me/player", params={"market": market}, empty_response=_empty_204(
+        return self.request("GET", "/me/player", params={"market": market, **WITH_EPISODES}, empty_response=_empty_204(
             "No active Spotify playback session was found. Open Spotify on a device and start playback, or transfer playback to an available device."
         ))
 
     def get_currently_playing(self, *, market: Optional[str] = None) -> Any:
-        return self.request("GET", "/me/player/currently-playing", params={"market": market}, empty_response=_empty_204(
+        return self.request("GET", "/me/player/currently-playing", params={"market": market, **WITH_EPISODES}, empty_response=_empty_204(
             "Spotify is not currently playing anything. Start playback in Spotify and try again."
         ))
 

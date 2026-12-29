@@ -31,7 +31,7 @@ def test_calendar_change_during_wait_returns_latest_scope(tmp_path, monkeypatch,
             handlers[tool["name"]] = tool["handler"]
     plugin.register(Context())
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.setattr(plugin, "wake", lambda *_: None)
     async def change_while_waiting(value, request_id, seconds):
         if change_during_wait:
             share(["Personal", "Birthdays"])
@@ -105,6 +105,8 @@ def test_a_reply_for_a_request_the_phone_never_answers_is_scheduled_at_expiry(tm
     store.register("phone", "Phone", ["location.read"], "a" * 32)
     handlers, timers, scheduled = {}, [], []
     class Context:
+        in_delegated_child = staticmethod(lambda: False)
+        current_cron_execution = staticmethod(lambda: None)
         def register_tool(self, **tool):
             handlers[tool["name"]] = tool["handler"]
     plugin.register(Context())
@@ -112,7 +114,7 @@ def test_a_reply_for_a_request_the_phone_never_answers_is_scheduled_at_expiry(tm
     constants.get_hermes_home = lambda: tmp_path
     monkeypatch.setitem(sys.modules, "hermes_constants", constants)
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.setattr(plugin, "wake", lambda *_: None)
     monkeypatch.setattr(plugin, "can_deliver_followup", lambda: True)
     monkeypatch.setattr(plugin.threading, "Timer", lambda delay, function, args: timers.append((delay, function, args))
                         or types.SimpleNamespace(start=lambda: None))

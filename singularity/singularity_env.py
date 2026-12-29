@@ -2,7 +2,7 @@
 
 Security-hardened with --containall, --no-home, capability dropping. Supports
 resource limits and optional persistence via writable overlay dirs that survive sessions
-(until the Hermes process exits, as when this backend shipped in core).
+(until the Hermes process that used them exits).
 
 Imported only by :meth:`SingularityProvider.create_environment`, i.e. on a Hermes core that no
 longer ships its own Singularity backend.
@@ -148,45 +148,26 @@ def check_disk_usage_warning() -> bool:
         return False
 
 
-# --- Orphaned scratch dirs (overlays included) are removed when the Hermes process exits, as core's
-# exit funnel did while it shipped this backend. Registered on first use, so a process that never
-# starts a Singularity instance never touches /scratch.
+# --- A process removes the overlays it used when it exits, and only those: the scratch dir is shared, so
+# another Hermes process (the gateway beside a CLI chat, a second node on /scratch) may be running on the rest.
 _exit_sweep_lock = threading.Lock()
-_exit_sweep_registered = False
+_used_overlays: set[Path] = set()
 
 
-def _sweep_scratch_dirs() -> None:
-    for path in _scratch_paths():
-        try:
-            shutil.rmtree(path, ignore_errors=True)
-            logger.info("Removed orphaned: %s", path)
-        except OSError:
-            logger.debug("Failed to remove orphaned path %s", path, exc_info=True)
+def _sweep_used_overlays() -> None:
+    for path in _used_overlays:
+        shutil.rmtree(path, ignore_errors=True)
+        logger.info("Removed overlay: %s", path)
 
 
-def _register_exit_sweep() -> None:
-    global _exit_sweep_registered
+def _sweep_at_exit(overlay: Path) -> None:
     with _exit_sweep_lock:
-        if not _exit_sweep_registered:
-            atexit.register(_sweep_scratch_dirs)
-            _exit_sweep_registered = True
+        if not _used_overlays:
+            atexit.register(_sweep_used_overlays)
+        _used_overlays.add(overlay)
 
 
 _sif_build_lock = threading.Lock()
-
-
-def _discard_partial_sif(sif_path: Path) -> None:
-    """Remove a SIF that a failed build left behind.
-
-    ``_get_or_build_sif`` treats ``sif_path.exists()`` as "already built", so a truncated file from a
-    failed or timed-out build is handed to every later ``apptainer instance start`` as a valid image
-    and login fails until someone deletes it by hand. A build that does not report success leaves no
-    usable artifact, so drop whatever is there.
-    """
-    try:
-        sif_path.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Could not remove the partial SIF at %s; delete it by hand", sif_path)
 
 
 def _get_or_build_sif(image: str, executable: str = "apptainer") -> str:
@@ -216,23 +197,26 @@ def _get_or_build_sif(image: str, executable: str = "apptainer") -> str:
         env["APPTAINER_TMPDIR"] = str(tmp_dir)
         env["APPTAINER_CACHEDIR"] = str(cache_dir)
 
+        # ``sif_path.exists()`` means "already built", also to another Hermes process, so the file appears there
+        # only once it is complete. A build that fails, times out or is killed never leaves a truncated image.
+        build_path = tmp_dir / f"{image_name}-{uuid.uuid4().hex[:12]}.sif"
         try:
-            result = run_capture([executable, "build", str(sif_path), image], timeout=600, env=env)
+            result = run_capture([executable, "build", str(build_path), image], timeout=600, env=env)
             if result.returncode != 0:
                 logger.warning("SIF build failed, falling back to docker:// URL")
                 logger.warning("  Error: %s", result.stderr[:500])
-                _discard_partial_sif(sif_path)
                 return image
+            os.replace(build_path, sif_path)
             logger.info("SIF image built successfully")
             return str(sif_path)
         except subprocess.TimeoutExpired:
             logger.warning("SIF build timed out, falling back to docker:// URL")
-            _discard_partial_sif(sif_path)
             return image
         except Exception as e:
             logger.warning("SIF build error: %s, falling back to docker:// URL", e)
-            _discard_partial_sif(sif_path)
             return image
+        finally:
+            build_path.unlink(missing_ok=True)
 
 
 class SingularityEnvironment(BaseEnvironment):
@@ -259,13 +243,13 @@ class SingularityEnvironment(BaseEnvironment):
         self._cpu = cpu
         self._memory = memory
 
-        _register_exit_sweep()
         if self._persistent:
             # A raw session-key task_id carries colons etc. unsafe in host path components;
             # the shared sanitizer keeps all backends agreeing on the mapping.
             self._overlay_dir = (
                 _get_scratch_dir() / "hermes-overlays" / f"overlay-{sanitize_task_id_for_path(task_id)}")
             self._overlay_dir.mkdir(parents=True, exist_ok=True)
+            _sweep_at_exit(self._overlay_dir)
 
         self._start_instance()
         try:
@@ -323,8 +307,11 @@ class SingularityEnvironment(BaseEnvironment):
         """Stop the instance. If persistent, the overlay dir survives (until the process exits)."""
         if self._instance_started:
             try:
-                run_capture([self.executable, "instance", "stop", self.instance_id], timeout=30)
-                logger.info("Singularity instance %s stopped", self.instance_id)
+                result = run_capture([self.executable, "instance", "stop", self.instance_id], timeout=30)
+                if result.returncode == 0:
+                    logger.info("Singularity instance %s stopped", self.instance_id)
+                else:
+                    logger.warning("Failed to stop Singularity instance %s: %s", self.instance_id, result.stderr[:200])
             except Exception as e:
                 logger.warning("Failed to stop Singularity instance %s: %s", self.instance_id, e)
             self._instance_started = False

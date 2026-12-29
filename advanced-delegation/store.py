@@ -137,6 +137,35 @@ def save_profiles(entries: list[dict[str, Any]], default: str = "") -> None:
 
 # --- validation -------------------------------------------------------------------------------
 
+def alias_target(model: str) -> dict[str, str]:
+    """What a ``model_aliases`` name runs on now: its model, provider, and endpoint and key when it has them.
+    Empty when ``model`` is not such a name. Same lookup as ``/model`` (case-insensitive, live config)."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.model_switch import resolve_startup_model_route
+    config = load_config_readonly() or {}
+    main = config.get("model")
+    tables = (config.get("model_aliases"), main.get("aliases") if isinstance(main, Mapping) else None)
+    names = {str(name).strip().lower() for table in tables if isinstance(table, Mapping) for name in table}
+    if model.strip().lower() not in names:
+        return {}
+    target = resolve_startup_model_route(model, alias_config=dict(config))
+    if target is None or not target.model:
+        return {}
+    # An endpoint speaks for itself: beside a base_url core only ever answers provider "custom".
+    return {key: value for key, value in target._asdict().items()
+            if value and not (key == "provider" and target.base_url)}
+
+
+def resolved(route: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The route a spawn runs on. With neither ``provider`` nor ``base_url``, ``model`` may name a
+    ``model_aliases`` entry, which then supplies both; the route's own ``api_key`` never follows it there."""
+    model = _text(route.get("model"))
+    if _text(route.get("provider")) or _text(route.get("base_url")) or not model:
+        return route
+    target = alias_target(model)
+    return {**{key: value for key, value in route.items() if key != "api_key"}, **target} if target else route
+
+
 def _provider_known(provider: str) -> bool:
     from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
     from hermes_cli.providers import resolve_provider_full
@@ -164,6 +193,7 @@ def _tier_problem(route: Mapping[str, Any]) -> str:
 def offered_tier(route: Mapping[str, Any], tier: str) -> bool:
     """Whether the route's model/provider offers ``tier`` (``priority`` or ``ultrafast``), by the same
     gate as ``/fast``. Core re-checks at spawn (for ultrafast also against the Codex account)."""
+    route = resolved(route)
     from hermes_cli.models import resolve_fast_mode_overrides
     return bool(resolve_fast_mode_overrides(
         _text(route.get("model")) or None, provider=_text(route.get("provider")) or None,
@@ -174,6 +204,7 @@ def offered_daybreak(route: Mapping[str, Any]) -> bool:
     """Whether Daybreak (OpenAI's ``daybreak_blue`` trusted-access program) is offered for the route's model:
     the ``openai-codex`` route and this account's Codex catalog listing it, by the same check as the Desktop
     switch. False on a Hermes without Daybreak support or when the catalog cannot be read."""
+    route = resolved(route)
     try:
         from agent.codex_service_tiers import daybreak_offered
     except ImportError:
@@ -221,9 +252,11 @@ def _validate_route(route: Mapping[str, Any], others: Sequence[Mapping[str, Any]
         problems.append("A route needs a one-line description: it is what the agent reads to choose.")
     if not _text(route.get("model")):
         problems.append("A route needs a model.")
+    if runtime:  # a saved preset is checked for shape only; whether its model names an alias is read at save/use
+        route = resolved(route)
     provider = _text(route.get("provider"))
-    if not provider and not _text(route.get("base_url")):
-        problems.append("A route needs a provider or a base_url.")
+    if runtime and not provider and not _text(route.get("base_url")):
+        problems.append("A route needs a provider or a base_url, unless its model is a name from model_aliases.")
     elif runtime and provider and not _provider_known(provider):
         problems.append(f"Unknown provider {provider!r} (see `hermes model` for the providers Hermes knows).")
     effort = route.get("reasoning_effort")
@@ -301,7 +334,9 @@ def _snapshot(block: Mapping[str, Any], *, runtime: bool = False) -> dict[str, A
                        for key, value in item.items() if key in (*_STRING_ROUTE_KEYS, "api_key", "api_mode")):
                     raise ValueError("Fallback route fields must be strings.")
                 problems = _validate_route(
-                    {**entry, **item, "name": "fallback", "description": "Fallback route"}, [], runtime=runtime)
+                    # Daybreak is an opt-in on the primary route, not a fallback default.
+                    {**entry, "daybreak": False, **item, "name": "fallback", "description": "Fallback route"},
+                    [], runtime=runtime)
                 if problems:
                     raise ValueError(" ".join(problems))
         seen.append(entry)
@@ -435,7 +470,9 @@ def delete_preset(name: str) -> None:
 # --- display ----------------------------------------------------------------------------------
 
 def route_summary(route: Mapping[str, Any]) -> str:
-    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route."""
+    """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route. A route on
+    a ``model_aliases`` name shows what that name points at now."""
+    route = resolved(route)
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
     if _text(route.get("reasoning_effort")):

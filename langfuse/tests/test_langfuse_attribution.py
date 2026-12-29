@@ -141,6 +141,7 @@ def test_kanban_worker_trace_names_its_board_task_and_run(traced, monkeypatch):
     _open_turn(mod)
     assert roots[0]["metadata"]["kanban_task_id"] == "t_8f2c" and roots[0]["metadata"]["kanban_run_id"] == "42"
     assert _identity(propagated[0]["metadata"]) == {"profile": "default", "kanban_task_id": "t_8f2c", "kanban_run_id": "42"}
+    assert "kanban:t_8f2c" in propagated[0]["tags"]  # Langfuse groups by tag, not by metadata
 
 
 # Platform / trigger / cron-job tags (hermes-agent#102755, #74930, #88502).

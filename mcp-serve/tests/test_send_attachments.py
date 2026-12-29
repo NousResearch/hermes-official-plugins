@@ -19,7 +19,7 @@ def attachment(filename="image.png", data=b"image bytes"):
 def sender(monkeypatch):
     """Mock both sender locations so this suite works across core versions."""
     send = Mock(return_value='{"success": true}')
-    module = SimpleNamespace(send_message_tool=send)
+    module = SimpleNamespace(send_message_tool=send, __spec__=None)
     monkeypatch.setitem(sys.modules, "tools.send_message_tool", module)
     monkeypatch.setitem(sys.modules, "gateway.outbound.send", module)
     return send
@@ -71,7 +71,10 @@ def test_two_attachments_with_same_filename(sender, home):
 
 def test_attachment_only(sender, home):
     assert call("", [attachment()])["success"]
-    assert sender.call_args.args[0]["message"].startswith('MEDIA:"')
+    message = sender.call_args.args[0]["message"]
+    assert message.startswith('MEDIA:"')
+    entries = bridge._extract_attachments({"content": message})
+    assert entries == [{"type": "media", "path": message[len('MEDIA:"'):-1]}]
     assert not list((home / "cache").iterdir())
 
 

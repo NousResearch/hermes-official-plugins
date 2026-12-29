@@ -1,6 +1,5 @@
 """Tests for WeChat iLink typing ticket refresh logic (issue #38085)."""
 
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -34,17 +33,18 @@ class TestEnsureTypingTicket:
     """Tests for _ensure_typing_ticket — the fix for stuck typing indicator."""
 
     @pytest.mark.asyncio
-    async def test_refreshes_when_ticket_expired(self, weixin_adapter):
+    @pytest.mark.parametrize("wall, monotonic", [(1900, 701), (2601, 101)], ids=["clock-set-back", "machine-slept"])
+    async def test_refreshes_when_ticket_expired(self, weixin_adapter, wall, monotonic):
         """When the cached ticket has expired, fetch a new one via getConfig."""
-        # Insert an expired ticket directly (bypass TTL check)
-        weixin_adapter._typing_cache._cache["user-123"] = (
-            "old-ticket",
-            time.time() - 601,  # expired (TTL is 600s)
-        )
-
-        mock_response = {"typing_ticket": "fresh-ticket-xyz"}
-        with patch("weixin_plugin.adapter._get_config", new_callable=AsyncMock) as mock_get:
-            mock_get.return_value = mock_response
+        with patch("weixin_plugin.adapter.time") as clock, patch(
+            "weixin_plugin.adapter._get_config", new_callable=AsyncMock
+        ) as mock_get:
+            clock.time.return_value = 2000
+            clock.monotonic.return_value = 100
+            weixin_adapter._typing_cache.set("user-123", "old-ticket")
+            clock.time.return_value = wall
+            clock.monotonic.return_value = monotonic
+            mock_get.return_value = {"typing_ticket": "fresh-ticket-xyz"}
             ticket = await weixin_adapter._ensure_typing_ticket("user-123")
 
         assert ticket == "fresh-ticket-xyz"

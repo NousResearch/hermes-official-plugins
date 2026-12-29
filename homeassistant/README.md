@@ -156,8 +156,9 @@ platforms:
 | `timezone` | *(the instance's `time_zone`)* | Zone for the `*_local` timestamps `ha_get_state` adds (e.g. `Europe/Berlin`). Unset uses the instance's own configured zone; when that cannot be read, the machine's local time |
 | `watch_domains` | *(none)* | Only watch these entity domains (e.g. `climate`, `light`, `binary_sensor`) |
 | `watch_entities` | *(none)* | Only watch these specific entity IDs |
-| `watch_all` | `false` | Receive **all** state changes (not recommended for most setups) |
+| `watch_all` | `false` | Receive **all** state changes except `ignore_entities` (not recommended for most setups). `watch_domains` / `watch_entities` entries then only set per-entity options such as `deliver` |
 | `ignore_entities` | *(none)* | Always ignore these entities (applied before domain/entity filters) |
+| `report_unavailable` | `true` | Send an event when an entity goes offline (`unavailable` / `unknown`) and when it comes back. Can be set per `watch_entities` / `watch_domains` entry |
 | `cooldown_seconds` | `30` | Minimum seconds between events for the same entity |
 | `ws_heartbeat_seconds` | `30` | WebSocket ping interval. Raise it if your instance does not answer a ping in time (the adapter then reconnects in a loop); `0` turns the ping off |
 | `notification_id` | `hermes_agent` | Persistent-notification ID for agent replies; set to an empty string to create a new notification per reply |
@@ -165,6 +166,24 @@ platforms:
 | `deliver_chat_id` | *(home channel)* | Chat on the `deliver` platform that gets the alerts instead of its home channel. Quote it: `"-1001234567890"` |
 | `deliver_thread_id` | *(none)* | Forum topic / thread in that chat (or in the home channel when `deliver_chat_id` is unset) |
 | `deliver_mode` | `broadcast` | `broadcast` = send the alert to the target chat; `session` = inject the event into that chat's session, so the agent reasons inside its own history (one turn per event) |
+
+#### Devices that go offline
+
+An entity that goes `unavailable` or `unknown`, and one that comes back, is an event. An integration reload or a
+Home Assistant restart does that to many entities at once. To leave those out, set `report_unavailable: false` for
+the platform, and turn it back on for the devices where going offline matters:
+
+```yaml
+      report_unavailable: false
+      watch_entities:
+        - sensor.freezer_temperature:
+            report_unavailable: true
+```
+
+With it off, a device that comes back with the state it had before is no event, and one that comes back different
+is reported against its last real state (`locked` to `unlocked`).
+
+Entities that Home Assistant announces again after a restart with an unchanged state are never forwarded.
 
 #### Cross-platform delivery (`deliver`)
 

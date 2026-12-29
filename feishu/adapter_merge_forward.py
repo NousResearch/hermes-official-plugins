@@ -22,6 +22,15 @@ async def fetch_merge_forward_text(adapter: Any, message_id: str) -> str | None:
             logger.warning("[Feishu] Failed to fetch merge_forward children for %s", message_id)
             return None
         items = getattr(getattr(response, "data", None), "items", None) or []
+        return render_merge_forward_text(adapter, message_id, items)
+    except Exception:
+        logger.warning("[Feishu] Failed to fetch merge_forward children for %s", message_id, exc_info=True)
+        return None
+
+
+def render_merge_forward_text(adapter: Any, message_id: str, items: list[Any]) -> str | None:
+    """Render direct children from an existing message.get response."""
+    try:
         transcript = ""
         for item in items:
             if getattr(item, "upper_message_id", None) != message_id:
@@ -48,5 +57,5 @@ async def fetch_merge_forward_text(adapter: Any, message_id: str) -> str | None:
             logger.debug("[Feishu] No usable children found for merge_forward %s", message_id)
         return transcript or None
     except Exception:
-        logger.warning("[Feishu] Failed to fetch merge_forward children for %s", message_id, exc_info=True)
+        logger.warning("[Feishu] Failed to render merge_forward children for %s", message_id, exc_info=True)
         return None

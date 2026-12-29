@@ -167,10 +167,31 @@ class TestEventFilteringPipeline:
         adapter.handle_message.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_watch_all_with_entity_routing(self):
+        adapter = _make_adapter(
+            watch_all=True,
+            watch_entities=[{"binary_sensor.driveway": {"deliver": "telegram"}}],
+            ignore_entities=["sensor.uptime"],
+        )
+        await adapter._handle_ha_event(_make_event("binary_sensor.driveway", "off", "on"))
+        await adapter._handle_ha_event(_make_event("light.kitchen", "off", "on"))
+        await adapter._handle_ha_event(_make_event("sensor.uptime", "100", "101"))
+
+        chat_ids = [call.args[0].source.chat_id for call in adapter.handle_message.await_args_list]
+        assert chat_ids == ["ha_events:telegram", "ha_events"]
+
+    @pytest.mark.asyncio
     async def test_unwatched_domain_not_forwarded(self):
         adapter = _make_adapter(watch_domains=["climate"])
         await adapter._handle_ha_event(_make_event("light.bedroom", "off", "on"))
         adapter.handle_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_quoted_false_watch_all_stays_off(self):
+        adapter = _make_adapter(watch_all="false", watch_domains=["lock"])
+        await adapter._handle_ha_event(_make_event("lock.front_door", "locked", "unlocked"))
+        await adapter._handle_ha_event(_make_event("light.kitchen", "off", "on"))
+        assert ["lock.front_door" in c.args[0].text for c in adapter.handle_message.await_args_list] == [True]
 
     @pytest.mark.asyncio
     async def test_watched_domain_forwarded(self):

@@ -1,7 +1,7 @@
 name: homeassistant
 label: Home Assistant
 kind: platform
-version: 2.0.7
+version: 2.1.0
 author: NousResearch
 homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/homeassistant
 description: >

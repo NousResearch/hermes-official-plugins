@@ -1,6 +1,8 @@
 """Tests for feishu_plugin.adapter — Feishu scan-to-create registration."""
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch, MagicMock
 import pytest
 
@@ -257,3 +259,43 @@ class TestQrRegister:
         assert result["app_id"] == "cli_app"
         assert result["bot_name"] is None
         assert result["bot_open_id"] is None
+
+
+def test_http_probe_does_not_repeat_the_tenant_token_to_a_redirect_target():
+    """The fallback probe follows a redirect to another origin, but the tenant token stays behind."""
+    from feishu_plugin.adapter import _probe_bot_http
+
+    seen: list[tuple[str, str, bool]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _reply(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            name = "feishu" if self.server is feishu else "other"
+            seen.append((name, self.path.rsplit("/", 1)[-1], "Authorization" in self.headers))
+            redirect = name == "feishu" and self.path.endswith("/info")
+            body = json.dumps({"code": 0, "tenant_access_token": "t-1", "bot": {"app_name": "Bot"}}).encode()
+            self.send_response(302 if redirect else 200)
+            if redirect:
+                self.send_header("Location", f"http://127.0.0.1:{other.server_port}/info")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _reply
+
+    feishu, other = (HTTPServer(("127.0.0.1", 0), Handler) for _ in range(2))
+    for server in (feishu, other):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with patch("feishu_plugin.adapter._onboard_open_base_url", return_value=f"http://127.0.0.1:{feishu.server_port}"):
+            result = _probe_bot_http("cli_app", "secret", "feishu")
+    finally:
+        for server in (feishu, other):
+            server.shutdown()
+            server.server_close()
+
+    assert result is not None and result["bot_name"] == "Bot"
+    assert seen == [("feishu", "internal", False), ("feishu", "info", True), ("other", "info", False)]

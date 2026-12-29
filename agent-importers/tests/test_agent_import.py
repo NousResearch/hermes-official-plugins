@@ -60,6 +60,13 @@ CLAUDE_MD = """# Global instructions
 Run the linter before committing.
 """
 
+SKIPPED_HEADING_SIBLINGS = """# Repository
+### Staging
+- Deploy to staging
+### Production
+- Deploy to production
+"""
+
 AGENTS_MD = """# Codex rules
 
 - Never force-push to main
@@ -277,6 +284,22 @@ class TestMarkdownEntries:
         entries = extract_markdown_entries(CLAUDE_MD)
         assert any("type hints" in e for e in entries)
         assert any("linter" in e for e in entries)
+
+    @pytest.mark.parametrize(("markdown", "expected"), [
+        pytest.param(
+            SKIPPED_HEADING_SIBLINGS,
+            ["Repository > Staging: Deploy to staging",
+             "Repository > Production: Deploy to production"],
+            id="skipped-level-siblings",
+        ),
+        pytest.param(
+            "### Sub\n- Sub notes\n## Main\n- Main notes\n",
+            ["Sub: Sub notes", "Main: Main notes"],
+            id="document-starts-at-level-three",
+        ),
+    ])
+    def test_heading_context_uses_markdown_levels(self, markdown, expected):
+        assert extract_markdown_entries(markdown) == expected
 
 
 # ---------------------------------------------------------------------------

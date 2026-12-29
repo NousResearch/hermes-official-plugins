@@ -69,6 +69,14 @@ def test_going_back_to_an_older_app_cancels_work_it_cannot_do(tmp_path):
     assert store.result(plain["id"])["status"] == "pending"
 
 
+@pytest.mark.parametrize("offset", ["+05:60", "-0461"])
+def test_reminder_rejects_out_of_range_offset_minutes(tmp_path, offset):
+    store = paired(tmp_path)
+    with pytest.raises(bridge.BridgeError, match="due"):
+        store.request("reminders.create", {"title": "Milk", "due": f"2026-10-12T09:00:00{offset}"},
+                      idempotency_key="bad-offset")
+
+
 def test_reminder_updates_are_checked_writes(tmp_path):
     store = paired(tmp_path)
     with pytest.raises(bridge.BridgeError, match="idempotency_key"):
@@ -89,6 +97,8 @@ def test_reminder_updates_are_checked_writes(tmp_path):
         {"id": "r1", "due": "2026-10-12T09:00:00"},
         {"id": "r1", "due_date": "12.10.2026"},
         {"id": "r1", "completed": "yes"},
+        {"id": "r1", "title": None},
+        {"id": "r1", "title": None, "notes": None, "priority": None},
     ]
     for index, arguments in enumerate(invalid):
         with pytest.raises(bridge.BridgeError):
@@ -152,7 +162,7 @@ def test_the_update_tool_is_offered_once_a_supporting_phone_registers(tmp_path, 
 
     plugin.register(Context())
     monkeypatch.setattr(plugin, "store", lambda: store)
-    monkeypatch.setattr(plugin, "wake", lambda _: None)
+    monkeypatch.setattr(plugin, "wake", lambda *_: None)
     update = tools["mobile_reminder_update"]
     assert set(update["schema"]["parameters"]["required"]) == {"id", "idempotency_key"}
     assert tools["mobile_reminder_create"]["check_fn"] is plugin.has_paired_device

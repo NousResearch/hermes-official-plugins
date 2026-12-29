@@ -11,6 +11,9 @@ PORTAL_HOST = os.getenv("QQ_PORTAL_HOST", "q.qq.com")
 API_BASE = "https://api.sgroup.qq.com"
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 GATEWAY_URL_PATH = "/gateway"
+# The one media origin Tencent documents for received attachments (GROUP_AT_MESSAGE_CREATE event page).
+# Downloads carry the bot token only there; the voice and guild CDNs serve their files without it.
+MEDIA_ORIGIN = ("https", "multimedia.nt.qq.com.cn", 443)
 ONBOARD_CREATE_PATH = "/lite/create_bind_task"
 ONBOARD_POLL_PATH = "/lite/poll_bind_result"
 QR_URL_TEMPLATE = "https://q.qq.com/qqbot/openclaw/connect.html?task_id={task_id}&_wv=2&source=hermes"

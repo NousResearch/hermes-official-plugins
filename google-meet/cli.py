@@ -17,6 +17,8 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -208,8 +210,24 @@ def _cmd_install(*, realtime: bool, assume_yes: bool) -> int:
     return 0
 
 
+_SIGN_IN_URL = "https://accounts.google.com/"
+_COOKIE_FLUSH_S = 32  # Chromium writes new cookies to disk every 30 s, and not when it is told to quit
+
+
+def _sign_in_browser(pw) -> str:
+    """The browser to sign in with: Google Chrome when installed, else the bot's Chromium."""
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    return (shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+            or (str(mac_chrome) if mac_chrome.is_file() else None)
+            or chromium_executable() or pw.chromium.executable_path)
+
+
 def _cmd_auth() -> int:
-    """Open a headed Chromium, let the user sign in, save storage_state."""
+    """Let the user sign in to Google in an ordinary browser window, then save its storage_state.
+
+    Google refuses a sign-in inside a browser that Playwright drives ("This browser or app may not be
+    secure", #703). So the window is started like any other, on an empty profile of its own, and
+    Playwright only opens that profile afterwards, to read the session out of it."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -217,24 +235,46 @@ def _cmd_auth() -> int:
         return 1
     path = _auth_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    print("opening Chromium — sign in to Google, then return here and press Enter.\n"
-          f"saving storage state to: {path}")
     try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                channel="chromium", executable_path=chromium_executable(), headless=False,
-            )
-            context = browser.new_context()
-            context.new_page().goto("https://accounts.google.com/", wait_until="domcontentloaded")
-            with contextlib.suppress(EOFError):
-                input("press Enter after you've signed in ... ")
-            # Session cookies = a full Google sign-in: never let Playwright write it at umask.
-            atomic_json_write(path, context.storage_state(), mode=0o600)
-            browser.close()
+        # mkdtemp makes the profile 0700; it holds the signed-in session until it is deleted here.
+        with tempfile.TemporaryDirectory(prefix=".sign-in-", dir=path.parent, ignore_cleanup_errors=True) as profile, \
+                sync_playwright() as pw:
+            browser = _sign_in_browser(pw)
+            # Playwright always uses these two; the window needs them too, or its cookies cannot be read back.
+            args = [browser, f"--user-data-dir={profile}", "--password-store=basic", "--use-mock-keychain",
+                    "--no-first-run", "--no-default-browser-check"]
+            if sys.platform == "linux" and "chrom" in Path(browser).name and "google-chrome" not in browser:
+                args.append("--no-sandbox")  # a downloaded Chromium has no setuid sandbox; the bot runs it this way too
+            print("opening a browser window with an empty profile. Sign in to Google there, then return here.")
+            window = subprocess.Popen([*args, _SIGN_IN_URL], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                with contextlib.suppress(EOFError):
+                    input("press Enter after you've signed in (this closes the window) ... ")
+                if window.poll() is None:
+                    print("saving the session, about half a minute ...")
+                    time.sleep(_COOKIE_FLUSH_S)
+            finally:
+                if window.poll() is None:
+                    window.terminate()
+                try:
+                    window.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    window.kill()
+                    window.wait()
+            context = pw.chromium.launch_persistent_context(profile, executable_path=browser, headless=True)
+            state = context.storage_state()
+            context.close()
     except Exception as e:
         print(f"auth failed: {e}")
         return 1
-    print("saved. you can now run: hermes meet join <url>")
+    if not any(c.get("name") == "SID" and str(c.get("domain", "")).endswith("google.com") for c in state["cookies"]):
+        print("no Google sign-in found in that window, so nothing was saved. Run `hermes meet auth` again on a "
+              "machine with a desktop, and press Enter only once your Google account page shows.")
+        return 1
+    # Session cookies = a full Google sign-in: never write them at umask.
+    atomic_json_write(path, state, mode=0o600)
+    print(f"saved to {path}. you can now run: hermes meet join <url>")
     return 0
 
 

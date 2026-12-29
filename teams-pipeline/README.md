@@ -55,7 +55,7 @@ platforms:
   teams:
     extra:
       meeting_pipeline:
-        transcript_min_chars: 80        # shorter transcripts fall back to the recording
+        transcript_min_chars: 80        # shorter transcripts fall back to the recording of the same call, if there is one
         transcription_fallback: true
         stt_model: null                 # default STT model
         notion: {enabled: true, database_id: "..."}   # NOTION_API_KEY in .env

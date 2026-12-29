@@ -7,7 +7,7 @@ license = { text = "MIT" }
 authors = [{ name = "Nous Research" }]
 requires-python = ">=3.11"
 dependencies = [
-  "cryptography>=50,<51",
+  "cryptography>=50,<52",
 ]
 
 [project.urls]

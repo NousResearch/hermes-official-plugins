@@ -36,7 +36,7 @@ provides_hooks:
   - on_session_prompt
   - on_session_prompt_settled
 python_dependencies:
-  - "cryptography>=50,<51"
+  - "cryptography>=50,<52"
 description: "Push notifications (APNs and FCM through a push relay, with encrypted previews and Live Activity snapshots) and paired mobile device capabilities (Calendar, Reminders, Health, Contacts, location, alarms and timers) for the Hermes Agent mobile apps."
 author: Hermes Agent
 optional_env:

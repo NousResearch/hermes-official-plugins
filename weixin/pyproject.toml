@@ -10,7 +10,7 @@ dependencies = [
   # The iLink long-poll/HTTP client and the AES-128-ECB CDN media cipher. Hermes core pins both (patched
   # floors); these bounds only keep a plugin-only install from resolving below them.
   "aiohttp>=3.9,<4",
-  "cryptography>=44,<51",
+  "cryptography>=44,<52",
 ]
 
 [project.urls]

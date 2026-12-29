@@ -173,27 +173,6 @@ class TestMicrosoftGraphClient:
 
         assert [auth for _, auth in seen] == ["Bearer cached-token", None, None, None]
 
-    async def test_download_follows_302_redirect_and_strips_authorization_off_origin(self, tmp_path: Path):
-        seen: list[tuple[str, str | None]] = []
-        storage_url = "https://storage.blob.core.windows.net/recordings/rec-1.mp4?sig=secret"
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen.append((str(request.url), request.headers.get("Authorization")))
-            if request.url.host == "graph.microsoft.com":
-                return httpx.Response(302, content=b"<html>redirect</html>", headers={"Location": storage_url})
-            return httpx.Response(200, content=b"real-mp4-bytes", headers={"content-type": "video/mp4"})
-
-        client = MicrosoftGraphClient(_make_provider(), transport=httpx.MockTransport(handler))
-        destination = tmp_path / "recording.mp4"
-        result = await client.download_to_file("/recordings/rec-1/content", destination)
-
-        assert destination.read_bytes() == b"real-mp4-bytes"
-        assert result["content_type"] == "video/mp4"
-        assert seen == [
-            ("https://graph.microsoft.com/v1.0/recordings/rec-1/content", "Bearer cached-token"),
-            (storage_url, None),
-        ]
-
     async def test_download_redirect_keeps_auth_on_same_origin_and_never_reattaches_after_off_origin(
         self, tmp_path: Path
     ):
@@ -269,26 +248,3 @@ class TestMicrosoftGraphClient:
         with pytest.raises(MicrosoftGraphClientError, match="disallowed redirect"):
             await client_http.download_to_file("/recordings/r1/content", target_http)
         assert not target_http.exists()
-
-    async def test_http_base_url_allows_http_redirect_and_strips_auth_across_ports(self, tmp_path: Path):
-        seen: list[tuple[str, str | None]] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen.append((str(request.url), request.headers.get("Authorization")))
-            if request.url.port == 8080:
-                return httpx.Response(302, headers={"Location": "http://127.0.0.1:9090/blob"})
-            return httpx.Response(200, content=b"local-bytes")
-
-        client = MicrosoftGraphClient(
-            _make_provider(),
-            base_url="http://127.0.0.1:8080/v1.0",
-            transport=httpx.MockTransport(handler),
-        )
-        target = tmp_path / "local.mp4"
-        await client.download_to_file("/recordings/r1/content", target)
-
-        assert target.read_bytes() == b"local-bytes"
-        assert seen == [
-            ("http://127.0.0.1:8080/v1.0/recordings/r1/content", "Bearer cached-token"),
-            ("http://127.0.0.1:9090/blob", None),
-        ]

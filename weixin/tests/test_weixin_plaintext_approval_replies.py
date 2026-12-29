@@ -1,6 +1,5 @@
 """A bare yes/no answers a pending approval on its own; without one it stays an ordinary, batched message."""
 
-import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,7 +10,7 @@ from weixin_plugin.adapter import WeixinAdapter
 
 
 def _adapter():
-    adapter = WeixinAdapter(PlatformConfig(enabled=True, extra={"account_id": "bot", "text_batch_delay_seconds": 0.05}))
+    adapter = WeixinAdapter(PlatformConfig(enabled=True, extra={"account_id": "bot", "text_batch_delay_seconds": 5}))
     adapter._poll_session = object()
     adapter._dm_policy = "allowlist"
     adapter._allow_from = ["peer"]
@@ -26,7 +25,8 @@ async def _deliver(monkeypatch, *messages, pending):
         await adapter._process_message({
             "from_user_id": "peer", "message_id": message_id, "create_time_ms": created_at,
             "item_list": [{"type": 1, "text_item": {"text": text}}]})
-    await asyncio.sleep(0.3)
+    for key in list(adapter._pending_text_batches):  # end the quiet period here, not on a clock a slow runner can miss
+        await adapter._flush_text_batch_now(key)
     return [call.args[0].text for call in adapter.handle_message.await_args_list], asked
 
 

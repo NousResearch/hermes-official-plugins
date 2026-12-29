@@ -84,13 +84,31 @@ def test_authenticated_deliveries_are_still_rate_limited(monkeypatch):
     assert _send(adapter, _request(_EVENT)) == 429
 
 
-def test_unauthenticated_url_verification_flood_does_not_block_signed_delivery(monkeypatch):
+def test_unverified_challenges_are_rejected_without_blocking_signed_delivery(monkeypatch):
     adapter = _adapter(monkeypatch, FEISHU_ENCRYPT_KEY="key")
+    challenge = {"type": "url_verification", "challenge": "x"}
     for _ in range(_FEISHU_WEBHOOK_RATE_LIMIT_MAX + 5):
-        assert _send(adapter, _request({"type": "url_verification", "challenge": "x"})) == 200
+        assert _send(adapter, _request(challenge)) == 401
 
+    assert _send(adapter, _signed(challenge, "key")) == 401
+    assert not adapter._webhook_rate_counts
     assert _send(adapter, _signed(_EVENT, "key")) == 200
     adapter._on_message_event.assert_called_once()
+
+
+def test_url_verification_reflects_only_a_token_verified_challenge(monkeypatch):
+    adapter = _adapter(monkeypatch, FEISHU_VERIFICATION_TOKEN="tok", FEISHU_ENCRYPT_KEY="key")
+    challenge = {"type": "url_verification", "challenge": "challenge-value"}
+    for extra in ({}, {"token": "wrong"}):
+        response = asyncio.run(adapter._handle_webhook_request(_request({**challenge, **extra})))
+        assert response.status == 401
+        assert challenge["challenge"] not in response.text
+
+    assert not adapter._webhook_rate_counts
+    response = asyncio.run(adapter._handle_webhook_request(_request({**challenge, "token": "tok"})))
+    assert response.status == 200
+    assert json.loads(response.text) == {"challenge": challenge["challenge"]}
+    adapter._on_message_event.assert_not_called()
 
 
 def test_token_authenticated_url_verification_is_rate_limited(monkeypatch):

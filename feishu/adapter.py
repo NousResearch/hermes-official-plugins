@@ -20,6 +20,7 @@ Session keys prefer union_id (user_id_alt) over open_id (user_id) for stability.
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import concurrent.futures
 import contextvars
@@ -3599,6 +3600,46 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return web.json_response({"code": status, "msg": json_msg}, status=status)
         return web.Response(status=status, text=text)
 
+    def _decrypt_webhook_callback(self, encrypted: Any, headers: Any, body: bytes) -> dict:
+        """Check any supplied signature over the original body before SDK decryption."""
+        if not self._encrypt_key or not isinstance(encrypted, str) or not encrypted:
+            raise ValueError("missing key or ciphertext")
+
+        signed = "x-lark-signature" in headers
+        if signed:
+            if not self._is_webhook_signature_valid(headers, body):
+                raise ValueError("invalid signature")
+        elif not self._verification_token:
+            raise ValueError("no way to verify an unsigned challenge")
+
+        from lark_oapi.core.utils.decryptor import AESCipher
+
+        ciphertext = base64.b64decode(encrypted, validate=True)
+        plaintext = AESCipher(self._encrypt_key).decrypt(ciphertext)
+        payload = json.loads(plaintext.decode("utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or "encrypt" in payload
+            or not isinstance(payload.get("header", {}), dict)
+        ):
+            raise ValueError("invalid callback")
+
+        # URL verification can be unsigned. Authenticate the inner challenge
+        # with its token, never with fields on the outer envelope.
+        if payload.get("type") == "url_verification":
+            challenge = payload.get("challenge")
+            if not isinstance(challenge, str) or not challenge:
+                raise ValueError("invalid challenge")
+            if not secrets_match(payload.get("token"), self._verification_token):
+                raise ValueError("invalid challenge token")
+        else:
+            if not signed:
+                raise ValueError("unsigned event")
+            token = payload.get("header", {}).get("token") or payload.get("token")
+            if self._verification_token and not secrets_match(token, self._verification_token):
+                raise ValueError("invalid token")
+        return payload
+
     async def _handle_webhook_request(self, request: Any) -> Any:
         remote_ip = (getattr(request, "remote", None) or "unknown")
 
@@ -3631,9 +3672,19 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             payload = json.loads(body_bytes.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             return self._webhook_reject(remote_ip, "400", 400, json_msg="invalid json")
+        encrypted = isinstance(payload, dict) and "encrypt" in payload
+        if encrypted:
+            try:
+                payload = self._decrypt_webhook_callback(payload["encrypt"], headers, body_bytes)
+            except ImportError:
+                logger.error("[Feishu] Webhook decryption requires the Lark SDK")
+                return self._webhook_reject(remote_ip, "503-encrypted", 503, "Webhook decryption unavailable")
+            except (ValueError, RecursionError):
+                # Give decoding and authentication failures the same response.
+                return self._webhook_reject(remote_ip, "401-encrypted", 401, "Unauthorized")
 
         # Verification token: second defence layer beyond the signature (matches openclaw).
-        if self._verification_token:
+        if not encrypted and self._verification_token:
             header = payload.get("header") or {}
             incoming_token = str(header.get("token") or payload.get("token") or "")
             if not secrets_match(incoming_token, self._verification_token):
@@ -3643,7 +3694,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # url_verification is unsigned (the token above is its only auth): no signature check, and no quota charge without a token.
         # Quota (key app_id:path:remote_ip, as openclaw) is charged only after auth, so forged traffic can't get real deliveries 429'd.
         is_url_verification = payload.get("type") == "url_verification"
-        if self._encrypt_key and not is_url_verification and not self._is_webhook_signature_valid(request.headers, body_bytes):
+        check_signature = self._encrypt_key and not encrypted and not is_url_verification
+        if check_signature and not self._is_webhook_signature_valid(headers, body_bytes):
             logger.warning("[Feishu] Webhook rejected: invalid signature from %s", remote_ip)
             return self._webhook_reject(remote_ip, "401-sig", 401, "Invalid signature")
         if (self._verification_token or not is_url_verification) and not self._check_webhook_rate_limit(f"{self._app_id}:{self._webhook_path}:{remote_ip}"):
@@ -3653,12 +3705,6 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # Token is checked above BEFORE reflecting the challenge, so a remote can't get its own challenge echoed.
         if is_url_verification:
             return web.json_response({"challenge": payload.get("challenge", "")})
-
-        if payload.get("encrypt"):
-            logger.error("[Feishu] Encrypted webhook payloads are not supported by Hermes webhook mode")
-            return self._webhook_reject(
-                remote_ip, "400-encrypted", 400, json_msg="encrypted webhook payloads are not supported",
-            )
 
         self._clear_webhook_anomaly(remote_ip)
 
@@ -3695,8 +3741,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if not timestamp or not nonce or not signature:
             return False
         try:
-            body_str = body_bytes.decode("utf-8", errors="replace")
-            computed = hashlib.sha256(f"{timestamp}{nonce}{self._encrypt_key}{body_str}".encode()).hexdigest()
+            prefix = f"{timestamp}{nonce}{self._encrypt_key}".encode()
+            computed = hashlib.sha256(prefix + body_bytes).hexdigest()
             # The signature covers the timestamp, so a stale one is a captured request being replayed
             # (the persisted message-id dedup only remembers 24 h).
             return secrets_match(signature, computed) and timestamp_fresh(timestamp)
@@ -5577,7 +5623,7 @@ def interactive_setup() -> None:
         if connection_mode == "webhook":
             print_info("Webhook defaults: 127.0.0.1:8765/feishu/webhook")
             print_info("Override with FEISHU_WEBHOOK_HOST / FEISHU_WEBHOOK_PORT / FEISHU_WEBHOOK_PATH")
-            print_info("For signature verification, set FEISHU_ENCRYPT_KEY and FEISHU_VERIFICATION_TOKEN")
+            print_info("For encrypted callbacks, set FEISHU_ENCRYPT_KEY and FEISHU_VERIFICATION_TOKEN")
     save_env_value("FEISHU_CONNECTION_MODE", connection_mode)
 
     if bot_name:

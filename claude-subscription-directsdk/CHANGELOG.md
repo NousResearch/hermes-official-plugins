@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A new chat, folder, channel or day no longer writes Hermes' whole system prompt to the cache again: the part every session shares has its own cache entry, and only the short end (date, folder, chat) is new. The first message after this update in a chat that was active within the last hour may write that chat to the cache once more (#1284, thanks @yazan-albaiz).
+
+### Fixed
+
+- A gateway that removes a block from the middle of Claude's answer (Sleev's `compress` call) no longer fails the turn with `IndexError` (#1282, thanks @MBandoch and @kvnloo).
+
 ## [0.5.13] - 2026-12-28
 
 ### Added

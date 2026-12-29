@@ -1493,7 +1493,8 @@ class Client:
                 # Native settings apply env inside the process, avoiding execve's
                 # per-argument/environment-string limit for full Hermes schemas.
                 (root / 'settings.json').write_text(json.dumps({'env': {'CLAUDE_CODE_EXTRA_BODY': body}}), encoding='utf-8')
-                (root / 'system.md').write_text(system, encoding='utf-8')
+                # The same bytes on Windows: with \r\n the relay finds no end of the shared part to split at (#1284).
+                (root / 'system.md').write_text(system, encoding='utf-8', newline='\n')
                 parsed = json.loads(body)
                 if 'max_tokens' in parsed:
                     env['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(parsed['max_tokens'])

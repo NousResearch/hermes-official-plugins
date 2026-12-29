@@ -457,11 +457,9 @@ def drop_message_breakpoints(payload):
         return payload
 
 
-# Hermes's per-session tail appended to the flat `--system-prompt-file` text (agent/system_prompt.py
-# and agent/turn_context.py): start date or timeless timezone/session trailer, runtime environment
-# with per-workspace cwd, and API-time ephemeral session context. Keeping them inside native's
-# single marked system block invalidates the entire system prompt cache across sessions, channels,
-# and workspaces.
+# Where the per-session end of Hermes' system prompt starts (core's agent/system_prompt.py and agent/turn_context.py):
+# the start date (or a Bot Chat's timezone) with its trailer, the runtime environment with the working directory, then
+# what core adds per call: the chat's context, a personality, preloaded skills, a subagent's task.
 _SYSTEM_MIN_PREFIX_CHARS = 1024
 _SYSTEM_ENV_HEADING = '\n\n# Hermes runtime environment\n'
 _SYSTEM_ENV_END = '\n\n<!-- End Hermes runtime environment -->'
@@ -500,16 +498,14 @@ def _system_tail_cut(text):
 
 
 def split_system_breakpoint(payload):
-    """Move ``system[-1]``'s ``cache_control`` ahead of Hermes's per-session tail.
+    """Give the part of Hermes' system prompt that every session shares a cache entry of its own (#1284).
 
-    Native passes ``--system-prompt-file`` as one marked text block at ``body['system'][-1]``,
-    placing its ``cache_control`` after the per-session footer (date or timeless timezone/session
-    trailer, workspace cwd, channel/user context). Splitting that block into
-    ``[static (marked), dynamic (unmarked)]`` keeps the large static prefix cacheable across
-    sessions without adding a breakpoint (``MAX_BREAKPOINTS`` unchanged) or altering prompt text
-    (``prefix + suffix == original``). Only ``system[-1]`` is eligible, so already-split payloads
-    are strictly idempotent even when static prose quotes footer headings, and short or
-    unexpectedly shaped payloads forward unchanged."""
+    Native sends the whole prompt as one marked block, so a session in another folder, chat or day matched nothing of
+    it and wrote all of it again. It goes out as two blocks with the same text, the first one marked. The end keeps its
+    mark too while the request stays within MAX_BREAKPOINTS: sessions that share a long end (a preloaded skill) still
+    read it. At the limit the one mark goes to the shared part; the message marks cover the rest. The cut depends on
+    the prompt's text alone, so it is the same on every request of a conversation. A prompt without a known end, or
+    any other shape, forwards as is."""
     try:
         body = json.loads(payload)
         if not isinstance(body, dict):
@@ -527,10 +523,10 @@ def split_system_breakpoint(payload):
         cut = _system_tail_cut(text)
         if cut is None:
             return payload
-        system[-1:] = [
-            {'type': 'text', 'text': text[:cut], 'cache_control': block['cache_control']},
-            {'type': 'text', 'text': text[cut:]},
-        ]
+        tail = {'type': 'text', 'text': text[cut:]}
+        if _breakpoints(body) < MAX_BREAKPOINTS:
+            tail['cache_control'] = block['cache_control']
+        system[-1:] = [{'type': 'text', 'text': text[:cut], 'cache_control': block['cache_control']}, tail]
         return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     except (ValueError, TypeError, KeyError, AttributeError):
         return payload

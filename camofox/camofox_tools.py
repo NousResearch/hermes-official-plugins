@@ -303,66 +303,34 @@ def _parse_snapshot_images(snapshot: str) -> list[dict[str, str]]:
     return images
 
 
-def _join_snapshot_chunks(chunks: list[str]) -> str:
-    return "".join(chunks).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
-
-
 def _collect_image_snapshot(session: dict[str, Any]) -> tuple[str, bool]:
-    """Join snapshot windows before parsing so an image can span two windows."""
-    chunks: list[str] = []
-    offset = 0
-    rewound = False
-    for page in range(_MAX_IMAGE_SNAPSHOT_PAGES):
-        data = _snapshot_data(session, offset)
-        raw_snapshot = data.get("snapshot", "")
-        if not isinstance(raw_snapshot, str):
-            raw_snapshot = ""
-        has_more = bool(data.get("hasMore"))
-        raw_window = raw_snapshot.partition("\n[... truncated at char ")[0] if has_more else raw_snapshot
-        window = raw_window
-        if rewound:
-            _, sep, tail = window.partition("\n")
-            window = sep + tail if sep else window
-        elif chunks and chunks[-1].endswith("\n") and window.startswith("\n"):
-            window = window[1:]
+    """The whole accessibility tree, and whether it was cut short.
 
-        raw_next = data.get("nextOffset")
-        can_advance = (
-            has_more
-            and page + 1 < _MAX_IMAGE_SNAPSHOT_PAGES
-            and isinstance(raw_next, int)
-            and not isinstance(raw_next, bool)
-            and raw_next > offset
-        )
-        if not can_advance:
-            if window:
-                chunks.append(window)
-            return _join_snapshot_chunks(chunks), has_more
-
-        next_offset = raw_next
-        next_rewound = False
-        # Camofox counts offsets in UTF-16 code units. Only rewind to a newline when another page
-        # will be fetched and the window has a trailing unfinished line after a newline.
-        aligned_end = (
-            raw_window.endswith("\n")
-            and offset + len(raw_window.encode("utf-16-le", "surrogatepass")) // 2 == raw_next
-        )
-        if not aligned_end:
-            head, sep, _ = raw_window.rpartition("\n")
-            if sep and head:
-                boundary = offset + len(head.encode("utf-16-le", "surrogatepass")) // 2
-                if offset < boundary < raw_next:
-                    if rewound:
-                        _, rsep, rtail = head.partition("\n")
-                        window = rsep + rtail if rsep else head
-                    else:
-                        window = head
-                    next_offset = boundary
-                    next_rewound = True
-        if window:
-            chunks.append(window)
-        offset, rewound = next_offset, next_rewound
-    return _join_snapshot_chunks(chunks), True
+    Camofox serves a long tree in windows and repeats the tree's end after each one: behind a marker line
+    while ``hasMore``, behind a bare newline on the last window, which would list those images twice.
+    Its offsets count UTF-16 code units, hence the bytes."""
+    data = _snapshot_data(session)
+    text, total = data.get("snapshot", ""), data.get("totalChars")
+    if not data.get("hasMore") or not isinstance(total, int) or not isinstance(data.get("nextOffset"), int):
+        return text, bool(data.get("hasMore"))
+    tree, repeated = b"", 0
+    for page in range(1, _MAX_IMAGE_SNAPSHOT_PAGES + 1):
+        raw = data.get("snapshot", "").encode("utf-16-le", "surrogatepass")
+        if data.get("totalChars") != total:
+            break  # the page changed under us: a window of another tree
+        if not data.get("hasMore"):
+            missing, own = 2 * total - len(tree), len(raw) - repeated - 2
+            tree += raw[:missing] if own >= missing else raw[:own] + raw[own - missing:]
+            return tree.decode("utf-16-le", "replace"), False
+        size = 2 * data["nextOffset"] - len(tree)
+        if size <= 0:
+            break  # the server started over
+        tree += raw[:size]
+        after_marker = raw[size + 2:].decode("utf-16-le", "surrogatepass").partition("\n")[2]
+        repeated = len(after_marker.encode("utf-16-le", "surrogatepass"))
+        if page < _MAX_IMAGE_SNAPSHOT_PAGES:
+            data = _snapshot_data(session, data["nextOffset"])
+    return tree.decode("utf-16-le", "replace").rpartition("\n")[0], True  # the last row may be cut
 
 
 def browser_get_images(task_id: Optional[str] = None) -> str:

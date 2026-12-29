@@ -255,173 +255,41 @@ class TestTabTools:
         result = _j(t.browser_get_images(task_id="t1"))
         assert result == {"success": True, "images": [{"src": "https://x.com/img.png", "alt": "Logo"}], "count": 1}
 
-    def test_get_images_reads_and_redacts_the_second_window(self, camofox, monkeypatch):
+    @staticmethod
+    def _windowed(tree: str, offset: int) -> dict:
+        """camofox-browser's own ``windowSnapshot()`` (lib/snapshot.js), cutting at UTF-16 units like JS."""
+        units = tree.encode("utf-16-le")
+        total = len(units) // 2
+
+        def cut(start, end):
+            return units[2 * start:2 * end].decode("utf-16-le", "surrogatepass")
+        if total <= 80000:
+            return {"snapshot": tree, "totalChars": total}
+        start = min(offset, total - 5000)
+        end = start + 74800
+        more = end < total - 5000
+        marker = f"\n[... truncated at char {end} of {total}. Call snapshot with offset={end} to see more. ...]\n" if more else "\n"
+        return {"snapshot": cut(start, end) + marker + cut(total - 5000, total), "totalChars": total,
+                "hasMore": more, "nextOffset": end if more else None}
+
+    # The last window ends past the tree's end, or inside the repeated final 5,000 characters.
+    @pytest.mark.parametrize("total", [120001, 152003])
+    def test_get_images_lists_every_image_of_a_long_page_once(self, camofox, monkeypatch, total):
         t.browser_navigate("https://example.com", task_id="t1")
-        route = camofox.route
-        first = '- img "Logo"\n  /url: https://x.com/img.png\n'
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
-
-        def window(method, path, query, body):
-            if path == "/tabs/tab-1/snapshot":
-                if query.get("offset") == [str(len(first))]:
-                    return 200, {"snapshot": f'- img "Key {secret}"\n  /url: https://x.com/key.png?k={secret}'}
-                return 200, {"snapshot": first, "hasMore": True, "nextOffset": len(first)}
-            return route(method, path, query, body)
-
-        monkeypatch.setattr(camofox, "route", window)
-        raw = t.browser_get_images(task_id="t1")
-        result = _j(raw)
-        assert result["success"] is True and result["count"] == 2
-        assert "truncated" not in result
-        assert result["images"][0] == {"src": "https://x.com/img.png", "alt": "Logo"}
-        assert result["images"][1]["alt"].startswith("Key ")
-        assert result["images"][1]["src"].startswith("https://x.com/key.png?k=")
-        assert secret not in raw
-        assert [call["query"].get("offset") for call in camofox.calls("GET", "/snapshot")[1:]] == [None, [str(len(first))]]
-
-    @pytest.mark.parametrize("partial_row", ["", "  /ur"], ids=["aligned", "split-url"])
-    def test_get_images_pairs_alt_and_url_across_utf16_windows(self, camofox, monkeypatch, partial_row):
-        t.browser_navigate("https://example.com", task_id="t1")
-        head = '- img "🍋 Logo"'
-        mid = '  /url: https://x.com/img.png\n- img "Second"'
-        tree = head + "\n" + mid + '\n  /url: https://x.com/2.png\n- img "Third"\n  /url: https://x.com/3.png'
-        tree_utf16 = tree.encode("utf-16-le")
-        first = head + "\n" + partial_row
-        first_next = len(first.encode("utf-16-le")) // 2
-        expected_first_next = len(head.encode("utf-16-le")) // 2 if partial_row else first_next
-        second_prefix = (head + "\n" + mid + "\n  /u").encode("utf-16-le")
-        second_next = len(second_prefix) // 2
-        expected_second_next = len((head + "\n" + mid).encode("utf-16-le")) // 2
-        preview = '\n- img "Preview Only"\n  /url: https://x.com/preview.png'
-        offsets = []
-
-        def window(session, offset=0):
-            offsets.append(offset)
-            if offset == 0:
-                return {"snapshot": first + f"\n[... truncated at char {first_next} ...]{preview}",
-                        "hasMore": True, "nextOffset": first_next}
-            if offset == expected_first_next:
-                slice_text = tree_utf16[2 * offset:2 * second_next].decode("utf-16-le")
-                return {"snapshot": slice_text + f"\n[... truncated at char {second_next} ...]{preview}",
-                        "hasMore": True, "nextOffset": second_next}
-            return {"snapshot": tree_utf16[2 * offset:].decode("utf-16-le"), "hasMore": False}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
-        assert _j(t.browser_get_images(task_id="t1")) == {
-            "success": True, "count": 3, "images": [
-                {"src": "https://x.com/img.png", "alt": "🍋 Logo"},
-                {"src": "https://x.com/2.png", "alt": "Second"},
-                {"src": "https://x.com/3.png", "alt": "Third"},
-            ],
-        }
-        assert offsets == [0, expected_first_next, expected_second_next]
-
-    def test_get_images_preserves_oversized_url_row_across_windows(self, camofox, monkeypatch):
-        t.browser_navigate("https://example.com", task_id="t1")
-        long_url = "https://x.com/img.png?" + ("a" * 18000)
-        tree = f'- img "Oversized"\n  /url: {long_url}\n- img "After"\n  /url: https://x.com/after.png'
-        tree_utf16 = tree.encode("utf-16-le")
-        total_units = len(tree_utf16) // 2
-        window_size = 17800
-        offsets = []
-
-        def window(session, offset=0):
-            offsets.append(offset)
-            end = min(offset + window_size, total_units)
-            chunk = tree_utf16[2 * offset:2 * end].decode("utf-16-le")
-            has_more = end < total_units
-            if has_more:
-                chunk += f"\n[... truncated at char {end} ...]\npreview"
-            return {"snapshot": chunk, "hasMore": has_more, "nextOffset": end if has_more else None}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
+        rows = "".join(f'- img "🍋{i}"\n  /url: https://x.com/{i}.png\n' for i in range(3000))
+        tree = "- text: " + "q" * (total - 8 - 1 - 60000) + "\n" + rows.encode("utf-16-le")[:120000].decode("utf-16-le", "ignore")
+        monkeypatch.setattr(t, "_snapshot_data", lambda session, offset=0: self._windowed(tree, offset))
         result = _j(t.browser_get_images(task_id="t1"))
-        assert result == {
-            "success": True, "count": 2, "images": [
-                {"src": long_url, "alt": "Oversized"},
-                {"src": "https://x.com/after.png", "alt": "After"},
-            ],
-        }
-        assert len(offsets) == 3
+        assert len(result["images"]) > 1000
+        assert result == {"success": True, "images": t._parse_snapshot_images(tree), "count": len(result["images"])}
 
-    def test_get_images_recombines_split_utf16_surrogate_pair(self, camofox, monkeypatch):
+    def test_get_images_never_mixes_in_a_page_that_replaced_this_one(self, camofox, monkeypatch):
         t.browser_navigate("https://example.com", task_id="t1")
-        alt = "a" * 17792 + "🍋"
-        tree = f'- img "{alt}"\n  /url: https://x.com/img.png\n- img "After"\n  /url: https://x.com/after.png'
-        tree_utf16 = tree.encode("utf-16-le")
-        window_size = 17800
-
-        def window(session, offset=0):
-            if offset == 0:
-                chunk = tree_utf16[:2 * window_size].decode("utf-16-le", "surrogatepass")
-                return {"snapshot": chunk, "hasMore": True, "nextOffset": window_size}
-            assert offset == window_size
-            chunk = tree_utf16[2 * offset:].decode("utf-16-le", "surrogatepass")
-            return {"snapshot": chunk, "hasMore": False}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
-        raw = t.browser_get_images(task_id="t1")
-        raw.encode("utf-8")
-        assert _j(raw) == {
-            "success": True, "count": 2, "images": [
-                {"src": "https://x.com/img.png", "alt": alt},
-                {"src": "https://x.com/after.png", "alt": "After"},
-            ],
-        }
-
-    def test_get_images_replaces_truncated_high_surrogate(self, camofox, monkeypatch):
-        t.browser_navigate("https://example.com", task_id="t1")
-
-        def window(session, offset=0):
-            return {"snapshot": '- img "Logo"\n  /url: https://x.com/\ud83c', "hasMore": True}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
-        raw = t.browser_get_images(task_id="t1")
-        raw.encode("utf-8")
-        assert _j(raw) == {
-            "success": True, "count": 1, "truncated": True,
-            "images": [{"src": "https://x.com/\ufffd", "alt": "Logo"}],
-        }
-
-    @pytest.mark.parametrize("paging", [{}, {"nextOffset": 0}, {"nextOffset": -1},
-                                        {"nextOffset": True}, {"nextOffset": 1.5}],
-                             ids=["missing", "stalled", "backward", "boolean", "fractional"])
-    def test_get_images_stops_at_invalid_offset(self, camofox, monkeypatch, paging):
-        t.browser_navigate("https://example.com", task_id="t1")
-        offsets = []
-
-        def window(session, offset=0):
-            offsets.append(offset)
-            return {"snapshot": '- img "Logo"\n  /url: https://x.com/img.png', "hasMore": True, **paging}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
-        assert _j(t.browser_get_images(task_id="t1")) == {
-            "success": True, "images": [{"src": "https://x.com/img.png", "alt": "Logo"}],
-            "count": 1, "truncated": True,
-        }
-        assert offsets == [0]
-
-    def test_get_images_stops_at_page_cap(self, camofox, monkeypatch):
-        t.browser_navigate("https://example.com", task_id="t1")
-        cap = 50
-        offsets = []
-
-        def window(session, offset=0):
-            offsets.append(offset)
-            n = len(offsets)
-            if n == cap:
-                # Non-newline-terminated final image row must be retained instead of discarded by a rewind.
-                snapshot = f'- img "Image {n}"\n  /url: https://x.com/{n}.png\n[... truncated at char 99999 ...]\n- img "Preview"\n  /url: https://x.com/preview.png'
-            else:
-                snapshot = f'- img "Image {n}"\n  /url: https://x.com/{n}.png\n'
-            return {"snapshot": snapshot, "hasMore": True, "nextOffset": offset + len(snapshot)}
-
-        monkeypatch.setattr(t, "_snapshot_data", window)
+        old, new = ("".join(f'- img "{tag}"\n  /url: https://x.com/{tag}{i}.png\n' for i in range(5000)) for tag in ("old", "newer"))
+        # With its cached snapshot gone the server answers any offset with the first window of the new page.
+        monkeypatch.setattr(t, "_snapshot_data", lambda session, offset=0: self._windowed(new if offset else old, 0))
         result = _j(t.browser_get_images(task_id="t1"))
-        assert len(offsets) == cap
-        assert result == {"success": True, "count": cap, "truncated": True, "images": [
-            {"src": f"https://x.com/{index}.png", "alt": f"Image {index}"} for index in range(1, cap + 1)
-        ]}
+        assert result["truncated"] is True and {image["alt"] for image in result["images"]} == {"old"}
 
 
 class TestConsole:

@@ -69,8 +69,9 @@ def probe(tmp_path):
                                         system, frames, timeout, directsdk.conversation_session_id(system, frames))
     yield run, request, saved, pid
     client.close()
-    if pid.exists() and pid.read_text() and psutil.pid_exists(int(pid.read_text())):
-        psutil.Process(int(pid.read_text())).kill()
+    if pid.exists() and pid.read_text():
+        with __import__('contextlib').suppress(psutil.Error):
+            psutil.Process(int(pid.read_text())).kill()
 
 
 def outcome(saved, pid):
@@ -78,8 +79,15 @@ def outcome(saved, pid):
     until(lambda: pid.exists() and pid.read_text(), 10)
     finished = until(saved.exists, REFRESH_S + 8)
     child = int(pid.read_text())
-    gone = until(lambda: not psutil.pid_exists(child) or psutil.Process(child).status() == psutil.STATUS_ZOMBIE, 15)
-    return finished, gone
+    return finished, until(lambda: ended(child), 15)
+
+
+def ended(pid):
+    """Gone, or a zombie waiting on its reap; a pid that vanishes between two checks counts as gone."""
+    try:
+        return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return True
 
 
 def test_a_probe_that_times_out_while_its_login_is_saved_lets_the_save_finish(probe):

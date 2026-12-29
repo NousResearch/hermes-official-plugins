@@ -457,6 +457,81 @@ def drop_message_breakpoints(payload):
         return payload
 
 
+# Where the per-session end of Hermes' system prompt starts (core's agent/system_prompt.py and agent/turn_context.py):
+# the start date (or a Bot Chat's timezone) with its trailer, the runtime environment with the working directory, then
+# what core adds per call: the chat's context, a personality, preloaded skills, a subagent's task.
+_SYSTEM_MIN_PREFIX_CHARS = 1024
+_SYSTEM_ENV_HEADING = '\n\n# Hermes runtime environment\n'
+_SYSTEM_ENV_END = '\n\n<!-- End Hermes runtime environment -->'
+_SYSTEM_CTX_HEADING = '\n\n## Current Session Context\n'
+_SYSTEM_TS_WINDOW_CHARS = 2048
+_SYSTEM_TIMESTAMP_END = re.compile(
+    r"\n\n(?:Conversation started: [^\n]+(?:\nToday's date \(as of [^\n]+)?|Timezone: [^\n]+)"
+    r'(?:\n(?:Session ID|Model|Provider|Platform): [^\n]+)*\Z'
+)
+
+
+def _preceding_system_timestamp(text, end_pos):
+    window_start = max(0, end_pos - _SYSTEM_TS_WINDOW_CHARS)
+    match = _SYSTEM_TIMESTAMP_END.search(text[window_start:end_pos])
+    return window_start + match.start() if match else None
+
+
+def _system_tail_cut(text):
+    end_marker = text.rfind(_SYSTEM_ENV_END)
+    env_pos = text.rfind(_SYSTEM_ENV_HEADING, 0, end_marker) if end_marker != -1 else -1
+    if env_pos == -1:
+        env_pos = text.rfind(_SYSTEM_ENV_HEADING)
+    if env_pos != -1:
+        ts_pos = _preceding_system_timestamp(text, env_pos)
+        cut = ts_pos if ts_pos is not None else env_pos
+    else:
+        ctx_pos = text.rfind(_SYSTEM_CTX_HEADING)
+        if ctx_pos != -1:
+            ts_pos = _preceding_system_timestamp(text, ctx_pos)
+            cut = ts_pos if ts_pos is not None else ctx_pos
+        else:
+            cut = _preceding_system_timestamp(text, len(text))
+    if cut is not None and cut >= _SYSTEM_MIN_PREFIX_CHARS and text[:cut].strip() and text[cut:].strip():
+        return cut
+    return None
+
+
+def split_system_breakpoint(payload):
+    """Give the part of Hermes' system prompt that every session shares a cache entry of its own (#1284).
+
+    Native sends the whole prompt as one marked block, so a session in another folder, chat or day matched nothing of
+    it and wrote all of it again. It goes out as two blocks with the same text, the first one marked. The end keeps its
+    mark too while the request stays within MAX_BREAKPOINTS: sessions that share a long end (a preloaded skill) still
+    read it. At the limit the one mark goes to the shared part; the message marks cover the rest. The cut depends on
+    the prompt's text alone, so it is the same on every request of a conversation. A prompt without a known end, or
+    any other shape, forwards as is."""
+    try:
+        body = json.loads(payload)
+        if not isinstance(body, dict):
+            return payload
+        system = body.get('system')
+        if not isinstance(system, list) or not system:
+            return payload
+        block = system[-1]
+        if not (isinstance(block, dict) and block.get('type') == 'text'
+                and isinstance(block.get('text'), str)
+                and isinstance(block.get('cache_control'), dict)
+                and set(block) <= {'type', 'text', 'cache_control'}):
+            return payload
+        text = block['text']
+        cut = _system_tail_cut(text)
+        if cut is None:
+            return payload
+        tail = {'type': 'text', 'text': text[cut:]}
+        if _breakpoints(body) < MAX_BREAKPOINTS:
+            tail['cache_control'] = block['cache_control']
+        system[-1:] = [{'type': 'text', 'text': text[:cut], 'cache_control': block['cache_control']}, tail]
+        return json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return payload
+
+
 def stream_tool_input(payload):
     """Ask the API to stream every tool's arguments as the model writes them (``eager_input_streaming``).
 
@@ -603,6 +678,8 @@ class Capture:
         self.complete = False
         self.pending = ''
         self.decoder = codecs.getincrementaldecoder('utf-8')()
+        # Each block's place in ``content`` by its index on the wire: a gateway that removes a block keeps the gap (#1282).
+        self.slots = {}
         self.arguments = {}
         self.unparsed = []
         self.unstreamed = False  # the answer came as one JSON body, so native sends no message_stop for it
@@ -645,17 +722,18 @@ class Capture:
         self.message = copy.deepcopy(event['message'])
 
     def _block_start(self, event):
+        self.slots[event['index']] = len(self.message['content'])
         self.message['content'].append(copy.deepcopy(event['content_block']))
         self.part = event['content_block'].get('type')
 
     def _block_delta(self, event):
+        index = event['index']
         delta = event['delta']
-        block = self.message['content'][event['index']]
+        block = self.message['content'][self.slots[index]]
         field = {'text_delta':'text', 'thinking_delta':'thinking', 'signature_delta':'signature'}.get(delta['type'])
         if field:
             block[field] = block.get(field, '') + delta[field]
         elif delta['type'] == 'input_json_delta':
-            index = event['index']
             self.arguments[index] = self.arguments.get(index, '') + delta['partial_json']
         elif delta['type'] == 'citations_delta':
             block.setdefault('citations', []).append(copy.deepcopy(delta['citation']))
@@ -664,18 +742,19 @@ class Capture:
         index = event['index']
         self.part = None
         if index in self.arguments:
+            slot = self.slots[index]
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:
                 # strict=False: a model can write a raw control character (a literal tab or newline) inside an
                 # argument string, which is still a complete call; native and Hermes accept it (#538).
-                self.message['content'][index]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
+                self.message['content'][slot]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the
                 # client hands it to Hermes with finish ``length``, so it is never run.
-                block = self.message['content'][index]
-                self.unparsed.append(index)
+                block = self.message['content'][slot]
+                self.unparsed.append(slot)
                 self.unparsed_calls.append((block.get('id'), block.get('name'), raw))
 
     def _delta(self, event):
@@ -1005,6 +1084,7 @@ class Handler(BaseHTTPRequestHandler):
                 gate.unrestored = str(exc)
             payload = stable_request_context(payload, gate.queried)
             payload = pin_message_breakpoint(payload, gate.queried)
+            payload = split_system_breakpoint(payload)
             if gate.eager:
                 payload = stream_tool_input(payload)
             target = gate.upstream
@@ -1105,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.failure_source = stage
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             gate.failure = failure_label(exc)
-            gate.failure_source = 'request'
+            gate.failure_source = 'response' if stage == 'response' else 'request'
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)

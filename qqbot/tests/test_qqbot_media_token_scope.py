@@ -35,6 +35,7 @@ async def test_bot_token_goes_only_to_the_documented_media_origin(kind):
         f"{MEDIA}/download", f"{MEDIA}/moved",
         "https://qqbot.ugcimg.cn/uservoice/a.wav", "https://gchat.qpic.cn/qmeetpic/1/0",
         "http://multimedia.nt.qq.com.cn/download", f"{MEDIA}:8443/download", f"{MEDIA}.example/download",
+        "gchat.qpic.cn/qmeetpic/2/0",
     ]
     try:
         with mock.patch("tools.url_safety.is_safe_url", return_value=True):
@@ -46,4 +47,5 @@ async def test_bot_token_goes_only_to_the_documented_media_origin(kind):
         await adapter._http_client.aclose()
 
     assert "https://files.example/landed" in [url for url, _ in seen]
+    assert ("https://gchat.qpic.cn/qmeetpic/2/0", False) in seen  # sent by QQ without a scheme
     assert [url for url, has_token in seen if has_token] == urls[:2]

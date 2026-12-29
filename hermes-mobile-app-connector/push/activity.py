@@ -13,8 +13,8 @@ are HMAC-SHA256 digests keyed by the install key, which the app can compute
 too. Never names, session ids, tool names or text.
 
 Only turns a person is watching count, as the app's own count does: cron,
-Kanban workers, oneshot runs, subagents, webhooks and messaging platforms
-(which notify natively) stay out.
+Kanban workers, oneshot runs, tool integrations, subagents, webhooks and
+messaging platforms (which notify natively) stay out.
 
 Each process mints its own ``source`` and posts whole snapshots, so a lost
 request is repaired by the next one. A change the user acts on (an agent
@@ -85,7 +85,7 @@ THINKING, TOOL, WRITING, WAITING = "thinking", "tool", "writing", "waiting"
 
 # Messaging platforms notify natively, so their turns are not Hermes Agent's to show;
 # the adapter passes its NATIVELY_NOTIFYING set in.
-UNATTENDED_PLATFORMS = frozenset({"cron", "kanban", "msgraph_webhook", "oneshot", "subagent", "webhook"})
+UNATTENDED_PLATFORMS = frozenset({"cron", "kanban", "msgraph_webhook", "oneshot", "subagent", "tool", "webhook"})
 UNATTENDED_PREFIXES = ("cron_", "kanban_", "subagent_")
 # Detached forks that share a turn's session id after it ended: never ended, never watched.
 DETACHED_ORIGINS = frozenset({"background_review", "side_question"})

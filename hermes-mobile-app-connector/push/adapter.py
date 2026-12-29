@@ -1303,7 +1303,7 @@ def _activity_profile():
 
 def _activity_begin(fields):
     """Show this turn on the Live Activity, if a person is watching it: not
-    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms,
+    cron, Kanban, oneshot or tool sessions, subagents, webhooks or messaging platforms,
     nor a platform whose finished turns do not notify (``hook_platforms``)."""
     session_id = str(fields.get("session_id") or "")
     platform = str(fields.get("platform") or "").strip().lower()  # "subagent" for a delegated child
@@ -2126,8 +2126,8 @@ def _first_string(mapping, keys):
 # Desktop's sessions; their agents run as "desktop" ("gui" in a managed worker), and
 # the gateway itself calls them "local".
 _OWN_SURFACES = frozenset({"", "ios", "android", "gui", "web", "desktop", "cli", "tui", "local"})
-# Turns no person waits on: Kanban workers and oneshot runs (hermes chat -q / -z).
-_UNATTENDED_SOURCES = frozenset({"kanban", "oneshot"})
+# Hidden runs: Kanban workers, oneshots and third-party integrations (hermes chat --source tool).
+_UNATTENDED_SOURCES = frozenset({"kanban", "oneshot", "tool"})
 # Sessions whose client shows the reply to its own turns as it finishes: no reply push.
 _CLIENT_SHOWN_SOURCES = frozenset({"acp"})
 # Turns an incoming webhook started: no person asked, and a silent run says nothing.

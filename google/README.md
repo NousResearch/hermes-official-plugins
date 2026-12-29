@@ -50,6 +50,10 @@ It is off by default and set per profile; in Hermes Desktop it is on the plugin'
 
 Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in `~/.hermes/.env` or via `hermes setup`, then select `gemini` in `hermes model`.
 
+#### Flex and Priority
+
+On a Gemini API key, `agent.service_tier: flex` in `config.yaml` asks for [Flex inference](https://ai.google.dev/gemini-api/docs/flex-inference) (half price, slower, may be preempted) and `/fast` (or `agent.service_tier: fast`) for [Priority inference](https://ai.google.dev/gemini-api/docs/generate-content/priority-inference) (75-100% above Standard; Google serves overflow at Standard). The tier is sent only for the models Google lists for it, only to the native Gemini API (not the `/openai` endpoint or Vertex AI), and never on the Google AI Ultra plan. It needs a Hermes release with `ProviderProfile.service_tier_overrides`; on older releases Gemini offers no tiers.
+
 ## Documentation
 
 Full guide: [Hermes Agent with Gemini](https://hermes-agent.nousresearch.com/docs/guides/google-gemini)

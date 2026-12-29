@@ -255,7 +255,7 @@ def _response_format(response_format: Any) -> Optional[dict[str, Any]]:
 def build_interactions_request(
     *, model: str, messages: list[dict[str, Any]], tools: Any = None, tool_choice: Any = None,
     temperature: Optional[float] = None, max_tokens: Optional[int] = None, top_p: Optional[float] = None,
-    stop: Any = None, thinking_config: Any = None, response_format: Any = None,
+    stop: Any = None, thinking_config: Any = None, response_format: Any = None, service_tier: Optional[str] = None,
 ) -> dict[str, Any]:
     steps, system_instruction = build_input_steps(messages)
     thinking = _normalize_thinking_config(thinking_config) or {}
@@ -284,6 +284,8 @@ def build_interactions_request(
     if fmt and not (choice == "any" or isinstance(choice, dict)):
         request["response_format"] = fmt
     request["generation_config"] = generation
+    if service_tier:  # top-level, a sibling of input, as on generateContent (service_tiers.py)
+        request["service_tier"] = service_tier
     if generation["max_output_tokens"] > SINGLE_REQUEST_OUTPUT_CAP:
         request["store"] = True  # continuation hops resume only from a stored interaction
     return request

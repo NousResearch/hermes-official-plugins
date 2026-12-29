@@ -85,8 +85,9 @@ class GeminiClient(GeminiNativeClient):
         self, *, model: str, messages: Optional[list[dict[str, Any]]] = None, stream: bool = False, tools: Any = None,
         tool_choice: Any = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         top_p: Optional[float] = None, stop: Any = None, response_format: Any = None,
-        extra_body: Optional[dict[str, Any]] = None, timeout: Any = None, **_: Any,
+        extra_body: Optional[dict[str, Any]] = None, timeout: Any = None, service_tier: Optional[str] = None, **_: Any,
     ) -> Any:
+        from .service_tiers import gemini_tier
         extra = extra_body if isinstance(extra_body, dict) else {}
         budget = extra.get("max_output_tokens")
         if isinstance(budget, int) and budget > int(max_tokens or 0):
@@ -97,6 +98,7 @@ class GeminiClient(GeminiNativeClient):
             max_tokens=max_tokens, top_p=top_p, stop=stop,
             thinking_config=extra.get("thinking_config") or extra.get("thinkingConfig"),
             response_format=response_format or extra.get("response_format"),
+            service_tier=gemini_tier(model, service_tier, self.base_url),
         )
         url = f"{self.base_url}/interactions"
         max_hops = long_decode_hops(request["generation_config"]["max_output_tokens"]) + 1

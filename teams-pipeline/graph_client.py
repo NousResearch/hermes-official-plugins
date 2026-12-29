@@ -180,8 +180,7 @@ class MicrosoftGraphClient:
                 if 200 <= response.status_code < 300:
                     return result
                 last_error, status = self._build_api_error(method, url, response), response.status_code
-                response_url = str(response.url) if response.request is not None else url
-                response_is_graph = self._is_graph_origin(response_url)
+                response_is_graph = self._is_graph_origin(str(response.url))
                 if exhausted or not ((status == 401 and response_is_graph) or status == 429 or 500 <= status < 600):
                     raise last_error
                 if status == 401:

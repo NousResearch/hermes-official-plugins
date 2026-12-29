@@ -268,7 +268,8 @@ _DEFAULT_WEBHOOK_PATH = "/feishu/webhook"
 _FEISHU_DEDUP_TTL_SECONDS = 24 * 60 * 60          # 24 hours — matches openclaw
 _FEISHU_SENDER_NAME_TTL_SECONDS = 10 * 60          # 10 minutes sender-name cache
 _FEISHU_WEBHOOK_MAX_BODY_BYTES = 1 * 1024 * 1024   # 1 MB body limit
-_FEISHU_WEBHOOK_RATE_WINDOW_SECONDS = 60            # sliding window for rate limiter
+_FEISHU_WEBHOOK_RATE_WINDOW_SECONDS = 60            # fixed windows for each limit
+_FEISHU_WEBHOOK_PREAUTH_RATE_LIMIT_MAX = 600       # parser budget per source IP
 _FEISHU_WEBHOOK_RATE_LIMIT_MAX = 120               # max requests per window per IP — matches openclaw
 _FEISHU_WEBHOOK_RATE_MAX_KEYS = 4096               # max tracked keys (prevents unbounded growth)
 _FEISHU_WEBHOOK_BODY_TIMEOUT_SECONDS = 30          # max seconds to read request body
@@ -1850,7 +1851,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # inbound messages cannot land their writes out of order.
         self._dedup_persist_lock = asyncio.Lock()
         self._sender_name_cache: dict[str, tuple[str, float]] = {}  # sender_id → (name, expire_at)
-        self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
+        self._webhook_preauth_counts: OrderedDict[str, tuple[int, float]] = OrderedDict()  # IP → (count, start)
+        self._webhook_rate_counts: OrderedDict[str, tuple[int, float]] = OrderedDict()  # app:path:IP → (count, start)
         self._webhook_anomaly_counts: OrderedDict[str, tuple[int, str, float]] = OrderedDict()  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
         # thread_id → newest message_id in that topic (LRU). Feishu rejects
@@ -3627,6 +3629,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         except Exception:
             return self._webhook_reject(remote_ip, "400", 400, json_msg="failed to read body")
 
+        # Account for parsing separately, including requests that fail authentication.
+        if not self._check_webhook_rate_limit(remote_ip, preauth=True):
+            return self._webhook_reject(remote_ip, "429-preauth", 429, "Too Many Requests")
+
         try:
             payload = json.loads(body_bytes.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -3704,30 +3710,29 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             logger.debug("[Feishu] Signature verification raised an exception", exc_info=True)
             return False
 
-    def _check_webhook_rate_limit(self, rate_key: str) -> bool:
-        """Sliding-window limiter keyed by "{app_id}:{path}:{remote_ip}" (openclaw); table capped, fail-closed."""
-        now = time.time()
-        entry = self._webhook_rate_counts.get(rate_key)
-        if entry is not None:
-            count, window_start = entry
-            if now - window_start < _FEISHU_WEBHOOK_RATE_WINDOW_SECONDS:
-                if count >= _FEISHU_WEBHOOK_RATE_LIMIT_MAX:
-                    return False
-                self._webhook_rate_counts[rate_key] = (count + 1, window_start)
-                return True
-        # New window or new key — prune stale entries when at capacity.
-        if len(self._webhook_rate_counts) >= _FEISHU_WEBHOOK_RATE_MAX_KEYS:
-            for k in [k for k, (_, ws) in self._webhook_rate_counts.items() if now - ws >= _FEISHU_WEBHOOK_RATE_WINDOW_SECONDS]:
-                del self._webhook_rate_counts[k]
-            # Still full → deny untracked keys (fail closed): the table only fills this far under
-            # abuse, and letting untracked requests through would bypass the limiter entirely.
-            if rate_key not in self._webhook_rate_counts and len(self._webhook_rate_counts) >= _FEISHU_WEBHOOK_RATE_MAX_KEYS:
-                logger.warning(
-                    "[Feishu] Webhook rate-limit table at capacity (%d keys) — denying untracked key",
-                    _FEISHU_WEBHOOK_RATE_MAX_KEYS,
-                )
+    def _check_webhook_rate_limit(self, rate_key: str, *, preauth: bool = False) -> bool:
+        """Charge one fixed window in the parser or authenticated delivery table."""
+        counts = self._webhook_preauth_counts if preauth else self._webhook_rate_counts
+        limit = _FEISHU_WEBHOOK_PREAUTH_RATE_LIMIT_MAX if preauth else _FEISHU_WEBHOOK_RATE_LIMIT_MAX
+        now = time.monotonic()
+        # Windows stay ordered by start time. A hit never moves or extends a window.
+        while counts:
+            _, start = next(iter(counts.values()))
+            if now - start < _FEISHU_WEBHOOK_RATE_WINDOW_SECONDS:
+                break
+            counts.popitem(last=False)
+
+        entry = counts.get(rate_key)
+        if entry is None:
+            if len(counts) >= _FEISHU_WEBHOOK_RATE_MAX_KEYS:
                 return False
-        self._webhook_rate_counts[rate_key] = (1, now)
+            counts[rate_key] = (1, now)
+            return True
+
+        count, start = entry
+        if count >= limit:
+            return False
+        counts[rate_key] = (count + 1, start)
         return True
 
     # --- Text batching ---

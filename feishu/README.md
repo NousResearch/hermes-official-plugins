@@ -552,15 +552,12 @@ Messages within the same chat are processed serially (one at a time) to maintain
 
 ### Rate Limiting (Webhook Mode)
 
-In webhook mode, the adapter enforces per-IP rate limiting to protect against abuse:
+Two independent limits use fixed 60-second windows. Each window starts with its first request.
 
-- **Window:** 60-second sliding window
-- **Limit:** 120 requests per window per (app_id, path, IP) triple
-- **Tracking cap:** Up to 4096 unique keys tracked (prevents unbounded memory growth)
+- **Parsing** allows 600 requests per source IP. The adapter checks this budget after the bounded body read and before JSON parsing. Failed verification attempts count here.
+- **Delivery** allows 120 authenticated requests per app, path and source IP. Failed verification attempts never spend this quota.
 
-Requests that exceed the limit receive HTTP 429 (Too Many Requests).
-
-Only requests that pass the verification-token and signature checks count toward the limit, so forged traffic can't use up the window for real Feishu callbacks. An unsigned `url_verification` challenge counts only when a verification token authenticated it.
+Each table tracks up to 4,096 active keys. An exhausted window or a new key at capacity receives HTTP 429. If a reverse proxy presents the same source IP for multiple senders, they share the parsing budget. Hitting that limit can delay a valid delivery even when delivery quota remains.
 
 #### Webhook Anomaly Tracking
 
@@ -699,7 +696,7 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 | Peer bots show as `ou_xxxxxx` instead of by name | Grant the `application:bot.basic_info:read` scope. |
 | Error 200340 (also seen as 220340) when clicking approval buttons | Feishu has no valid card callback for the published app version: add `card.action.trigger` under the **Callback Configuration** tab (not Event Configuration), pick Long Connection / the request URL, enable **Interactive Card**, then publish a new version. See [Required Feishu App Configuration](#required-feishu-app-configuration). The click never reaches Hermes, so nothing appears in `gateway.log`. |
 | Error 200342 / 200343 when clicking approval buttons | Webhook mode: Feishu cannot connect to / resolve the callback request URL. Fix the URL or switch to Long Connection. |
-| `Webhook rate limit exceeded` | More than 120 authenticated requests/minute from the same IP. This is usually a misconfiguration or loop. |
+| HTTP 429 from the webhook | Check the parsing and delivery limits above, especially when several senders share a proxy IP. |
 
 ### Toolset
 

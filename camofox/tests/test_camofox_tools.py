@@ -184,7 +184,8 @@ class TestTabTools:
 
     def test_filled_password_in_the_snapshot_is_redacted(self, camofox):
         """Camoufox's aria snapshot prints input values; the ref must survive, the secret must not."""
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        # Built at runtime so secret scanners don't flag a fake value (#1292).
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         camofox.snapshot = f'- textbox "Password" [e2]: {secret}\n- button "Sign in" [e3]'
         nav = t.browser_navigate("https://example.com", task_id="t1")
         snap = t.browser_snapshot(task_id="t1")
@@ -213,7 +214,7 @@ class TestTabTools:
 
     def test_type_masks_secret_text_in_the_result_only(self, camofox, monkeypatch):
         t.browser_navigate("https://example.com", task_id="t1")
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         raw = t.browser_type("@e3", secret, task_id="t1")
         assert secret not in raw
         assert _j(raw)["typed"].startswith("sk-pro")
@@ -221,7 +222,7 @@ class TestTabTools:
 
     def test_type_failure_masks_secret_text(self, camofox):
         t.browser_navigate("https://example.com", task_id="t1")
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         camofox.overrides[("POST", "/tabs/tab-1/type")] = (500, {"error": f"failed typing {secret}"})
         raw = t.browser_type("@e3", secret, task_id="t1")
         assert _j(raw)["success"] is False

@@ -66,8 +66,8 @@ def test_pem_crosses_excerpt_boundary(tmp_path):
 
 @pytest.mark.parametrize('value', [
     'github_pat_' + 'aB12_' * 15, 'xoxb-' + 'Ab12-' * 8,
-    'sk_live_' + 'Ab12' * 8, 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.AbCdEf0123456789',
-    'password = "Ab3$Gh7!Qz2%Xy9@"', 'token: "A1b2C3d4E5f6G7h8"',
+    'sk_live_' + 'Ab12' * 8, 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0.AbCdEf0123456789',
+    'password = "Ab3$Gh7!Qz2%Xy9@"', 'token: "' + 'A1b2C3d4E5f6G7h8"',
     'prefix ghp_' + 'Ab12' * 5,
 ])
 def test_secret_formats(value):

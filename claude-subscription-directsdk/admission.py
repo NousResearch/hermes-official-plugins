@@ -682,6 +682,7 @@ class Capture:
         self.complete = False
         self.pending = ''
         self.decoder = codecs.getincrementaldecoder('utf-8')()
+        # Each block's place in ``content`` by its index on the wire: a gateway that removes a block keeps the gap (#1282).
         self.slots = {}
         self.arguments = {}
         self.unparsed = []
@@ -723,31 +724,14 @@ class Capture:
 
     def _start(self, event):
         self.message = copy.deepcopy(event['message'])
-        self.slots = {}
-        self.arguments = {}
-        self.unparsed = []
-        self.unparsed_calls = []
-        self.part = None
-
-    @staticmethod
-    def _block_index(event):
-        index = event['index']
-        if type(index) is not int or index < 0:
-            raise ValueError(f'invalid content block index: {index!r}')
-        return index
 
     def _block_start(self, event):
-        index = self._block_index(event)
-        if index in self.slots:
-            raise ValueError(f'duplicate content block index: {index}')
-        block = copy.deepcopy(event['content_block'])
-        content = self.message['content']
-        self.slots[index] = len(content)
-        content.append(block)
-        self.part = block.get('type')
+        self.slots[event['index']] = len(self.message['content'])
+        self.message['content'].append(copy.deepcopy(event['content_block']))
+        self.part = event['content_block'].get('type')
 
     def _block_delta(self, event):
-        index = self._block_index(event)
+        index = event['index']
         delta = event['delta']
         block = self.message['content'][self.slots[index]]
         field = {'text_delta':'text', 'thinking_delta':'thinking', 'signature_delta':'signature'}.get(delta['type'])
@@ -759,10 +743,10 @@ class Capture:
             block.setdefault('citations', []).append(copy.deepcopy(delta['citation']))
 
     def _block_stop(self, event):
-        index = self._block_index(event)
-        slot = self.slots[index]
+        index = event['index']
         self.part = None
         if index in self.arguments:
+            slot = self.slots[index]
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
             raw = self.arguments.pop(index)
             try:

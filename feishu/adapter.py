@@ -1542,6 +1542,13 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             return
         ws_client_module.loop = _ThreadLocalLoopProxy(ws_client_module.loop)
         real_websockets = ws_client_module.websockets
+        # The SDK survives plugin reloads. Older dispatchers pin a host and port even for
+        # proxy dials. Match our class by module and name because reload replaces the class.
+        while (
+            type(real_websockets).__module__ == __name__
+            and type(real_websockets).__qualname__ == _LarkWebSockets.__qualname__
+        ):
+            real_websockets = real_websockets._real
         real_connect = real_websockets.connect
 
         def _dispatch_connect(*args: Any, **kwargs: Any) -> Any:

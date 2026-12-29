@@ -15,6 +15,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Iterator, Optional
 
+from agent.secret_scope import get_secret
+
 try:
     import msvcrt as _msvcrt  # type: ignore
 
@@ -45,7 +47,6 @@ except ImportError:  # pragma: no cover - POSIX
         except OSError:
             pass
 
-from agent.secret_scope import get_secret
 from hermes_constants import get_hermes_home
 
 

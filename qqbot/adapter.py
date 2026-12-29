@@ -1298,8 +1298,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             filename = str(att.get("filename", ""))
             if not url:
                 continue
-            if url.startswith("//"):
-                url = f"https:{url}"
+            url = self._absolute_media_url(url)
             logger.debug(
                 "[%s] Processing attachment: content_type=%s, url=%s, filename=%s",
                 self._log_tag, ct, url[:80], filename)
@@ -1386,6 +1385,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return False
         return filename.strip().lower().endswith(_VOICE_EXTENSIONS)
 
+    @staticmethod
+    def _absolute_media_url(url: str) -> str:
+        """QQ can send an address without its scheme: ``//host/...``, or ``gchat.qpic.cn/...`` for guild images."""
+        return url if "://" in url else "https://" + url.lstrip("/")
+
     def _qq_media_headers(self, url: str) -> dict[str, str]:
         """The bot token for a download from QQ's documented media origin, nothing for any other host
         (httpx itself drops the header when a redirect leaves that origin)."""
@@ -1406,7 +1410,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         is_pre_wav = bool(voice_wav_url)
         download_url = url
         if is_pre_wav:
-            download_url = f"https:{voice_wav_url}" if voice_wav_url.startswith("//") else voice_wav_url
+            download_url = self._absolute_media_url(voice_wav_url)
             logger.debug("[%s] STT: using voice_wav_url (pre-converted WAV)", self._log_tag)
 
         from tools.url_safety import is_safe_url

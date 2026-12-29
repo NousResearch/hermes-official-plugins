@@ -31,6 +31,8 @@ nc() {{ return 127; }}
         if state == "open":
             server.listen()
         port = str(server.getsockname()[1])
+        if state == "closed":
+            server.close()  # macOS ignores, instead of refuses, a connection to a bound port nobody listens on
         script = SCRIPT.read_text(encoding="utf-8")
         assert "MCP_PORT=40404" in script
         result = subprocess.run(

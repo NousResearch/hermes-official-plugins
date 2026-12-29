@@ -43,6 +43,7 @@ COVERAGE = {
     "unknown",
     "failed",
 }
+INVENTORY_CHUNK = 4000  # files decoded per json.loads call, which holds the GIL throughout
 
 
 class SecurityStore:
@@ -409,14 +410,31 @@ class SecurityStore:
                 "SELECT * FROM dispatches WHERE scan_id=? ORDER BY rowid", (scan_id,))]
 
     def inventory(self, scan_id, *, limit=None, offset=0):
+        """The scan's files in path order.
+
+        sqlite3 re-takes the GIL for every row it returns, so one row per file takes many seconds
+        beside a busy thread. Each chunk is joined into one row in SQL instead; the window's ORDER BY
+        fixes the order (SQLite 3.25+).
+        """
         self._page(limit if limit is not None else 0, offset)
         with self._connection() as c:
+            c.execute("BEGIN")  # every chunk reads the same snapshot
             self._scan(c, scan_id)
-            rows = c.execute(
-                "SELECT data FROM inventory_files WHERE scan_id=? ORDER BY path LIMIT ? OFFSET ?",
-                (scan_id, -1 if limit is None else limit, offset),
-            )
-            return [json.loads(r[0]) for r in rows]
+            files = []
+            while limit is None or len(files) < limit:
+                size = INVENTORY_CHUNK if limit is None else min(INVENTORY_CHUNK, limit - len(files))
+                row = c.execute(
+                    """SELECT group_concat(data, ',') OVER (ORDER BY path
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                    FROM (SELECT path,data FROM inventory_files WHERE scan_id=? ORDER BY path LIMIT ? OFFSET ?)
+                    LIMIT 1""",
+                    (scan_id, size, offset + len(files)),
+                ).fetchone()
+                chunk = json.loads("[" + row[0] + "]") if row else []
+                files += chunk
+                if len(chunk) < size:
+                    break
+            return files
 
     def inventory_paths(self, scan_id):
         return {item["path"] for item in self.inventory(scan_id)}

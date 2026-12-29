@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.14] - 2026-12-29
+
 ### Changed
 
 - A new chat, folder, channel or day no longer writes Hermes' whole system prompt to the cache again: the part every session shares has its own cache entry, and only the short end (date, folder, chat) is new. The first message after this update in a chat that was active within the last hour may write that chat to the cache once more (#1284, thanks @yazan-albaiz).

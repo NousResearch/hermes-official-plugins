@@ -3640,13 +3640,16 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 logger.warning("[Feishu] Webhook rejected: invalid verification token from %s", remote_ip)
                 return self._webhook_reject(remote_ip, "401-token", 401, "Invalid verification token")
 
-        # url_verification is unsigned (the token above is its only auth): no signature check, and no quota charge without a token.
-        # Quota (key app_id:path:remote_ip, as openclaw) is charged only after auth, so forged traffic can't get real deliveries 429'd.
+        # Feishu can send URL verification without a signature. Always require the token for setup.
         is_url_verification = payload.get("type") == "url_verification"
         if self._encrypt_key and not is_url_verification and not self._is_webhook_signature_valid(request.headers, body_bytes):
             logger.warning("[Feishu] Webhook rejected: invalid signature from %s", remote_ip)
             return self._webhook_reject(remote_ip, "401-sig", 401, "Invalid signature")
-        if (self._verification_token or not is_url_verification) and not self._check_webhook_rate_limit(f"{self._app_id}:{self._webhook_path}:{remote_ip}"):
+        if is_url_verification and not self._verification_token:
+            return self._webhook_reject(remote_ip, "401-token", 401, "Invalid verification token")
+
+        # Charge delivery quota only after authentication, including for URL checks.
+        if not self._check_webhook_rate_limit(f"{self._app_id}:{self._webhook_path}:{remote_ip}"):
             logger.warning("[Feishu] Webhook rate limit exceeded for %s", remote_ip)
             return self._webhook_reject(remote_ip, "429", 429, "Too Many Requests")
 

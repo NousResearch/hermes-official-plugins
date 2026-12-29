@@ -183,7 +183,8 @@ or share a hosted link instead.
   the STT provider: `https://open.bigmodel.cn/api/coding/paas/v4` (Zhipu GLM-ASR, default) or
   `https://api.openai.com/v1` for provider `openai`, or the `baseUrl` / `QQ_STT_BASE_URL` you set.
 - It downloads attachment URLs from received messages (images, voice, files) so the agent can see them. Those
-  requests go to whatever host the URL names; private, loopback and link-local targets are refused. Media the
+  requests go to whatever host the URL names; private, loopback and link-local targets are refused. The bot's
+  access token goes along only to `https://multimedia.nt.qq.com.cn`, QQ's documented media host. Media the
   agent sends by URL is fetched by QQ's servers, not by Hermes.
 - Requests carry a `User-Agent` of `QQBotAdapter/<adapter version> (Python/<version>; <os name>;
   Hermes/<hermes-agent version>)`; no per-install identifier.

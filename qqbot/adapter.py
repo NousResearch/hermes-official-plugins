@@ -51,6 +51,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import strip_markdown
 from gateway.platforms.helpers import cancel_task, platform_http_client, send_chunks
+from hermes_cli.urllib_security import url_origin
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
 from gateway.platforms.access_policy_mixin import OwnAccessPolicyMixin
@@ -60,7 +61,7 @@ except ImportError:  # newer than our minimum core, whose check has nothing to w
     async def authorization_ready(adapter: Any) -> bool:
         return True
 from .constants import (
-    API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
+    API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     TRANSPORT_HEARTBEAT_SECONDS,
@@ -1358,7 +1359,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             else "document"
         )
         try:
-            async with self._http_client.stream("GET", url, timeout=30.0, headers=self._qq_media_headers()) as resp:
+            async with self._http_client.stream("GET", url, timeout=30.0, headers=self._qq_media_headers(url)) as resp:
                 resp.raise_for_status()
                 data = await read_httpx_body_with_limit(resp, media_type=media_type)
         except Exception as exc:
@@ -1385,9 +1386,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return False
         return filename.strip().lower().endswith(_VOICE_EXTENSIONS)
 
-    def _qq_media_headers(self) -> dict[str, str]:
-        """Authorization header for QQ multimedia CDN downloads (required, else non-200)."""
-        return {"Authorization": f"QQBot {self._access_token}"} if self._access_token else {}
+    def _qq_media_headers(self, url: str) -> dict[str, str]:
+        """The bot token for a download from QQ's documented media origin, nothing for any other host
+        (httpx itself drops the header when a redirect leaves that origin)."""
+        if not self._access_token or url_origin(url) != MEDIA_ORIGIN:
+            return {}
+        return {"Authorization": f"QQBot {self._access_token}"}
 
     async def _stt_voice_attachment(
         self, url: str, content_type: str, filename: str, *, asr_refer_text: Optional[str] = None,
@@ -1414,7 +1418,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if not self._http_client:
                 logger.warning("[%s] STT: no HTTP client", self._log_tag)
                 return None
-            download_headers = self._qq_media_headers()  # QQ CDN requires Authorization
+            download_headers = self._qq_media_headers(download_url)
             logger.debug(
                 "[%s] STT: downloading voice from %s (pre_wav=%s, headers=%s)",
                 self._log_tag, download_url[:80], is_pre_wav, bool(download_headers))

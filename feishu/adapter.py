@@ -104,6 +104,7 @@ from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from .feishu_message_text import location_text_content, normalize_feishu_text as _normalize_feishu_text
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
+from hermes_cli.urllib_security import open_credentialed_url
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, env_float, env_int
 
@@ -5393,7 +5394,9 @@ def _probe_bot_http(app_id: str, app_secret: str, domain: str) -> Optional[dict]
 
     def _get_json(path: str, *, data: Optional[bytes] = None, extra_headers: Optional[dict[str, str]] = None) -> dict:
         headers = {**(extra_headers or {}), "Content-Type": "application/json"}
-        with urlopen(Request(f"{base_url}{path}", data=data, headers=headers), timeout=_ONBOARD_REQUEST_TIMEOUT_S) as resp:
+        # Plain urlopen would repeat the tenant token to whatever host a redirect names.
+        request = Request(f"{base_url}{path}", data=data, headers=headers)
+        with open_credentialed_url(request, timeout=_ONBOARD_REQUEST_TIMEOUT_S) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     try:

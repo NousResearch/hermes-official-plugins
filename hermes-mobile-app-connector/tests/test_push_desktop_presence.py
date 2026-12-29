@@ -1807,14 +1807,14 @@ class PresenceNormalizationAndConfigReloadTests(PresenceTestCase):
                 self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), expected)
 
     def test_plugin_version_is_2_0_4_across_all_manifests(self):
-        self.assertEqual(load_yaml(PLUGIN_ROOT / "plugin.yaml")["version"], "2.1.0")
+        self.assertEqual(load_yaml(PLUGIN_ROOT / "plugin.yaml")["version"], "2.1.1")
         with (PLUGIN_ROOT / "pyproject.toml").open("rb") as fh:
-            self.assertEqual(tomllib.load(fh)["project"]["version"], "2.1.0")
-        self.assertEqual(json.loads((DASHBOARD_DIR / "manifest.json").read_text(encoding="utf-8"))["version"], "2.1.0")
+            self.assertEqual(tomllib.load(fh)["project"]["version"], "2.1.1")
+        self.assertEqual(json.loads((DASHBOARD_DIR / "manifest.json").read_text(encoding="utf-8"))["version"], "2.1.1")
         bridge = load_device_module("device_bridge_version_check", "bridge.py")
-        self.assertEqual(bridge.VERSION, "2.1.0")
-        self.assertEqual(self.adapter.PLUGIN_VERSION, "2.1.0")
-        self.assertEqual(self.adapter.USER_AGENT, "hermes-mobile-app-connector/2.1.0")
+        self.assertEqual(bridge.VERSION, "2.1.1")
+        self.assertEqual(self.adapter.PLUGIN_VERSION, "2.1.1")
+        self.assertEqual(self.adapter.USER_AGENT, "hermes-mobile-app-connector/2.1.1")
 
 
 def _has_gateway_config_loader():

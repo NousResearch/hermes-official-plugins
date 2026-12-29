@@ -485,7 +485,7 @@ class TestPlaceholderKeyDetection:
         self._clear_env(monkeypatch)
         plugin = self._fresh_plugin()
         assert plugin._validate_langfuse_key("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-1234abcd-12ab-4cd9-9f00-aabbccddeeff") is None
-        assert plugin._validate_langfuse_key("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-9f8e7d6c-5b4a-4321-8765-0123456789ab") is None
+        assert plugin._validate_langfuse_key("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-" + "9f8e7d6c-5b4a-4321-8765-0123456789ab") is None
 
 
     def test_project_id_public_key_is_accepted_only_as_public_key(self, monkeypatch):
@@ -502,7 +502,7 @@ class TestPlaceholderKeyDetection:
         self._clear_env(monkeypatch)
         monkeypatch.setenv("HERMES_LANGFUSE_BASE_URL", "https://jp.cloud.langfuse.com")
         monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", "cm" + "0a1b2c3d4e5f6g7h8i9j0k1l"[:23])
-        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-9f8e7d6c-5b4a-4321-8765-0123456789ab")
+        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-" + "9f8e7d6c-5b4a-4321-8765-0123456789ab")
         assert self._fresh_plugin(monkeypatch)._get_langfuse() is not None
 
 
@@ -606,7 +606,7 @@ class TestPlaceholderKeyDetection:
         self._clear_env(monkeypatch)
         monkeypatch.setenv("HERMES_LANGFUSE_BASE_URL", "https://langfuse.mycorp.example")
         monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-...")
-        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-1234abcd-12ab")
+        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-" + "1234abcd-12ab")
         plugin = self._fresh_plugin(monkeypatch)
         with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
             assert plugin._get_langfuse() is None
@@ -1548,6 +1548,7 @@ class TestCaptureModes:
         monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE", "full")
         assert mod._serialize_tool_call(call)["arguments"] == raw
 
+    # Some texts are joined at runtime so secret scanners don't flag a fake value (#1292).
     @pytest.mark.parametrize(("text", "secret"), [
         ("text password=MySecretPass99 more", "MySecretPass99"),
         ("text passwd=MySecretPass99 more", "MySecretPass99"),
@@ -1563,20 +1564,20 @@ class TestCaptureModes:
         ('{"key": "Zq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
         ("the token: Zq7Fake9Value3Xy", "Zq7Fake9Value3Xy"),
         ("my password is hunter22 ok", "hunter22"),
-        ("curl -u user:Zq7Fake9Value3Xy https://example.com", "Zq7Fake9Value3Xy"),
+        ("curl -u user:" + "Zq7Fake9Value3Xy https://example.com", "Zq7Fake9Value3Xy"),
         ("curl https://example.com -b 'session=Zq7Fake9Value3Xy; a=b'", "Zq7Fake9Value3Xy"),
         ('{"command": "mysql -u root -pZq7Fake9Value3Xy"}', "Zq7Fake9Value3Xy"),
-        ("see https://example.com api_key=UrlCoexistVal99 more", "UrlCoexistVal99"),
+        ("see https://example.com api_key=" + "UrlCoexistVal99 more", "UrlCoexistVal99"),
         ("https://example.com,api_key=UrlCommaVal99", "UrlCommaVal99"),
         ("https://example.com;api_key=UrlSemiVal99", "UrlSemiVal99"),
-        ("https://example.com\npassword=UrlCoexistPass99", "UrlCoexistPass99"),
-        ("https://example.com\ndb_password=UrlCoexistDb99", "UrlCoexistDb99"),
-        ("https://example.com\nclient_secret=UrlCoexistSec99", "UrlCoexistSec99"),
-        ("https://example.com\naccess_token=UrlCoexistTok99", "UrlCoexistTok99"),
+        ("https://example.com\npassword=" + "UrlCoexistPass99", "UrlCoexistPass99"),
+        ("https://example.com\ndb_password=" + "UrlCoexistDb99", "UrlCoexistDb99"),
+        ("https://example.com\nclient_secret=" + "UrlCoexistSec99", "UrlCoexistSec99"),
+        ("https://example.com\naccess_token=" + "UrlCoexistTok99", "UrlCoexistTok99"),
         ("https://example.com\nspring.datasource.password=UrlCoexistSpring99", "UrlCoexistSpring99"),
         ('https://example.com\npassword = "UrlCoexistSpaced99"', "UrlCoexistSpaced99"),
         ("https://example.com\npassword: UrlCoexistYaml99", "UrlCoexistYaml99"),
-        ("https://example.com\n12|  password: UrlCoexistGutter99", "UrlCoexistGutter99"),
+        ("https://example.com\n12|  password: " + "UrlCoexistGutter99", "UrlCoexistGutter99"),
         ("see https://example.com/v1?api_key=UrlQuerySecret99&page=2 api_key=InlineSecret88", "InlineSecret88"),
     ])
     def test_sanitized_mode_masks_named_secrets_anywhere_in_text(self, monkeypatch, text, secret):
@@ -2296,7 +2297,7 @@ class TestAtexitFinalization(TestTurnTraceIsolation):
             _atexit, "register", lambda fn, *a, **k: registered.append(fn)
         )
         monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-0123456789abcdef")
-        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-0123456789abcdef")
+        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-" + "0123456789abcdef")
         mod._LANGFUSE_CLIENT = None
 
         assert mod._get_langfuse() is not None

@@ -469,7 +469,8 @@ def test_two_accounts_unmatched_token_returns_none_without_cross_account_cooldow
     )
     unmatched_calls: list[httpx.Request] = []
     client_unmatched = acct.google_ai_ultra.create_client(
-        api_key="ya29.unmatched-prior",
+        # Built at runtime so secret scanners don't flag a fake value (#1292).
+        api_key="ya29." + "unmatched-prior",
         http_client=httpx.Client(
             transport=httpx.MockTransport(
                 lambda req: unmatched_calls.append(req) or (ok_response() if len(unmatched_calls) == 1 else quota_429())

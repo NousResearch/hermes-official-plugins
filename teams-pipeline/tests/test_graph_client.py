@@ -116,3 +116,135 @@ class TestMicrosoftGraphClient:
 
         with pytest.raises(MicrosoftGraphClientError):
             await client.get_json("/me")
+
+    async def test_external_download_url_omits_authorization_and_skips_401_token_refresh(self, tmp_path: Path):
+        provider = _make_provider()
+        token_calls: list[bool] = []
+
+        async def fail_if_called(*, force_refresh: bool = False) -> str:
+            token_calls.append(force_refresh)
+            return "cached-token"
+
+        provider.get_access_token = fail_if_called  # type: ignore[method-assign]
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            if "unauthorized" in str(request.url):
+                return httpx.Response(401, content=b"expired preauth")
+            return httpx.Response(200, content=b"external-bytes", headers={"content-type": "video/mp4"})
+
+        client = MicrosoftGraphClient(provider, transport=httpx.MockTransport(handler), max_retries=2)
+        target = tmp_path / "ext.mp4"
+        result = await client.download_to_file(
+            "https://tenant.sharepoint.com/sites/eng/recording.mp4?tempauth=abc", target
+        )
+        assert target.read_bytes() == b"external-bytes"
+        assert result["size_bytes"] == len(b"external-bytes")
+        assert token_calls == []
+        assert seen == [("https://tenant.sharepoint.com/sites/eng/recording.mp4?tempauth=abc", None)]
+
+        # 401 from an off-origin URL must not clear the Graph token cache or retry 401.
+        seen.clear()
+        bad_target = tmp_path / "unauth.mp4"
+        with pytest.raises(MicrosoftGraphAPIError) as exc_info:
+            await client.download_to_file("https://blob.core.windows.net/unauthorized.mp4", bad_target)
+        assert exc_info.value.status_code == 401
+        assert len(seen) == 1
+        assert provider._cached_token is not None
+        assert not bad_target.exists()
+
+    async def test_authorization_requires_exact_graph_scheme_host_and_port(self):
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            return httpx.Response(200, json={"ok": True})
+
+        client = MicrosoftGraphClient(_make_provider(), transport=httpx.MockTransport(handler))
+        urls = [
+            "https://graph.microsoft.com:443/v1.0/me",
+            "http://graph.microsoft.com/v1.0/me",
+            "https://graph.microsoft.com:8443/v1.0/me",
+            "https://graph.microsoft.com.evil.example/v1.0/me",
+        ]
+        for target_url in urls:
+            await client.get_json(target_url)
+
+        assert [auth for _, auth in seen] == ["Bearer cached-token", None, None, None]
+
+    async def test_download_redirect_keeps_auth_on_same_origin_and_never_reattaches_after_off_origin(
+        self, tmp_path: Path
+    ):
+        seen: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            if request.url.path == "/v1.0/recordings/r1/content":
+                return httpx.Response(302, headers={"Location": "/v1.0/recordings/r1/stream"})
+            if request.url.path == "/v1.0/recordings/r1/stream":
+                return httpx.Response(307, headers={"Location": "https://cdn.example/hop"})
+            if request.url.host == "cdn.example":
+                return httpx.Response(302, headers={"Location": "https://graph.microsoft.com/v1.0/final"})
+            return httpx.Response(200, content=b"final-bytes")
+
+        client = MicrosoftGraphClient(_make_provider(), transport=httpx.MockTransport(handler))
+        destination = tmp_path / "chained.mp4"
+        await client.download_to_file("/recordings/r1/content", destination)
+
+        assert destination.read_bytes() == b"final-bytes"
+        assert seen == [
+            ("https://graph.microsoft.com/v1.0/recordings/r1/content", "Bearer cached-token"),
+            ("https://graph.microsoft.com/v1.0/recordings/r1/stream", "Bearer cached-token"),
+            ("https://cdn.example/hop", None),
+            ("https://graph.microsoft.com/v1.0/final", None),
+        ]
+
+    async def test_download_fails_closed_on_bad_redirects_and_non_2xx_without_writing_file(self, tmp_path: Path):
+        # 1. 302 with missing Location header.
+        def missing_location(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, content=b"<html>no location</html>")
+
+        client = MicrosoftGraphClient(_make_provider(), transport=httpx.MockTransport(missing_location))
+        target = tmp_path / "missing-loc.mp4"
+        with pytest.raises(MicrosoftGraphAPIError) as exc_info:
+            await client.download_to_file("/recordings/r1/content", target)
+        assert exc_info.value.status_code == 302
+        assert not target.exists()
+
+        # 2. Non-redirect 3xx (304 Not Modified).
+        client_304 = MicrosoftGraphClient(
+            _make_provider(), transport=httpx.MockTransport(lambda req: httpx.Response(304))
+        )
+        target_304 = tmp_path / "not-modified.mp4"
+        with pytest.raises(MicrosoftGraphAPIError) as exc_info:
+            await client_304.download_to_file("/recordings/r1/content", target_304)
+        assert exc_info.value.status_code == 304
+        assert not target_304.exists()
+
+        # 3. Excessive redirect hops (> 5).
+        hops = 0
+
+        def infinite_redirect(request: httpx.Request) -> httpx.Response:
+            nonlocal hops
+            hops += 1
+            return httpx.Response(302, headers={"Location": f"https://cdn.example/hop-{hops}"})
+
+        client_loop = MicrosoftGraphClient(_make_provider(), transport=httpx.MockTransport(infinite_redirect))
+        target_loop = tmp_path / "loop.mp4"
+        with pytest.raises(MicrosoftGraphClientError, match="exceeded 5 redirects"):
+            await client_loop.download_to_file("/recordings/r1/content", target_loop)
+        assert hops == 6
+        assert not target_loop.exists()
+
+        # 4. HTTPS -> HTTP downgrade redirect is refused.
+        client_http = MicrosoftGraphClient(
+            _make_provider(),
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(302, headers={"Location": "http://insecure.example/rec.mp4"})
+            ),
+        )
+        target_http = tmp_path / "downgrade.mp4"
+        with pytest.raises(MicrosoftGraphClientError, match="disallowed redirect"):
+            await client_http.download_to_file("/recordings/r1/content", target_http)
+        assert not target_http.exists()

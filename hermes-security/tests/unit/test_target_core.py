@@ -143,12 +143,13 @@ def test_redaction():
 def test_redaction_skips_calls_but_not_literals():
     code = '    api_key = _resolve_explicit_xai_api_key()\n'
     assert redact_secrets(code) == (code, [])
-    literal = 'api_key = Zq8rT2vLm9XkPw4N\n'
+    # Built at runtime so secret scanners don't flag a fake value (#1292).
+    literal = 'api_key = ' + 'Zq8rT2vLm9XkPw4N\n'
     assert 'Zq8rT2vLm9XkPw4N' not in redact_secrets(literal)[0]
 
 
 def test_redaction_skips_variable_names_but_not_literals():
     for code in ['    "api_key": explicit_key,\n', 'token = self.session_token\n', 'secret = DEFAULT_SECRET_NAME\n']:
         assert redact_secrets(code) == (code, [])
-    for literal in ['"api_key": "explicit_key_value"\n', 'token = Zq8rT2vLm9_XkPw4N\n', 'secret = abcdefghijkl_Mnop\n']:
+    for literal in ['"api_key": "explicit_key_value"\n', 'token = ' + 'Zq8rT2vLm9_XkPw4N\n', 'secret = abcdefghijkl_Mnop\n']:
         assert redact_secrets(literal)[1], literal

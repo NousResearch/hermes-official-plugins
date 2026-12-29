@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 VISION_TASK = "camofox_vision"
 _SCROLL_REPEAT = 5  # the Camofox REST scroll has a fixed step; five steps ≈ core's half-viewport-plus
+_MAX_IMAGE_SNAPSHOT_PAGES = 50
 _EVAL_UNSUPPORTED = ("JavaScript evaluation is not supported by this Camofox server. "
                      "Use browser_snapshot or browser_vision to inspect page state.")
 
@@ -302,10 +303,44 @@ def _parse_snapshot_images(snapshot: str) -> list[dict[str, str]]:
     return images
 
 
+def _collect_image_snapshot(session: dict[str, Any]) -> tuple[str, bool]:
+    """The whole accessibility tree, and whether it was cut short.
+
+    Camofox serves a long tree in windows and repeats the tree's end after each one: behind a marker line
+    while ``hasMore``, behind a bare newline on the last window, which would list those images twice.
+    Its offsets count UTF-16 code units, hence the bytes."""
+    data = _snapshot_data(session)
+    text, total = data.get("snapshot", ""), data.get("totalChars")
+    if not data.get("hasMore") or not isinstance(total, int) or not isinstance(data.get("nextOffset"), int):
+        return text, bool(data.get("hasMore"))
+    tree, repeated = b"", 0
+    for page in range(1, _MAX_IMAGE_SNAPSHOT_PAGES + 1):
+        raw = data.get("snapshot", "").encode("utf-16-le", "surrogatepass")
+        if data.get("totalChars") != total:
+            break  # the page changed under us: a window of another tree
+        if not data.get("hasMore"):
+            missing, own = 2 * total - len(tree), len(raw) - repeated - 2
+            tree += raw[:missing] if own >= missing else raw[:own] + raw[own - missing:]
+            return tree.decode("utf-16-le", "replace"), False
+        size = 2 * data["nextOffset"] - len(tree)
+        if size <= 0:
+            break  # the server started over
+        tree += raw[:size]
+        after_marker = raw[size + 2:].decode("utf-16-le", "surrogatepass").partition("\n")[2]
+        repeated = len(after_marker.encode("utf-16-le", "surrogatepass"))
+        if page < _MAX_IMAGE_SNAPSHOT_PAGES:
+            data = _snapshot_data(session, data["nextOffset"])
+    return tree.decode("utf-16-le", "replace").rpartition("\n")[0], True  # the last row may be cut
+
+
 def browser_get_images(task_id: Optional[str] = None) -> str:
     def body(session):
-        images = policy.redact_output(_parse_snapshot_images(_snapshot_data(session).get("snapshot", "")))
-        return _dumps({"success": True, "images": images, "count": len(images)})
+        snapshot, truncated = _collect_image_snapshot(session)
+        images = policy.redact_output(_parse_snapshot_images(snapshot))
+        result = {"success": True, "images": images, "count": len(images)}
+        if truncated:
+            result["truncated"] = True
+        return _dumps(result)
     return _with_tab(task_id, body, read_only=True)
 
 

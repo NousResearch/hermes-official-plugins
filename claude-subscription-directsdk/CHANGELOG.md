@@ -158,6 +158,12 @@
   own refresh check has run: its cleanup now decides as the step's does (stdin watchdog stopped, then
   `Request.stop_attempt`). Before, it was killed at once in those two cases (willbohn's review at `7a086516`).
 
+## [0.5.14] - 2026-12-29
+
+### Changed
+
+- "Native history replay not supported" now says what Claude Code answered instead: its version and path, the turn count, the error text (credentials and addresses masked) and whether a model request was sent. It also says when that Claude Code is too old for the plugin (#1293).
+
 ## [0.5.13] - 2026-12-28
 
 ### Added

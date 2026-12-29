@@ -184,7 +184,8 @@ class TestTabTools:
 
     def test_filled_password_in_the_snapshot_is_redacted(self, camofox):
         """Camoufox's aria snapshot prints input values; the ref must survive, the secret must not."""
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        # Built at runtime so secret scanners don't flag a fake value (#1292).
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         camofox.snapshot = f'- textbox "Password" [e2]: {secret}\n- button "Sign in" [e3]'
         nav = t.browser_navigate("https://example.com", task_id="t1")
         snap = t.browser_snapshot(task_id="t1")
@@ -213,7 +214,7 @@ class TestTabTools:
 
     def test_type_masks_secret_text_in_the_result_only(self, camofox, monkeypatch):
         t.browser_navigate("https://example.com", task_id="t1")
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         raw = t.browser_type("@e3", secret, task_id="t1")
         assert secret not in raw
         assert _j(raw)["typed"].startswith("sk-pro")
@@ -221,7 +222,7 @@ class TestTabTools:
 
     def test_type_failure_masks_secret_text(self, camofox):
         t.browser_navigate("https://example.com", task_id="t1")
-        secret = "sk-proj-ABCD1234567890EFGHIJKL"
+        secret = "sk-proj-" + "ABCD1234567890EFGHIJKL"
         camofox.overrides[("POST", "/tabs/tab-1/type")] = (500, {"error": f"failed typing {secret}"})
         raw = t.browser_type("@e3", secret, task_id="t1")
         assert _j(raw)["success"] is False
@@ -253,7 +254,43 @@ class TestTabTools:
         camofox.snapshot = '- img "Logo"\n  /url: https://x.com/img.png\n- button "Go" [e1]'
         t.browser_navigate("https://example.com", task_id="t1")
         result = _j(t.browser_get_images(task_id="t1"))
-        assert result["images"] == [{"src": "https://x.com/img.png", "alt": "Logo"}]
+        assert result == {"success": True, "images": [{"src": "https://x.com/img.png", "alt": "Logo"}], "count": 1}
+
+    @staticmethod
+    def _windowed(tree: str, offset: int) -> dict:
+        """camofox-browser's own ``windowSnapshot()`` (lib/snapshot.js), cutting at UTF-16 units like JS."""
+        units = tree.encode("utf-16-le")
+        total = len(units) // 2
+
+        def cut(start, end):
+            return units[2 * start:2 * end].decode("utf-16-le", "surrogatepass")
+        if total <= 80000:
+            return {"snapshot": tree, "totalChars": total}
+        start = min(offset, total - 5000)
+        end = start + 74800
+        more = end < total - 5000
+        marker = f"\n[... truncated at char {end} of {total}. Call snapshot with offset={end} to see more. ...]\n" if more else "\n"
+        return {"snapshot": cut(start, end) + marker + cut(total - 5000, total), "totalChars": total,
+                "hasMore": more, "nextOffset": end if more else None}
+
+    # The last window ends past the tree's end, or inside the repeated final 5,000 characters.
+    @pytest.mark.parametrize("total", [120001, 152003])
+    def test_get_images_lists_every_image_of_a_long_page_once(self, camofox, monkeypatch, total):
+        t.browser_navigate("https://example.com", task_id="t1")
+        rows = "".join(f'- img "🍋{i}"\n  /url: https://x.com/{i}.png\n' for i in range(3000))
+        tree = "- text: " + "q" * (total - 8 - 1 - 60000) + "\n" + rows.encode("utf-16-le")[:120000].decode("utf-16-le", "ignore")
+        monkeypatch.setattr(t, "_snapshot_data", lambda session, offset=0: self._windowed(tree, offset))
+        result = _j(t.browser_get_images(task_id="t1"))
+        assert len(result["images"]) > 1000
+        assert result == {"success": True, "images": t._parse_snapshot_images(tree), "count": len(result["images"])}
+
+    def test_get_images_never_mixes_in_a_page_that_replaced_this_one(self, camofox, monkeypatch):
+        t.browser_navigate("https://example.com", task_id="t1")
+        old, new = ("".join(f'- img "{tag}"\n  /url: https://x.com/{tag}{i}.png\n' for i in range(5000)) for tag in ("old", "newer"))
+        # With its cached snapshot gone the server answers any offset with the first window of the new page.
+        monkeypatch.setattr(t, "_snapshot_data", lambda session, offset=0: self._windowed(new if offset else old, 0))
+        result = _j(t.browser_get_images(task_id="t1"))
+        assert result["truncated"] is True and {image["alt"] for image in result["images"]} == {"old"}
 
 
 class TestConsole:

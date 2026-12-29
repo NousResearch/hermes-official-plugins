@@ -37,7 +37,7 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock,
@@ -51,7 +51,7 @@ except ImportError:
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock,
@@ -1030,6 +1030,7 @@ class Native:
         self.doubt_ended = False  # its doubt has been acted on (logged, the process ended): once only
         self.cost, self.slot = 0, None
         self.env = env  # its login directory: a cancel waits out a refresh saving there (Request.cancel)
+        self.cli = command[0]  # the Claude Code it runs, named in a replay refusal
         self.process = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding='utf-8', cwd=workdir, env=env)
         # Native's stderr is diagnosis, not noise: a gateway-only failure (issue #44) vanished into DEVNULL.
@@ -1246,6 +1247,7 @@ class Native:
 
     def replay(self, request, frames, timeout):
         """Hand native the history before the newest frame, one acknowledged frame at a time, then the newest."""
+        native_version = None
         for index, frame in enumerate(frames):
             frame = copy.deepcopy(frame)
             if frame['type'] == 'user':
@@ -1267,8 +1269,10 @@ class Native:
                     raise RuntimeError(f'Native exited before replay acknowledgment (exit={self.process.returncode}){_stderr_tail(self.stderr)}')
                 if ack.get('type') == 'result':
                     if ack.get('num_turns') != 0 or ack.get('is_error'):
-                        raise RuntimeError('Native history replay not supported: expected zero-turn acknowledgment' + _stderr_tail(self.stderr))
+                        raise _replay_refusal(ack, native_version, self.cli, self.admission.used, self.stderr)
                     break
+                if ack.get('type') == 'system' and ack.get('subtype') == 'init':
+                    native_version = ack.get('claude_code_version')
 
     def resumes(self, frames):
         """How this kept session continues ``frames``: ('user', frame), ('tools', results), ('steer', results, frame)
@@ -1448,6 +1452,26 @@ def _stderr_tail(native_stderr):
     learn the stream was empty."""
     text = ' '.join(line.strip() for line in native_stderr if line.strip())
     return f' (native stderr: {text[:400]})' if text else ''
+
+
+def _replay_refusal(ack, version, cli, requested, native_stderr):
+    """The error for a replayed turn native did not acknowledge with zero turns: what came back, and from which Claude
+    Code (its own init event, since PATH can hold another one than the user's shell). Error text only, credentials and
+    addresses masked: the text of a turn that ran is the user's conversation, so only its length is given."""
+    said = str(ack.get('result') or '')
+    if ack.get('is_error'):
+        said = f"{said} {ack.get('errors') or ''}".strip()
+        said = re.sub(r'sk-ant-[\w-]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '[redacted]', said)[:200]
+        said = f', text {said!r}' if said else ''
+    else:
+        said = f', {len(said)} characters of text' if said else ''
+    hint, found = '', re.match(r'(\d+)\.(\d+)\.(\d+)', version or '')
+    if ack.get('num_turns') and found and tuple(map(int, found.groups())) < _MIN_CLAUDE_VERSION:
+        hint = f'. This Claude Code is too old for the plugin, which needs {".".join(map(str, _MIN_CLAUDE_VERSION))} or newer'
+    return RuntimeError(
+        f'Native history replay not supported: expected zero-turn acknowledgment, got num_turns {ack.get("num_turns")}, '
+        f'is_error {ack.get("is_error")}, subtype {ack.get("subtype")}{said} (Claude Code {version or "version unknown"} at '
+        f'{cli}, model request sent: {"yes" if requested else "no"}){hint}{_stderr_tail(native_stderr)}')
 
 
 class _StdinWatch:

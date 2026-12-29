@@ -281,7 +281,8 @@ def test_delete_pair_removes_only_pairing_json_keeps_preview_key_and_env(monkeyp
 
     # When env is configured, DELETE removes any leftover pairing.json and still reports env values.
     pairing_file.write_text(json.dumps({"relay_url": "https://stale.example", "install_key": "s" * 43}))
-    env_key = "EnvKeyStays_0123456789abcdefghijklmnopqrst"
+    # Built at runtime so secret scanners don't flag a fake value (#1292).
+    env_key = "EnvKeyStays_" + "0123456789abcdefghijklmnopqrst"
     _make_hermes_stubs(monkeypatch, clean_env, clean_env, secrets={
         "HERMES_MOBILE_PUSH_RELAY_URL": "https://env.example",
         "HERMES_MOBILE_PUSH_INSTALL_KEY": env_key,
@@ -446,7 +447,7 @@ def test_live_adapter_follows_repair_and_unpair(clean_env):
 
 def test_live_adapter_keeps_operator_values_over_pairing(clean_env):
     """R1: values the operator put in platforms.push outrank a stored pairing, live."""
-    operator_key = "OperatorKey_0123456789abcdefghijklmnopqrs"
+    operator_key = "OperatorKey_" + "0123456789abcdefghijklmnopqrs"
     _, _, sent, send = _live_adapter(clean_env, {"relay_url": "https://operator.example", "install_key": operator_key})
     client, _ = _make_client()
     assert client.post(PAIR, json={"relay_url": "https://phone.example"}).status_code == 200

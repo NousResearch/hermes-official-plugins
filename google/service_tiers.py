@@ -11,6 +11,7 @@ documents these tiers.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 from agent.reasoning_effort import bare_gemini_model_id
@@ -41,3 +42,20 @@ def service_tier_overrides(model: str, *, tier: str, base_url: Optional[str]) ->
     """``ProviderProfile.service_tier_overrides``: the pinned tier for a listed model on the native API."""
     wire = gemini_tier(model, tier, base_url)
     return {"service_tier": wire} if wire else None
+
+
+def _requested_tier(error: Any) -> Optional[str]:
+    """The ``service_tier`` the failed request asked for, read from the request the error's response carries."""
+    try:
+        body = json.loads(error.response.request.content)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    return body.get("service_tier") if isinstance(body, dict) else None
+
+
+def classify_api_error(error: Any, *, status_code: Optional[int] = None, **_: Any) -> Optional[dict[str, Any]]:
+    """``ProviderProfile.classify_api_error``: a 429 on a Flex request is Google out of Flex capacity, not this
+    key's quota. Back off on the same key, as for a 503, rather than benching a healthy key in the pool."""
+    if status_code == 429 and _requested_tier(error) == "flex":
+        return {"reason": "overloaded"}
+    return None

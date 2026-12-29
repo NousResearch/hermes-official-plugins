@@ -11,7 +11,7 @@ from typing import Any
 
 from providers.base import ProviderProfile
 
-from .service_tiers import service_tier_overrides
+from .service_tiers import classify_api_error, service_tier_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -135,5 +135,6 @@ gemini = GeminiProfile(
     base_url_env_var="GEMINI_BASE_URL",
     registry_after="lmstudio",
     strict_client=True,
+    classify_api_error=classify_api_error,
     **_TIER_HOOK,
 )

@@ -88,3 +88,33 @@ def test_the_gemini_profile_declares_the_hook_when_the_core_has_the_field():
         assert declared is tiers.service_tier_overrides
     else:  # an older core: the profile still builds, and Gemini offers no tiers
         assert declared is None
+
+
+def _rate_limited(model: str, **kwargs):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Try again later."}})
+
+    client = GeminiClient(api_key="dummy", base_url=_STUDIO, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    try:
+        with pytest.raises(Exception) as caught:
+            client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}], **kwargs)
+    finally:
+        client.close()
+    return caught.value
+
+
+@pytest.mark.parametrize("model", [_GENERATE_MODEL, _INTERACTIONS_MODEL])
+def test_a_flex_429_backs_off_on_the_same_key_and_a_quota_429_does_not(model, monkeypatch):
+    import providers
+    from agent.error_classifier import FailoverReason, classify_api_error
+
+    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
+    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
+    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    providers.register_provider(api_key_mod.gemini)
+
+    flex = classify_api_error(_rate_limited(model, service_tier="flex"), provider="gemini", model=model)
+    assert flex.reason == FailoverReason.overloaded and not flex.should_rotate_credential
+
+    standard = classify_api_error(_rate_limited(model), provider="gemini", model=model)
+    assert standard.reason != FailoverReason.overloaded  # the key's own limit keeps the rate-limit path

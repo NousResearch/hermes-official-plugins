@@ -154,6 +154,9 @@
 - Session mode: a cancelled step lets Claude Code finish saving a login it is refreshing before it is ended, as main's
   0.5.11 does for per-call (#1115): the kept process serving the step, and the one-shot that builds per-call's request
   for a kept process's first resumed step. Before, both were killed at once, which can cost the login.
+- Session mode: that one-shot is also let finish a login save when it times out or is cancelled before the cancel's
+  own refresh check has run: its cleanup now decides as the step's does (stdin watchdog stopped, then
+  `Request.stop_attempt`). Before, it was killed at once in those two cases (willbohn's review at `7a086516`).
 
 ## [0.5.13] - 2026-12-28
 

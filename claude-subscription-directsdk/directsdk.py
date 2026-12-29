@@ -2262,8 +2262,17 @@ class Client:
             if request.cancelled.is_set():
                 raise
         finally:
+            # However the probe ended (built its request, timed out, cancelled), its cleanup decides as the step's does:
+            # its stdin watchdog stops, then the refresh-aware path either ends it or lets it finish saving a refreshed
+            # login first (Request.stop_attempt; it leaves the request itself uncancelled).
+            probe.stop_watch()
+            if request.process is probe.process:
+                request.stop_attempt()
             if request.settling is not None and request.process is probe.process and unreaped(probe.process):
-                _hand_off(probe, request.settling)  # cancelled while it saved a refreshed login: it ends after the save
+                # The drain owns it now; the step's own process, if one follows, is the request's again.
+                with request.lock:
+                    settling, request.settling, request.process = request.settling, None, None
+                _hand_off(probe, settling)  # it ends after the save
             else:
                 probe.kill()
                 probe.release()

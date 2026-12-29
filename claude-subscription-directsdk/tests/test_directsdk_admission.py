@@ -310,8 +310,8 @@ def _hermes_reply(response):
         _cleanup_task_resources=noop, _persist_session=noop,
         _pre_turn_history=None, _current_turn_staged=None, _current_turn_message_uid=None)
     verdict = handle_content_policy_refusal(
-        agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
-        active_system_prompt=None, conversation_history=None, api_call_count=1, effective_task_id=None, turn_id=None,
+        agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_kwargs={},
+        conversation_history=None, api_call_count=1, effective_task_id=None, turn_id=None,
         api_request_id=None, api_start_time=0.0, retry_count=0, max_retries=3)
     assert verdict.action == 'return'
     return verdict.result['final_response']

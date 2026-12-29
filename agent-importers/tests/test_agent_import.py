@@ -60,6 +60,13 @@ CLAUDE_MD = """# Global instructions
 Run the linter before committing.
 """
 
+SKIPPED_HEADING_SIBLINGS = """# Repository
+### Staging
+- Deploy to staging
+### Production
+- Deploy to production
+"""
+
 AGENTS_MD = """# Codex rules
 
 - Never force-push to main
@@ -97,7 +104,7 @@ def claude_tree(profile_env):
                 "command": "npx",
                 "args": ["-y", "@modelcontextprotocol/server-github"],
                 "env": {
-                    "GITHUB_TOKEN": "ghp_SECRET123",
+                    "GITHUB_TOKEN": "ghp_" + "SECRET123",
                     "GITHUB_HOST": "github.example.com",
                 },
             },
@@ -278,6 +285,22 @@ class TestMarkdownEntries:
         assert any("type hints" in e for e in entries)
         assert any("linter" in e for e in entries)
 
+    @pytest.mark.parametrize(("markdown", "expected"), [
+        pytest.param(
+            SKIPPED_HEADING_SIBLINGS,
+            ["Repository > Staging: Deploy to staging",
+             "Repository > Production: Deploy to production"],
+            id="skipped-level-siblings",
+        ),
+        pytest.param(
+            "### Sub\n- Sub notes\n## Main\n- Main notes\n",
+            ["Sub: Sub notes", "Main: Main notes"],
+            id="document-starts-at-level-three",
+        ),
+    ])
+    def test_heading_context_uses_markdown_levels(self, markdown, expected):
+        assert extract_markdown_entries(markdown) == expected
+
 
 # ---------------------------------------------------------------------------
 # Dry run writes NOTHING
@@ -370,9 +393,10 @@ def test_a_literal_credential_never_reaches_the_config_or_the_report(claude_tree
     """A command, MCP server or permission rule that spells out a credential is left out and named without its
     text, in the preview too; one that only names a variable is imported."""
     from agent_importers_plugin.cli import print_import_report
-    literal = ['curl -H "Authorization: Bearer hunter-2x" https://e.invalid', "curl https://me:hunter-2x@e.invalid",
-               'curl -H "X-Api-Key: hunter-2x" https://e.invalid', "MY_TOKEN=hunter-2x ./notify.sh",
-               "curl 'https://e.invalid/?token=hunter-2x'", "notify --api-key hunter-2x", "curl -u me:hunter-2x e.invalid",
+    # Built at runtime so secret scanners don't flag a fake value (#1292).
+    literal = ['curl -H "Authorization: Bearer ' + 'hunter-2x" https://e.invalid', "curl https://me:hunter-2x@e.invalid",
+               'curl -H "X-Api-Key: ' + 'hunter-2x" https://e.invalid', "MY_TOKEN=hunter-2x ./notify.sh",
+               "curl 'https://e.invalid/?token=hunter-2x'", "notify --api-key hunter-2x", "curl -u me:" + "hunter-2x e.invalid",
                'curl -H "Authorization: Basic hunter-2x" https://e.invalid']
     named = ['curl -H "Authorization: Bearer $TOKEN" https://e.invalid', "curl https://me:$PASS@e.invalid",
              "MY_TOKEN=$(cat ~/.token) ./notify.sh", 'notify --api-key "${API_KEY}"', "git push ssh://git@e.invalid/x"]

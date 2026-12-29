@@ -49,6 +49,16 @@ def _covers(dispatch_id, attempt_id):
     return attempt_id == dispatch_id or attempt_id.startswith(dispatch_id + '_')
 
 
+def is_live(row, accepted_ids, now):
+    """True while dispatch ``row`` has no saved result yet and could still send one."""
+    if row.get('status') != 'running':
+        return False
+    if any(_covers(row['attempt_id'], aid) for aid in accepted_ids):
+        return False   # its result is saved; the stop hook may simply not have fired yet
+    started = _parse(row.get('dispatched_at'))
+    return started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS
+
+
 def _pairs_key(duplicates):
     """Progress while pairs wait for a verdict: it changes only when a pair leaves or joins the set.
 
@@ -97,12 +107,7 @@ def derive(*, scan, packets, attempts, dispatches, reduced, receipts, chains_rec
     accepted_ids = [a['attempt_id'] for a in accepted]
 
     def live(row):
-        if row.get('status') != 'running':
-            return False
-        if any(_covers(row['attempt_id'], aid) for aid in accepted_ids):
-            return False   # its result is saved; the stop hook may simply not have fired yet
-        started = _parse(row.get('dispatched_at'))
-        return started is not None and (now - started).total_seconds() < STALE_DISPATCH_SECONDS
+        return is_live(row, accepted_ids, now)
 
     running = [d for d in dispatches if live(d)]
     slots = max(0, max_parallel - len(running))

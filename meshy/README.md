@@ -190,6 +190,19 @@ you get, rendered with stock three.js:
   On a remote Hermes, "Show in folder" cannot open that machine's folders: Desktop shows where the
   file is and copies the path instead. Binary USDZ (USDC) does not preview yet (three.js's reader is
   a stub); open the GLB.
+- **Inspection tools** in the gallery viewer (cards in the chat keep their small toolbar):
+
+  | Control | What it does |
+  |---|---|
+  | **Material / Clay / Normals / X-ray** | Shows the model's own materials; a plain grey surface to judge the shape; colour by surface direction, where hard edges and seams stand out; or a see-through view of inner parts. Switching back restores the original materials. |
+  | **Wireframe** | See-through triangles on Material. On the other three it draws the triangles over the surface. |
+  | **Skeleton** | Bones and joints drawn over the model, following the animation. Shown only for a file with a rig. |
+  | **View** | Front, back, left, right (the model's own left and right), top and bottom; **Fit to view** for the pose on screen; **Reset view**. **Keep view between models** opens the next model from the same angle, to compare versions. |
+  | **Model details** | Triangles, vertices, draw calls, UVs, size and grid scale; each texture's use and resolution; joints and clip lengths. |
+  | **Animation bar** | Play, scrub, step by 1/30 s, loop, and play at 0.25×, 0.5×, 1× or 2×. |
+
+  Nothing here changes the file or spends credits. When the pane is too narrow for both, the asset list gives its
+  room to the model you picked; the list button in the header brings it back.
 - **Credit chip** in the status bar, refreshed after every Meshy tool call.
 
 ### Images and saved assets

@@ -33,9 +33,18 @@ In Hermes Desktop, open **Settings → Providers → Accounts** and select **Sig
 - **Check status:** `hermes auth status google-ai-ultra`
 - **Sign out on this device (keeps Google grant):** `hermes auth logout google-ai-ultra`
 - **Disconnect Google Account (revokes grant at Google):** `hermes auth disconnect google-ai-ultra`
+- **Named profiles** use the default profile's Google sign-in until they have their own. Give one its own account with `hermes -p <profile> auth add google-ai-ultra`; it then stops using the shared one. Signing out of a named profile never removes the default profile's sign-in.
 - **Google AI plans:** [https://ai.dev/ultra](https://ai.dev/ultra)
 - **End-user guide:** [https://ai.dev/connect](https://ai.dev/connect)
 - **Data terms:** Requests run under the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
+
+When the monthly allowance runs out, the turn pauses on the allowance notice so you can switch to a Gemini API key, pick another model, or wait for the reset. To have the turn continue on your configured `fallback_providers` instead (Hermes still shows its fallback notice), opt in (those providers may bill you):
+
+```bash
+hermes config set plugins.entries.google.settings.fallback_on_allowance_limit true
+```
+
+It is off by default and set per profile; in Hermes Desktop it is on the plugin's settings form. Only a spent allowance in a chat turn or a scheduled job is affected. Hermes' own background requests, such as chat titles, never move to another provider because of it; plan eligibility, region, unsupported-model and sign-in errors still end the turn.
 
 ### Option 2 — Gemini API key
 

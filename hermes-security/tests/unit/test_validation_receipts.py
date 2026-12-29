@@ -36,7 +36,7 @@ def test_redact_output_covers_all_store_secret_shapes_and_truncation_boundary():
     slack = 'xox' + 'b-' + '1234567890-1234567890-AbCdEfGhIjKlMnOp'
     stripe_sk = 'sk_' + 'live_' + 'AbCdEfGhIjKlMnOpQrStUvWx'
     stripe_rk = 'rk_' + 'live_' + 'AbCdEfGhIjKlMnOpQrStUvWx'
-    json_secret = 'x9K2mP7qR4sT8vW1'
+    json_secret = 'x9K2mP7q' + 'R4sT8vW1'
     bearer = 'Bearer ' + 'AbCdEf1234567890xyz'
     openai_sk = 'sk-' + 'AbCdEfGhIjKlMnOpQrStUvWx'
 

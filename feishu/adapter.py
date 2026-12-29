@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Sequence
+from typing import Any, Awaitable, Dict, List, Literal, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, proxy_bypass, urlopen
@@ -89,20 +89,22 @@ FEISHU_WEBHOOK_AVAILABLE = aiohttp is not None
 from gateway.approval_actor import approval_refusal, refusal_text, slash_confirm_refusal, update_prompt_refusal
 from gateway.config import Platform, PlatformConfig
 from ._i18n import t
+from .token_refresh import call_with_fresh_token
 from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, describe_proxy_error, env_proxy_for_redaction,
     SUPPORTED_DOCUMENT_TYPES, cache_document_from_bytes_async, cache_image_from_url,
     cache_audio_from_bytes_async, cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
+from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
-from .feishu_message_text import location_text_content
+from .feishu_message_text import location_text_content, normalize_feishu_text as _normalize_feishu_text
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
+from hermes_cli.urllib_security import open_credentialed_url
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, env_float, env_int
 
@@ -119,9 +121,14 @@ logger = logging.getLogger(__name__)
 PLATFORM_NAME = "feishu"
 
 # --- Regex patterns ---
+# Shared markdown-hint regex: also the only thing that lets a reply become a card (``reply_as_card``).
 _MARKDOWN_HINT_RE = re.compile(
     # Pipe table: any header line + separator line both starting with '|'.
     r"(^\|.*\|\s*\n\|[-:|\s]+\|)"
+    # Outer pipes are optional. Require a piped header and at least two
+    # delimiter cells so ordinary piped prose stays plain text.
+    r"|(^[^|\n]*\|.*\n[ \t]*\|?[ \t]*:?-+:?[ \t]*"
+    r"(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*\r?$)"
     # Headings, lists, code, bold/italic/strike/underline, links, blockquotes.
     r"|(^#{1,6}\s)"
     r"|(^\s*[-*]\s)"
@@ -140,8 +147,98 @@ _MARKDOWN_HINT_RE = re.compile(
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
-_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
+
+# Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
+_CONTAINER_PREFIX = r"(?:[^\S\n]*(?:>|[-+*](?=[ \t]|$)|\d{1,9}[.)](?=[ \t]|$)))*[^\S\n]*"
+_CONTAINER_PREFIX_RE = re.compile(_CONTAINER_PREFIX)
+# A code fence run of any length, after any container prefix.
+_FENCE_RUN_RE = re.compile(_CONTAINER_PREFIX + r"(?:`{3,}|~{3,})")
+# A line CommonMark may read as a link reference definition (``[label]: dest``, label possibly over
+# several lines): it renders nothing, so its text would vanish from a card.
+_LINK_REFERENCE_DEF_RE = re.compile(r"^" + _CONTAINER_PREFIX + r"\[(?:[^\[\]\\]|\\[\s\S])*\]:", re.MULTILINE)
+# A row of only pipes, colons, dashes and spaces: a possible table separator row.
+_SEPARATOR_LIKE_RE = re.compile(r"[|:\-\s]*-[|:\-\s]*")
+# A lone CR: the guards split on \n only, so a bare CR hides every line after it.
+_LONE_CR_RE = re.compile(r"\r(?!\n)")
+# A backslash escape, or an inline code span (its content is shown verbatim, so ``<`` inside it is
+# not markup).  Escapes are consumed first so ``\`` never opens a span, and a span never crosses a
+# line or a table cell: past those boundaries the client may not read a span at all.
+# \x60 is a backtick: the install scanner reads literal ones as a shell command.
+_INLINE_CODE_SPAN_RE = re.compile(r"\\[\s\S]|(?<!\x60)(\x60+)(?!\x60)[^\x60\n|]+?(?<!\x60)\1(?!\x60)")
+# A pipe not escaped by a backslash (an even run of backslashes before it).
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+# A pipe right after two or more backslashes: the cell count above reads that pipe as unescaped, but
+# a table parser reads any pipe directly after a backslash as escaped, so the guard and the renderer
+# disagree on the column count and the client drops the extra cells.  Closed by refusing the card.
+_BACKSLASH_PIPE_RE = re.compile(r"(?<!\\)\\\\+\|")
+
+
+def _cell_count(row: str) -> int:
+    """Cells in a table row: unescaped pipes split cells, even inside code spans; outer pipes are edges."""
+    row = row.strip()
+    pipes = list(_UNESCAPED_PIPE_RE.finditer(row))
+    edges = row.startswith("|") + bool(pipes and pipes[-1].end() == len(row) and len(row) > 1)
+    return max(1, len(pipes) + 1 - edges)
+
+
+def _tables_ambiguous(text: str) -> bool:
+    """True when *text* may hold more tables than one markdown element renders, or a table row with
+    more cells than its header (the client drops the extra cells).  Every separator-like row (with or
+    without outer pipes, inside blockquotes or list items) that has a pipe or colon, or follows a line
+    with a pipe, counts as a table."""
+    tables, previous, header_cells = 0, "", 0
+    for line in text.split("\n"):
+        row = line[_CONTAINER_PREFIX_RE.match(line).end():]
+        if _SEPARATOR_LIKE_RE.fullmatch(row) and ("|" in row or ":" in row or "|" in previous):
+            if header_cells:
+                return True
+            tables, header_cells = tables + 1, _cell_count(previous)
+        elif not row.strip():
+            header_cells = 0
+        elif header_cells and _cell_count(row) > header_cells:
+            return True
+        previous = row
+    return tables > _CARD_MAX_TABLES
+
+
+def _card_markup_ambiguous(text: str) -> bool:
+    """True when the client could read *text* so that some of its text shows nothing in a card: a
+    link reference definition, more tables than one markdown element holds or a row wider than its
+    table, or a code fence run after a container prefix or left open.  Such a reply keeps the plain
+    post/text path."""
+    if _LONE_CR_RE.search(text) or _BACKSLASH_PIPE_RE.search(text) or _card_markup_unrenderable(text):
+        return True
+    return bool(_LINK_REFERENCE_DEF_RE.search(text)) or _tables_ambiguous(text) or _code_segments(text) is None
+
+
+def _card_markup_unrenderable(text: str) -> bool:
+    """True when *text* outside code holds raw HTML (a comment, CDATA, a PI, a tag: the client may
+    show nothing for it) or image markdown (``![alt](url)``: the alt text never shows in a card)."""
+    split = _code_segments(text)
+    if split is None:
+        return False
+    segments, is_code = split
+    prose = "\n".join(seg for seg, code in zip(segments, is_code) if not code)
+    prose = _INLINE_CODE_SPAN_RE.sub(lambda m: "" if m.group(1) else m.group(0), prose)
+    prose = prose.replace("<u>", "").replace("</u>", "")
+    return "<" in prose or "![" in prose
+
+
+# --- Card JSON 2.0 limits ---
+# Max characters per markdown element in a Card JSON 2.0 payload: the longest reply sent as a card.
+_CARD_MD_ELEMENT_MAX_CHARS = 3800
+# Feishu Card JSON 2.0 total payload size limit (official ~30 KB, we use 28 KB).
+_CARD_PAYLOAD_MAX_BYTES = 28000
+# Tables per markdown element (Feishu doc: 单个富文本组件中最多可放置四个表格).
+_CARD_MAX_TABLES = 4
+# ``(adapter, task)`` while that adapter's ``_send_with_retry`` runs in that task: the gateway's normal
+# (non-streamed) send of a finished reply.  Only a ``send`` made by the same adapter in the same task
+# may become a card.  The stream consumer never calls ``_send_with_retry``, and a task created inside
+# the bracket copies this value but runs as another task, so a streamed reply never becomes a card.
+_NON_STREAMED_SEND: contextvars.ContextVar[Optional[tuple[Any, Any]]] = contextvars.ContextVar(
+    "feishu_non_streamed_send", default=None,
+)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -257,10 +354,8 @@ FALLBACK_ATTACHMENT_TEXT = "[Attachment]"
 # --- Post/card parsing helpers ---
 _PREFERRED_LOCALES = ("zh_cn", "en_us")
 _MARKDOWN_SPECIAL_CHARS_RE = re.compile(r"([\\`*_{}\[\]()#+\-!|>~])")
-_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+")
 _MENTION_BOUNDARY_CHARS = frozenset(" \t\n\r.,;:!?、，。；：！？()[]{}<>\"'`")
 _TRAILING_TERMINAL_PUNCT = frozenset(" \t\n\r.!?。！？")
-_WHITESPACE_RE = re.compile(r"\s+")
 _SUPPORTED_CARD_TEXT_KEYS = (
     "title", "text", "content", "label", "value", "name", "summary", "subtitle", "description", "placeholder", "hint",
 )
@@ -362,6 +457,8 @@ class FeishuAdapterSettings:
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
+    reaction_on_bot_message: bool = False  # True = the working badge goes on the bot's last message, not the user's
+    reply_as_card: bool = False  # True = send a finished markdown reply that fits one Card JSON 2.0 card as that card
 
 
 @dataclass
@@ -482,6 +579,92 @@ def _coerce_int(value: Any, default: Optional[int] = None, min_value: int = 0) -
 def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
     parsed = _coerce_int(value, default=default, min_value=min_value)
     return default if parsed is None else parsed
+
+
+# --- Card JSON 2.0 payload builder (reply_as_card) ---
+
+
+def _assemble_card(elements: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Assemble a Card JSON 2.0 structure from a list of elements."""
+    return {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "enable_forward": True, "update_multi": True},
+        "body": {"elements": elements},
+    }
+
+
+def _code_segments(content: str) -> Optional[tuple[List[str], List[bool]]]:
+    """Split *content* at code-fence lines into (segments, is_code), or None when a fence is ambiguous.
+
+    Only a flush-left fence line opens or closes a block.  Any other fence run of backticks or tildes,
+    of any length and after any container prefix (an inline span such as ```` ```Invoice #1234``` ````,
+    an indented, quoted or list-item fence, an info string on a would-be closer, a ``~~~`` fence) or a
+    block left open could be read either way by the client, so the reply is not sent as a card.  The segments together hold every source line exactly once.
+    """
+    segments: List[str] = []
+    is_code: List[bool] = []
+    current: List[str] = []
+    in_code_block = False
+
+    def _flush() -> None:
+        nonlocal current
+        segment = "\n".join(current)
+        if segment.strip():
+            segments.append(segment)
+            is_code.append(in_code_block)
+        current = []
+
+    for line in content.split("\n"):
+        fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
+        is_fence = bool(fence_re.match(line)) and not line[:1].isspace()
+        if not is_fence and _FENCE_RUN_RE.match(line):
+            return None
+        if is_fence and not in_code_block:
+            if not re.fullmatch(r"[\w+#.-]*", line[3:].strip()):  # an info string never shows
+                return None
+            _flush()
+            in_code_block = True
+            current.append(line)
+            continue
+        current.append(line)
+        if is_fence:
+            _flush()
+            in_code_block = False
+    if in_code_block:
+        return None
+    _flush()
+    return segments, is_code
+
+
+def _nonblank_lines(text: str) -> List[str]:
+    return [line for line in text.split("\n") if line.strip()]
+
+
+def _single_card_payload(content: str) -> Optional[str]:
+    """The Card JSON 2.0 payload showing *content* as ONE card section, or None when it cannot.
+
+    A card is built only when the whole reply fits one markdown section
+    (``_CARD_MD_ELEMENT_MAX_CHARS``): nothing is ever cut.  Code blocks become their own elements
+    (``"text_size": "notation"``), and the elements must hold the source's lines exactly once, in
+    order.  None sends the whole reply through the plain post/text path instead (the one used with
+    ``reply_as_card`` off): empty or longer content, markup ``_card_markup_ambiguous`` declines, or a
+    serialized card over the payload budget.
+    """
+    if not content.strip() or len(content) > _CARD_MD_ELEMENT_MAX_CHARS:
+        return None
+    split = _code_segments(content)
+    if split is None or _card_markup_ambiguous(content):
+        return None
+    elements: List[Dict[str, Any]] = []
+    for seg, code_seg in zip(*split):
+        element: Dict[str, Any] = {"tag": "markdown", "content": seg}
+        if code_seg:
+            element["text_size"] = "notation"
+        elements.append(element)
+    if not elements or _nonblank_lines("\n".join(e["content"] for e in elements)) != _nonblank_lines(content):
+        return None
+    payload = json.dumps(_assemble_card(elements), ensure_ascii=False)
+    return payload if len(payload.encode("utf-8")) <= _CARD_PAYLOAD_MAX_BYTES else None
 
 
 # --- Post payload builders and parsers ---
@@ -654,7 +837,8 @@ def parse_feishu_post_payload(
         if not isinstance(row, list):
             continue
         row_text = _normalize_feishu_text(
-            "".join(_render_post_element(item, image_keys, media_refs, mentions_map) for item in row)
+            "".join(_render_post_element(item, image_keys, media_refs, mentions_map) for item in row),
+            keep_layout=any(isinstance(item, dict) and item.get("tag") in {"code_block", "pre"} for item in row),
         )
         if row_text:
             parts.append(row_text)
@@ -816,7 +1000,7 @@ def normalize_feishu_message(
         if "@_all" in text and "@_all" not in mentions_map:
             mentions_map["@_all"] = FeishuMentionRef(is_all=True)
         return FeishuNormalizedMessage(
-            raw_type=normalized_type, text_content=_normalize_feishu_text(text, mentions_map),
+            raw_type=normalized_type, text_content=_normalize_feishu_text(text, mentions_map, keep_layout=True),
             mentions=list(mentions_map.values()),
         )
     if normalized_type == "post":
@@ -1103,20 +1287,6 @@ def _first_text_field(payload: dict[str, Any], *keys: str, deep: tuple[str, ...]
 
 
 # --- General text utilities ---
-
-def _normalize_feishu_text(text: str, mentions_map: Optional[dict[str, FeishuMentionRef]] = None) -> str:
-    def _sub(match: re.Match[str]) -> str:
-        ref = (mentions_map or {}).get(match.group(0))
-        return " " if ref is None else f"@{ref.name or ref.open_id or 'user'}"
-
-    cleaned = _MENTION_PLACEHOLDER_RE.sub(_sub, text or "")
-    cleaned = cleaned.replace("@_all", "@all")
-    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = "\n".join(_WHITESPACE_RE.sub(" ", line).strip() for line in cleaned.split("\n"))
-    cleaned = "\n".join(line for line in cleaned.split("\n") if line)
-    cleaned = _MULTISPACE_RE.sub(" ", cleaned)
-    return cleaned.strip()
-
 
 def _unique_lines(lines: list[str]) -> list[str]:
     seen: set[str] = set()
@@ -1589,6 +1759,18 @@ def _tenant_get_request(uri: str, *, queries: Optional[list[tuple[str, str]]] = 
 class _ResourceTooLargeError(Exception):
     """An attachment is over ``gateway.max_inbound_media_bytes``, whichever resource type it is requested as."""
 
+    def __init__(self, exc: ValueError, declared: int, limit: int):
+        super().__init__(str(exc))
+        self.size = declared if declared > limit else 0  # 0 reads as "size unknown" in the notice
+        self.limit = limit
+
+
+def _with_attachment_notice(text: str, notices: list[str]) -> str:
+    if not notices:
+        return text
+    block = "[Feishu attachment notice]\n" + "\n".join(f"- {n}" for n in notices)
+    return f"{text}\n\n{block}" if text else block
+
 
 def _sdk_domain(domain_name: str) -> Any:
     return LARK_DOMAIN if domain_name == "lark" else FEISHU_DOMAIN
@@ -1636,6 +1818,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     supports_code_blocks = True  # Feishu renders fenced code blocks
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     serial_receive_loop = True  # a chat's next message waits on its lock (_handle_message_with_guards)
+    _reaction_on_bot_message = False  # ``extra.reaction_on_bot_message`` (_apply_settings)
     MAX_MESSAGE_LENGTH = 8000
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
@@ -1683,6 +1866,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._pending_inbound_max_depth = 1000  # cap queue; drop oldest beyond
         self._chat_locks: collections.OrderedDict[str, asyncio.Lock] = collections.OrderedDict()  # chat_id → lock (per-chat serial processing, LRU-bounded)
         self._chat_info_cache: dict[str, dict[str, Any]] = {}
+        # Ids of messages sent as cards: an edit of one must PATCH a card, never PUT text.
+        self._card_message_ids: OrderedDict[str, None] = OrderedDict()
         self._message_text_cache: OrderedDict[str, Optional[str]] = OrderedDict()
         self._parent_message_cache: OrderedDict[str, tuple[Optional[str], Optional[FeishuNormalizedMessage], str]] = OrderedDict()
         self._app_lock_identity: Optional[str] = None
@@ -1703,7 +1888,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._init_choice_card_state()
         self._init_model_picker_state()
         # Reaction deletion needs the opaque reaction_id from create, cached per message_id.
-        self._pending_processing_reactions: OrderedDict[str, str] = OrderedDict()
+        # Inbound message id -> (message carrying the badge, reaction_id).
+        self._pending_processing_reactions: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._last_bot_messages: OrderedDict[tuple[str, Optional[str]], str] = OrderedDict()
         self._load_seen_message_ids()
 
     @staticmethod
@@ -1797,6 +1984,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             thread_require_mention=(
                 _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
+            reply_as_card=_to_boolean(extra.get("reply_as_card", False)),
+            reaction_on_bot_message=_to_boolean(extra.get("reaction_on_bot_message", False)),
         )
 
     def _apply_settings(self, settings: FeishuAdapterSettings) -> None:
@@ -1853,7 +2042,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
-            self._get_sdk_executor(), contextvars.copy_context().run, func, *args)
+            self._get_sdk_executor(), contextvars.copy_context().run,
+            call_with_fresh_token, getattr(self, "_client", None), func, *args)
 
     def _shutdown_sdk_executor(self) -> None:
         """Stop the adapter-owned SDK executor without touching the loop default."""
@@ -2070,6 +2260,12 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return SendResult(success=False, error="Not connected")
 
         formatted = self.format_message(content)
+        card = (self._reply_card_payload(content, formatted)
+                if self._in_non_streamed_send() and (metadata or {}).get("notify") else None)
+        if card is not None:
+            sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
+            if sent is not None:
+                return sent
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         # Decide markdown-vs-text once for the whole message: a chunk of a long
         # markdown reply may be plain prose that fails the per-chunk regex and would
@@ -2108,6 +2304,60 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    def _reply_card_payload(self, content: str, formatted: str) -> Optional[str]:
+        """One-card payload for a markdown reply when ``reply_as_card`` is on, else None.  Ambiguous
+        markup is checked on the raw *content* too, before ``format_message`` strips indentation."""
+        if not getattr(self, "_reply_as_card", False) or not _MARKDOWN_HINT_RE.search(formatted):
+            return None
+        if _card_markup_ambiguous(content):
+            return None
+        return _single_card_payload(formatted)
+
+    async def _send_with_retry(self, *args: Any, **kwargs: Any) -> SendResult:
+        """The gateway's normal send of a finished reply (never used by the stream consumer):
+        only sends made inside it may become a reply card."""
+        token = _NON_STREAMED_SEND.set((self, asyncio.current_task()))
+        try:
+            return await super()._send_with_retry(*args, **kwargs)
+        finally:
+            _NON_STREAMED_SEND.reset(token)
+
+    def _in_non_streamed_send(self) -> bool:
+        owner = _NON_STREAMED_SEND.get()
+        return owner is not None and owner[0] is self and owner[1] is asyncio.current_task()
+
+    def _remember_card(self, message_id: str) -> None:
+        ids = self.__dict__.setdefault("_card_message_ids", OrderedDict())
+        ids[message_id] = None
+        ids.move_to_end(message_id)
+        while len(ids) > 1024:
+            ids.popitem(last=False)
+
+    async def _send_card(
+        self, chat_id: str, payload: str, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Send one reply card.  None = Feishu refused it, so nothing is on screen and the caller
+        sends the whole reply through the plain path, once.  A raised send may still have landed
+        (timeout, reset), so it is returned as a failure exactly like a plain send's: re-sending it
+        as text here could show the reply twice."""
+        try:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id, msg_type="interactive", payload=payload, reply_to=reply_to, metadata=metadata,
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Card send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if not self._response_succeeded(response):
+            logger.warning(
+                "[Feishu] Card refused (code=%s msg=%s); sending the reply as plain post/text",
+                getattr(response, "code", None), getattr(response, "msg", None),
+            )
+            return None
+        result = self._finalize_send_result(response, "send failed")
+        if result.message_id:
+            self._remember_card(str(result.message_id))
+        return result
 
     async def _send_plain_fallback(
         self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any,
@@ -2162,6 +2412,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             response = await self._run_blocking(self._client.im.v1.message.update, request)
             return self._finalize_send_result(response, "update failed")
 
+        if message_id in self.__dict__.get("_card_message_ids", ()):
+            return await self._edit_card(message_id, content)
+
         try:
             msg_type, payload = self._build_outbound_payload(content)
             result = await _update(msg_type, payload)
@@ -2176,6 +2429,26 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         except Exception as exc:
             logger.error("[Feishu] Failed to edit message %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    async def _edit_card(self, message_id: str, content: str) -> SendResult:
+        """PATCH a reply card with *content* when it still fits one card.  Feishu cannot turn a card
+        into text by an edit, so anything else fails without sending: the caller's own fallback
+        then delivers the text, and no second card is ever opened for one reply."""
+        payload = _single_card_payload(content)
+        if payload is None:
+            return SendResult(success=False, error="card edit refused: the content no longer fits one card")
+        try:
+            body = _sdk_build(PatchMessageRequestBody, content=payload)
+            request = _sdk_build(PatchMessageRequest, message_id=message_id, request_body=body)
+            result = self._finalize_send_result(
+                await self._run_blocking(self._client.im.v1.message.patch, request), "card update failed",
+            )
+        except Exception as exc:
+            logger.error("[Feishu] Failed to edit card %s: %s", message_id, (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
+            return SendResult(success=False, error=shown or str(exc))
+        if result.success:
+            result.message_id = message_id
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Delete a bot-posted message (used by stream-consumer preview cleanup)."""
@@ -3016,27 +3289,55 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = event.message_id
         if not self._reactions_enabled() or not message_id or message_id in self._pending_processing_reactions:
             return
-        reaction_id = await self._add_reaction(message_id, _FEISHU_REACTION_IN_PROGRESS)
+        target, topic = message_id, None
+        if self._reaction_on_bot_message:
+            # Feishu notifies the author of a message that gets a reaction, so the user's own message is never used.
+            topic = (event.source.chat_id, event.source.thread_id or None)
+            target = self._last_bot_messages.get(topic)
+            if not target:
+                return
+        reaction_id = await self._add_reaction(target, _FEISHU_REACTION_IN_PROGRESS)
         if reaction_id:
             cache = self._pending_processing_reactions
-            cache[message_id] = reaction_id
+            cache[message_id] = (target, reaction_id)
             cache.move_to_end(message_id)
             while len(cache) > _FEISHU_PROCESSING_REACTION_CACHE_SIZE:
                 cache.popitem(last=False)
+        elif topic:
+            self._forget_bot_message(topic, target)  # deleted or withdrawn: wait for the next reply
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         message_id = event.message_id
         if not self._reactions_enabled() or not message_id:
             return
-        start_reaction_id = self._pending_processing_reactions.get(message_id)
+        target, start_reaction_id = self._pending_processing_reactions.get(message_id) or (message_id, None)
         if start_reaction_id:
-            if not await self._remove_reaction(message_id, start_reaction_id):
+            if not await self._remove_reaction(target, start_reaction_id):
                 # Don't stack a second badge on a Typing we couldn't remove (UI would read as both
                 # "working" and "done/failed"); keep the handle so LRU eventually evicts it.
                 return
             self._pending_processing_reactions.pop(message_id, None)
+        elif self._reaction_on_bot_message:
+            return
         if outcome is ProcessingOutcome.FAILURE:
-            await self._add_reaction(message_id, _FEISHU_REACTION_FAILURE)
+            if self._reaction_on_bot_message:  # a message marked failed must not carry the next turn's badge
+                self._forget_bot_message((event.source.chat_id, event.source.thread_id or None), target)
+            await self._add_reaction(target, _FEISHU_REACTION_FAILURE)
+
+    def _remember_bot_message(self, chat_id: str, thread_id: Optional[str], response: Any) -> None:
+        """Note the newest bot message of a chat or topic, for ``reaction_on_bot_message``."""
+        if not self._reaction_on_bot_message or not (message_id := self._extract_response_field(response, "message_id")):
+            return
+        # A send to a user id answers with the chat id that inbound events carry.
+        topic = (getattr(getattr(response, "data", None), "chat_id", None) or chat_id, thread_id or None)
+        self._last_bot_messages[topic] = message_id
+        self._last_bot_messages.move_to_end(topic)
+        while len(self._last_bot_messages) > _FEISHU_PROCESSING_REACTION_CACHE_SIZE:
+            self._last_bot_messages.popitem(last=False)
+
+    def _forget_bot_message(self, topic: tuple[str, Optional[str]], message_id: str) -> None:
+        if self._last_bot_messages.get(topic) == message_id:
+            del self._last_bot_messages[topic]
 
     # --- Webhook server and security ---
     def _record_webhook_anomaly(self, remote_ip: str, status: str) -> None:
@@ -3099,9 +3400,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             self._quoted_topics.move_to_end(topic_key)
             while len(self._quoted_topics) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
                 self._quoted_topics.popitem(last=False)
+        reply_notices: list[str] = []
         if reply_to_message_id and not media_urls and inbound_type != MessageType.COMMAND:
             r_urls, r_types, r_inlined, r_text = await self._fetch_reply_media(
-                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False,
+                reply_to_message_id=reply_to_message_id, chat_id=chat_id, is_command=False, notices=reply_notices,
             )
             if r_urls:
                 media_urls.extend(r_urls)
@@ -3123,6 +3425,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 return
             text = _QUOTED_BARE_MENTION_TEXT
             logger.info("[Feishu] Bare mention inside a quoted reply id=%s parent=%s", message_id, quoted_parent)
+        text = _with_attachment_notice(text, reply_notices)
         if inbound_type != MessageType.COMMAND:
             hint = _build_mention_hint(mentions)
             if hint:
@@ -3511,8 +3814,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = str(getattr(message, "message_id", "") or "")
         logger.info("[Feishu] Received raw message type=%s message_id=%s", raw_type, message_id)
         normalized = self._normalize(raw_type, raw_content, getattr(message, "mentions", None))
+        notices: list[str] = []
         media_urls, media_types = await self._download_feishu_message_resources(
-            message_id=message_id, normalized=normalized,
+            message_id=message_id, normalized=normalized, notices=notices,
         )
         inbound_type = self._resolve_normalized_message_type(normalized, media_types)
         text = normalized.text_content
@@ -3531,23 +3835,32 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if inlined_parts:
             extracted_text = "\n\n".join(inlined_parts)
             text = f"{text}\n\n{extracted_text}" if text else extracted_text
+        if not is_command:
+            text = _with_attachment_notice(text, notices)
         return text, inbound_type, media_urls, media_types, media_text_inlined, list(normalized.mentions)
 
     async def _download_feishu_message_resources(
-        self, *, message_id: str, normalized: FeishuNormalizedMessage,
+        self, *, message_id: str, normalized: FeishuNormalizedMessage, notices: list[str],
     ) -> tuple[list[str], list[str]]:
+        """``notices`` gets a line per attachment skipped for its size."""
         media_urls: list[str] = []
         media_types: list[str] = []
 
-        def _collect(cached_path: str, media_type: str) -> None:
+        async def _collect(label: str, download: Awaitable[tuple[str, str]]) -> None:
+            try:
+                cached_path, media_type = await download
+            except _ResourceTooLargeError as exc:
+                label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
+                notices.append(skipped_attachment_notice("Feishu", label, exc.size, exc.limit))
+                return
             if cached_path:
                 media_urls.append(cached_path)
                 media_types.append(media_type)
 
         for image_key in normalized.image_keys:
-            _collect(*await self._download_feishu_image(message_id=message_id, image_key=image_key))
+            await _collect("image", self._download_feishu_image(message_id=message_id, image_key=image_key))
         for ref in normalized.media_refs:
-            _collect(*await self._download_feishu_message_resource(
+            await _collect(ref.file_name or ref.resource_type, self._download_feishu_message_resource(
                 message_id=message_id, file_key=ref.file_key, resource_type=ref.resource_type,
                 fallback_filename=ref.file_name,
             ))
@@ -3624,14 +3937,16 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             params=request.queries, timeout=config.timeout, stream=True,
             headers={"Authorization": f"Bearer {option.tenant_access_token}", "User-Agent": build_user_agent()},
         ) as raw:
-            declared = raw.headers.get("Content-Length", "")
+            length = raw.headers.get("Content-Length", "")
+            declared = int(length) if length.isdecimal() else 0
             try:
-                validate_inbound_media_size(int(declared) if declared.isdecimal() else 0, max_bytes=max_bytes)
+                validate_inbound_media_size(declared, max_bytes=max_bytes)
                 for chunk in raw.iter_content(64 * 1024):
                     validate_inbound_media_size(body.tell() + len(chunk), max_bytes=max_bytes)
                     body.write(chunk)
             except ValueError as exc:
-                raise _ResourceTooLargeError(str(exc)) from exc
+                if raw.ok:  # an oversized error body is still just an HTTP error
+                    raise _ResourceTooLargeError(exc, declared, max_bytes) from exc
         if 200 <= raw.status_code < 300:
             response = GetMessageResourceResponse({"code": 0})
             response.file, response.file_name = body, Files.parse_file_name(raw.headers)
@@ -3664,7 +3979,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return cached_path, self._normalize_media_type(content_type, default=self._default_image_media_type(ext))
         except _ResourceTooLargeError as exc:
             logger.warning("[Feishu] Skipped image resource %s: %s", image_key, exc)
-            return "", ""
+            raise
         except Exception:
             logger.warning("[Feishu] Failed to cache image resource %s", image_key, exc_info=True)
             return "", ""
@@ -3719,7 +4034,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 return cached_path, media_type
             except _ResourceTooLargeError as exc:
                 logger.warning("[Feishu] Skipped message resource %s/%s: %s", message_id, file_key, exc)
-                break
+                raise
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
         return "", ""
@@ -3930,6 +4245,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             parent_chat_id = str(getattr(parent, "chat_id", "") or "").strip()
             normalized = self._normalize(msg_type, raw_content, parent_mentions)
             text = self._extract_text_from_normalized(normalized)
+            if normalized.raw_type == "merge_forward" and text == FALLBACK_FORWARD_TEXT:
+                from .adapter_merge_forward import render_merge_forward_text
+
+                text = render_merge_forward_text(self, message_id, items) or text
             cached = (text, normalized, parent_chat_id)
             parent_cache[message_id] = cached
             while len(parent_cache) > _FEISHU_MESSAGE_TEXT_CACHE_SIZE:
@@ -3954,7 +4273,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         return parent_info[0] if parent_info else None
 
     async def _fetch_reply_media(
-        self, *, reply_to_message_id: str, chat_id: str, is_command: bool = False,
+        self, *, reply_to_message_id: str, chat_id: str, notices: list[str], is_command: bool = False,
     ) -> tuple[list[str], list[str], list[bool], str]:
         parent_info = await self._fetch_parent_message(reply_to_message_id)
         if not parent_info:
@@ -3969,7 +4288,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if not parent_normalized or (not parent_normalized.image_keys and not parent_normalized.media_refs):
             return [], [], [], ""
         media_urls, media_types = await self._download_feishu_message_resources(
-            message_id=reply_to_message_id, normalized=parent_normalized,
+            message_id=reply_to_message_id, normalized=parent_normalized, notices=notices,
         )
         media_text_inlined: list[bool] = []
         inlined_parts: list[str] = []
@@ -4475,7 +4794,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 content=payload, msg_type=msg_type, reply_in_thread=always_thread, uuid_value=uuid_value,
             )
             request = self._build_reply_message_request(effective_reply_to, body)
-            return await self._run_blocking(self._client.im.v1.message.reply, request)
+            response = await self._run_blocking(self._client.im.v1.message.reply, request)
+            self._remember_bot_message(chat_id, thread_id, response)
+            return response
         if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
         else:
@@ -4484,7 +4805,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=uuid_value,
         )
         request = self._build_create_message_request(receive_id_type, body)
-        return await self._run_blocking(self._client.im.v1.message.create, request)
+        response = await self._run_blocking(self._client.im.v1.message.create, request)
+        self._remember_bot_message(chat_id, thread_id, response)
+        return response
 
     @staticmethod
     def _response_succeeded(response: Any) -> bool:
@@ -5071,7 +5394,9 @@ def _probe_bot_http(app_id: str, app_secret: str, domain: str) -> Optional[dict]
 
     def _get_json(path: str, *, data: Optional[bytes] = None, extra_headers: Optional[dict[str, str]] = None) -> dict:
         headers = {**(extra_headers or {}), "Content-Type": "application/json"}
-        with urlopen(Request(f"{base_url}{path}", data=data, headers=headers), timeout=_ONBOARD_REQUEST_TIMEOUT_S) as resp:
+        # Plain urlopen would repeat the tenant token to whatever host a redirect names.
+        request = Request(f"{base_url}{path}", data=data, headers=headers)
+        with open_credentialed_url(request, timeout=_ONBOARD_REQUEST_TIMEOUT_S) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     try:

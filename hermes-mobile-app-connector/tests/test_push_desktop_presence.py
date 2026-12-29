@@ -334,6 +334,22 @@ class HermesWithoutTurnOriginTests(_RealHermesTurn):
                 self.doCleanups()
 
 
+class AcpSessionTests(PresenceTestCase):
+    def test_only_a_turn_another_client_sent_into_an_acp_session_notifies(self):
+        for platform in ("acp", "local"):
+            self.policy = types.SimpleNamespace(source="acp", platform="acp")
+            for client in (None, {"name": "zed"}):
+                with self.subTest(platform=platform, client=client):
+                    self.client = client
+                    finish_turn(self.adapter, "local-acp", "Done.", platform)
+                    self.assertEqual(self.sent, [])
+            for client, source in [(IPHONE, "ios"), (ANDROID, "android"), (DESKTOP, "desktop"), (WEBAPP, "desktop")]:
+                with self.subTest(platform=platform, client=client):
+                    self.client = client
+                    self.assertEqual(self.reply(platform=platform)["hermes"]["source"], source)
+            self.sent.clear()
+
+
 class DesktopActiveTests(PresenceTestCase):
     """``hermes.desktop_active``: the user is at a computer, by ``session_viewers()``."""
 
@@ -380,6 +396,33 @@ class DesktopActiveTests(PresenceTestCase):
         self.policy = None  # A session no client created: "desktop" is the platform's own label.
         self.client = None
         self.assertIs(self.active(), False)
+
+    def test_a_message_typed_in_a_named_terminal_uses_the_desktop_filter_and_its_first_request_age(self):
+        for platform in ("cli", "tui"):
+            self.client = {"name": f"hermes-{platform}", "kind": platform}
+            self.policy = types.SimpleNamespace(source=platform, platform=platform)
+            for age in (10, 300):
+                with self.subTest(platform=platform, age=age):
+                    request = dict(session_id="local-1", turn_id="turn-1", platform=platform)
+                    with patch.object(self.adapter, "time") as clock:
+                        clock.monotonic.return_value = 100
+                        self.adapter._on_api_request(**request)
+                        clock.monotonic.return_value = 100 + age
+                        self.adapter._on_api_request(**request)  # tool follow-up, not new input
+                        reply = self.reply(platform=platform)["hermes"]
+                    self.assertEqual((reply["source"], reply["platform"]), ("desktop", platform))
+                    self.assertIs(reply["desktop_active"], age < 300)
+
+    def test_a_terminal_turn_that_names_no_client_keeps_its_push(self):
+        """A /goal continuation, a /loop tick or a restart resume: turn_client() and turn_origin() are both None."""
+        self.adapter.PushAdapter(types.SimpleNamespace(extra={"quiet_while_active": True}))
+        for platform in ("cli", "tui"):
+            with self.subTest(platform=platform):
+                self.policy = types.SimpleNamespace(source=platform, platform=platform)
+                self.adapter._on_api_request(session_id="local-1", turn_id="turn-1", platform=platform)
+                reply = self.reply(platform=platform)["hermes"]
+                self.assertEqual(reply["source"], platform)
+                self.assertNotIn("desktop_active", reply)
 
     def test_only_a_reply_labelled_desktop_carries_it(self):
         """The relay reads ``desktop_active`` only beside ``source: desktop``: a phone, CLI or messaging
@@ -531,9 +574,9 @@ class DesktopActiveTests(PresenceTestCase):
         posted = []
         response = MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = b'{"status": "sent"}'
 
         def urlopen(request, timeout):
+            response.read1.side_effect = [b'{"status": "sent"}', b""]
             posted.append(json.loads(request.data))
             return response
 
@@ -543,10 +586,12 @@ class DesktopActiveTests(PresenceTestCase):
                 with self.subTest(sealing=sealing, kind=kind), \
                         patch.object(self.adapter.privacy, "load_key", load_key), \
                         patch.object(self.adapter.privacy, "_home", lambda: self.home), \
+                        patch.object(self.adapter, "SendResult", types.SimpleNamespace), \
                         patch.object(self.adapter.pairing, "open_relay_request", urlopen):
                     posted.clear()
                     metadata = {"kind": kind, "source": "gui", "session_id": "s", "desktop_active": True}
-                    asyncio.run(relay.send("chat", "Hello", metadata=metadata))
+                    result = asyncio.run(relay.send("chat", "Hello", metadata=metadata))
+                    self.assertTrue(result.success, getattr(result, "error", None))
                     [body] = posted
                     self.assertEqual(body["kind"], kind)
                     self.assertNotIn("desktop_active", body["hermes"])
@@ -904,6 +949,14 @@ class PresenceSettingsTests(PresenceTestCase):
         self.configure(active_seconds=600)
         self.viewers = [viewer(idle_seconds=500)]
         self.assertIs(self.reply()["hermes"]["desktop_active"], True)
+
+    def test_quiet_cron_deliveries_is_a_list_of_targets_and_empty_unless_set(self):
+        for value, targets in [(None, set()), ([], set()), (["native"], {"native"}), ([" Local ", "TELEGRAM"], {"local", "telegram"}),
+                               ("native, local", {"native", "local"}), ("", set()), (True, set()), (1, set()),
+                               ({"native": True}, set()), (["native", 3, None, " "], {"native"})]:
+            with self.subTest(value=value):
+                self.configure(**({} if value is None else {"quiet_cron_deliveries": value}))
+                self.assertEqual(self.adapter._quiet_cron_deliveries(), targets)
 
     def test_quiet_while_active_is_off_unless_switched_on(self):
         for value, quiet in [(None, False), (False, False), (True, True), ("true", True), (" Yes ", True),
@@ -1754,14 +1807,14 @@ class PresenceNormalizationAndConfigReloadTests(PresenceTestCase):
                 self.assertEqual((self.adapter._active_seconds(), self.adapter._quiet_while_active()), expected)
 
     def test_plugin_version_is_2_0_4_across_all_manifests(self):
-        self.assertEqual(load_yaml(PLUGIN_ROOT / "plugin.yaml")["version"], "2.0.4")
+        self.assertEqual(load_yaml(PLUGIN_ROOT / "plugin.yaml")["version"], "2.1.0")
         with (PLUGIN_ROOT / "pyproject.toml").open("rb") as fh:
-            self.assertEqual(tomllib.load(fh)["project"]["version"], "2.0.4")
-        self.assertEqual(json.loads((DASHBOARD_DIR / "manifest.json").read_text(encoding="utf-8"))["version"], "2.0.4")
+            self.assertEqual(tomllib.load(fh)["project"]["version"], "2.1.0")
+        self.assertEqual(json.loads((DASHBOARD_DIR / "manifest.json").read_text(encoding="utf-8"))["version"], "2.1.0")
         bridge = load_device_module("device_bridge_version_check", "bridge.py")
-        self.assertEqual(bridge.VERSION, "2.0.4")
-        self.assertEqual(self.adapter.PLUGIN_VERSION, "2.0.4")
-        self.assertEqual(self.adapter.USER_AGENT, "hermes-mobile-app-connector/2.0.4")
+        self.assertEqual(bridge.VERSION, "2.1.0")
+        self.assertEqual(self.adapter.PLUGIN_VERSION, "2.1.0")
+        self.assertEqual(self.adapter.USER_AGENT, "hermes-mobile-app-connector/2.1.0")
 
 
 def _has_gateway_config_loader():

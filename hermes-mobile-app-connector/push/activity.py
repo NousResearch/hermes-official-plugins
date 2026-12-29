@@ -176,6 +176,9 @@ class Tracker:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._worker = None
+        # Set by unload() so the worker exits and a late hook never starts a new one;
+        # on a plugin reload the gateway makes a new Tracker, so this is one-way.
+        self._stop = False
         self._sessions = {}  # session id -> agent state, including its relay and turn id
         self._dropped = {}  # turn id -> (started_at, tool_calls) of a turn dropped as silent
         self._relays = {}  # (url, install key) -> its profile label and what was last posted there
@@ -251,11 +254,19 @@ class Tracker:
         self._kick()
 
     def unload(self):
-        """The plugin unloads: say idle now, best effort, without the worker."""
+        """The plugin unloads: say idle now, best effort, then stop the worker so a
+        gateway reload (hermes-agent#170974, this plugin's issue #1073) does not
+        leak a ``hermes-push-activity`` thread (and its pinned module copy) per
+        reload. A late hook that calls ``_kick`` after this never starts a new worker.
+        """
         with self._lock:
             self._sessions.clear()
             snapshots = [(relay, self._snapshot(relay)) for relay, install in self._relays.items()
-                         if install["essentials"] not in (None, ())]
+                         if install.get("posting_active") or install["essentials"] not in (None, ())]
+            self._stop = True
+        # Wake the worker outside the lock so it exits as soon as it wakes or
+        # finishes any in-flight post, without blocking unload on a slow relay.
+        self._wake.set()
         for relay, snapshot in snapshots:
             try:
                 self._post(relay, snapshot)
@@ -293,7 +304,8 @@ class Tracker:
         install = self._relays.get(relay)
         if install is None:
             install = self._relays[relay] = {"profile": "", "essentials": None, "detail": None,
-                                             "posted_at": None, "backoff_until": 0.0, "retry_at": 0.0}
+                                             "posted_at": None, "backoff_until": 0.0, "retry_at": 0.0,
+                                             "posting_active": False}
         return install
 
     def _agents(self, relay):
@@ -364,8 +376,19 @@ class Tracker:
 
     def _flush(self, relay):
         with self._lock:
+            if self._stop:
+                return
             snapshot = self._snapshot(relay)
             essentials, detail = self._essentials(snapshot["agents"]), self._detail(snapshot["agents"])
+            # Unload may need to retract this report before the relay answers.
+            self._relays[relay]["posting_active"] = bool(snapshot["agents"])
+        try:
+            self._send_snapshot(relay, snapshot, essentials, detail)
+        finally:
+            with self._lock:
+                self._relays[relay]["posting_active"] = False
+
+    def _send_snapshot(self, relay, snapshot, essentials, detail):
         try:
             self._post(relay, snapshot)
         except urllib.error.HTTPError as error:
@@ -402,8 +425,12 @@ class Tracker:
 
     def _kick(self):
         self._wake.set()
+        if self._stop:
+            return  # Unloaded: a late hook never spawns a zombie worker.
         if self._worker is None or not self._worker.is_alive():
             with self._lock:
+                if self._stop:
+                    return
                 if self._worker is None or not self._worker.is_alive():
                     self._worker = threading.Thread(target=self._run, daemon=True, name="hermes-push-activity")
                     self._worker.start()
@@ -411,11 +438,15 @@ class Tracker:
     def _run(self):
         while True:
             self._wake.clear()
+            if self._stop:
+                return
             try:
                 wait = self.flush()
             except Exception:
                 logger.warning("Live Activity report failed", exc_info=True)
                 wait = RETRY_SECONDS
+            if self._stop:
+                return
             self._wake.wait(timeout=wait)
 
     def _post_http(self, relay, snapshot):

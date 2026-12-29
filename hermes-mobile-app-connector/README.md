@@ -24,7 +24,7 @@ Once the legacy plugin is gone from the registry (the plugin reload or gateway r
 
 Registers the send-only `push` gateway platform (`deliver: push` for cron jobs and webhooks) and 12 lifecycle hooks:
 
-- **Notifications (`POST {relay}/notify`)**: finished turns (`reply`), waits on the user (`approval`, `clarify`, `sudo`, `secret`, `input`), cron or webhook deliveries (`delivery`, one push however long the output), and gateway restarts (`system`). Turns on messaging platforms whose own apps notify natively (or, when `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` is set, platforms it does not list), Kanban workers, oneshot runs (`hermes chat -q` / `-z`), and silent cron/webhook runs do not send push notifications. A webhook run whose route already delivers to `push` sends no second reply push; the plugin asks Hermes where the route delivers (`webhook_delivery_platforms()`) and never reads the route files, so a Hermes without that seam sends the reply push too.
+- **Notifications (`POST {relay}/notify`)**: finished turns (`reply`), waits on the user (`approval`, `clarify`, `sudo`, `secret`, `input`), cron or webhook deliveries (`delivery`, one push however long the output; a webhook run's own reply is one too, so it follows each device's deliveries switch, not its replies switch), and gateway restarts (`system`). Turns on messaging platforms whose own apps notify natively (or, when `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` is set, platforms it does not list), Kanban workers, oneshot runs (`hermes chat -q` / `-z`), replies to an ACP client's own turns (the client already shows them; approvals and questions still notify, and so does the reply to a message sent into that session from the mobile app, Desktop or the Webapp), and silent cron/webhook runs do not send push notifications. A webhook run whose route already delivers to `push` sends no second reply push; the plugin asks Hermes where the route delivers (`webhook_delivery_platforms()`) and never reads the route files, so a Hermes without that seam sends the reply push too.
 - **Live Activity snapshots (`POST {relay}/activity`)**: each gateway process posts full snapshots of active interactive turns (counts, start times, attention flag, generic status, and HMAC-keyed profile/session ids — never names or text). Background reviews, `/btw` forks, cron, Kanban, oneshot runs, subagents, webhooks, and natively notifying messaging platforms stay out.
 
 ### Paired device capabilities
@@ -60,7 +60,7 @@ Provides 16 tools in the `mobile_device` toolset backed by a per-profile durable
 | `mobile_alarm_cancel` | Alarms | Cancellation of one alarm or timer |
 | `mobile_request_result` | Current profile | Status and result of an earlier request |
 
-A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
+A tool waits up to 20 seconds (`wait_seconds`) for the phone, then returns a pending status. Requests expire after five minutes (or when a phone's 35-second claim lease lapses, if later). When push is configured, the plugin asks the relay to wake the phone (`POST /devices/{id}/wake`), and `notify_when_ready` (default true) schedules one follow-up cron reply in the same profile once the result arrives or expires. Inside a cron run (a follow-up reply is one), it schedules that reply only when the profile sets `cron.allow_agent_scheduling: true`; a subagent (`delegate_task`) never schedules one, including a cron job's subagent, which Hermes does not mark as a cron run. Otherwise, or on a Hermes that cannot say, the run gets the pending status and no follow-up.
 
 ## Setup from the app
 
@@ -71,7 +71,11 @@ Pair your Hermes install from the mobile app's notification and Device Access se
 3. Notifications, device wakes, and `deliver: push` cron deliveries work immediately without restarting the gateway.
 4. For Device Access, the app registers per-profile device grants and scopes via `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` (every agent starts with no device access).
 
+An app other than Hermes Agent adds `app` to that registration, such as `{"name": "Companion", "device": "mac"}` (`device` is `iphone`, `ipad`, `mac` or `android`). The tools then name that app and kind of device when they tell the agent what to ask of the user: to open the app, to share something with the agent, or to update the app. A device that registers no `app` is named as Hermes Agent on an iPhone.
+
 Values the operator configured always win over stored pairing and are the way to configure push without the app: `relay_url` and `install_key` under `platforms.push` in the profile's `config.yaml` first, then environment variables (or Hermes profile scoped secrets). `POST /pair` leaves operator values untouched and never writes them to `pairing.json`; it returns the configured install key, its `install_id`, and URL, and reports `"source": "config"` (from `platforms.push`) or `"source": "environment"`. A supplied `install_key` that differs from the configured one answers `409`. `GET /pair` reports the same settings without the key. `DELETE /pair` removes only the plugin's stored `pairing.json` and leaves configured values and the preview key intact.
+
+Pairing is per profile: a profile created after the phone was paired is not paired, and its notifications are not delivered. When that profile drops a notification while another profile of the install is paired, Hermes logs one warning naming the profile; pair it from the app (Settings > Notifications).
 
 A running gateway reads the effective settings on every send, so a re-pair to a new relay URL or a `DELETE /pair` takes effect without a restart; after an unpair (with nothing configured) a send reports push as not configured and makes no request.
 
@@ -84,11 +88,25 @@ Every relay request (`/notify`, `/activity`, device wakes) carries the install k
 | `HERMES_MOBILE_PUSH_RELAY_URL` | Base URL of the push relay (`https://`, or `http://` to localhost only, since the install key travels with every request); overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_INSTALL_KEY` | Install key pairing this Hermes install with your devices; overrides `pairing.json` |
 | `HERMES_MOBILE_PUSH_HOME_CHANNEL` | Optional label so `deliver: push` resolves (default `device`) |
-| `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Optional comma-separated gateway platforms whose finished turns notify; unset notifies every gateway platform except natively notifying messaging apps |
+| `HERMES_MOBILE_PUSH_HOOK_PLATFORMS` | Older, comma-separated form of `platforms.push.hook_platforms` (below), which wins over it |
+
+### Which platforms notify
+
+By default a finished turn on any gateway platform notifies, except on messaging apps that notify natively. To choose them yourself, list them in `config.yaml`:
+
+```yaml
+platforms:
+  push:
+    hook_platforms: [api_server, homeassistant, webhook]   # default: unset
+```
+
+A gateway platform that is not listed sends no reply push and shows no Live Activity. So to keep a client that already notifies you (an ACP editor, say) off the phone, list the other platforms you use and leave it out. A natively notifying app you list (`telegram`) sends reply pushes but still shows no Live Activity. The list does not apply to sessions of the mobile app, Desktop, the TUI or the CLI, to subagents, to cron, or to `deliver: push`, and approvals and questions still notify on every platform. An empty list counts as unset. Edits are picked up without a restart.
 
 ### While you are at the computer
 
 When Hermes reports the submitting client (`turn_client()`) and active computers — gateway-wide via `active_clients()`, falling back to per-session `session_viewers()` on older Hermes — replies to messages sent from Desktop or the Webapp include `hermes.source: "desktop"` and `hermes.desktop_active`.
+
+A reply to a message you typed in the CLI or the TUI follows **Desktop Messages** too, when Hermes names that terminal as the turn's client (`turn_client()` with kind `cli` or `tui`). Terminals report no idle time, so you count as active for `active_seconds` after the turn's first model request; tool calls do not restart that timer. No Hermes release names its terminals yet: until one does, and for terminal turns nobody typed (`/goal`, `/loop`, a restart resume), the push is unchanged.
 
 A turn Hermes starts itself to bring you a result (a subagent's result coming back, a background process finishing or matching a watch) has no client to name. In a session of the mobile app, Desktop, the TUI or the CLI, its reply carries `hermes.source: "desktop"` and `hermes.desktop_active: true` while a Desktop or Webapp reported by `active_clients()` (or attached to the session via `session_viewers()` on older Hermes) saw your input less than `active_seconds` ago and can get your attention itself; otherwise the push is unchanged. This needs a Hermes whose plugins can ask which Hermes producer started the turn (`hermes_cli.plugin_session.turn_origin()`, read as `ctx.turn_origin()`); only `delegation_result` and `process_notification` are relabelled, and on an older Hermes the push is unchanged. Other turns Hermes runs without a client, such as a restart resuming your interrupted turn, a Bot Chat delivery, a plugin's injected message or an automation, keep today's push. A message you send from a connection that names no client is not such a turn. Replies on messaging platforms, the API server and the curator, and cron, Kanban, oneshot and webhook runs, are never relabelled. The tradeoff: while a computer is active, these replies also fall under each device's **Desktop Messages** switch, so a device with it off does not get them then, in conversations started on the phone too. While no computer is active nothing changes.
 
@@ -101,7 +119,27 @@ platforms:
     quiet_while_active: false  # true: hold back reply pushes while active at the computer
 ```
 
-Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back. Edits to `active_seconds` and `quiet_while_active` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
+Approvals, questions, password/secret prompts, failed turns, cron and webhook deliveries, subagent completions, and gateway notices are never held back by `quiet_while_active`.
+
+### Quiet cron deliveries
+
+A finished cron run also sends a `delivery` push by default, even when the job delivers to a platform whose own app notifies (Telegram, Discord, Slack and the others in `NATIVELY_NOTIFYING`), so the same result arrives twice on a phone with both apps, or when it only keeps its output locally (`deliver: local`, for example a job that prepares input for another through `context_from`). List the targets whose runs should not push:
+
+```yaml
+platforms:
+  push:
+    quiet_cron_deliveries: [native, local]   # default [] (every run pushes)
+```
+
+- `native`: every platform in `NATIVELY_NOTIFYING`. A platform can also be listed by name (`telegram`).
+- `local`: jobs that only keep their output (`deliver: local`). Beside another target, `local` needs no listing: `local,telegram` is quiet with `[native]`.
+- `inbox`: jobs filed only in the Desktop Inbox. Hermes files most jobs created in a Desktop or Web chat there unless you name another target, and the Inbox is not shown on the phone, so with `inbox` listed those reminders no longer reach it. Ask for `deliver: push` on the ones that should.
+
+A run is held back only when every target it delivers to is listed. Jobs that deliver to `push` or to a Bot Chat notify as before, and failure notices a job sends with `failure_deliver: push` are separate deliveries and are not affected. Each held-back run is logged at `INFO` with the job id and targets.
+
+**Limit:** the push is skipped when the run ends, before the other platform has accepted the message. If that delivery then fails and the job has no `failure_deliver`, nothing reaches the phone. Give jobs you rely on `failure_deliver: push`.
+
+Edits to `active_seconds`, `quiet_while_active` and `quiet_cron_deliveries` in `config.yaml` are reloaded automatically, and each reply push decision (including `quiet_while_active` suppressions) is logged at `INFO` without message text, secrets, or device names.
 
 ## Known gaps
 
@@ -126,7 +164,7 @@ Mounted under `/api/plugins/hermes-mobile-app-connector/` (see `openapi.yaml` fo
 - `DELETE /api/plugins/hermes-mobile-app-connector/pair` — remove the plugin's stored `pairing.json` without touching environment values or the preview key.
 - `GET /api/plugins/hermes-mobile-app-connector/sessions/silent` — newest scheduled and webhook runs (up to 1,000) whose final reply was a silence marker.
 - `GET /api/plugins/hermes-mobile-app-connector/setup` — protocol version, plugin version, readiness state, and live profile names.
-- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, and features for a profile.
+- `PUT /api/plugins/hermes-mobile-app-connector/devices/{device_id}` — register or update a device's grants, scope, token, features, and app for a profile.
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/pending` — claim up to four waiting requests under a 35-second lease (requires `X-Hermes-Mobile-Device-Token`).
 - `POST /api/plugins/hermes-mobile-app-connector/devices/{device_id}/results/{request_id}` — submit the result for a claimed request (requires `X-Hermes-Mobile-Device-Token`).
 - `GET /api/plugins/hermes-mobile-app-connector/requests/{request_id}` — inspect a request's recorded state and result.

@@ -11,6 +11,7 @@ Private previews require cryptography; the HTTP call uses urllib on a worker thr
 """
 
 import asyncio
+import functools
 import importlib.util
 import json
 import logging
@@ -72,6 +73,8 @@ def _gate(name):
 
 RELAY_URL_RULE = pairing.RELAY_URL_RULE
 _refused_relay_urls = set()
+_unpaired_profiles_checked = set()
+_unpaired_profiles_lock = threading.Lock()
 
 
 def _relay_url_allowed(relay_url):
@@ -79,6 +82,8 @@ def _relay_url_allowed(relay_url):
 
 
 def _resolve_relay(extra=None):
+    if extra is None:
+        extra = _configured_push_extra()
     resolved = pairing.resolve_relay_settings(extra)
     if resolved.url_refused and resolved.raw_relay_url not in _refused_relay_urls:
         _refused_relay_urls.add(resolved.raw_relay_url)
@@ -88,8 +93,8 @@ def _resolve_relay(extra=None):
 
 
 def _relay_settings(extra=None):
-    """The relay URL and install key (environment or profile secret first, then the app's
-    pairing); no URL when it is not HTTPS, so nothing is sent."""
+    """The relay URL and install key (platforms.push in config.yaml first, then environment
+    or profile secret, then the app's pairing); no URL when it is not HTTPS, so nothing is sent."""
     resolved = _resolve_relay(extra)
     return resolved.relay_url, resolved.install_key
 
@@ -142,6 +147,29 @@ def _private_payload(payload, install_key):
                 "kind": "delivery", "hermes": {"private_preview_unavailable": True}}
 
 
+_MAX_RELAY_RESPONSE_BYTES = 64 * 1024  # 64 KiB cap for relay /notify responses (#722)
+
+
+def _read_bounded_response(resp, *, max_bytes: int = _MAX_RELAY_RESPONSE_BYTES, deadline: float | None = None) -> bytes:
+    """Cap response body bytes and check the deadline between reads."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("Relay response exceeded total deadline")
+        to_read = min(8192, max_bytes - total + 1)
+        chunk = resp.read1(to_read)
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("Relay response exceeded total deadline")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Relay response exceeded maximum size ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _post_notify(relay_url, install_key, payload):
     """Blocking POST to the relay. Callers hop off the event loop first."""
     payload = _private_payload(payload, install_key)
@@ -152,8 +180,10 @@ def _post_notify(relay_url, install_key, payload):
                  "User-Agent": USER_AGENT},
         method="POST",
     )
+    deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
     with pairing.open_relay_request(request, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
-        return resp.status, resp.read().decode("utf-8", "replace")[:500]
+        raw = _read_bounded_response(resp, max_bytes=_MAX_RELAY_RESPONSE_BYTES, deadline=deadline)
+        return resp.status, raw.decode("utf-8", "replace")[:500]
 
 
 def _log_relay_outcome(http_status, result):
@@ -168,20 +198,24 @@ def _log_relay_outcome(http_status, result):
     logger.info("Push relay: %s", " ".join(fields) or f"HTTP {http_status}")
 
 
-def _notify_failure(status, response, *, log_outcome=False):
-    """Why a /notify answer is a failed send; "" when it went out or the relay held it back on
-    purpose (a muted conversation, the devices' preferences, a duplicate)."""
+def _notify_outcome(status, response, *, log_outcome=False) -> tuple[str, dict | None]:
+    """Return the send error and minimal relay evidence for cron delivery confirmation."""
     if status != 200:
-        return f"HTTP {status}: {response}"
+        return f"HTTP {status}: {response}", None
     try:
         result = json.loads(response)
     except ValueError:
         result = None
     if isinstance(result, dict) and result.get("status") == "failed":
-        return f"delivery failed: {response}"
+        return f"delivery failed: {response}", None
     if log_outcome:
         _log_relay_outcome(status, result)
-    return ""
+    # Muted, filtered and duplicate notifications succeed without confirming a send.
+    if isinstance(result, dict) and result.get("status") == "sent":
+        sent = result.get("sent")
+        if type(sent) is int and sent > 0:
+            return "", {"status": "sent", "sent": sent}
+    return "", None
 
 
 def _send_message(relay_url, install_key, content, **kwargs):
@@ -260,6 +294,9 @@ def _cron_delivery_platforms(job_id="", *, from_execution=False):
 # follows it in the same turn finalization and says whether the turn completed:
 # session id -> (turn id, reply). Bounded, for a turn whose end never came.
 _replies = {}
+# When each running turn a terminal submitted started: (session id, turn id) -> monotonic time.
+_terminal_starts = {}
+_TERMINALS = frozenset({"cli", "tui"})
 _replies_lock = threading.Lock()
 
 
@@ -353,6 +390,11 @@ def _normalized_kind(kind):
     return kind.strip().lower() if isinstance(kind, str) else None
 
 
+def _terminal_client(client):
+    """Whether *client* (``turn_client()``) names a terminal, the CLI or the TUI."""
+    return isinstance(client, dict) and _normalized_kind(client.get("kind")) in _TERMINALS
+
+
 def _client_source(client):
     """The source label for the turn's *client* (``turn_client()``), ``""`` when it names none."""
     if client is None or not _well_formed_client(client):
@@ -387,7 +429,7 @@ _MAX_LOGGED_CLIENTS = 16
 DEFAULT_ACTIVE_SECONDS = 300
 # The push platform's own settings the hooks read (``platforms.push`` in config.yaml, its
 # ``extra``), by the Hermes home whose adapter was configured with them: the hooks run without it.
-_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active")
+_PRESENCE_SETTINGS = ("active_seconds", "quiet_while_active", "quiet_cron_deliveries")
 _platform_settings = {}
 _platform_settings_stat = {}
 _platform_settings_explicit = {}
@@ -420,15 +462,18 @@ def _config_stat(home):
 
 
 def _extract_presence_settings(extra):
-    return {key: extra[key] for key in _PRESENCE_SETTINGS if key in extra}
+    return {key: extra[key] for key in (*_PRESENCE_SETTINGS, "hook_platforms") if key in extra}
 
 
 def _same_setting(left, right):
     return type(left) is type(right) and left == right
 
 
+_RELAY_SETTINGS = ("relay_url", "install_key")
+
+
 def _read_config_via_gateway(home):
-    """Read ``push`` presence settings via Hermes' read-only config loader, or ``_UNKNOWN`` when
+    """Read ``push`` platform extra via Hermes' read-only config loader, or ``_UNKNOWN`` when
     unavailable (older Hermes or stubbed standalone tests)."""
     try:
         from gateway.config import PlatformConfig as GatewayPlatformConfig
@@ -444,7 +489,7 @@ def _read_config_via_gateway(home):
     block = platform_blocks(path, also=frozenset({"push"})).get("push")
     if not isinstance(block, dict):
         return {}
-    return _extract_presence_settings(GatewayPlatformConfig.from_dict(block).extra)
+    return GatewayPlatformConfig.from_dict(block).extra
 
 
 def _read_config_fallback(home):
@@ -472,7 +517,21 @@ def _read_config_fallback(home):
                 merged_extra.update(block["extra"])
             merged.update(block)
     merged.update(merged_extra)
-    return _extract_presence_settings(merged)
+    return merged
+
+
+def _read_push_config_extra(home):
+    via_gateway = _read_config_via_gateway(home)
+    return _read_config_fallback(home) if via_gateway is _UNKNOWN else via_gateway
+
+
+def _configured_push_extra():
+    """``relay_url`` and ``install_key`` from ``platforms.push`` in the active profile's config.yaml."""
+    try:
+        extra = _read_push_config_extra(pairing.active_home())
+    except Exception:
+        return {}
+    return {key: extra[key] for key in _RELAY_SETTINGS if key in extra}
 
 
 def _read_config_presence_settings(home):
@@ -481,10 +540,7 @@ def _read_config_presence_settings(home):
     Returns a dict of only those keys when parsed (``{}`` when absent), or ``None`` if reading
     or parsing fails so callers can keep any previously valid settings without logging values."""
     try:
-        via_gateway = _read_config_via_gateway(home)
-        if via_gateway is not _UNKNOWN:
-            return via_gateway
-        return _read_config_fallback(home)
+        return _extract_presence_settings(_read_push_config_extra(home))
     except Exception:  # noqa: BLE001 -- YAML parsers (and cached C-extension errors) vary
         # Never log the exception text: a config error may quote the values it read.
         logger.debug("Could not read platforms.push presence settings from config.yaml")
@@ -588,6 +644,32 @@ def _quiet_while_active(settings=None):
         return value.strip().lower() in {"true", "yes", "on", "1"}
     # The integer 1 is on, as the string "1" is; any other number is off, as "2" or "1.0" is.
     return value is True or (type(value) is int and value == 1)
+
+
+def _quiet_cron_deliveries(settings=None):
+    """``quiet_cron_deliveries``: the delivery targets whose cron runs send no push of their own, as a
+    lower-cased frozenset. Entries are platform names, ``native`` (every ``NATIVELY_NOTIFYING`` platform)
+    and ``local``; a list or a comma-separated string. Empty (the default) keeps every push."""
+    value = (_presence_settings() if settings is None else settings).get("quiet_cron_deliveries")
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)):
+        return frozenset()
+    return frozenset(item.strip().lower() for item in value if isinstance(item, str) and item.strip())
+
+
+def _quiet_cron_run(platforms, quiet=None):
+    """The targets a cron run is kept quiet for, or ``None`` when it pushes. *platforms* are its
+    resolved delivery platforms; ``local`` only keeps the output, so it counts only when nothing else
+    is delivered to (a ``deliver: local`` job reaches here with no platforms)."""
+    quiet = _quiet_cron_deliveries() if quiet is None else quiet
+    targets = set(platforms) - {"local"}
+    if not quiet:
+        return None
+    if not targets:
+        return "local" if "local" in quiet else None
+    covered = all(p in quiet or ("native" in quiet and p in NATIVELY_NOTIFYING) for p in targets)
+    return ", ".join(sorted(targets)) if covered else None
 
 
 def _active_at_computer(viewer, active_seconds):
@@ -880,9 +962,21 @@ def _store_delivery(content, metadata):
     with open_persistence(profile_scope()) as store:
         store.sessions.create(NewSession(session_id=session_id, source=source))
         store.messages.append(session_id, NewMessage(role="assistant", content=str(content)))
-        title = _first_string(metadata, ("subtitle", "job_name", "job", "name"))
+        title = (_first_string(metadata, ("subtitle", "job_name", "job", "name"))
+                 or ("Scheduled delivery" if is_cron else "Push delivery"))[:80]
         try:
-            store.sessions.set_title(session_id, title or ("Scheduled delivery" if is_cron else "Push delivery"))
+            from persistence.conversation.sessions import TitleConflict
+            # Session titles are unique, so a repeat delivery takes its lineage's
+            # next "#N". Concurrent deliveries can keep claiming it first, so the
+            # last try is a suffix no other session has.
+            for attempt in range(3):
+                try:
+                    store.sessions.set_title(session_id, title)
+                    break
+                except TitleConflict:
+                    title = store.sessions.next_title_in_lineage(title)
+            else:
+                store.sessions.set_title(session_id, f"{title} ({session_id[-8:]})")
         except Exception:
             # Duplicate/invalid titles (e.g. TitleConflict) must not discard a saved route.
             logger.debug("Push delivery title unavailable", exc_info=True)
@@ -944,7 +1038,9 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
         try:
             # Persist before the preview is truncated and before the shared
             # relay worker loses the producer's profile context.
-            hermes.update(_store_delivery(content, meta))
+            # The wrapper is stripped by now, so pass on the job name it carried.
+            wrapped_name = "Device update" if device_result else cron_result["name"].strip() if cron_result else ""
+            hermes.update(_store_delivery(content, {"name": wrapped_name, **meta}))
         except Exception:
             logger.warning("Could not save push delivery history", exc_info=True)
     if hermes:
@@ -952,11 +1048,44 @@ def _build_payload(content, chat_id=None, thread_id=None, metadata=None):
     return payload
 
 
+# Core's gateway lifecycle notices (gateway/run_shutdown.py and run_notifications*.py send
+# these keys verbatim), so a notice is recognised by core's own catalog rather than by a copy
+# of its strings that only covers the languages someone remembered to paste in.
+_LIFECYCLE_NOTICE_KEYS = (
+    "gateway.shutdown.notice_shutdown",
+    "gateway.shutdown.notice_restart",
+    "gateway.startup.online",
+    "gateway.startup.restarted",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _lifecycle_notices():
+    """Every localized lifecycle notice core ships, as _notification_kind sees text: lowercased
+    and stripped. Empty where ``agent.i18n`` is not importable, in which case only the English
+    prefixes in _notification_kind apply."""
+    try:
+        from agent import i18n
+    except ImportError:
+        return frozenset()
+    return frozenset(
+        str(i18n.t(key, lang)).strip().lower()
+        for lang in i18n.supported_languages()
+        for key in _LIFECYCLE_NOTICE_KEYS
+    )
+
+
 def _notification_kind(content, metadata):
     explicit = str(metadata.get("kind") or "").strip().lower()
     if explicit:
         return explicit
     text = str(content).strip().lower()
+    # The whole notice, in any of core's languages. A status report that merely starts like
+    # one ("♻️ 网关已上线 30 天，流量报告如下。") stays a delivery and keeps its history.
+    # Every notice opens with one of these signs; only such a text is worth reading all the
+    # language files for (a second or more, once per process).
+    if text.startswith(("⚠", "♻")) and text in _lifecycle_notices():
+        return "system"
     if text.startswith(("⚠️ gateway ", "gateway shutting down", "gateway restarting",
                         "⚠️ hermes is shutting down", "⚠️ hermes is restarting")):
         return "system"
@@ -1030,7 +1159,8 @@ class PushAdapter(BasePlatformAdapter):
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")[:200]
+                # One bounded read, off the event loop: an error reply can be slow or huge too.
+                detail = (await asyncio.to_thread(exc.read1, 800)).decode("utf-8", "replace")[:200]
             except Exception:  # noqa: S110 -- the detail is optional; the rejection is logged below
                 pass
             logger.warning("push relay rejected notification: HTTP %s", exc.code)
@@ -1039,11 +1169,11 @@ class PushAdapter(BasePlatformAdapter):
             logger.warning("push relay unreachable: %s", type(exc).__name__)
             return SendResult(success=False, error=str(exc))
 
-        failure = _notify_failure(status, response, log_outcome=True)
+        failure, evidence = _notify_outcome(status, response, log_outcome=True)
         if failure:
             logger.warning("push relay did not deliver the notification: HTTP %s", status)
             return SendResult(success=False, error=failure)
-        return SendResult(success=True, message_id=None)
+        return SendResult(success=True, raw_response=evidence)
 
     async def get_chat_info(self, chat_id):
         return {"name": "Push", "type": "push"}
@@ -1112,16 +1242,27 @@ async def _standalone_send(
         )
     except Exception as exc:
         return {"error": f"push standalone send failed: {exc}"}
-    failure = _notify_failure(status, response, log_outcome=True)
+    failure, evidence = _notify_outcome(status, response, log_outcome=True)
     if failure:
         return {"error": f"push relay {failure}"}
-    return {"success": True, "platform": "push", "chat_id": chat_id or "device", "message_id": None}
+    return {"success": True, "platform": "push", "chat_id": chat_id or "device",
+            "message_id": None, "raw_response": evidence}
 
 
 def _on_api_request(*args, **kwargs):
     """``pre_api_request``: an LLM call starts. Show the turn on the Live Activity
     and note a gateway session for the prompts it may put to the user."""
     fields = _hook_fields(args, kwargs)
+    # Terminals have no idle heartbeat. Approximate submission by the first request of a turn
+    # its terminal is named for: retries and tool calls aren't evidence of fresh input, and a
+    # turn that names no client may be a /goal or /loop tick nobody typed.
+    if (str(fields.get("platform")).lower() in _TERMINALS and fields.get("turn_id")
+            and fields.get("session_id") and _terminal_client(_plugin_session_fact("turn_client"))):
+        key = _activity_turn(args, kwargs)
+        with _replies_lock:
+            _terminal_starts.setdefault(key, time.monotonic())
+            while len(_terminal_starts) > 256:
+                _terminal_starts.pop(next(iter(_terminal_starts)))
     try:
         _activity_begin(fields)
     except Exception:
@@ -1162,9 +1303,12 @@ def _activity_profile():
 
 def _activity_begin(fields):
     """Show this turn on the Live Activity, if a person is watching it: not
-    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms."""
+    cron, Kanban, oneshot runs, subagents, webhooks or messaging platforms,
+    nor a platform whose finished turns do not notify (``hook_platforms``)."""
     session_id = str(fields.get("session_id") or "")
-    platform = str(fields.get("platform") or "").lower()  # "subagent" for a delegated child
+    platform = str(fields.get("platform") or "").strip().lower()  # "subagent" for a delegated child
+    if not _gateway_platform_notifies(platform):
+        return
     tracker = _activity()
     if not tracker.counts(session_id, platform, natively_notifying=NATIVELY_NOTIFYING,
                           kanban_worker=bool(os.getenv("HERMES_KANBAN_TASK")), ctx=_ctx):
@@ -1220,6 +1364,8 @@ def _on_unload():
     global _platform_settings_gen
     _prompt_watches.clear()
     _open_prompts.clear()
+    with _replies_lock:
+        _terminal_starts.clear()
     with _platform_settings_lock:
         _platform_settings_gen += 1
         _platform_settings.clear()
@@ -1262,6 +1408,7 @@ def _on_session_end(*args, **kwargs):
         return
     _report_activity("end", session_id, str(fields.get("turn_id") or ""))
     with _replies_lock:
+        started = _terminal_starts.pop((session_id, str(fields.get("turn_id") or "")), None)
         turn_id, body = _replies.pop(session_id, (None, ""))
     if not body or turn_id != fields.get("turn_id"):
         return
@@ -1278,6 +1425,12 @@ def _on_session_end(*args, **kwargs):
                 return  # The addressed delivery emits this job's notification.
             if "bot-chat" in lowered:
                 return  # The Bot Chat turn emits this job's notification.
+            quiet_for = _quiet_cron_run(lowered)
+            if quiet_for:
+                # Opt-in: every target is listed (its own app notifies, or the output is only kept locally).
+                logger.info("Cron job %s delivers only to %s; no push (quiet_cron_deliveries)",
+                            job_id or "?", quiet_for)
+                return
         if _autonomous_silence(body):
             return
         subtitle = job_name or "Scheduled task"
@@ -1305,6 +1458,12 @@ def _on_session_end(*args, **kwargs):
     if (session_id.startswith(_UNATTENDED_SESSION_PREFIXES) or platform in _UNATTENDED_SOURCES
             or os.getenv("HERMES_KANBAN_TASK") or _session_source() in _UNATTENDED_SOURCES):
         return
+    if ((platform in _CLIENT_SHOWN_SOURCES or _session_source() in _CLIENT_SHOWN_SOURCES)
+            and not _client_source(_plugin_session_fact("turn_client"))):
+        # An ACP client (an editor, a launcher) renders the reply itself while its user waits on
+        # it; a phone push repeats it. Its approvals and questions still notify (other paths), and
+        # so does a turn the phone, Desktop or the Webapp submitted into its session.
+        return
     if not _gateway_platform_notifies(platform):
         return
     if platform in _WEBHOOK_SURFACES and _autonomous_silence(body):
@@ -1317,8 +1476,27 @@ def _on_session_end(*args, **kwargs):
     if not body:
         # The agent chose not to answer (a background process or subagent finished, say).
         return
+    if platform == _GROUP_ROOM_PLATFORM and _group_room_pass(body):
+        # A group-room member with nothing to add: the room publishes no message for its turn.
+        return
 
     surface = _surface_label(platform)
+    if platform in _WEBHOOK_SURFACES:
+        # An incoming webhook started this run, so no person waits on its reply: like a cron
+        # result it is a delivery, filed under each device's Automations & Deliveries switch.
+        _deliver_in_background({
+            "title": "Hermes",
+            **({"subtitle": surface} if surface else {}),
+            "body": body[:MAX_MESSAGE_LENGTH],
+            "kind": "delivery",
+            "thread_id": session_id,
+            "hermes": {
+                **_origin_metadata({**fields, "platform": platform, "source": "webhook"}),
+                "kind": "delivery", "source": "webhook", "session_id": session_id,
+                "platform": platform, "turn_id": str(fields.get("turn_id") or ""),
+            },
+        })
+        return
     # Read here, in the turn's own finalization, where its context still names the turn and its
     # session, and only for a turn that notifies; the stream hooks run off the turn's thread.
     # ``facts``: the turn's client and its presence list, or unknown (``_read_turn_facts``).
@@ -1329,6 +1507,12 @@ def _on_session_end(*args, **kwargs):
     # reported as present, so each device's choice for Desktop replies applies to it too.
     present, turn_origin = _unattributed_turn_presence(platform, facts, active_seconds)
     source = "desktop" if present else _turn_source(fields, platform, facts)
+    if started is not None and facts is not _UNKNOWN and _terminal_client(facts[0]):
+        # A reply to what the user typed in a terminal follows each device's Desktop Messages
+        # choice too; ``platform`` still names the terminal.
+        source = "desktop"
+        present = time.monotonic() - started < active_seconds or any(
+            _active_at_computer(viewer, active_seconds) for viewer in facts[1])
     hermes = {
         **_origin_metadata({**fields, "platform": platform, "source": source}),
         "kind": "agent_end",
@@ -1420,7 +1604,8 @@ def _delegated_turn(fields):
 
 
 def _gateway_platform_notifies(platform):
-    """Whether a finished turn on *platform* notifies, by ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``.
+    """Whether a finished turn on *platform* notifies, by ``platforms.push.hook_platforms`` in
+    config.yaml, else ``HERMES_MOBILE_PUSH_HOOK_PLATFORMS``.
 
     Set, it names exactly the gateway platforms (messaging platforms, webhooks,
     the API server) whose turns notify; unset, those that do not notify natively
@@ -1429,10 +1614,15 @@ def _gateway_platform_notifies(platform):
     """
     if platform in _OWN_SURFACES or platform == "subagent":
         return True
-    allowed = _gate("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
-    if allowed:
-        return platform in {p.strip().lower() for p in allowed.split(",") if p.strip()}
-    return platform not in NATIVELY_NOTIFYING
+    allowed = _hook_platforms()
+    return platform in allowed if allowed else platform not in NATIVELY_NOTIFYING
+
+
+def _hook_platforms():
+    """The gateway platforms the user lists as notifying, lowercased; empty when neither setting lists any."""
+    value = _presence_settings().get("hook_platforms") or _gate("HERMES_MOBILE_PUSH_HOOK_PLATFORMS")
+    names = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    return frozenset(str(name).strip().lower() for name in names) - {""}
 
 
 def _autonomous_silence(body):
@@ -1461,6 +1651,17 @@ def _deliverable_reply(body):
     except ImportError:  # Older Hermes delivers a closing marker as written; so does its notification.
         return "" if " ".join(body.strip().upper().split()) in _SILENCE_MARKERS else body
     return "" if is_intentional_silence_response(body) else strip_trailing_silence_marker(body).strip()
+
+
+# The platform a group room's member turns run on (Hermes' hosted rooms).
+_GROUP_ROOM_PLATFORM = "bot_room"
+
+
+def _group_room_pass(body):
+    """Whether a group-room member's reply is the room's ``(pass)``, which the room hides.
+    Hermes' own rule decides, so the push and the room cannot disagree."""
+    from gateway.hosted_room_discussion import is_pass_text
+    return is_pass_text(body)
 
 
 def _preview_excerpt(value, limit):
@@ -1927,6 +2128,8 @@ def _first_string(mapping, keys):
 _OWN_SURFACES = frozenset({"", "ios", "android", "gui", "web", "desktop", "cli", "tui", "local"})
 # Turns no person waits on: Kanban workers and oneshot runs (hermes chat -q / -z).
 _UNATTENDED_SOURCES = frozenset({"kanban", "oneshot"})
+# Sessions whose client shows the reply to its own turns as it finishes: no reply push.
+_CLIENT_SHOWN_SOURCES = frozenset({"acp"})
 # Turns an incoming webhook started: no person asked, and a silent run says nothing.
 _WEBHOOK_SURFACES = frozenset({"webhook", "msgraph_webhook"})
 # The mobile app's Show Source switch removes these names again: change both together.
@@ -1958,12 +2161,21 @@ _delivery_worker = None
 
 
 def _drain_deliveries():
+    """Sends what is queued, then ends: an idle worker would outlive a plugin reload.
+    It retires under the lock producers hold, so a new notification starts the next one."""
+    global _delivery_worker
     while True:
-        relay_url, install_key, payload = _delivery_queue.get()
+        with _delivery_lock:
+            try:
+                relay_url, install_key, payload = _delivery_queue.get_nowait()
+            except queue.Empty:
+                _delivery_worker = None
+                return
         try:
             status, response = _post_notify(relay_url, install_key, payload)
             # The relay answers with delivery counts only; nothing private.
-            if _notify_failure(status, response):
+            failure, _ = _notify_outcome(status, response)
+            if failure:
                 logger.warning("Push relay could not deliver a %s notification: HTTP %s %s",
                                payload.get("kind") or "delivery", status, response[:200])
             else:
@@ -1983,6 +2195,26 @@ def _drain_deliveries():
             _delivery_queue.task_done()
 
 
+def _warn_if_only_another_profile_is_paired():
+    """Once per profile and process: say a dropped notification's profile is unpaired while another
+    profile of this install is paired. Never raises, never logs a key, URL, path or text."""
+    try:
+        home = pairing.active_home()
+        name = home.name if home.parent.name == "profiles" else "default"
+        if name in _unpaired_profiles_checked:
+            return
+        if _resolve_relay().url_refused or not pairing.other_profile_paired(home):
+            return  # a refused URL has its own warning; with no other pairing push was never set up
+        with _unpaired_profiles_lock:
+            if name in _unpaired_profiles_checked:
+                return
+            _unpaired_profiles_checked.add(name)
+        logger.warning("Push notifications for profile '%s' are not delivered: it is not paired, "
+                       "though another profile is. Pair it from the app (Settings > Notifications).", name)
+    except Exception as error:
+        logger.debug("Could not check for an unpaired profile: %s", type(error).__name__)
+
+
 def _deliver_in_background(payload, relay=None):
     """POST from a daemon thread. Hooks fire inside the agent's own code path
     — an approval prompt, the end of a turn — and a slow relay must never
@@ -1991,6 +2223,8 @@ def _deliver_in_background(payload, relay=None):
     """
     relay_url, install_key = relay or _relay_settings()
     if not relay_url or not install_key:
+        if relay is None:  # Settings noted earlier can be another profile's (``_on_session_prompt``).
+            _warn_if_only_another_profile_is_paired()
         return
 
     global _delivery_worker
@@ -2050,6 +2284,9 @@ def _registration_extras():
     if "env_value_rules" in known:
         # The dashboard refuses a plain-HTTP relay URL when it is entered.
         extras["env_value_rules"] = {"HERMES_MOBILE_PUSH_RELAY_URL": (_relay_url_allowed, RELAY_URL_RULE)}
+    if "credential_exclusive" in known:
+        # The install key is not a single-owner bot identity: every profile may hold the same one.
+        extras["credential_exclusive"] = False
     return extras
 
 

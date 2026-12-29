@@ -37,7 +37,7 @@ try:
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from .process_tree import kill_process_tree, own_process_group, unreaped
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock,
@@ -51,7 +51,7 @@ except ImportError:
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
     from process_tree import kill_process_tree, own_process_group, unreaped
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, claude_version, drop_api_credentials, egress_env, login_confirmed_signed_in,
         max_concurrent, note_version, observe_rate_limit, pool_has_another_login, version_key, reap_orphaned_refresh_lock,
@@ -867,9 +867,10 @@ def _hand_off(native, settling=None):
             try:
                 # Keep late native requests behind the consumed admission until it exits.
                 native.release()
-            finally:
-                _draining.discard(process)
                 native.err_drain.join(timeout=5)
+            finally:
+                # Keep the hand-off tracked through the bounded pipe cleanup (release() closed the relay and the pipes).
+                _draining.discard(process)
 
     threading.Thread(target=drain, daemon=True, name='directsdk-drain').start()
 
@@ -1032,6 +1033,7 @@ class Native:
         self.doubt_ended = False  # its doubt has been acted on (logged, the process ended): once only
         self.cost, self.slot = 0, None
         self.env = env  # its login directory: a cancel waits out a refresh saving there (Request.cancel)
+        self.cli = command[0]  # the Claude Code it runs, named in a replay refusal
         self.process = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, encoding='utf-8', cwd=workdir, env=env)
         # Native's stderr is diagnosis, not noise: a gateway-only failure (issue #44) vanished into DEVNULL.
@@ -1248,6 +1250,7 @@ class Native:
 
     def replay(self, request, frames, timeout):
         """Hand native the history before the newest frame, one acknowledged frame at a time, then the newest."""
+        native_version = None
         for index, frame in enumerate(frames):
             frame = copy.deepcopy(frame)
             if frame['type'] == 'user':
@@ -1269,8 +1272,10 @@ class Native:
                     raise RuntimeError(f'Native exited before replay acknowledgment (exit={self.process.returncode}){_stderr_tail(self.stderr)}')
                 if ack.get('type') == 'result':
                     if ack.get('num_turns') != 0 or ack.get('is_error'):
-                        raise RuntimeError('Native history replay not supported: expected zero-turn acknowledgment' + _stderr_tail(self.stderr))
+                        raise _replay_refusal(ack, native_version, self.cli, self.admission.used, self.stderr)
                     break
+                if ack.get('type') == 'system' and ack.get('subtype') == 'init':
+                    native_version = ack.get('claude_code_version')
 
     def resumes(self, frames):
         """How this kept session continues ``frames``: ('user', frame), ('tools', results), ('steer', results, frame)
@@ -1387,30 +1392,45 @@ def _rate_limit_summary(event) -> "dict | None":
     ``overageStatus: "allowed"`` only means overage is permitted, not in use;
     paid use is ``isUsingOverage`` true or the ``overage`` window type.
     Subscription windows (``five_hour``, ``seven_day``, ``seven_day_opus``,
-    ``seven_day_sonnet``, ``seven_day_overage_included``) are not paid use."""
+    ``seven_day_sonnet``, ``seven_day_overage_included``) are not paid use.
+    ``windows`` keeps each reported window's utilization, reset and status;
+    ``utilization`` is the fuller of the 5-hour and weekly ones."""
     info = event.get('rate_limit_info') if isinstance(event, dict) else None
     if not isinstance(info, dict):
         return None
     window = str(info.get('rateLimitType') or '')
     summary = {'window': window, 'overage_status': str(info.get('overageStatus') or ''),
                'using_overage': bool(info.get('isUsingOverage')) or window == 'overage'}
+    for key, source in (('status', 'status'), ('overage_disabled_reason', 'overageDisabledReason')):
+        if isinstance(info.get(source), str) and info[source]:
+            summary[key] = info[source]
     # Epoch seconds: when the plan window frees up, and when the extra-usage allowance does.
     for key, source in (('resets_at', 'resetsAt'), ('overage_resets_at', 'overageResetsAt')):
-        value = info.get(source)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            summary[key] = value
-    # The fuller account-wide plan window (0..1 fractions in unifiedWindows), for an extra_usage reserve (#398).
-    windows = info.get('unifiedWindows') if isinstance(info.get('unifiedWindows'), dict) else {}
-    used = [w.get('utilization') for name, w in windows.items() if name in ('five_hour', 'seven_day') and isinstance(w, dict)]
-    used = [u for u in used if isinstance(u, (int, float)) and not isinstance(u, bool)]
+        if _finite(info.get(source)):
+            summary[key] = info[source]
+    # Every plan window native reports (unifiedWindows: five_hour, seven_day, ...), each kept on its own: for the
+    # plan-limit history, and for a /usage that get_usage cannot answer (a token login, #1096).
+    windows, raw_windows = {}, info.get('unifiedWindows')
+    for name, raw in (raw_windows.items() if isinstance(raw_windows, dict) else ()):
+        if not isinstance(name, str) or not isinstance(raw, dict):
+            continue
+        entry = {key: raw[source] for key, source in (('utilization', 'utilization'), ('resets_at', 'resetsAt'))
+                 if _finite(raw.get(source))}
+        if isinstance(raw.get('status'), str) and raw['status']:
+            entry['status'] = raw['status']
+        if entry:
+            windows[name] = entry
+    if windows:
+        summary['windows'] = windows
+    # The fuller account-wide window (0..1 fraction), for an extra_usage reserve (#398).
+    used = [windows[name]['utilization'] for name in ('five_hour', 'seven_day') if 'utilization' in windows.get(name, {})]
     if used:
         summary['utilization'] = max(used)
-    # Each window on its own, for a /usage that get_usage cannot answer (a token login, #1096).
-    kept = {name: {'utilization': w.get('utilization'), 'resets_at': w.get('resetsAt')}
-            for name, w in windows.items() if isinstance(w, dict)}
-    if kept:
-        summary['windows'] = kept
     return summary
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _rejected_rate_limit(event):
@@ -1435,6 +1455,26 @@ def _stderr_tail(native_stderr):
     learn the stream was empty."""
     text = ' '.join(line.strip() for line in native_stderr if line.strip())
     return f' (native stderr: {text[:400]})' if text else ''
+
+
+def _replay_refusal(ack, version, cli, requested, native_stderr):
+    """The error for a replayed turn native did not acknowledge with zero turns: what came back, and from which Claude
+    Code (its own init event, since PATH can hold another one than the user's shell). Error text only, credentials and
+    addresses masked: the text of a turn that ran is the user's conversation, so only its length is given."""
+    said = str(ack.get('result') or '')
+    if ack.get('is_error'):
+        said = f"{said} {ack.get('errors') or ''}".strip()
+        said = re.sub(r'sk-ant-[\w-]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '[redacted]', said)[:200]
+        said = f', text {said!r}' if said else ''
+    else:
+        said = f', {len(said)} characters of text' if said else ''
+    hint, found = '', re.match(r'(\d+)\.(\d+)\.(\d+)', version or '')
+    if ack.get('num_turns') and found and tuple(map(int, found.groups())) < _MIN_CLAUDE_VERSION:
+        hint = f'. This Claude Code is too old for the plugin, which needs {".".join(map(str, _MIN_CLAUDE_VERSION))} or newer'
+    return RuntimeError(
+        f'Native history replay not supported: expected zero-turn acknowledgment, got num_turns {ack.get("num_turns")}, '
+        f'is_error {ack.get("is_error")}, subtype {ack.get("subtype")}{said} (Claude Code {version or "version unknown"} at '
+        f'{cli}, model request sent: {"yes" if requested else "no"}){hint}{_stderr_tail(native_stderr)}')
 
 
 class _StdinWatch:
@@ -2273,8 +2313,17 @@ class Client:
             if request.cancelled.is_set():
                 raise
         finally:
+            # However the probe ended (built its request, timed out, cancelled), its cleanup decides as the step's does:
+            # its stdin watchdog stops, then the refresh-aware path either ends it or lets it finish saving a refreshed
+            # login first (Request.stop_attempt; it leaves the request itself uncancelled).
+            probe.stop_watch()
+            if request.process is probe.process:
+                request.stop_attempt()
             if request.settling is not None and request.process is probe.process and unreaped(probe.process):
-                _hand_off(probe, request.settling)  # cancelled while it saved a refreshed login: it ends after the save
+                # The drain owns it now; the step's own process, if one follows, is the request's again.
+                with request.lock:
+                    settling, request.settling, request.process = request.settling, None, None
+                _hand_off(probe, settling)  # it ends after the save
             else:
                 probe.kill()
                 probe.release()
@@ -2423,6 +2472,10 @@ class Client:
                     yield self._chunk(kwargs['model'], {'content': delta['text']})
                 elif delta.get('type') == 'thinking_delta':
                     yield self._chunk(kwargs['model'], {'reasoning_content': delta['thinking']})
+                elif (event.get('content_block') or {}).get('type') in ('thinking', 'redacted_thinking'):
+                    # The summary arrives only once the thinking is over; Hermes says "Thinking" from here.
+                    # An older Hermes ignores the field and sees the same empty chunk as below.
+                    yield self._chunk(kwargs['model'], {'reasoning_started': True})
                 elif event['type'] not in ('message_stop', 'ping'):
                     # The model is working but has nothing to show: tool-call arguments (input_json_delta),
                     # thinking signatures, block boundaries. Hermes' stale detector only sees chunks, so

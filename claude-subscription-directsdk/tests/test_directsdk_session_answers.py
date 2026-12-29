@@ -312,3 +312,26 @@ def test_a_refresh_failure_another_process_won_is_retried_once_on_a_kept_step_as
     (per_call, per_call_bodies), (kept, kept_bodies) = out
     assert per_call[1] == 1 and kept[:2] == per_call[:2] and kept[2] and kept[3]
     assert kept_bodies == per_call_bodies
+
+
+def test_a_kept_step_tells_hermes_when_claude_starts_thinking_as_per_call(home, upstream, monkeypatch):
+    """Main's 5a76aed4: when a thinking block opens, the stream carries ``reasoning_started`` before any summary, so
+    Hermes can say "Thinking" at once. A kept step's stream says it at the same point."""
+    def run(c):
+        messages = [{'role': 'system', 'content': 'You are a fixture agent. ' * 40}, {'role': 'user', 'content': 'go'}]
+        while True:
+            order, calls = [], {}
+            for chunk in c.create(model=s.MODEL, messages=list(messages), tools=s.TOOLS, max_tokens=1000, stream=True):
+                delta = chunk.choices[0].delta.model_dump()
+                order += [k for k in ('reasoning_started', 'reasoning_content', 'content') if delta.get(k)]
+                for call in delta.get('tool_calls') or ():
+                    if call.get('id'):
+                        calls[call['index']] = call
+            if not calls:
+                return order
+            reply = chunk._response.choices[0].message.model_dump()
+            messages.append({k: v for k, v in reply.items() if k in ('role', 'content', 'tool_calls', 'reasoning_details') and v is not None})
+            messages += [{'role': 'tool', 'tool_call_id': t['id'], 'content': 'contents of ' + t['id']} for t in reply['tool_calls']]
+    (per_call, per_call_bodies), (kept, kept_bodies) = both(home, upstream, monkeypatch, run)
+    assert per_call and per_call[0] == 'reasoning_started' and per_call.index('reasoning_started') < per_call.index('reasoning_content')
+    assert kept == per_call and kept_bodies == per_call_bodies

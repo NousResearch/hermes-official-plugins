@@ -12,6 +12,8 @@ from conftest import load_plugin_module
 client_mod = load_plugin_module("client")
 native_mod = load_plugin_module("native_adapter")
 
+account_mod = load_plugin_module("account_client")
+
 GeminiClient = client_mod.GeminiClient
 GeminiAPIError = native_mod.GeminiAPIError
 
@@ -215,3 +217,84 @@ def test_error_after_the_finish_reason_does_not_fail_the_reply():
     chunks = list(_client_for_streams([payload]).chat.completions.create(
         model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True))
     assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["after-stop", "before-stop"])
+def test_transport_error_only_fails_before_generate_content_stop(finished):
+    candidate = {"content": {"parts": [{"text": "answer"}]}}
+    event = {"candidates": [candidate]}
+    if finished:
+        candidate["finishReason"] = "STOP"
+        event["usageMetadata"] = {"candidatesTokenCount": 1}
+
+    class DroppedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield _sse_bytes([event])
+            raise httpx.ReadError("connection reset after the last frame")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith(":streamGenerateContent")
+        return httpx.Response(200, stream=DroppedStream())
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+        client = GeminiClient(api_key="dummy", http_client=http_client)
+        stream = client.chat.completions.create(
+            model="gemini-2.5-flash", messages=[{"role": "user", "content": "hi"}], stream=True)
+        assert next(stream).choices[0].delta.content == "answer"
+        if not finished:
+            with pytest.raises(GeminiAPIError, match="connection reset") as raised:
+                next(stream)
+            assert raised.value.code == "gemini_stream_error"
+            return
+
+        finish, = list(stream)
+        assert finish.choices[0].finish_reason == "stop"
+        assert finish.usage.completion_tokens == 1
+
+
+def _interaction(status: str | None) -> list[dict]:
+    call = {"type": "function_call", "id": "c1", "name": "get_time", "arguments": {"tz": "UTC"}}
+    events = [{"event_type": "interaction.created", "interaction": {"id": "int_1"}},
+              {"event_type": "step.start", "index": 0, "step": call}, {"event_type": "step.stop", "index": 0}]
+    return events + ([{"event_type": "interaction.completed", "interaction": {"id": "int_1", "status": status, "usage": {}}}]
+                     if status else [])
+
+
+def _generate(finish: str | None) -> list[dict]:
+    candidate = {"content": {"parts": [{"functionCall": {"name": "get_time", "args": {"tz": "UTC"}}}]}}
+    return [{"candidates": [candidate | ({"finishReason": finish} if finish else {})]}]
+
+
+@pytest.mark.parametrize("late", ["disconnect", "error-event"])
+@pytest.mark.parametrize("route,events,finish", [
+    ("generate", _generate("STOP"), "tool_calls"), ("generate", _generate("MAX_TOKENS"), "length"), ("generate", _generate(None), None),
+    *[(route, _interaction(status), finish) for route in ("interactions", "account") for status, finish in
+      (("requires_action", "tool_calls"), ("incomplete", "length"), (None, None))],
+])
+def test_a_late_failure_keeps_only_what_google_marked_finished(route, events, finish, late):
+    """Every streaming route: a tool call is runnable (``tool_calls``) only when Google ended the turn cleanly before
+    the failure; a truncated turn stays ``length`` and an unmarked one raises."""
+    error = {"error": {"code": 500, "message": "late", "status": "INTERNAL"}}
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield _sse_bytes(events)
+            if late == "disconnect":
+                raise httpx.ReadError("connection reset")
+            yield _sse_bytes([error if route == "generate" else {"event_type": "error", **error}])
+
+    http_client = httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=Stream())))
+    if route == "account":
+        client, model = account_mod.GoogleAccountClient(api_key="ya29.test", http_client=http_client), "gemini-4-hydrogen"
+    else:
+        client = GeminiClient(api_key="dummy", http_client=http_client)
+        model = "gemini-2.5-flash" if route == "generate" else "gemini-3.8-flash"
+    seen = []
+    stream = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}], stream=True)
+    if finish is None:
+        with pytest.raises(GeminiAPIError):
+            seen.extend(iter(stream.__next__, object()))
+    else:
+        seen.extend(stream)
+    reasons = [c.choices[0].finish_reason for c in seen if c.choices[0].finish_reason]
+    assert reasons == ([finish] if finish else [])

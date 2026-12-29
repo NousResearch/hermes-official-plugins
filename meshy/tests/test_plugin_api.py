@@ -480,6 +480,19 @@ def test_save_downloads_a_file_once_and_a_retry_finishes_failed_companions(api, 
     assert not list(folder.glob("*.part"))  # no staging file left behind
 
 
+@pytest.mark.parametrize("directive", [b"mtllib\tmaterial.mtl", b"  mtllib material.mtl"])
+def test_save_obj_relinks_material_with_whitespace_in_the_directive(api, monkeypatch, directive):
+    assets = "https://assets.meshy.ai/"
+    row = {"id": _TASK, "model_urls": {"obj": assets + "m.obj", "mtl": assets + "material.mtl"}}
+    monkeypatch.setattr(api, "_task", lambda *_: row)
+    _fake_assets(monkeypatch, api, {"m.obj": directive + b"\nv 0 0 0\n", "material.mtl": b"newmtl material\n"})
+
+    obj = Path(api.save({"task": _TASK, "format": "obj"})["path"])
+
+    assert obj.read_bytes() == b"mtllib model.mtl\nv 0 0 0\n"
+    assert obj.with_suffix(".mtl").read_text(encoding="utf-8") == "newmtl material\n"
+
+
 def test_concurrent_saves_publish_the_task_sidecar_once(api, monkeypatch):
     """Windows denies a rename onto a file another rename (or a reader) holds: overlapping saves of one task must
     not both replace .meshy-task, and a later save leaves the correct sidecar alone."""

@@ -201,25 +201,26 @@ function AccentPicker({ persist }: { persist: (hex: null | string) => void }) {
   const { theme, renderedMode } = useTheme()
   const override = useValue($accentOverride)
   const painted = theme.colors.primary
-  const [lch, setLch] = useState<Oklch>(() => hexToOklch(painted) ?? { l: 0.5, c: 0.15, h: 260 })
-  const [text, setText] = useState(painted)
+  const selected = override ?? painted
+  const [lch, setLch] = useState<Oklch>(() => hexToOklch(selected) ?? { l: 0.5, c: 0.15, h: 260 })
+  // A shorthand prefix can retint the theme while the user is still typing.
+  // Keep that repaint from replacing the draft or moving the caret.
+  const [draft, setDraft] = useState<string | null>(null)
 
-  // Follow the painted accent when it changes from outside this control — but
-  // never mid-drag, which would fight the user's own pointer.
+  // Follow the selected seed, not the contrast-adjusted preview. Keep the
+  // pointer's coordinates during a drag instead of rounding through hex.
   const dragging = useRef(false)
   useEffect(() => {
     if (!dragging.current) {
-      setLch(hexToOklch(painted) ?? { l: 0.5, c: 0.15, h: 260 })
-      setText(painted)
+      setLch(hexToOklch(selected) ?? { l: 0.5, c: 0.15, h: 260 })
     }
-  }, [painted])
+  }, [selected])
 
   const commit = (next: Oklch) => {
     dragging.current = true
     setLch(next)
-    const hex = oklchToHex(next)
-    setText(hex)
-    persist(hex)
+    setDraft(null)
+    persist(oklchToHex(next))
     requestAnimationFrame(() => {
       dragging.current = false
     })
@@ -236,13 +237,15 @@ function AccentPicker({ persist }: { persist: (hex: null | string) => void }) {
       <div className="flex items-center gap-1.5">
         <span className="size-5 shrink-0 rounded-sm border border-(--dt-border)" style={{ background: painted }} />
         <input
+          aria-label="Accent hex color"
           className="min-w-0 flex-1 rounded-sm border border-(--dt-border) bg-transparent px-1.5 py-0.5 font-mono text-[11px] uppercase"
+          onBlur={() => setDraft(null)}
           onChange={event => {
-            setText(event.target.value)
+            setDraft(event.target.value)
             persist(event.target.value)
           }}
           spellCheck={false}
-          value={text}
+          value={draft ?? selected}
         />
         <button
           className="shrink-0 rounded-sm border border-(--dt-border) px-1.5 py-0.5 text-[11px]"

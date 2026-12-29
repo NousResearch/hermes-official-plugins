@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
+from html import unescape
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -279,15 +281,32 @@ class TeamsMeetingPipeline:
     ) -> tuple[TeamsMeetingPipelineJob, str | None]:
         """Phase 2: transcript first, then the recording->STT fallback (appends chosen artifacts)."""
         transcript_text: str | None = None
+        short_text: str | None = None
         if self.config.transcript_preferred:
             job = self._persist_job(job, status="fetching_transcript")
             transcript_artifact, transcript_text = await fetch_preferred_transcript_text(self.graph_client, resolved_meeting)
             if transcript_artifact and transcript_text:
                 artifacts.append(transcript_artifact)
-                if len(transcript_text.strip()) < self.config.transcript_min_chars:
-                    transcript_text = None
+                if len(_spoken_text(transcript_text).strip()) < self.config.transcript_min_chars:
+                    transcript_text, short_text = None, transcript_text
         if transcript_text:
             return self._persist_job(job, selected_artifact_strategy="transcript_first"), transcript_text
+        try:
+            short_artifact = artifacts[-1] if short_text else None
+            return await self._transcript_from_recording(job, resolved_meeting, artifacts, instead_of=short_artifact)
+        except Exception as exc:
+            if not short_text or not _spoken_text(short_text).strip():
+                raise
+            # A brief meeting with no usable recording (none, no permission, STT failed): its few words are all there is.
+            logger.info("Keeping the short transcript of meeting %s: %s", resolved_meeting.meeting_id, exc)
+            return self._persist_job(job, selected_artifact_strategy="transcript_first"), short_text
+
+    async def _transcript_from_recording(
+        self, job: TeamsMeetingPipelineJob, resolved_meeting: TeamsMeetingRef, artifacts: list[MeetingArtifact],
+        *, instead_of: MeetingArtifact | None = None,
+    ) -> tuple[TeamsMeetingPipelineJob, str]:
+        """``instead_of``: the short transcript a recording would replace. A recurring meeting lists the recordings
+        of every occurrence, so only one from the same call may."""
         if self.config.transcript_required:
             raise TeamsPipelineRetryableError(f"Transcript unavailable for meeting {resolved_meeting.meeting_id}.")
         if not self.config.transcription_fallback:
@@ -295,10 +314,13 @@ class TeamsMeetingPipeline:
                 f"No transcript available and transcription fallback disabled for {resolved_meeting.meeting_id}.")
         job = self._persist_job(job, status="downloading_recording")
         recordings = await list_recording_artifacts(self.graph_client, resolved_meeting)
+        if instead_of is not None:
+            call_id = str(instead_of.metadata.get("callId") or "").strip()
+            recordings = [r for r in recordings if call_id and str(r.metadata.get("callId") or "").strip() == call_id]
         if not recordings:
             raise TeamsPipelineRetryableError(f"Recording unavailable for meeting {resolved_meeting.meeting_id}.")
-        artifacts.append(recordings[0])
         transcript_text = await self._transcribe_recording(job, resolved_meeting, recordings[0])
+        artifacts.append(recordings[0])
         return self._persist_job(job, selected_artifact_strategy="recording_stt_fallback"), transcript_text
 
     def _coerce_job(self, job_or_id: TeamsMeetingPipelineJob | str) -> TeamsMeetingPipelineJob:
@@ -528,7 +550,32 @@ def _parse_summary_json(content: str) -> dict[str, Any]:
         "confidence_notes": str(payload.get("confidence_notes") or "").strip()}
 
 
+_VTT_TIMESTAMP = r"(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}"
+_VTT_TIMING_LINE = re.compile(rf"{_VTT_TIMESTAMP}[ \t]+-->[ \t]+{_VTT_TIMESTAMP}(?:[ \t]|$)")
+
+
+def _spoken_text(text: str) -> str:
+    """The spoken lines of a WebVTT transcript, one per cue; any other text unchanged."""
+    vtt = text.removeprefix("\ufeff")
+    if not re.match(r"^WEBVTT(?:[ \t\r\n]|$)", vtt):
+        return text
+    blocks = re.split(r"\n[ \t]*\n", vtt.replace("\r\n", "\n").replace("\r", "\n"))
+    cues = []
+    for block in blocks[1:]:  # Skip the WEBVTT header (and any header metadata).
+        lines = block.splitlines()
+        if not lines or re.match(r"^NOTE(?:[ \t]|$)", lines[0]) or lines[0] in {"STYLE", "REGION"}:
+            continue
+        for index, line in enumerate(lines[:2]):  # One optional cue identifier before timing.
+            if _VTT_TIMING_LINE.match(line):
+                spoken = unescape(re.sub(r"<[^>]*>", "", " ".join(lines[index + 1:]))).strip()
+                if spoken:
+                    cues.append(spoken)
+                break
+    return "\n".join(cues)
+
+
 def _heuristic_summary(transcript_text: str) -> dict[str, Any]:
+    transcript_text = _spoken_text(transcript_text)
     lines = [line.strip(" -*\t") for line in transcript_text.splitlines() if line.strip()]
     lowered = [line.lower() for line in lines]
     return {

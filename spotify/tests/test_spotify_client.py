@@ -10,7 +10,7 @@ import json
 import pytest
 
 from hermes_cli.auth_constants import AuthError
-from spotify_plugin import spotify_client as spotify_mod
+from spotify_plugin import gateway_commands, spotify_client as spotify_mod, spotify_tools
 
 
 class _FakeResponse:
@@ -244,6 +244,22 @@ def test_get_playback_state_returns_explanatory_empty_payload(monkeypatch, clien
         "status_code": 204, "empty": True,
         "message": "No active Spotify playback session was found. Open Spotify on a device and start playback, or transfer playback to an available device.",
     }
+
+
+def test_podcast_episodes_reach_now_playing_and_playlist_get(monkeypatch, client):
+    """Spotify answers a playing episode with ``item: null`` unless ``additional_types`` names episodes."""
+    episode = {"type": "episode", "name": "Pilot", "show": {"name": "The Show"}, "duration_ms": 60000}
+
+    def fake_request(method, url, headers=None, params=None, json=None, timeout=None):
+        item = episode if "episode" in params.get("additional_types", "track") else None
+        return _FakeResponse(200, {"item": item, "is_playing": True, "progress_ms": 1000})
+
+    monkeypatch.setattr(spotify_mod.httpx, "request", fake_request)
+    monkeypatch.setattr(spotify_tools, "SpotifyClient", lambda: client)
+    assert gateway_commands.nowplaying() == "▶ Pilot — The Show · 0:01 / 1:00"
+    assert client.get_playback_state()["item"] == episode
+    out = json.loads(spotify_tools._handle_spotify_playlists({"action": "get", "playlist_id": "mix"}))
+    assert out["item"] == episode
 
 
 def test_client_wraps_invalid_grant_as_auth_required_error(monkeypatch):

@@ -24,7 +24,8 @@ for path in (str(HERMES_AGENT_REPO), str(REPO_ROOT)):
         sys.path.insert(0, path)
 
 collect_ignore = ["__init__.py", "directsdk.py", "directsdk_setup.py", "admission.py", "model_catalog.py", "extra_usage.py",
-                  "process_tree.py", "concurrency.py", "login_pool.py", "cli_facts.py", "cli_update.py", "evals"]
+                  "inert_mcp.py", "process_tree.py", "concurrency.py", "login_pool.py", "cli_facts.py", "cli_update.py", "plan_history.py",
+                  "evals"]
 
 
 def _folder(path):
@@ -86,6 +87,13 @@ def _run_as_on_a_machine_without_claude_code():
 
 
 _run_as_on_a_machine_without_claude_code()
+
+
+@pytest.fixture(autouse=True)
+def _no_extra_usage_state_from_an_earlier_test():
+    """The state a profile's processes share is on disk, in the one home the tests without a ``profile`` run in."""
+    shutil.rmtree(os.path.join(os.environ["HERMES_HOME"], "plugin-data", "claude-subscription-directsdk", "extra-usage"),
+                  ignore_errors=True)
 
 
 @pytest.fixture

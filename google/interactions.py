@@ -35,7 +35,7 @@ from .native_adapter import (
     _envelope,
     _function_declaration,
     _inline_data_part,
-    _looks_like_json_schema,
+    _requires_tool_result_text,
     _make_stream_chunk,
     _normalize_thinking_config,
     _text_of,
@@ -142,8 +142,7 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
     media = [b for b in _content_blocks(raw) if b["type"] in ("image", "audio")] if isinstance(raw, list) else []
     if media:
         result: Any = [*([{"type": "text", "text": text}] if text else []), *media]
-    elif isinstance(parsed, dict) and not _looks_like_json_schema(parsed):
-        # Same rule as generateContent: a result that is itself a JSON Schema ($ref pointers) goes as text.
+    elif isinstance(parsed, dict) and not _requires_tool_result_text(parsed):
         result = parsed
     else:
         result = text
@@ -464,6 +463,8 @@ def _token(source: dict[str, Any]) -> Optional[str]:
 
 
 def _on_error(event: dict[str, Any], model: str, state: StreamState) -> list[Any]:
+    if state.hop_done and state.status != "requires_continuation":
+        return []  # the finish chunk already went out: a late error cannot undo a finished reply
     raise interaction_error(event.get("error"), fallback="Gemini stream error")
 
 

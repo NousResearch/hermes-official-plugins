@@ -26,6 +26,7 @@ def _call_build_outbound_payload(content: str) -> tuple[str, str]:
     object is sufficient.
     """
     inst = object.__new__(_adapter.FeishuAdapter)
+    inst._reply_as_card = False
     return inst._build_outbound_payload(content)
 
 
@@ -58,6 +59,18 @@ def _md_texts_from_post_payload(payload_str: str) -> list[str]:
                 if isinstance(el, dict) and el.get("tag") == "md":
                     texts.append(el.get("text", ""))
     return texts
+
+
+def test_table_without_outer_pipes_preserves_alignment_in_post():
+    content = "Item | Count\n:--- | ---:\nApples | 12"
+    msg_type, payload = _call_build_outbound_payload(content)
+    assert msg_type == "post"
+    assert _md_texts_from_post_payload(payload) == [content]
+
+
+def test_piped_prose_without_a_table_separator_stays_plain_text():
+    msg_type, _ = _call_build_outbound_payload("Build | Deploy\nPending | Ready")
+    assert msg_type == "text"
 
 
 def test_markdown_table_uses_post_not_text():

@@ -81,7 +81,7 @@ Run `hermes meet setup` to preflight local prereqs.
 ## Flow
 
 1. **Join** — call `meet_join(url=..., mode=..., node=...)`. Returns immediately.
-2. **Announce yourself** — no auto-consent. Say (in whatever channel the user is watching): "A Hermes agent bot is in this call taking notes."
+2. **Announce yourself** — no auto-consent, unless the user set the plugin's `join_notice` (then `meet_status` shows `joinNoticeAt`, or `joinNoticeError` if the people in the call did not get it). Say (in whatever channel the user is watching): "A Hermes agent bot is in this call taking notes."
 3. **Poll** — `meet_status()` for liveness, `meet_transcript(last=20)` for recent captions. Don't re-read the whole transcript every turn.
 4. **Speak (realtime only)** — `meet_say(text="...")` queues text for TTS. The speech lags by ~2s. Don't spam it.
 5. **Leave** — `meet_leave()` when done, or set `duration="30m"` on `meet_join` for auto-leave.
@@ -127,6 +127,7 @@ Run `hermes meet setup` to preflight local prereqs.
 | `realtimeDevice` | Audio device name the bot is feeding (e.g. `hermes_meet_src`). |
 | `audioBytesOut` / `lastAudioOutAt` | How much PCM the OpenAI session has produced. |
 | `lastBargeInAt` | Timestamp of the most recent `response.cancel` sent. |
+| `joinNoticeAt` / `joinNoticeError` | The configured join notice showed in the meeting chat / why it did not. Both null when none is set. |
 | `leaveReason` | `duration_expired`, `lobby_timeout`, `denied` (the host refused, or Google turned the guest away right after "Ask to join"), `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
 | `error` | Last error (soft — bot may still be running). |
 

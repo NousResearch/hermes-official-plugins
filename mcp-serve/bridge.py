@@ -2,12 +2,10 @@
 Hermes MCP Server — expose messaging conversations as MCP tools (`hermes mcp-serve`).
 
 A stdio MCP server letting any MCP client (Claude Code, Cursor, Codex, ...) list
-conversations, read history, send messages, poll live events, and manage approvals.
-Matches OpenClaw's 9-tool channel bridge surface plus the Hermes-specific
-channels_list. Client config: {"mcpServers": {"hermes": {"command": "hermes", "args": ["mcp-serve"]}}}
+conversations, read history, send messages and poll live events. Client config: {"mcpServers": {"hermes": {"command": "hermes", "args": ["mcp-serve"]}}}
 
-Formerly ``mcp_serve.py`` in hermes-agent core (``hermes mcp serve``); the tool names, schemas and
-descriptions are unchanged. ``--tools`` (see :mod:`.hermes_tools`) also exposes a curated slice of
+Formerly ``mcp_serve.py`` in hermes-agent core (``hermes mcp serve``). Command approvals are not served: the
+gateway holds them in its own process, so they are answered in the chat that asked. ``--tools`` (see :mod:`.hermes_tools`) also exposes a curated slice of
 Hermes' own tool surface; ``--tools-only`` serves that slice alone, with no messaging bridge.
 """
 
@@ -306,8 +304,9 @@ def _extract_attachments(msg: dict) -> list[dict]:
             continue
         if url:
             attachments.append({"type": "image", "url": url})
-    for match in re.finditer(r'MEDIA:\s*(\S+)', _extract_message_content(msg)):
-        attachments.append({"type": "media", "path": match.group(1)})
+    # _send_with_attachments quotes paths, including profile names with spaces.
+    for match in re.finditer(r'MEDIA:\s*(?:"([^"\r\n]+)"|(\S+))', _extract_message_content(msg)):
+        attachments.append({"type": "media", "path": match.group(1) or match.group(2)})
     return attachments
 
 
@@ -316,7 +315,7 @@ def _extract_attachments(msg: dict) -> list[dict]:
 QUEUE_LIMIT = 1000
 POLL_INTERVAL = 0.2  # seconds between DB polls (200ms)
 # A message's cursor is its state.db id times this, so every mcp-serve process and every restart agree on it.
-# Approval events, which have no row, take the free slots after the newest delivered message.
+# Clients keep cursors across versions, so the factor must not change.
 _CURSOR_SLOTS = 1024
 
 
@@ -324,7 +323,7 @@ _CURSOR_SLOTS = 1024
 class QueueEvent:
     """An event in the bridge's in-memory queue."""
     cursor: int
-    type: str  # "message", "approval_requested", "approval_resolved"
+    type: str  # "message"
     session_key: str = ""
     data: dict = field(default_factory=dict)
 
@@ -381,7 +380,6 @@ class EventBridge:
         self._thread: Optional[threading.Thread] = None
         self._last_id = 0  # newest state.db message id delivered or baselined
         self._launch_id = 0  # cursors from before this id are answered from state.db, not the queue
-        self._pending_approvals: dict[str, dict] = {}  # populated from events
         self._db_version = _StateDbVersion()
         self._state_db_version: Optional[int] = None  # skip polling work when state.db is unchanged
         self._cached_sessions_index: dict = {}
@@ -496,25 +494,9 @@ class EventBridge:
             self._new_event.wait(timeout=min(remaining, POLL_INTERVAL))
         return None
 
-    def list_pending_approvals(self) -> list[dict]:
-        """List approval requests observed during this bridge session."""
-        with self._lock:
-            return sorted(self._pending_approvals.values(), key=lambda a: a.get("created_at", ""))
-
-    def respond_to_approval(self, approval_id: str, decision: str) -> dict:
-        """Resolve a pending approval (best-effort without gateway IPC)."""
-        with self._lock:
-            approval = self._pending_approvals.pop(approval_id, None)
-        if not approval:
-            return {"error": f"Approval not found: {approval_id}"}
-        self._enqueue(QueueEvent(0, "approval_resolved", approval.get("session_key", ""),  # cursor set by _enqueue
-                                 {"approval_id": approval_id, "decision": decision}))
-        return {"resolved": True, "approval_id": approval_id, "decision": decision}
-
     def _enqueue(self, event: QueueEvent) -> None:
         """Add an event to the queue (trimmed to QUEUE_LIMIT) and wake any waiters."""
         with self._lock:
-            # A message arrives with its state.db cursor; an approval event takes the next free slot.
             event.cursor = max(event.cursor, self._cursor + 1)
             self._cursor = event.cursor
             self._queue.append(event)
@@ -708,6 +690,7 @@ class _ToolHandlers:
             search: Optional text to filter conversations by name
         """
         limit = _coerce_int(limit, default=50, minimum=1, maximum=200)
+        search_lower = search.lower() if search else ""
         conversations = []
         for key, entry in _load_sessions_index().items():
             origin = entry.get("origin", {})
@@ -716,7 +699,8 @@ class _ToolHandlers:
                 continue
             display_name = entry.get("display_name", "")
             chat_name = origin.get("chat_name", "")
-            if search and not any(search.lower() in s.lower() for s in (display_name, chat_name, key)):
+            # An unnamed chat is stored with a null name.
+            if search_lower and not any(search_lower in (s or "").lower() for s in (display_name, chat_name, key)):
                 continue
             conversations.append({
                 "session_key": key, "session_id": entry.get("session_id", ""), "platform": entry_platform,
@@ -803,7 +787,7 @@ class _ToolHandlers:
         Returns events that have occurred since the given cursor. Use the
         returned next_cursor value for subsequent polls.
 
-        Event types: message, approval_requested, approval_resolved
+        Event types: message
 
         Args:
             after_cursor: Return events after this cursor (0 for all)
@@ -910,33 +894,11 @@ class _ToolHandlers:
                                      "name": ch.get("name", ch.get("display_name", "")), "chat_type": ch.get("type", "")})
         return json.dumps({"count": len(channels), "channels": channels}, indent=2)
 
-    def permissions_list_open(self) -> str:
-        """List pending approval requests observed during this bridge session.
-
-        Returns exec and plugin approval requests that the bridge has seen
-        since it started. Approvals are live-session only — older approvals
-        from before the bridge connected are not included.
-        """
-        approvals = self.bridge.list_pending_approvals()
-        return json.dumps({"count": len(approvals), "approvals": approvals}, indent=2)
-
-    def permissions_respond(self, id: str, decision: str) -> str:
-        """Respond to a pending approval request.
-
-        Args:
-            id: The approval ID from permissions_list_open
-            decision: One of "allow-once", "allow-always", or "deny"
-        """
-        if decision not in {"allow-once", "allow-always", "deny"}:
-            return json.dumps({"error": f"Invalid decision: {decision}. Must be allow-once, allow-always, or deny"})
-        return json.dumps(self.bridge.respond_to_approval(id, decision), indent=2)
-
 
 # Registration order == list_tools order (wire format).
 _TOOL_NAMES = (
     "conversations_list", "conversation_get", "messages_read", "attachments_fetch",
     "events_poll", "events_wait", "messages_send", "channels_list",
-    "permissions_list_open", "permissions_respond",
 )
 
 
@@ -954,7 +916,7 @@ _TOOLS_INSTRUCTIONS = (
 _TOOLS_ONLY_INSTRUCTIONS = (
     "Hermes Agent tool face. Exposes Hermes' own capabilities (web search/extract, vision "
     "analysis, image generation, skills and text-to-speech) as directly callable tools. No "
-    "messaging, conversation or approval tools are served in this mode."
+    "messaging or conversation tools are served in this mode."
 )
 
 
@@ -988,7 +950,7 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools:
     *include_tools* (``--tools``) adds the curated Hermes tool surface
     (:data:`.hermes_tools.EXPOSED_TOOLS`) after the messaging bridge; *tools_only*
     (``--tools-only``) serves that surface **instead of** the bridge — the safe face
-    without ``messages_send`` and the approval tools."""
+    without ``messages_send`` and the conversation reads."""
     if not _MCP_SERVER_AVAILABLE:
         raise ImportError(f"MCP server requires the 'mcp' package. {_MCP_INSTALL_HINT}")
     if tools_only:

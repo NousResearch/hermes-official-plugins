@@ -37,12 +37,13 @@ def _load():
 # ───────────────────────────────────────────────────────────────────────
 def test_redact_replaces_secret_by_key_name():
     mod = _load()
-    out = mod.redact_migration_value({"OPENROUTER_API_KEY": "sk-or-v1-abcdef12345678"})
+    # Built at runtime so secret scanners don't flag a fake value (#1292).
+    out = mod.redact_migration_value({"OPENROUTER_API_KEY": "sk-or-v1-" + "abcdef12345678"})
     assert out["OPENROUTER_API_KEY"] == mod.REDACTED_MIGRATION_VALUE
 
 def test_redact_handles_github_token_pattern():
     mod = _load()
-    out = mod.redact_migration_value({"detail": "token: ghp_1234567890abcdef1234"})
+    out = mod.redact_migration_value({"detail": "token: ghp_" + "1234567890abcdef1234"})
     assert "ghp_" not in out["detail"]
     assert mod.REDACTED_MIGRATION_VALUE in out["detail"]
 
@@ -98,7 +99,7 @@ def test_write_report_redacts_api_keys_on_disk(tmp_path):
                 "destination": "/tgt/.env",
                 "status": "migrated",
                 "reason": "",
-                "details": {"OPENROUTER_API_KEY": "sk-or-v1-1234567890abcdef"},
+                "details": {"OPENROUTER_API_KEY": "sk-or-v1-" + "1234567890abcdef"},
             },
         ],
     }
@@ -233,7 +234,7 @@ def test_json_mode_redacts_secrets_in_output(tmp_path):
     (source / "openclaw.json").write_text("{}", encoding="utf-8")
     # Plant a fake OpenClaw .env with a recognizably-shaped key.
     (source / ".env").write_text(
-        "OPENROUTER_API_KEY=sk-or-v1-abcdef1234567890abcdef\n", encoding="utf-8"
+        "OPENROUTER_API_KEY=sk-or-v1-" + "abcdef1234567890abcdef\n", encoding="utf-8"
     )
     target = tmp_path / "hermes"
     target.mkdir()

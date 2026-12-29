@@ -732,9 +732,13 @@ history and immutable REA query snapshots have separate persistence workflows.
 
 ## Reuse caller-selected Ghidra analysis
 
-When the caller supplies an expanded project, configure `REA_GHIDRA_PROJECT_PATH`
-(the `.gpr` marker) and optionally `REA_GHIDRA_PROGRAM_NAME` (one root program),
-then restart/reconnect before `open_binary`. CLI uses the same configuration.
+When the caller supplies an expanded project, set `REA_GHIDRA_PROJECT_PATH`
+(the absolute path to the `.gpr` marker) and optionally
+`REA_GHIDRA_PROGRAM_NAME` (one root program) in the environment Hermes starts
+from. The bundled `rea` server forwards both settings when set. Restart Hermes
+after changing the launch environment, then call `open_binary`. If a native
+`mcp_servers.rea` entry replaces the bundled server, include the settings in
+that entry's `env` instead. The CLI uses the same variables.
 REA opens only a fingerprint-bound owned copy with `-process -noanalysis -readOnly`;
 original project files are not opened by the engine or saved. Database edits,
 import overrides and repair scripts are unavailable in this mode. Treat original

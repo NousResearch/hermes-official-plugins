@@ -13,7 +13,7 @@ machine. It is meant for HPC clusters and shared machines where Docker isn't ava
 - **Rootless:** runs as you, through `apptainer` (preferred) or `singularity`.
 - **Limits:** `terminal.container_cpu` and `terminal.container_memory` become `--cpus` / `--memory`.
 - **Persistence:** with `terminal.container_persistent: true` (the default) each session writes to an
-  overlay directory that outlives the container instance until the Hermes process exits; with `false`
+  overlay directory that outlives the container instance until the Hermes process that used it exits; with `false`
   writes go to a tmpfs and vanish with the instance.
 - **Screen and browser:** Bot Desktop, `computer_use` and the browser follow the terminal into the
   container (the image needs the desktop stack; `nousresearch/hermes-sandbox:desktop` has it).
@@ -63,9 +63,9 @@ Batch runs (`batch_runner.py`) that give each prompt its own image register it f
 
 Nothing you configure. Two internals changed:
 
-- Core's process-exit sweep of `<scratch>/hermes-*` (which removed persistent overlays) now runs in the
-  plugin, and only in a process that started a Singularity instance; core no longer creates the
-  scratch directory on every exit.
+- Core removed every `<scratch>/hermes-*` directory when any Hermes process exited. The plugin removes only
+  the overlays the exiting process used, so closing a CLI chat no longer wipes the ones a running gateway
+  is using. After a crash, overlays stay in `<scratch>/hermes-overlays`; delete them there.
 - The write-only `singularity_snapshots.json` file is gone: nothing ever read it.
 
 ## Development

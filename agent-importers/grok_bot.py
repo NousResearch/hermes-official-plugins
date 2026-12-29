@@ -705,13 +705,33 @@ def _is_seeded_soul(text: str) -> bool:
     return text.strip() == DEFAULT_SOUL_MD.strip() or is_legacy_template_soul(text)
 
 
+_MONTHLY_SCHEDULE_RE = re.compile(
+    r"every\s+month\s+on\s+the\s+([0-9]{1,2})(?:st|nd|rd|th)\s+at\s+"
+    r"([0-9]{1,2}):([0-9]{2})\s*(am|pm)", re.IGNORECASE,
+)
+
+
+def _monthly_schedule_cron(text: str) -> str:
+    """Translate an explicit monthly day and clock time without guessing missing details. Days 29-31 are left out:
+    cron skips the months without them, and the export does not say what Grok does there."""
+    match = _MONTHLY_SCHEDULE_RE.fullmatch(text)
+    if not match:
+        return ""
+    day, hour, minute = map(int, match.groups()[:3])
+    if not (1 <= day <= 28 and 1 <= hour <= 12 and 0 <= minute <= 59):
+        return ""
+    hour = hour % 12 + (12 if match[4].lower() == "pm" else 0)
+    return f"{minute} {hour} {day} * *"
+
+
 def _routine_schedule(routine: dict[str, Any], parse_schedule) -> Optional[str]:
-    """A schedule string Hermes cron accepts, or None for an event-triggered routine."""
+    """A schedule string Hermes cron accepts, or None when the schedule cannot be imported."""
     trigger = str(routine.get("trigger") or "schedule").strip().lower()
     if trigger not in _SCHEDULE_TRIGGERS:
         return None
-    for candidate in (str(routine.get("schedule_cron") or "").strip(),
-                      str(routine.get("schedule_text") or "").strip()):
+    schedule_text = str(routine.get("schedule_text") or "").strip()
+    for candidate in (str(routine.get("schedule_cron") or "").strip(), schedule_text,
+                      _monthly_schedule_cron(schedule_text)):
         if not candidate:
             continue
         try:

@@ -92,7 +92,7 @@ async def maintain_graph_subscriptions(
             skip("missing_expiration")
             continue
         seconds_until_expiry = int((expiration - now).total_seconds())
-        if seconds_until_expiry < 0:
+        if expiration <= now:
             store.upsert_subscription(subscription_id, {"status": "expired", "expiration_datetime": _iso_z(expiration)})
             skip("already_expired", expiration_datetime=_iso_z(expiration))
             continue

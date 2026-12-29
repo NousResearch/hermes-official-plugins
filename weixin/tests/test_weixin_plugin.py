@@ -44,6 +44,24 @@ class TestWeixinFormatting:
         assert adapter.format_message(content) == content.strip()
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("split_per_line", [False, True])
+    async def test_send_preserves_trailing_whitespace_inside_fenced_code(self, split_per_line):
+        adapter = _make_adapter()
+        adapter._send_session = object()
+        adapter._split_multiline_messages = split_per_line
+        # The spaces before the newline are part of the Python string's value.
+        example = '```python\nvalue = """first  \n    \nsecond"""\n```'
+        content = f"Copy this:  \n\n\n{example}\n\nDone."
+        with patch.object(weixin, "_send_message", new=AsyncMock(return_value={"ret": 0})) as send:
+            result = await adapter.send("peer", content)
+
+        assert result.success
+        assert [call.kwargs["text"] for call in send.await_args_list] == (
+            ["Copy this:", example, "Done."]
+            if split_per_line else [f"Copy this:\n\n{example}\n\nDone."]
+        )
+
     def test_format_message_wraps_long_plain_lines_for_copying(self):
         adapter = _make_adapter()
 

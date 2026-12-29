@@ -121,6 +121,14 @@ class HermesTurnHookTests(unittest.TestCase):
         self.finish("20261019_090000_abcdef", "desktop", "The build passed.\n\n[SILENT]")
         self.assertEqual([p["body"] for p in self.sent], ["The build passed."])
 
+    def test_a_group_room_members_pass_notifies_nobody(self):
+        """The room hides a member's ``(pass)`` and publishes no message for it, by the rule asked here."""
+        for body in ("(pass)", " (Pass) ", "pass", "(pass)."):
+            self.finish("room-member", "bot_room", body)
+        self.finish("room-member", "bot_room", "I'd pass on that plan: it breaks checkout.")
+        self.finish("20261019_090000_abcdef", "desktop", "(pass)")
+        self.assertEqual([p["body"] for p in self.sent], ["I'd pass on that plan: it breaks checkout.", "(pass)"])
+
     def test_a_local_cron_run_notifies_with_its_job_name(self):
         from cron.execution_identity import enter_cron_execution, exit_cron_execution
         from cron.jobs import create_job
@@ -176,6 +184,16 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertEqual(self.cron_notifications("local"), ["delivery"])
 
     @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
+    def test_an_inbox_job_reaches_the_phone_unless_inbox_is_a_quiet_target(self):
+        """Hermes files jobs made in a Desktop chat in the Inbox, which the phone does not show: they
+        push by default, and listing ``inbox`` holds back only the jobs that go nowhere else."""
+        self.assertEqual(self.cron_notifications("inbox"), ["delivery"])
+        config = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+        config.write_text(config.read_text() + "platforms:\n  push:\n    quiet_cron_deliveries: [inbox]\n")
+        self.assertEqual(self.cron_notifications("inbox"), [])
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+
+    @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
     def test_a_cron_run_that_cron_delivers_to_push_by_a_routing_token_notifies_once(self):
         from cron.scheduler_delivery import _resolve_delivery_targets
         # "all" reaches every platform with a home channel, and push always has one; "origin"
@@ -185,6 +203,37 @@ class HermesTurnHookTests(unittest.TestCase):
                 from cron.jobs import create_job
                 self.assertIn("push", [t["platform"] for t in _resolve_delivery_targets(create_job("x", "every 1h", deliver=deliver))])
                 self.assertEqual(self.cron_notifications(deliver), [])
+
+    def write_push_settings(self, **settings):
+        """``platforms.push`` settings in this test's config.yaml (the hooks reload it on change)."""
+        lines = "".join(f"    {key}: {value}\n" for key, value in settings.items())
+        (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text(
+            f"plugins:\n  enabled: [{PUSH.name}]\nplatforms:\n  push:\n{lines}")
+
+    @unittest.skipUnless(_has_cron_delivery_seam(), "needs hermes-agent PR 159657")
+    def test_quiet_cron_deliveries_holds_back_the_push_only_when_every_target_is_listed(self):
+        telegram = {"platform": "telegram", "chat_id": "42"}
+        # Off by default: cron runs delivered to Telegram or kept locally still push.
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+        # ``native``: platforms whose own app notifies.
+        self.write_push_settings(quiet_cron_deliveries="[native]")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
+        # ``local`` only keeps the output, so beside Telegram it does not need listing...
+        self.assertEqual(self.cron_notifications("local,origin", origin=telegram), [])
+        # ...and alone it pushes unless listed (#1107).
+        self.assertEqual(self.cron_notifications("local"), ["delivery"])
+        self.write_push_settings(quiet_cron_deliveries="[local]")
+        self.assertEqual(self.cron_notifications("local"), [])
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
+        # A platform can also be named on its own.
+        self.write_push_settings(quiet_cron_deliveries="[telegram, local]")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), [])
+        self.assertEqual(self.cron_notifications("local"), [])
+        # A job delivering to push notifies through that delivery, as before.
+        self.assertEqual(self.cron_notifications("push"), [])
+        self.write_push_settings(quiet_cron_deliveries="[]")
+        self.assertEqual(self.cron_notifications("origin", origin=telegram), ["delivery"])
 
     def test_a_cron_run_whose_origin_falls_back_to_another_home_channel_notifies(self):
         with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "1:x", "TELEGRAM_HOME_CHANNEL": "42"}):
@@ -232,8 +281,8 @@ class HermesTurnHookTests(unittest.TestCase):
             return [p["kind"] for p in self.sent]
 
         for route, deliver, expected in [("builds", "push", []), ("alerts", ["telegram", "Push"], []),
-                                         ("logged", "log", ["reply"]), ("chat", "telegram", ["reply"]),
-                                         ("unknown", _NOT_WEBHOOK, ["reply"])]:
+                                         ("logged", "log", ["delivery"]), ("chat", "telegram", ["delivery"]),
+                                         ("unknown", _NOT_WEBHOOK, ["delivery"])]:
             with self.subTest(route=route):
                 self.assertEqual(notifications(route, deliver), expected)
 
@@ -278,7 +327,8 @@ class HermesTurnHookTests(unittest.TestCase):
     def test_an_approval_a_person_is_asked_notifies_once_with_the_command_redacted(self):
         from gateway.session_context import clear_session_vars, set_session_vars
         from tools.human_input_hooks import human_input_request
-        token = "sk-abcdefghijklmnopqrstuvwxyz123456"
+        # Constructed at runtime so static secret scanners do not flag a fake test token (#761).
+        token = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"
         # Smart mode's auxiliary LLM decides first: nobody is asked yet.
         self.invoke_hook("pre_approval_request", command="ls", description="List", pattern_key="ls",
                          pattern_keys=["ls"], session_key="agent:main:telegram:dm:1", surface="smart")
@@ -295,16 +345,52 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertIn("curl", self.sent[0]["body"])
         self.assertNotIn(token, self.sent[0]["body"])
 
+    def stored_titles(self, session_ids):
+        from persistence_assembly import open_persistence_reader, profile_scope
+
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            return [reader.sessions.get(session_id).title for session_id in session_ids]
+
+    def test_wrapped_cron_delivery_is_titled_after_its_job(self):
+        def deliver(name, **meta):
+            text = (f"Cronjob Response: {name}\n(job_id: j1)\n-------------\n\nReport\n\n"
+                    f'To stop or manage this job, send me a new message (e.g. "stop reminder {name}").')
+            return self.adapter._build_payload(text, metadata=meta)["hermes"]["session_id"]
+
+        ids = [deliver("Morning digest"), deliver("Morning digest"),
+               deliver("Wrapped name", job_name="Caller name"), deliver("Sourced job", source="scheduler"),
+               deliver("hermes-mobile-device-access-" + "0" * 32), deliver("n" * 150)]
+        self.assertEqual(self.stored_titles(ids), [
+            "Morning digest", "Morning digest #2", "Caller name", "Sourced job", "Device update", "n" * 80])
+
+    def test_simultaneous_deliveries_are_all_titled(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(6)
+
+        def deliver(i):
+            start.wait()
+            return self.adapter._store_delivery(f"Report {i}", {"job_id": "j1", "job_name": "Rush hour"})
+
+        with ThreadPoolExecutor(6) as pool:
+            ids = [d["session_id"] for _ in range(5) for d in pool.map(deliver, range(6))]
+        titles = self.stored_titles(ids)
+        self.assertNotIn(None, titles)
+        self.assertEqual(len(set(titles)), len(ids))
+
     def test_storage_interface_reads_writes_and_resolves_lineage(self):
         from persistence.conversation.sessions import NewSession
         from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
 
         # _store_delivery creates a session, appends the assistant message, sets its title,
-        # and keeps working even when a second delivery reuses the same title (TitleConflict).
+        # and a repeat delivery under a title another session holds takes the lineage's next "#N".
         first = self.adapter._store_delivery("First report body", {"job_id": "j1", "job_name": "Daily brief"})
         second = self.adapter._store_delivery("Second report body", {"job_id": "j1", "job_name": "Daily brief"})
+        third = self.adapter._store_delivery("Third report body", {"job_id": "j1", "job_name": "Daily brief"})
         self.assertEqual((first["source"], second["source"]), ("cron", "cron"))
         self.assertNotEqual(first["session_id"], second["session_id"])
+        pushes = [self.adapter._store_delivery(f"Gateway notice {i}", {}) for i in range(2)]
 
         with open_persistence_reader(profile_scope().profile_dir) as reader:
             rec1 = reader.sessions.get(first["session_id"])
@@ -312,6 +398,10 @@ class HermesTurnHookTests(unittest.TestCase):
             self.assertEqual((rec1.source, rec1.title), ("cron", "Daily brief"))
             rows1 = reader.messages.read_transcript(first["session_id"])
             self.assertEqual([(r.role, r.content) for r in rows1], [("assistant", "First report body")])
+            self.assertEqual([reader.sessions.get(d["session_id"]).title for d in (second, third)],
+                             ["Daily brief #2", "Daily brief #3"])
+            self.assertEqual([reader.sessions.get(d["session_id"]).title for d in pushes],
+                             ["Push delivery", "Push delivery #2"])
 
         # _origin_metadata reads a session's stored source read-only when the hook omits one.
         with open_persistence(profile_scope()) as store:

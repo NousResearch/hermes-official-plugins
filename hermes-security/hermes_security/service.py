@@ -569,6 +569,38 @@ class SecurityService:
         except SecurityError:
             return None
 
+    def stall_idle(self, scan, now=None):
+        """A lightweight list-row ``stall`` verdict from stored facts only.
+
+        Rebuilding each row's next step reads the target's whole inventory. Preserve
+        explicit blocks, preparation waits, live-worker waits, and the inactivity
+        timeout without that work; the detail endpoint remains phase-specific.
+        """
+        if scan['sealed_at'] or scan['status'] not in stall.OPEN:
+            return None
+        from datetime import datetime, timezone
+        now = now or datetime.now(timezone.utc)
+        ignore = tuple(k for k in self.NON_PROGRESS_EVENTS if k != 'scan.blocked')
+        try:
+            if scan.get('dependencies_pending'):
+                # Preserve list-poll recovery when a preparation thread was lost on restart.
+                self._start_dependency_check(scan['scan_id'])
+            attempts = self._attempts(scan['scan_id'])
+            with self.store._connection() as conn:
+                rows = conn.execute('SELECT data FROM candidates WHERE scan_id=? ORDER BY candidate_id,attempt_id',
+                                    (scan['scan_id'],))
+                candidates = [json.loads(row[0]) for row in rows]
+            try:
+                # Raw rows suffice for conservation and avoid existence checks that hydrate the scan.
+                self._reduced(scan['scan_id'], candidates=candidates, attempts=attempts)
+            except Conflict:
+                # Rare corrupt-candidate rows keep the detail's immediate blocked verdict.
+                return self.stall(self._scan(scan['scan_id']), now=now)
+            return stall.derive_idle(scan, self.store.last_event(scan['scan_id'], ignore=ignore),
+                                      self.store.dispatches(scan['scan_id']), attempts, now)
+        except SecurityError:
+            return None
+
     def _deep_stop(self, scan, attempts, packets):
         """Deep mode stops after consecutive passes with no new root cause (same rule as resume)."""
         known, counts = set(), []
@@ -863,15 +895,19 @@ class SecurityService:
             self.store.add_event(scan_id, 'validations.recorded', 'Validation receipts recorded.', {'count': len(recorded)})
             return {'scanId': scan_id, 'receipts': recorded}
 
-    def _reduced(self, scan_id):
+    def _reduced(self, scan_id, *, candidates=None, attempts=None):
         # A validator's state is copied onto the discovery rows, so the reducer breaks the tie
         # by order: discovery rows first, then validator rows in the order they finished.
-        attempts = {a['attempt_id']: a for a in self._attempts(scan_id)}
+        if attempts is None:
+            attempts = self._attempts(scan_id)
+        attempts = {a['attempt_id']: a for a in attempts}
+        if candidates is None:
+            candidates = self._candidates(scan_id)
         def order(row):
             aid = (row.get('provenance', {}).get('workerAttemptIds') or [''])[0]
             a = attempts.get(aid, {})
             return (a.get('role') == 'validator', a.get('finished_at') or '', aid)
-        result = reducer.reduce_candidates(sorted(self._candidates(scan_id), key=order))
+        result = reducer.reduce_candidates(sorted(candidates, key=order))
         if result['problems']:
             raise Conflict('candidate conservation check failed')
         return result
@@ -1121,8 +1157,17 @@ class SecurityService:
         result = self.store.list_scans(**filters)
         return {**result, 'items': [self._summarized(item, excluded_limit=0) for item in result['items']]}
 
+    # What a list row carries: the record's own columns, never the target or options.
+    LIST_FIELDS = ('scan_id', 'repo_key', 'root', 'mode', 'safety_level', 'status', 'created_at', 'sealed_at',
+                   'snapshot_digest', 'reason')
+
     def workbench_scans(self, *, q=None, status=None, mode=None, repo_key=None, limit=50, offset=0):
-        """Read-only SQL pagination including the desktop's scan-mode and repository filters."""
+        """Read-only SQL pagination including the desktop's scan-mode and repository filters.
+
+        A row summarises its scan. ``target`` and ``options`` carry the frozen plan of every
+        file in the target. The response serializer already omits them; avoid hydrating and
+        rebuilding them for every row as well. Full-record reads remain unchanged.
+        """
         self._filters(dict(q=q, status=status, mode=mode, repo_key=repo_key, limit=limit, offset=offset),
                       {'q', 'status', 'mode', 'repo_key', 'limit', 'offset'})
         terms, args = [], []
@@ -1134,8 +1179,10 @@ class SecurityService:
         where = ' WHERE ' + ' AND '.join(terms) if terms else ''
         with self.store._connection() as conn:
             total = conn.execute('SELECT count(*) FROM scans' + where, args).fetchone()[0]
-            ids = conn.execute('SELECT scan_id FROM scans' + where + ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
-            items = [self.store._scan(conn, row[0]) for row in ids]
+            rows = conn.execute('SELECT ' + ', '.join(self.LIST_FIELDS) +
+                                ", json_extract(options, '$.dependenciesPending') AS dependencies_pending FROM scans" + where +
+                                ' ORDER BY rowid DESC LIMIT ? OFFSET ?', args + [limit, offset])
+            items = [dict(row) for row in rows]
             for item in items:
                 # Findings are indexed at seal time; unsealed scans have no counts yet.
                 item['counts'] = None if not item['sealed_at'] else {
@@ -1144,7 +1191,7 @@ class SecurityService:
                         (item['scan_id'],))}
         now = self._now()
         for item in items:
-            item['stall'] = self.stall(item)
+            item['stall'] = self.stall_idle(item)
             item['timing'] = timing.scan_timing(item, now)
         return {'items': [self._workbench_scan_row(item) for item in items], 'total': total}
 

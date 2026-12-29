@@ -451,7 +451,7 @@ The adapter receives and caches the following media types from users:
 | **Video** | .mp4, .mov, .avi, .mkv, .webm, .m4v, .3gp | Downloaded and cached as documents |
 | **Files** | .pdf, .doc, .docx, .xls, .xlsx, .ppt, .pptx, and more | Downloaded and cached as documents |
 
-Attachments larger than `gateway.max_inbound_media_bytes` in `config.yaml` (default 128 MiB, `0` disables the limit) are skipped.
+Attachments larger than `gateway.max_inbound_media_bytes` in `config.yaml` (default 128 MiB, `0` disables the limit) are skipped. The rest of the message still goes through, with a note so the agent can tell you what was left out.
 
 Media from rich-text (post) messages is also extracted and cached — both inline images/files inside the post body and attachments the composer sends in the top-level `files` list (a caption plus a file in one bubble). Every attachment is collected; folder entries are skipped, and each one leaves an `[Attachment: <name>]` marker in the text.
 
@@ -483,11 +483,46 @@ If the Feishu API rejects the post payload (e.g., due to unsupported markdown co
 
 Plain text messages (no markdown detected) are sent as the simple `text` message type.
 
+#### Card JSON 2.0 Rendering (opt-in)
+
+In the post format (`{tag: "md"}`) headings, emoji shortcodes, blockquote styling and `<font>` colors are lost (tables and code blocks do render). **Card JSON 2.0** (`{tag: "markdown"}`) renders all of these natively in the Feishu client.
+
+It is off by default. Turn it on in `config.yaml` (there is no environment variable for it), then restart the gateway:
+
+```yaml
+platforms:
+  feishu:
+    extra:
+      reply_as_card: true   # default false
+```
+
+When enabled, a finished markdown reply sent through the gateway's normal (non-streamed) reply path is sent as **one** card only when the whole reply fits in a single card section, **at most 3,800 characters**. Nothing is ever cut or split across sections or cards:
+- Tables, headings, code blocks, blockquotes, and emoji shortcodes render natively
+- Only real markdown makes a card: emoji shortcodes or card tags alone never do
+- The card payload carries every source line of the reply exactly once, in order, and stays under Feishu's 28 KB card limit. This is a guarantee about what is sent, not about what the client draws, so a reply whose markdown could hide some of its text is sent exactly as with cards off (the post/text path above) instead: a line that could be read as a link reference definition (`[Status]: FAILED`), more than 4 tables (Feishu renders at most four per markdown component), a table row with more cells than its header, or a code fence that could be read two ways (an inline span such as ```` ```text``` ```` on its own line, a fence that is indented, quoted or in a list item, a `~~~` or longer fence, a block left open), a pipe right after two or more backslashes (the guard's cell count and a table parser read that pipe differently), a reply holding a lone `\r` line ending, raw HTML outside code (a comment, a CDATA section, a processing instruction, a declaration or a tag, other than the card's own `<u>`), or image markdown (`![alt](url)`, whose alt text a card never shows)
+- A longer reply (over 3,800 characters) and plain text without markdown also go through the post/text path
+- If Feishu refuses the card, the whole reply is sent once through that post/text path instead; nothing of it was shown as a card
+
+Cards are used only for replies that are **not streamed**. Gateway streaming is off by default (`streaming.enabled: false`), so with default settings every finished markdown reply that fits is a card. With streaming on, streamed replies (the preview, its edits, and a reply split over several messages) are exactly what they are with cards off; cards then apply only when the gateway delivers a reply through its normal send instead, for example a turn it did not stream, or when it re-sends a reply whose streamed delivery failed or was incomplete. Cron deliveries, `send_message`, tool progress and other in-progress messages are never cards.
+
+When disabled (the default), behavior is identical to the standard post/text path described above.
+
 ### Processing Status Reactions
 
 While the agent is working, the bot shows a `Typing` reaction on your message. It's cleared when the reply arrives, or replaced with `CrossMark` if processing failed.
 
 Set `FEISHU_REACTIONS=false` to turn it off.
+
+Feishu notifies the author of a message that gets a reaction, so you may get a push each time the bot starts working. To keep the badge without the push, put it on the bot's own latest message in that chat or topic instead:
+
+```yaml
+platforms:
+  feishu:
+    extra:
+      reaction_on_bot_message: true   # default false
+```
+
+Until the bot has sent a message there since the gateway started, no badge is shown.
 
 ### Burst Protection and Batching
 

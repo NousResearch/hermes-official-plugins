@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -323,14 +324,15 @@ def _translate_tool_call_to_gemini(tool_call: dict[str, Any], include_ids: bool 
     return {"functionCall": call, "thoughtSignature": _tool_call_extra_signature(tool_call) or _SKIP_SIGNATURE}
 
 
-def _looks_like_json_schema(node: Any) -> bool:
-    """True if a parsed value contains a JSON-Schema ``$ref`` pointer (``#/...``): Gemini 3 resolves
-    ``$ref``/``$defs`` inside functionResponse.response and rejects unknown pointers with HTTP 400, so a
-    tool result that is itself a JSON Schema (e.g. ``tool_describe`` output) is forwarded as opaque text.
-    False positives only lose the structured shape, never the content."""
+def _requires_tool_result_text(node: Any) -> bool:
+    """Keep schema references and non-finite numbers opaque on both Gemini wires."""
+    # json.loads accepts NaN and Infinity and can overflow 1e400 to inf.
+    # HTTPX rejects these floats when encoding a structured request.
+    if isinstance(node, float):
+        return not math.isfinite(node)
     if isinstance(node, dict):
-        return any((k == "$ref" and isinstance(v, str) and v.startswith("#/")) or _looks_like_json_schema(v) for k, v in node.items())
-    return isinstance(node, list) and any(_looks_like_json_schema(item) for item in node)
+        return any((k == "$ref" and isinstance(v, str) and v.startswith("#/")) or _requires_tool_result_text(v) for k, v in node.items())
+    return isinstance(node, list) and any(_requires_tool_result_text(item) for item in node)
 
 
 def _translate_tool_result_to_gemini(
@@ -350,7 +352,7 @@ def _translate_tool_result_to_gemini(
     # unknown references with HTTP 400 INVALID_ARGUMENT ("referenced name '#/$defs/...' does not match a
     # display_name"; see vercel/ai#14369). A tool result that is itself a JSON Schema (e.g. tool_describe
     # output for an MCP tool) must therefore be forwarded as opaque text, not as a structured response.
-    structured = isinstance(parsed, dict) and not _looks_like_json_schema(parsed)
+    structured = isinstance(parsed, dict) and not _requires_tool_result_text(parsed)
     function_response: dict[str, Any] = {"name": name, "response": parsed if structured else {"output": content}}
     if include_ids and tool_call_id:
         function_response["id"] = tool_call_id
@@ -997,6 +999,8 @@ class GeminiNativeClient:
                             resume, sends = token, 0 if token else sends
                         yield from chunks
             except httpx.HTTPError as exc:
+                if finished:
+                    return  # The terminal chunk was already delivered; a trailing disconnect cannot undo it.
                 if not resume or sends >= _MAX_TOKEN_SENDS:  # nothing committed to resume from: retry from the start
                     raise GeminiAPIError(f"Gemini streaming request failed: {exc}", code="gemini_stream_error") from exc
                 logger.warning("Gemini stream dropped (%s); resuming from its last checkpoint", exc)

@@ -16,7 +16,8 @@ from push_plugin import load_activity, load_push_adapter, registered_hooks
 
 activity = load_activity()
 
-INSTALL_KEY = "0123456789abcdef0123456789abcdef"
+# Built at runtime so secret scanners don't flag a fake value (#1292).
+INSTALL_KEY = "01234567" + "89abcdef0123456789abcdef"
 RELAY = ("https://relay.example", INSTALL_KEY)
 
 # Shared with the mobile app's Live Activity key tests:
@@ -533,6 +534,68 @@ class HookTests(unittest.TestCase):
             self.assertEqual(stalled_tracker._sessions["s1"]["status"], "writing")
         finally:
             release.set()
+
+
+class WorkerLifecycleTests(unittest.TestCase):
+    """``unload()`` ends the worker so gateway plugin reloads do not leak a
+    ``hermes-push-activity`` thread per reload (issue #1073: 170 threads observed
+    in one gateway process; hermes-agent#170974 triggers the reloads)."""
+
+    POLL_DEADLINE_SECONDS = 2.0
+    JOIN_TIMEOUT_SECONDS = 2.0
+
+    @staticmethod
+    def _live_workers():
+        return [t for t in threading.enumerate()
+                if t.name == "hermes-push-activity" and t.is_alive()]
+
+    def _wait_for_worker(self, tracker):
+        deadline = time.monotonic() + self.POLL_DEADLINE_SECONDS
+        while tracker._worker is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(tracker._worker, "worker thread never spawned")
+        return tracker._worker
+
+    def test_a_late_hook_after_unload_does_not_spawn_a_zombie_worker(self):
+        baseline = len(self._live_workers())
+        t = activity.Tracker(post=lambda relay, snapshot: None)
+        t.begin("s1", profile="default", relay=RELAY)
+        worker = self._wait_for_worker(t)
+        t.unload()
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "unload failed to stop the worker")
+        # A hook of a late turn (a session on another thread) arrives after unload.
+        t.begin("s2", profile="default", relay=RELAY)
+        t.tool_started("s2")
+        self.assertIs(t._worker, worker, "a late hook replaced the stopped worker")
+        self.assertEqual(len(self._live_workers()), baseline,
+                         "a late hook after unload spawned a zombie worker")
+
+    def test_unload_during_stalled_first_active_post_says_idle_without_blocking(self):
+        active_in_flight = threading.Event()
+        release_active = threading.Event()
+        self.addCleanup(release_active.set)
+        reports = []
+
+        def post(relay, snapshot):
+            reports.append((snapshot["seq"], len(snapshot["agents"])))
+            if snapshot["agents"]:
+                active_in_flight.set()
+                release_active.wait(timeout=5.0)
+
+        tracker = activity.Tracker(post=post)
+        tracker.begin("s1", profile="default", relay=RELAY)
+        worker = self._wait_for_worker(tracker)
+        self.assertTrue(active_in_flight.wait(timeout=2.0), "worker never started active post")
+        started = time.monotonic()
+        tracker.unload()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, f"unload blocked for {elapsed:.2f}s on a stalled post")
+        self.assertEqual(reports, [(1, 1), (2, 0)])
+        release_active.set()
+        worker.join(timeout=self.JOIN_TIMEOUT_SECONDS)
+        self.assertFalse(worker.is_alive(), "stalled worker survived unload after post returned")
+        self.assertEqual(reports, [(1, 1), (2, 0)])
 
 
 class ManifestTests(unittest.TestCase):

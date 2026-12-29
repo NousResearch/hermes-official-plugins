@@ -23,17 +23,28 @@ import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-try:
-    from langfuse import Langfuse, propagate_attributes
-except Exception:  # pragma: no cover - fail-open when optional dep is missing
-    Langfuse = None
-    propagate_attributes = None
+# The SDK is imported on the first client build, not at module import: a profile with the plugin
+# enabled but no keys never needs it, and the import can take seconds on a cold start.
+Langfuse = None
+propagate_attributes = None
+
+
+def _import_sdk() -> bool:
+    """Import the langfuse SDK. False when it is not installed. Caller holds ``_LANGFUSE_CLIENT_LOCK``."""
+    global Langfuse, propagate_attributes
+    if Langfuse is None:
+        try:
+            from langfuse import Langfuse, propagate_attributes
+        except Exception:  # fail-open when the optional dep is missing
+            return False
+    return True
 
 
 @dataclass
@@ -57,6 +68,9 @@ class TraceState:
     # Deployment labels (``_deployment_labels``) stamped on every child observation too:
     # propagate_attributes() covers session/tags/user, not observation metadata.
     labels: dict[str, str] = field(default_factory=dict)
+    # Exact owning identifiers for session finalization (never rely on substring key scans).
+    session_id: str = ""
+    task_id: str = ""
 
 
 _STATE_LOCK = threading.Lock()
@@ -172,10 +186,24 @@ def _failsafe(label: str):
 
 # Off unless the profile opts in: the machine's hostname then goes to Langfuse with every trace.
 _HOST_LABEL_SETTING = "host_label"
+_SLACK_CHANNEL_SETTING = "slack_channel_label"
 
 
-def _deployment_labels() -> dict[str, str]:
-    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true``.
+def _slack_channel(platform: str) -> str:
+    """The Slack channel this turn was sent in; ``""`` for direct messages (group ones too) and turns from
+    anywhere else. A subagent runs in its spawning turn's context, so it reads the same channel."""
+    from gateway.session_context import get_session_env
+
+    if platform not in ("slack", "subagent") or get_session_env("HERMES_SESSION_PLATFORM") != "slack":
+        return ""
+    channel = get_session_env("HERMES_SESSION_CHAT_ID")
+    direct = get_session_env("HERMES_SESSION_CHAT_TYPE") == "dm" or channel.startswith("D")
+    return "" if direct else channel
+
+
+def _deployment_labels(platform: str) -> dict[str, str]:
+    """Flat ``service`` metadata, plus ``host`` when the served profile set ``host_label: true`` and
+    ``slack_channel_id`` when it set ``slack_channel_label: true``.
 
     Langfuse keeps ``metadata`` as a flat ``Map(String,String)``, and only those keys can be filtered
     or grouped on in the UI and the Metrics API; the OTel resource's ``service.name`` stays inside
@@ -185,6 +213,9 @@ def _deployment_labels() -> dict[str, str]:
     labels = {"service": _env("OTEL_SERVICE_NAME") or "hermes-agent"}
     if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_HOST_LABEL_SETTING, False) is True:
         labels["host"] = socket.gethostname()
+    if _PLUGIN_CTX is not None and _PLUGIN_CTX.get_config(_SLACK_CHANNEL_SETTING, False) is True \
+            and (channel := _slack_channel(platform)):
+        labels["slack_channel_id"] = channel
     return labels
 
 
@@ -235,6 +266,129 @@ def _end_user_attribution() -> bool:
     return False
 
 
+# Strict egress pass for Langfuse export (hermes-official-plugins#1122): core's
+# redact_sensitive_text skips lowercase/dotted/anchored/spaced/YAML rules when "://" appears
+# anywhere in the text and leaves mid-line bare assignments (``password=…``, ``token=…``)
+# unmasked so tool output stays usable for the agent. Exported traces do not need that carve-out.
+_URL_STASH_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*+://[^\s\"'<>)\]},;]*+")
+_BARE_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])"
+    r"(?P<key>password|passwd|pwd|passphrase|secret|token|apikey|auth|credential|key)"
+    r"(?P<sep>[ \t]*+=(?![=>~])[ \t]*+)"
+    r"(?!https?://)"
+    r'(?:"(?P<dq>(?:\\[^\r\n]|[^"\\\r\n])*+)"'
+    r"|'(?P<sq>(?:''|\\[^\r\n]|[^'\\\r\n])*+)'"
+    r'|\\"(?P<eq>[^"\\\r\n]*+)\\"'
+    r"|(?P<uq>[^\s\"'`\\&;,)\]}<>|]++))",
+    re.IGNORECASE,
+)
+_BARE_SKIP_VALS = frozenset({
+    "true", "false", "yes", "no", "on", "off", "null", "none", "nil", "default", "lambda",
+})
+_AUTH_MODE_VALS = frozenset({"basic", "bearer", "oauth", "oauth2", "jwt", "tls", "mtls", "iam", "auto", "anonymous"})
+_PLACEHOLDER_VAL_RE = re.compile(
+    r"^(?:<[^<>]{1,64}>|\$\{[^}]{1,128}\}|\$[A-Z_][A-Z0-9_]*|\{[A-Za-z_][\w.]*\}|\$?\{\{[^}]{1,128}\}\}"
+    r"|\*{3,}|\[redacted[^\]]*\]|\[redaction-unavailable\]|«redacted[^»]*»|\S{4,6}\.\.\.\S{4}"
+    r"|(?:os\.(?:getenv|environ)|\$ENV\{|process\.env).*)$",
+    re.IGNORECASE,
+)
+
+
+def _looks_opaque(value: str) -> bool:
+    """Gate bare ``key=`` so Python callables (``key=len``, ``key=getSortOrder``) stay readable."""
+    if len(value) < 12 or re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|\d{4}-\d{2}-\d{2}.*", value):
+        return False
+    has_digit = any(c.isdigit() for c in value)
+    has_alpha = any(c.isalpha() for c in value)
+    return (has_digit and has_alpha) or (len(value) >= 16 and value.isdigit()) or bool(
+        re.fullmatch(r"[A-Za-z0-9+/]{19,}={1,2}", value)
+    )
+
+
+def _redact_bare_match(m: re.Match[str]) -> str:
+    key, sep = m.group("key"), m.group("sep")
+    dq, sq, eq, uq = m.group("dq"), m.group("sq"), m.group("eq"), m.group("uq")
+    if dq is not None or sq is not None:
+        quote, val, quoted = ('"', dq, True) if dq is not None else ("'", sq, True)
+        if m.start("key") > 0 and m.string[m.start("key") - 1] == quote:
+            return m.group(0)
+    elif eq is not None:
+        quote, val, quoted = '\\"', eq, True
+    else:
+        quote, val, quoted = "", uq, False
+    lo = val.lower()
+    if (not val.strip() or lo in _BARE_SKIP_VALS or lo.startswith(("http://", "https://"))
+            or _PLACEHOLDER_VAL_RE.fullmatch(val)):
+        return m.group(0)
+    if key.lower() == "auth" and lo in _AUTH_MODE_VALS:
+        return m.group(0)
+    if key == "PWD" and (val.startswith(("/", "~")) or (len(val) == 2 and val[1] == ":" and m.string[m.end():m.end() + 1] == "\\")):
+        return m.group(0)
+    if not quoted and (any(c in val for c in "([{")
+                       or lo == key.lower()
+                       or (re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", val)
+                           and val.rsplit(".", 1)[-1].lower() == key.lower())
+                       or (val.startswith("{{") and "}}" in m.string[m.start("uq"):m.start("uq") + 128])):
+        return m.group(0)
+    if key.lower() == "key" and not _looks_opaque(val):
+        return m.group(0)
+    return f"{key}{sep}{quote}***{quote}"
+
+
+def _looks_random(value: str) -> bool:
+    """Generated-key shape: 16+ characters mixing upper case, lower case and digits, or 32+ hex digits.
+    A field called just ``key`` usually holds a name (sort key, cache key, object path)."""
+    return bool(re.fullmatch(r"(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_+=-]{16,}|[0-9a-fA-F]{32,}", value))
+
+
+# Secrets written without ``name=value`` (#1122), as (gate words, pattern): prose such as "my password is
+# hunter22", and the credential arguments of curl and the MySQL clients. ``head`` is kept, ``val`` masked.
+_CURL = r"(?P<head>\bcurl\b[^\r\n]{0,500}?\s"
+_UNASSIGNED_SECRETS = (
+    (("password", "passphrase", "token", "secret", "key"), re.compile(
+        r"(?P<head>\b(?:password|passphrase|token|secret|api[ _-]?key)(?:[ \t]+is[ \t]*:?|[ \t]*:)[ \t]+)"
+        r"(?=[^\s\"'\\]*\d)(?=[^\s\"'\\]*[A-Za-z])(?P<val>[^\s\"'`\\<>(){}\[\],;]{8,})", re.IGNORECASE)),
+    (("curl",), re.compile(_CURL + r"(?:-u|--user|-U|--proxy-user)(?:[ \t]+|=)?\\?[\"']?[^\s:\"'\\]{1,128}:)(?P<val>[^\s\"'\\]+)")),
+    (("curl",), re.compile(_CURL + r"(?:-b|--cookie)(?:[ \t]+|=)?\\?[\"'][^\s=\"'\\]{1,128}=)(?P<val>[^\r\n\"'\\]+)")),
+    (("curl",), re.compile(_CURL + r"(?:-b|--cookie)(?:[ \t]+|=)?[^\s=\"'\\]{1,128}=)(?P<val>[^\s\"'\\]+)")),
+    # Not ``docker run --name mysql -p3306:3306``.
+    (("mysql", "mariadb"), re.compile(
+        r"(?P<head>\b(?:mysql|mariadb)(?:dump|admin|-dump|-admin)?\b[^\r\n|;&]{0,500}?\s-p\\?[\"']?)"
+        r"(?!\d{1,5}(?::\d{1,5})?(?:\s|$))(?P<val>[^\s\"'\\]+)")),
+)
+_JSON_KEY_FIELD_RE = re.compile(r"(?P<head>(?P<q>\\?[\"'])key(?P=q)\s*:\s*(?P=q))(?P<val>[A-Za-z0-9_+=-]{16,})(?=(?P=q))", re.IGNORECASE)
+
+
+def _mask_unassigned(m: re.Match[str]) -> str:
+    return m.group(0) if _PLACEHOLDER_VAL_RE.fullmatch(m.group("val")) else m.group("head") + "***"
+
+
+def _redact_egress_assignments(text: str, redact_core) -> str:
+    if not text:
+        return text
+    if "://" in text:
+        # Core already scrubbed URL credentials in pass 1; stash URLs so core's own lowercase,
+        # dotted, anchored, spaced and YAML assignment rules still run on the rest of the text.
+        urls: list[str] = []
+        sentinel = "\x00LFURL"
+        while sentinel in text:
+            sentinel += "_"
+        stashed = _URL_STASH_RE.sub(lambda m: (urls.append(m.group(0)) or f"{sentinel}{len(urls) - 1}\x00"), text)
+        low = stashed.lower()
+        if ("=" in stashed or ":" in stashed) and any(k in low for k in ("pass", "pwd", "secret", "token", "key", "auth", "cred")):
+            rescrubbed = redact_core(stashed, force=True)
+            text = re.sub(re.escape(sentinel) + r"(\d+)\x00", lambda m: urls[int(m.group(1))], rescrubbed)
+    if "=" in text:
+        text = _BARE_ASSIGN_RE.sub(_redact_bare_match, text)
+    low = text.lower()
+    for words, pattern in _UNASSIGNED_SECRETS:
+        if any(word in low for word in words):
+            text = pattern.sub(_mask_unassigned, text)
+    if "key" in low:
+        text = _JSON_KEY_FIELD_RE.sub(lambda m: m.group("head") + "***" if _looks_random(m.group("val")) else m.group(0), text)
+    return text
+
+
 def _redact_secrets(value: str) -> str:
     # Core's telemetry-egress scrub: force=True (ignores security.redact_secrets:
     # false, this content leaves the machine), sweeps opaque ``Bearer <token>``
@@ -242,7 +396,11 @@ def _redact_secrets(value: str) -> str:
     # redact_url_credentials: core keeps user:pass@ / ?api_key= so OAuth callbacks
     # survive tool flows; an upload to Langfuse has no such need (hermes-agent#88608).
     from agent.redact import redact_for_egress, redact_sensitive_text
-    return redact_for_egress(redact_sensitive_text(value, force=True, redact_url_credentials=True))
+    try:
+        scrubbed = redact_for_egress(redact_sensitive_text(value, force=True, redact_url_credentials=True))
+        return _redact_egress_assignments(scrubbed, redact_sensitive_text)
+    except Exception:
+        return "[redaction-unavailable]"
 
 
 # (types, shape builder) for _describe_content; first match wins (bool handled before).
@@ -276,9 +434,15 @@ def _capture_content(value: Any, *, parse_json_strings: bool = False, tool_resul
         return _describe_content(value)
     if tool_result_of is not None:
         tool_name, args = tool_result_of
-        value = _maybe_parse_json_string(value) if isinstance(value, str) else value
+        value = _parse_payload(value) if isinstance(value, str) else value
         value, parse_json_strings = _normalize_payload(value, tool_name=tool_name, args=args), True
     return _safe_value(value, parse_json_strings=parse_json_strings)
+
+
+def _capture_tool_payload(value: Any) -> Any:
+    """Tool arguments. Sanitized mode parses JSON strings so secret-named fields holding a list or an
+    object are masked; full mode keeps the raw string."""
+    return _capture_content(value, parse_json_strings=_capture_mode() == "sanitized")
 
 
 # Sentinel: "_get_langfuse() has tried and failed". Tests reset by reloading
@@ -351,13 +515,6 @@ def _get_langfuse() -> Optional[Langfuse]:
 
 def _build_client() -> Optional[Langfuse]:
     """Construct the SDK client from env, or None (with one warning) when it can't be."""
-    if Langfuse is None:
-        logger.warning(
-            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
-            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
-        )
-        return None
-
     public_key, secret_key = (_secret(f"HERMES_LANGFUSE_{n}") or _secret(f"LANGFUSE_{n}") for n in ("PUBLIC_KEY", "SECRET_KEY"))
     if not (public_key and secret_key):
         # Enabled but half/un-configured used to return with zero log output, so a placeholder
@@ -369,6 +526,15 @@ def _build_client() -> Optional[Langfuse]:
             "HERMES_LANGFUSE_PUBLIC_KEY and HERMES_LANGFUSE_SECRET_KEY, or disable the plugin "
             "(`hermes plugins disable langfuse`) to silence this warning.",
             ", ".join(missing),
+        )
+        return None
+
+    # Keep missing-SDK handling ahead of URL parsing and key diagnostics: malformed
+    # configuration must still fail open, and key previews must never reach this path.
+    if not _import_sdk():
+        logger.warning(
+            "Langfuse plugin is enabled but the langfuse SDK is unavailable; "
+            "tracing is disabled. Reinstall it with `hermes plugins install langfuse --force`."
         )
         return None
 
@@ -528,15 +694,37 @@ def _maybe_parse_json_string(value: str) -> Any:
     return {"data": parsed, hint_key: trailing}
 
 
-def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> Any:
-    """Collapse a read_file result (line-numbered content + file metadata) into a compact preview."""
-    is_read_file = (
+def _parse_payload(value: str) -> Any:
+    """``value`` parsed when it is JSON, else a string. Sanitized mode redacts the text first, because
+    parsing splits up what the text patterns match on. Where a mask breaks the JSON, the original is parsed
+    instead: ``_safe_value`` still masks each string, field and command line in it. A private key is the
+    exception, since its lines can sit anywhere in the payload and mean nothing one by one.
+
+    A read_file result without one skips the pass: only a few of its lines are kept, ``_safe_value`` masks
+    those, and scanning whole files (again on every later request) made tool-heavy turns seconds slower."""
+    if _capture_mode() == "sanitized" and value.lstrip()[:1] in ("{", "["):
+        private_key = "PRIVATE KEY" in value or "Private-Lines:" in value
+        if not private_key and _is_read_file_result(original := _maybe_parse_json_string(value)):
+            return original
+        redacted = _redact_secrets(value)
+        parsed = _maybe_parse_json_string(redacted)
+        if parsed is not redacted or private_key:
+            return parsed
+    return _maybe_parse_json_string(value)
+
+
+def _is_read_file_result(value: Any) -> bool:
+    return (
         isinstance(value, dict)
         and isinstance(value.get("content"), str)
         and all(k in value for k in ("total_lines", "file_size", "is_binary", "is_image"))
         and not value.get("error")
     )
-    if not is_read_file:
+
+
+def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> Any:
+    """Collapse a read_file result (line-numbered content + file metadata) into a compact preview."""
+    if not _is_read_file_result(value):
         return value
     normalized: dict[str, Any] = {}
     if tool_name == "read_file" and isinstance(args, dict):
@@ -593,6 +781,27 @@ def _resolve_max_chars(configured_chars: str) -> int:
         return 12000
 
 
+def _redact_argv(items: list[str]) -> list[str]:
+    """``["--token", "<value>"]``: only the flag beside it marks the value as secret, so redact the
+    joined command line too and mask each item that did not survive there."""
+    joined = _redact_secrets(" ".join(items))
+    alone = [_redact_secrets(item) for item in items]
+    return ["[REDACTED]" if a == item and item not in joined else a for item, a in zip(items, alone)]
+
+
+def _is_secret_field(key: Any, value: Any) -> bool:
+    """Whether a mapping entry holds a credential: core's field names, HTTP header spelling included
+    (``X-Api-Key``), plus the two names only the value can settle."""
+    from agent.redact import is_secret_field_name
+
+    name = str(key).lower()
+    if isinstance(value, str) and name in ("cookie", "set-cookie"):
+        return "=" in value
+    if isinstance(value, str) and name == "key":
+        return _looks_random(value)
+    return is_secret_field_name(key) or is_secret_field_name(name.replace("-", "_"))
+
+
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
     if max_chars is None:
@@ -607,24 +816,27 @@ def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
         return {"type": "bytes", "len": len(value)}
     recurse = lambda v, d: _safe_value(v, max_chars=max_chars, depth=d, parse_json_strings=parse_json_strings, max_depth=max_depth)
     if isinstance(value, str):
-        parsed = _maybe_parse_json_string(value) if parse_json_strings else value
-        return recurse(parsed, depth) if parsed is not value else _truncate_text(value, max_chars)
+        parsed = _parse_payload(value) if parse_json_strings else value
+        return recurse(parsed, depth) if not isinstance(parsed, str) else _truncate_text(parsed, max_chars)
     if isinstance(value, dict):
         normalized = _normalize_payload(value)
         if normalized is not value:
             return recurse(normalized, depth)
         # Parsed JSON loses the key context the text redactor keys on: as text,
         # '"access_token": "<opaque>"' is masked, the bare value is not.
-        from agent.redact import is_secret_field_name
         mask = _capture_mode() == "sanitized"
         # Mask the whole value under a secret field name, not just scalars: {"password": 123456}
         # parses to an int, and a list/dict under "credentials" or "token" has no secret-named
         # keys inside it for the recursive pass to catch. Only None/bool/"" carry no secret.
-        return {str(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
-                and v != "" and is_secret_field_name(k) else recurse(v, depth + 1)
+        name = lambda k: _redact_secrets(str(k)) if mask and (not str(k).isidentifier() or len(str(k)) >= 20) else str(k)
+        return {name(k): "[REDACTED]" if mask and v is not None and not isinstance(v, bool)
+                and v != "" and _is_secret_field(k, v) else recurse(v, depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple, set)):
-        return [recurse(v, depth + 1) for v in list(value)[:50]]
+        items = list(value)[:50]
+        if _capture_mode() == "sanitized" and all(isinstance(v, str) for v in items) and any(v.startswith("-") for v in items):
+            items = _redact_argv(items)
+        return [recurse(v, depth + 1) for v in items]
     if hasattr(value, "__dict__"):
         return recurse(vars(value), depth + 1)
     return _truncate_text(repr(value), max_chars)
@@ -663,6 +875,10 @@ def _messages_for_langfuse_input(*, request_messages: Any = None, messages: Any 
     return serialized if system_msg is None else [system_msg, *serialized]
 
 
+def _is_tool_block(block: Any) -> bool:
+    return isinstance(block, dict) and (block.get("type") in ("tool_use", "tool_result") or "toolUse" in block or "toolResult" in block)
+
+
 def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     # Responses API input items carry type/call_id/name/arguments/output (reasoning: summary), no
     # role/content: the chat shape below would export them as {"role": null, "content": null}.
@@ -671,8 +887,14 @@ def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
         return {k: _capture_content(v, parse_json_strings=True) if k in ("arguments", "output", "summary") else v
                 for k, v in message.items() if k in ("type", "call_id", "name", "arguments", "output", "summary")}
     role, is_tool = message.get("role"), message.get("role") == "tool"
+    content = message.get("content")
+    if isinstance(content, list) and _capture_mode() == "sanitized":
+        # Anthropic and Bedrock carry tool calls and results as content blocks, not in a "tool" role.
+        content = [_safe_value(b, depth=1, parse_json_strings=is_tool or _is_tool_block(b)) for b in content[:50]]
+    else:
+        content = _capture_content(content, parse_json_strings=is_tool)
     return {
-        "role": role, "content": _capture_content(message.get("content"), parse_json_strings=is_tool),
+        "role": role, "content": content,
         **({"tool_call_id": message["tool_call_id"]} if is_tool and message.get("tool_call_id") else {}),
         **({"name": _safe_value(message["name"])} if is_tool and message.get("name") else {}),
         **({"tool_calls": _capture_content(message["tool_calls"], parse_json_strings=True)} if message.get("tool_calls") else {}),
@@ -685,7 +907,7 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
 
 def _serialize_tool_call(tool_call: Any) -> dict[str, Any]:
     fn = getattr(tool_call, "function", None)
-    name, safe_arguments = getattr(fn, "name", None), _capture_content(getattr(fn, "arguments", None))
+    name, safe_arguments = getattr(fn, "name", None), _capture_tool_payload(getattr(fn, "arguments", None))
     return {"id": getattr(tool_call, "id", None), "type": getattr(tool_call, "type", None) or "function",
             "name": name, "arguments": safe_arguments, "function": {"name": name, "arguments": safe_arguments}}
 
@@ -759,6 +981,23 @@ def _canonical_usage_and_cost(canonical: Any, *, provider: str, model: str,
     try:
         from decimal import Decimal
 
+        # Core already priced the served tier and each cache-write TTL. A fresh
+        # catalog lookup only sees the base rates, not those request details.
+        charges = dict(getattr(cost, "breakdown", ()))
+        if charges:
+            for key, attr, _ in _USAGE_FIELDS:
+                kind = attr.removesuffix("_tokens")
+                tokens = buckets[key]
+                if not tokens:
+                    continue
+                if kind in ("output", "reasoning"):
+                    # Core bills reasoning as part of output; Langfuse splits it.
+                    cost_details[key] = float(charges["output"] * tokens / canonical.output_tokens)
+                elif kind in charges:
+                    cost_details[key] = float(charges[kind])
+            return usage_details, cost_details
+
+        # Older cores do not expose a per-kind breakdown.
         from agent.usage_pricing import get_pricing_entry
 
         entry = (get_pricing_entry(model, provider=provider, base_url=base_url, api_key=api_key) if api_key
@@ -791,6 +1030,7 @@ def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, 
         canonical = normalize_usage(raw_usage, provider=provider, api_mode=api_mode) if usage is None else CanonicalUsage(
             output_tokens=usage.get("output_tokens", 0) or usage.get("completion_tokens", 0),
             request_count=usage.get("request_count", 1),
+            **({"cache_write_by_ttl": tuple(map(tuple, ttl))} if (ttl := usage.get("cache_write_by_ttl")) else {}),
             **{attr: usage.get(attr, 0) for attr in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")},
         )
         return _canonical_usage_and_cost(canonical, provider=provider, model=model, base_url=base_url)
@@ -802,14 +1042,17 @@ def _usage_and_cost(response: Any, *, provider: str, model: str, base_url: str, 
 
 def _trace_tags(platform: str) -> list[str]:
     """Stable, content-free root tags so trigger type is filterable (hermes-agent#88502):
-    ``platform:<name>`` and ``trigger:cron|interactive``. A cron run also gets ``cron-job:<id>``:
+    ``platform:<name>`` and ``trigger:cron|interactive``. A kanban worker also gets ``kanban:<task-id>``:
+    Langfuse can group by tag but not by metadata, where the id also is. A cron run gets ``cron-job:<id>``:
     each run opens a fresh session (``cron_<job-id>_<timestamp>``), so the job id is the only stable
     handle across runs. Read from the scheduler's own ``ctx.current_cron_execution()`` rather than
     parsed out of the session id, so legacy job ids and look-alike sessions need no special case."""
     platform = (platform or "").strip().lower()
     cron = _PLUGIN_CTX.current_cron_execution() if _PLUGIN_CTX is not None else None
+    kanban_task = _env("HERMES_KANBAN_TASK")
     return ["hermes", "langfuse", *([f"platform:{platform}"] if platform else []),
-            f"trigger:{'cron' if platform == 'cron' else 'interactive'}", *([f"cron-job:{cron.job_id}"] if cron else [])]
+            f"trigger:{'cron' if platform == 'cron' else 'interactive'}", *([f"cron-job:{cron.job_id}"] if cron else []),
+            *([f"kanban:{kanban_task}"] if kanban_task else [])]
 
 
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
@@ -831,7 +1074,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     # be joined back to the card without guessing from session names. Omitted outside kanban.
     kanban = {k: v for k, v in (("kanban_task_id", _env("HERMES_KANBAN_TASK")),
                                 ("kanban_run_id", _env("HERMES_KANBAN_RUN_ID"))) if v}
-    labels = _deployment_labels()
+    labels = _deployment_labels(platform)
     metadata = {
         "source": "hermes", "task_id": task_id, "turn_id": turn_id, "api_request_id": api_request_id,
         "platform": platform, "provider": provider, "model": model, "api_mode": api_mode,
@@ -872,7 +1115,8 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         root_span.set_trace_io(input=trace_input)
 
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_span=root_span, propagated=propagated, labels=labels)
+    return TraceState(trace_id=trace_id, root_span=root_span, propagated=propagated, labels=labels,
+                      session_id=session_id, task_id=task_id)
 
 
 def _start_child_observation(state: TraceState, *, name: str, as_type: str, input_value: Any,
@@ -892,14 +1136,15 @@ def _start_child_observation(state: TraceState, *, name: str, as_type: str, inpu
 def _end_observation(observation: Any, *, output: Any = None, metadata: Optional[dict] = None,
                      usage_details: Optional[dict] = None, cost_details: Optional[dict] = None,
                      level: Optional[str] = None, status_message: Optional[str] = None,
-                     model: Optional[str] = None) -> None:
+                     model: Optional[str] = None, completion_start_time: Optional[datetime] = None) -> None:
     if observation is None:
         return
     with _failsafe("end observation"):
         update_kwargs = {**({} if output is None else {"output": output}),
                          **{k: v for k, v in (("metadata", metadata), ("usage_details", usage_details),
                                               ("cost_details", cost_details), ("level", level),
-                                              ("status_message", status_message), ("model", model)) if v}}
+                                              ("status_message", status_message), ("model", model),
+                                              ("completion_start_time", completion_start_time)) if v}}
         if update_kwargs:
             observation.update(**update_kwargs)
         observation.end()
@@ -1123,12 +1368,15 @@ def on_pre_llm_request(*, task_id: str = "", session_id: str = "", platform: str
             _end_observation(previous, level="WARNING",
                              status_message="Retried: no response was recorded for this attempt.")
         gen_metadata = {
+            "api_call_count": api_call_count,
             "provider": provider, "platform": platform, "api_mode": api_mode, "base_url": safe_base_url,
             "message_count": message_count, "approx_input_tokens": approx_input_tokens,
             **({"system_prompt_chars": system_chars} if system_chars else {}),
         }
+        # A constant name: Langfuse evaluators, dashboards and saved views target observations by name,
+        # so the per-turn loop index is metadata, not part of the name.
         state.generations[req_key] = _start_child_observation(
-            state, name=f"LLM call {api_call_count}", as_type="generation",
+            state, name="LLM call", as_type="generation",
             input_value=langfuse_input, metadata=gen_metadata, model=model,
             model_parameters={"api_mode": api_mode, "provider": provider},
         )
@@ -1140,7 +1388,8 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
                      response: Any = None, api_duration: float = 0.0, finish_reason: str = "", usage: Any = None,
                      assistant_content_chars: int = 0, assistant_tool_call_count: int = 0,
                      assistant_response: Any = None, turn_id: str = "", api_request_id: str = "",
-                     response_model: Any = None, moa_references: Any = None, **_: Any) -> None:
+                     response_model: Any = None, moa_references: Any = None,
+                     first_chunk_at: Optional[float] = None, **_: Any) -> None:
     client, task_key = _client_and_key(task_id, session_id, turn_id, api_request_id)
     if client is None:
         return
@@ -1149,7 +1398,14 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     served_model = response_model if isinstance(response_model, str) and response_model else None
 
     state, generation, start_model = _pop_generation(task_key, api_call_count)
-    if state is None or generation is None:
+    if state is None:
+        return
+    if generation is None:
+        # A tool-only last API call leaves the root open. The turn finalizer
+        # reports the final response without opening another generation.
+        if turn_id and not api_request_id and assistant_response is not None:
+            _finish_trace(task_key, output={"role": "assistant", "content": _capture_content(assistant_response),
+                                            "reasoning": None, "tool_calls": []})
         return
     # Compare against what the generation was started with (the dispatched request-body
     # model), not the hook's ``model`` (agent.model): the two differ without any reroute,
@@ -1189,8 +1445,11 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     # when the two differ (routers, aliases, fallbacks).
     if served_model and requested_model and served_model != requested_model:
         gen_metadata["requested_model"] = requested_model
+    # Epoch seconds of the first stream chunk; core sends None for a call that was not streamed.
+    completion_start_time = datetime.fromtimestamp(first_chunk_at, tz=timezone.utc) if first_chunk_at else None
     _end_observation(generation, output=output, usage_details=usage_details, cost_details=cost_details,
-                     metadata=gen_metadata, model=served_model)
+                     metadata=gen_metadata, model=served_model,
+                     completion_start_time=completion_start_time)
 
     has_tools = bool(getattr(assistant_message, "tool_calls", None)) if assistant_message else assistant_tool_call_count > 0
     if not has_tools and output.get("content"):
@@ -1207,7 +1466,7 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
         state = _TRACE_STATE.get(task_key)
         if state is None:
             return
-        observation = _start_child_observation(state, name=f"Tool: {tool_name}", as_type="tool", input_value=_capture_content(args),
+        observation = _start_child_observation(state, name=f"Tool: {tool_name}", as_type="tool", input_value=_capture_tool_payload(args),
                                                metadata={"tool_name": tool_name, "tool_call_id": tool_call_id})
         if tool_call_id:
             state.tools[tool_call_id] = observation
@@ -1302,20 +1561,16 @@ def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> 
     if client is None or client is _INIT_FAILED or not hasattr(client, "flush"):
         return
 
-    # This profile's session traces (all in the profile, when no session_id). Keys carry the session as
-    # "session:<id>" or "task:<id>" (gateway: task_id == session_id) or bare legacy id.
+    # This profile's session traces (all in the profile, when no session_id). Matched on the recorded id,
+    # never on the key text: "user-1" is a prefix of "user-10". The task id wins because a background
+    # fork (/btw) shares the parent's session_id under its own task_id.
     profile_prefix = _profile_state_prefix()
-    fragments = (f"session:{session_id}", f"task:{session_id}")
     with _STATE_LOCK:
         keys = []
-        for key in _TRACE_STATE:
-            if key.startswith(profile_prefix):
-                scope = key[len(profile_prefix):]
-            elif not key.startswith("profile:"):
-                scope = key  # Preserve unscoped legacy state.
-            else:
+        for key, state in _TRACE_STATE.items():
+            if key.startswith("profile:") and not key.startswith(profile_prefix):
                 continue
-            if not session_id or scope == session_id or any(f in scope for f in fragments):
+            if not session_id or session_id == (state.task_id or state.session_id):
                 keys.append(key)
     for key in keys:
         _finish_trace(key)
@@ -1380,9 +1635,13 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
         return
 
     metadata = {"child_role": child_role, **{k: v for k, v in (("status", child_status), ("duration_ms", duration_ms)) if v},
-                **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_content(tool_call_history)}
+                **({"tool_call_count": len(tool_call_history), "tool_calls": _capture_tool_payload(tool_call_history)}
                    if isinstance(tool_call_history, list) else {})}
-    _end_observation(observation, output=_capture_content(child_summary), metadata=metadata)
+    # Same split as tool calls: a run someone stopped is not a failure.
+    level = {"failed": "ERROR", "error": "ERROR", "timeout": "ERROR",
+             "interrupted": "WARNING", "cancelled": "WARNING"}.get(child_status)
+    _end_observation(observation, output=_capture_content(child_summary), metadata=metadata,
+                     level=level, status_message=child_status if level else None)
 
 
 def _core_ships_langfuse() -> bool:

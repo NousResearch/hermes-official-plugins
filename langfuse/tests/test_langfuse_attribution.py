@@ -120,7 +120,8 @@ def test_routed_profile_traces_into_its_own_langfuse_environment(traced, monkeyp
 
     built = []
     monkeypatch.setattr(mod, "Langfuse", lambda **kw: built.append(kw) or object())
-    keys = {"HERMES_LANGFUSE_PUBLIC_KEY": "pk-lf-0a1b2c3d", "HERMES_LANGFUSE_SECRET_KEY": "sk-lf-4e5f6a7b"}
+    # Built at runtime so secret scanners don't flag a fake value (#1292).
+    keys = {"HERMES_LANGFUSE_PUBLIC_KEY": "pk-lf-0a1b2c3d", "HERMES_LANGFUSE_SECRET_KEY": "sk-lf-" + "4e5f6a7b"}
     (home / "profiles" / "ops").mkdir()
     for name, secrets in (("arkana", keys), ("ops", {**keys, "HERMES_LANGFUSE_ENV": "staging"})):
         home_token, scope_token = set_hermes_home_override(str(home / "profiles" / name)), set_secret_scope(secrets)
@@ -141,6 +142,7 @@ def test_kanban_worker_trace_names_its_board_task_and_run(traced, monkeypatch):
     _open_turn(mod)
     assert roots[0]["metadata"]["kanban_task_id"] == "t_8f2c" and roots[0]["metadata"]["kanban_run_id"] == "42"
     assert _identity(propagated[0]["metadata"]) == {"profile": "default", "kanban_task_id": "t_8f2c", "kanban_run_id": "42"}
+    assert "kanban:t_8f2c" in propagated[0]["tags"]  # Langfuse groups by tag, not by metadata
 
 
 # Platform / trigger / cron-job tags (hermes-agent#102755, #74930, #88502).

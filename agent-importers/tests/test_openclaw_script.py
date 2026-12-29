@@ -48,6 +48,21 @@ def test_extract_markdown_entries_promotes_heading_context():
     assert "Tyler Williams > Active Projects: Hermes Agent" in entries
 
 
+@pytest.mark.parametrize(("markdown", "expected"), [
+    pytest.param(
+        "# Repository\n### Staging\n- Deploy to staging\n### Production\n- Deploy to production\n",
+        ["Repository > Staging: Deploy to staging",
+         "Repository > Production: Deploy to production"],
+        id="skipped-level-siblings",
+    ),
+    pytest.param(
+        "### Sub\n- Sub notes\n## Main\n- Main notes\n",
+        ["Sub: Sub notes", "Main: Main notes"],
+        id="document-starts-at-level-three",
+    ),
+])
+def test_extract_markdown_entries_uses_markdown_levels(markdown, expected):
+    assert load_module().extract_markdown_entries(markdown) == expected
 
 
 def test_merge_entries_respects_limit_and_reports_overflow():

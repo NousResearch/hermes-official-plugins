@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import sys
@@ -11,7 +12,6 @@ import time
 
 REQUEST = "hermes.request"
 DIRECTORY = "mcp-serve-events"
-OWNER = "profile"
 PROBE = "Connection check. What is 19 + 23? Reply with just the number."
 TTL = 86400
 SCHEMA = """
@@ -25,6 +25,20 @@ CREATE TABLE IF NOT EXISTS dialogue (
 );
 CREATE INDEX IF NOT EXISTS dialogue_pending ON dialogue(state,deadline);
 """
+
+
+def profile_principal(folder):
+    """The callback ID includes this local namespace. Preserve it across imports and moves."""
+    path = folder / "principal"
+    if path.is_symlink():
+        raise PermissionError("Unexpected event principal symlink")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return "profile"
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", value):
+        raise ValueError("Invalid event principal")
+    return value
 
 
 class Dialogue:
@@ -48,6 +62,13 @@ class Dialogue:
     def install(self):
         with self.connect() as db:
             db.executescript(SCHEMA)
+            # The webhook library publishes notifications to all subscribers
+            # in its store. Refuse a mixed or mismatched store before delivery.
+            if db.execute("""SELECT 1 FROM subscriptions WHERE principal!=?
+                             UNION ALL SELECT 1 FROM verified_callbacks WHERE principal!=?
+                             UNION ALL SELECT 1 FROM dialogue WHERE owner!=? LIMIT 1""",
+                          (self.owner,) * 3).fetchone():
+                raise PermissionError("Event store belongs to another principal")
 
     def ask(self, session, question, reference=None, *, probe=None):
         if not session or not isinstance(question, str) or not question.strip():
@@ -190,7 +211,7 @@ def main():
     path = Path(home) / DIRECTORY / "events.db"
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         return 0
-    store = Dialogue(OWNER, path)
+    store = Dialogue(profile_principal(path.parent), path)
     parent = os.getppid()
     while parent > 1 and os.getppid() == parent:
         ready = store.wake(session)

@@ -142,7 +142,11 @@ class EventsTest(unittest.TestCase):
         self.events = self.make("one")
 
     def make(self, owner):
-        events = PersonalEvents(MCPServer("test"), self.dir / owner, owner)
+        folder = self.dir / owner
+        if not folder.exists():
+            folder.mkdir(mode=0o700)
+            (folder / "principal").write_text(owner)
+        events = PersonalEvents(MCPServer("test"), folder)
         events.http.post = self.post
         return events
 
@@ -187,6 +191,23 @@ class EventsTest(unittest.TestCase):
         self.events.register_dialogue()
         tools = asyncio.run(self.events.server.list_tools())
         self.assertEqual({t.name for t in tools}, {"read_hermes_request", "reply_to_hermes"})
+
+    def test_move_and_renew_preserves_subscription_identity(self):
+        sub = self.events.subscribe("one", self.params)
+        self.events.dispatch()
+        folder = (self.dir / "one").rename(self.dir / "moved")
+        moved = PersonalEvents(None, folder)
+        moved.http.post = self.post
+        self.assertEqual(moved.subscribe(moved.owner, self.params)["id"], sub["id"])
+        self.assertEqual(moved.dispatch()["delivered"], 0)
+        (folder / "principal").unlink()
+        with self.assertRaises(PermissionError):
+            PersonalEvents(None, folder)
+        (folder / "principal").write_text("other")
+        with self.assertRaises(PermissionError):
+            PersonalEvents(None, folder)
+        with self.assertRaises(PermissionError):
+            moved.unsubscribe("other", self.params)
 
     def test_expired_pending(self):
         self.events.subscribe("one", self.params)
@@ -374,13 +395,13 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["fixture"]:
         with tempfile.TemporaryDirectory() as d:
             server = MCPServer("fixture")
-            events = PersonalEvents(server, Path(d), "fixture")
+            events = PersonalEvents(server, Path(d))
             events.http.post = lambda url, body, headers: (200, body)
             events.register_dialogue()
             @server.tool()
             def fixture_delivery() -> dict:
                 events.dispatch()
-                return events.recent_events("fixture", name=REQUEST)[0]["data"]
+                return events.recent_events(events.owner, name=REQUEST)[0]["data"]
             events.install()
             asyncio.run(server.run_stdio_async())
     else:

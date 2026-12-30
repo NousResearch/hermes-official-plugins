@@ -149,6 +149,15 @@ the text is retrieved by tool. Pending requests expire after 24 hours. Cleanup
 removes request rows seven days after the deadline. Model transcripts have
 their own retention policies. Unsubscribe before disconnecting.
 
+When moving the same profile, stop the senders and server and back up the
+entire event directory together. The webhook library includes the principal
+in subscription IDs. The default is `profile`. For a compatible store with
+an existing single principal, preserve its exact name in a private `principal`
+file alongside `events.db` (1–128 ASCII letters, digits, `_`, `-` or `.`).
+The server, local tools and wake hook share this value. A store with mixed
+or mismatched principals is rejected. Never change the value on a running
+profile, transfer subscriptions between users or run two copies of a backup.
+
 ## Install
 
 ```bash

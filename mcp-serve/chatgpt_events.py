@@ -12,7 +12,7 @@ from filelock import FileLock, Timeout
 from mcp.types import ToolAnnotations
 from mcp_webhook_events import CallbackError, EventDefinition, McpEvents, SafeHttp
 
-from .dialogue import DIRECTORY, OWNER, PROBE, REQUEST, TTL, Dialogue
+from .dialogue import DIRECTORY, PROBE, REQUEST, TTL, Dialogue, profile_principal
 
 
 NAME = "hermes.notification"
@@ -46,7 +46,7 @@ class OpenAIOnly(SafeHttp):
 
 
 class PersonalEvents(McpEvents):
-    def __init__(self, server, folder: Path, owner=OWNER):
+    def __init__(self, server, folder: Path):
         folder.mkdir(mode=0o700, exist_ok=True)
         info = folder.stat()
         if folder.is_symlink() or (os.name == "posix" and
@@ -56,11 +56,11 @@ class PersonalEvents(McpEvents):
         lock = folder / "delivery.lock"
         if path.is_symlink() or lock.is_symlink():
             raise PermissionError("Unexpected symlink in event store")
-        self.owner = owner
+        self.owner = profile_principal(folder)
         # Serialize delivery with revocation, including during stdio reconnects.
         self.delivery_lock = FileLock(str(lock), timeout=30)
-        super().__init__(server, str(path), EVENTS, principal=lambda ctx: owner, http=OpenAIOnly())
-        self.dialogue = Dialogue(owner, path, lambda: self.clock())
+        super().__init__(server, str(path), EVENTS, principal=lambda ctx: self.owner, http=OpenAIOnly())
+        self.dialogue = Dialogue(self.owner, path, lambda: self.clock())
         self.dialogue.install()
 
     def refresh(self):
@@ -84,6 +84,8 @@ class PersonalEvents(McpEvents):
             return result
 
     def unsubscribe(self, principal, params):
+        if principal != self.owner:
+            raise PermissionError("Wrong profile")
         with self.delivery_lock:
             result = super().unsubscribe(principal, params)
             self.refresh()

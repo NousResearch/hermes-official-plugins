@@ -1,10 +1,10 @@
 """A bare yes/no answers a pending approval on its own; without one it stays an ordinary, batched message."""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gateway.config import PlatformConfig
+from gateway.config import GatewayConfig, PlatformConfig
 from tools import approval
 from weixin_plugin.adapter import WeixinAdapter
 
@@ -116,6 +116,34 @@ async def test_authorized_group_member_can_answer_a_pending_approval(monkeypatch
     adapter._token_store.set.assert_awaited_once()
     adapter._collect_media.assert_awaited_once()
     assert set(adapter._seen_message_ids) == {"approval-from-allowed-member"}
+
+
+@pytest.mark.asyncio
+async def test_gateway_global_allowlist_gates_group_approval_dispatch(monkeypatch):
+    """The production auth check must decide this approval, not just the fixture's callback."""
+    from gateway.run import GatewayRunner
+
+    adapter = _group_adapter("allowed-member")
+    platform = adapter.platform
+    runner = object.__new__(GatewayRunner)
+    runner.adapters = {platform: adapter}
+    runner.config = GatewayConfig(platforms={platform: adapter.config})
+    runner.pairing_store = MagicMock()
+    runner.pairing_store.is_approved.return_value = False
+    runner.pairing_store._is_rate_limited.return_value = False
+    adapter.set_authorization_check(runner._make_adapter_auth_check(platform))
+    monkeypatch.setenv("GATEWAY_ALLOWED_USERS", "allowed-member")
+    monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("WEIXIN_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.setattr(approval, "has_blocking_approval", lambda _key: True)
+
+    assert adapter._is_sender_authorized("excluded-member", "group", "room") is False
+    await adapter._process_message(_group_message("excluded-member"))
+    adapter.handle_message.assert_not_awaited()
+
+    assert adapter._is_sender_authorized("allowed-member", "group", "room") is True
+    await adapter._process_message(_group_message("allowed-member"))
+    adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio

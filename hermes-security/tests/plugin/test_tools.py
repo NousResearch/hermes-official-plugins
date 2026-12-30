@@ -1,8 +1,12 @@
 import json
+from pathlib import Path
 
 import pytest
 
+from hermes_security import tools
 from hermes_security.errors import PolicyDenied
+from hermes_security.plugin import plugin
+from tests.plugin_host import refused, tool_handler
 
 
 class FakeService:
@@ -21,8 +25,53 @@ class FakeService:
 
 
 def invoke(service, suffix, args):
-    from hermes_security.tools import make_handler
-    return json.loads(make_handler("security_scan_" + suffix, lambda: service)(args, task_id="ignored"))
+    return json.loads(tool_handler(service, "security_scan_" + suffix)(args))
+
+
+def test_the_model_sees_the_schemas_0_1_10_published():
+    published = json.loads((Path(__file__).parents[1] / "fixtures/plugin/tool-schemas-0.1.10.json").read_text(encoding="utf-8"))
+    assert [{"name": tool.name, **tool.schema} for tool in plugin.tools] == published
+    assert {tool.toolset for tool in plugin.tools} == {"security"}
+
+
+@pytest.mark.parametrize("suffix,sent,forwarded", [
+    ("submit_worker_result", {"payload": '{"scanId": "s"}'}, {"payload": {"scanId": "s"}}),
+    ("record_chains", {"scan_id": "s", "explanations": '{"c": {}}'}, {"scan_id": "s", "explanations": {"c": {}}}),
+    ("checkpoint", {"scan_id": "s", "coverage": {"unit": "u"}, "blocked": "True"},
+     {"scan_id": "s", "coverage": [{"unit": "u"}], "blocked": True}),
+    ("record_validations", {"scan_id": "s", "plans": ['{"kind": "http-probe"}']},
+     {"scan_id": "s", "plans": [{"kind": "http-probe"}], "user_authorized": False}),
+    ("start", {"path": "/repo", "allow_tests": "false", "dependency_check": "true"},
+     {"path": "/repo", "allow_tests": False, "dependency_check": True}),
+])
+def test_values_sent_as_text_are_repaired_as_before(suffix, sent, forwarded):
+    service = FakeService()
+    assert invoke(service, suffix, sent)["ok"]
+    assert service.calls[0][2] == forwarded
+
+
+@pytest.mark.parametrize("suffix,args", [
+    ("submit_worker_result", {"payload": "not json"}), ("submit_worker_result", {"payload": "[1]"}),
+    ("checkpoint", {"scan_id": "s", "coverage": ["not json"]}), ("start", {"path": "/repo", "allow_tests": "maybe"}),
+    ("start", {"path": "/repo", "context": None}), ("start", {"path": "/repo", "planner": 5}),
+    ("start", {"path": "/repo", "context": "x" * 8001}), ("export", {"scan_id": "s", "fmt": "pdf"})])
+def test_values_that_cannot_be_repaired_never_reach_the_service(suffix, args):
+    service = FakeService()
+    assert refused(tool_handler(service, "security_scan_" + suffix)(args))
+    assert not service.calls
+
+
+def test_only_the_arguments_the_model_sent_are_forwarded():
+    service = FakeService()
+    invoke(service, "start", {"path": "/repo"})
+    assert service.calls[0] == ("start_scan", (), {"path": "/repo"})
+
+
+def test_input_size_limit_keeps_its_own_error():
+    service = FakeService()
+    result = invoke(service, "submit_worker_result", {"payload": {"notes": "x" * tools.MAX_INPUT_BYTES}})
+    assert result == {"ok": False, "error": {"code": "invalid_input", "message": "Arguments exceed the 2 MiB limit"}}
+    assert not service.calls
 
 
 def test_validation_never_authorizes():
@@ -30,7 +79,7 @@ def test_validation_never_authorizes():
     assert invoke(service, "record_validations", {"scan_id": "s", "plans": []})["ok"]
     assert service.calls[-1][2]["user_authorized"] is False
     for key in ("user_authorized", "origins", "created_by", "grant", "allowLocalValidation"):
-        assert not invoke(service, "record_validations", {"scan_id": "s", key: True})["ok"]
+        assert refused(tool_handler(service, "security_scan_record_validations")({"scan_id": "s", key: True}))
     assert len(service.calls) == 1
 
 
@@ -46,10 +95,10 @@ def test_errors_do_not_leak_unexpected_exception():
 
 
 def test_result_cap_stays_valid_json():
-    from hermes_security.tools import make_handler, MAX_RESULT_CHARS
+    from hermes_security.tools import MAX_RESULT_CHARS
     service = FakeService()
     service.result = {"items": ["x" * 70000]}
-    raw = make_handler("security_scan_get", lambda: service)({"scan_id": "s"})
+    raw = tool_handler(service, "security_scan_get")({"scan_id": "s"})
     assert len(raw) <= MAX_RESULT_CHARS
     result = json.loads(raw)
     assert result["ok"] and result["truncated"] and result["pagination_hint"]
@@ -58,7 +107,7 @@ def test_result_cap_stays_valid_json():
     service.result = {"scanId": "new_scan", "snapshotDigest": "sha256:abc", "methodologyVersion": "m1",
                       "submit": {"tool": "security_scan_submit_worker_result"}, "secret_blob": "y" * 600,
                       "packets": [{"packetId": "pkt_" + str(i), "files": ["x" * 70000]} for i in range(3)]}
-    raw = make_handler("security_scan_start", lambda: service)({"path": "/repo"})
+    raw = tool_handler(service, "security_scan_start")({"path": "/repo"})
     result = json.loads(raw)
     assert len(raw) <= MAX_RESULT_CHARS and result["scan_id"] == "new_scan" and result["result_omitted"]
     # The truncated envelope keeps the small header an agent needs to continue; bulk and long values stay out.
@@ -89,7 +138,7 @@ def test_tools_forward(suffix, args, method):
                                       {"scan_id": "s", "offset": -1}, {"scan_id": "s", "unknown": 1}])
 def test_bad_arguments(args):
     service = FakeService()
-    assert invoke(service, "get", args)["error"]["code"] == "invalid_input"
+    assert refused(tool_handler(service, "security_scan_get")(args))
     assert not service.calls
 
 

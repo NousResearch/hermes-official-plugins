@@ -5,10 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from hermes_security import recovery, tools
+from hermes_security import recovery
 from hermes_security.errors import Conflict, ValidationError
 from hermes_security.reports import verify_bundle
 from hermes_security.service import SecurityService
+from tests.plugin_host import tool_handler
 from test_end_to_end_static import candidate_for, worker
 
 VERDICT_FIELDS = {'duplicateOf', 'distinctFrom', 'subsumes'}
@@ -184,7 +185,7 @@ def test_validators_that_never_give_a_verdict_trip_the_automatic_continue_limit(
     service, plan, first, second, kept, other = checked_pair(tmp_path)
     sid = plan['scanId']
     open_pair(service, sid, kept, other)
-    get = tools.make_handler('security_scan_get', lambda: service)
+    get = tool_handler(service, 'security_scan_get')
 
     def turn_end():
         return recovery.continue_scan(service, service.store.get_scan(sid), interrupted=False, inject=lambda text: True)
@@ -221,7 +222,7 @@ def test_an_explicit_resume_lets_automatic_continue_run_again_with_the_pair_stil
     service, plan, first, second, kept, other = checked_pair(tmp_path)
     sid = plan['scanId']
     open_pair(service, sid, kept, other)
-    get = tools.make_handler('security_scan_get', lambda: service)
+    get = tool_handler(service, 'security_scan_get')
 
     def turn_end(interrupted=False):
         return recovery.continue_scan(service, service.store.get_scan(sid), interrupted=interrupted, inject=lambda text: True)

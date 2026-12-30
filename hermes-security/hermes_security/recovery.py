@@ -1,20 +1,20 @@
 """Automatic scan recovery driven only by host hooks (no plugin timers or threads).
 
-* ``on_session_end`` (end of every chat turn): if the chat owns an unfinished
+* ``turn.end`` (end of every chat turn): if the chat owns an unfinished
   scan whose next step is actionable, queue one "Continue security scan" turn
-  through ``ctx.inject_message``. A guard in the scan options stops loops: at
+  through ``ctx.session.inject``. A guard in the scan options stops loops: at
   most one queued continue, at most ``CAP`` continues without progress, and
   never after the user stopped the turn.
-* ``subagent_start`` / ``subagent_stop``: remember which delegate is working on
+* ``subagent.started`` / ``subagent.stopped``: remember which delegate is working on
   which attempt, and mark it missing when it ends without a saved result.
 
-The scan database stays the source of truth; hooks only trigger a check. Every
-entry point swallows its own errors so a plugin fault never reaches the host.
+The scan database stays the source of truth; hooks only trigger a check. The
+hooks themselves are in ``plugin.py`` and swallow their own errors, so a plugin
+fault never reaches the host.
 """
 from __future__ import annotations
 
 import logging
-import os
 import re
 
 from .canonical import utcnow
@@ -110,7 +110,7 @@ def continue_scan(service, scan, *, interrupted, inject):
     try:
         delivered = bool(inject(continue_message(scan_id, nxt['step'], nxt['actionable'])))
     except Exception:  # host fault: treat as not delivered
-        logger.exception('hermes-security: inject_message failed')
+        logger.exception('hermes-security: queueing a continue failed')
         delivered = False
     if delivered:
         if scan['reason'] in (PAUSED_STUCK, PAUSED_OFF):
@@ -207,51 +207,3 @@ def worker_stopped(service, *, parent_session_id, child_session_id, status=None,
         service.store.add_event(row['scan_id'], 'worker.missing', 'A worker ended without a saved result; its work is queued again.',
                                 {'attemptId': row['attempt_id'], 'packetId': row['packet_id'], 'status': status})
     return done
-
-
-# ---------------------------------------------------------------- host adapters
-
-def _route_key():
-    """The calling session's route key, read through the documented plugin accessor.
-
-    ``get_session_env`` falls back to ``os.environ``, which a process can inherit from another
-    session. A key that only mirrors the environment is dropped: the key-less inject that follows
-    is routed by the host from the call's own context, so it can never reach another chat.
-    """
-    try:
-        from gateway.session_context import get_session_env
-        key = get_session_env('HERMES_SESSION_KEY') or ''
-    except Exception:  # not inside the gateway, or an older host
-        return ''
-    return '' if key == os.environ.get('HERMES_SESSION_KEY') else key
-
-
-def make_hooks(ctx, get_service):
-    """Hook callbacks for ``ctx.register_hook``; each one never raises into the host."""
-
-    def inject(text):
-        key = _route_key()
-        return ctx.inject_message(text, session_key=key) if key else ctx.inject_message(text)
-
-    def on_session_end(session_id=None, interrupted=False, **_):
-        try:
-            if isinstance(session_id, str) and session_id:
-                on_turn_end(get_service(), session_id=session_id, interrupted=bool(interrupted), inject=inject)
-        except Exception:
-            logger.exception('hermes-security: on_session_end failed')
-
-    def subagent_start(parent_session_id=None, child_session_id=None, child_goal=None, **_):
-        try:
-            worker_started(get_service(), parent_session_id=parent_session_id,
-                           child_session_id=child_session_id, goal=child_goal)
-        except Exception:
-            logger.exception('hermes-security: subagent_start failed')
-
-    def subagent_stop(parent_session_id=None, child_session_id=None, child_status=None, child_summary=None, **_):
-        try:
-            worker_stopped(get_service(), parent_session_id=parent_session_id, child_session_id=child_session_id,
-                           status=child_status, summary=child_summary)
-        except Exception:
-            logger.exception('hermes-security: subagent_stop failed')
-
-    return {'on_session_end': on_session_end, 'subagent_start': subagent_start, 'subagent_stop': subagent_stop}

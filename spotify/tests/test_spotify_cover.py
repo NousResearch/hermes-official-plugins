@@ -78,6 +78,22 @@ def test_an_oversized_image_is_shrunk_until_it_fits():
     assert len(encoded.encode("ascii")) <= spotify_cover.MAX_COVER_BYTES
 
 
+def test_cover_shrink_stops_at_min_edge_when_still_oversized(monkeypatch):
+    """Clamping both edges to _MIN_EDGE must raise SpotifyError instead of looping forever."""
+    seen = []
+
+    def always_too_big(image):
+        seen.append(image.size)
+        if len(seen) > 5:
+            raise AssertionError(f"shrink loop did not terminate: {seen}")
+        return "A" * (spotify_cover.MAX_COVER_BYTES + 1)
+
+    monkeypatch.setattr(spotify_cover, "_encode_jpeg", always_too_big)
+    with pytest.raises(spotify_tools.SpotifyError, match="still over Spotify's 256 KB cover limit"):
+        spotify_cover.encode_cover_jpeg(_png(128, 128))
+    assert seen == [(128, 128), (64, 64)]
+
+
 def test_a_body_that_is_not_an_image_is_reported():
     with pytest.raises(spotify_tools.SpotifyError, match="Could not read the image"):
         spotify_cover.encode_cover_jpeg(b"not an image at all")

@@ -65,7 +65,7 @@ def encode_cover_jpeg(data: bytes) -> str:
                 encoded = _encode_jpeg(image)
                 if len(encoded.encode("ascii")) <= MAX_COVER_BYTES:
                     return encoded
-                if width < _MIN_EDGE and height < _MIN_EDGE:
+                if width <= _MIN_EDGE and height <= _MIN_EDGE:
                     raise SpotifyError(
                         "The image is still over Spotify's 256 KB cover limit after shrinking it.")
                 width, height = max(width // 2, _MIN_EDGE), max(height // 2, _MIN_EDGE)

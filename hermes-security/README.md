@@ -65,12 +65,12 @@ In chat, ask something like "scan this repo for security issues". Or open the
    of the repository.
 6. **Model** (optional): the model for the scan's chat. It defaults to the one
    your chats use.
-7. **Subagents**: shown when the advanced-delegation plugin is enabled.
-   Reviewers follow your delegation settings. Picking a model route or Hermes
-   profile for one scan, which 0.1.x offered here, is not available in this
-   version, because Hermes does not tell a plugin another plugin's routes.
-8. **Additional context** (optional): what the app does, what worries you, and
+7. **Additional context** (optional): what the app does, what worries you, and
    where to look first.
+
+Reviewers follow your delegation settings. Versions before 0.2.0 could also pick
+a model route or Hermes profile for one scan; this version cannot, because
+Hermes does not yet let a plugin read another plugin's routes.
 
 Press **Start scan**. If the scan can't start in the background, a chat message
 is drafted for you to send instead.

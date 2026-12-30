@@ -968,7 +968,7 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools:
 
 
 def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False,
-                   tools_only: bool = False) -> None:
+                   tools_only: bool = False, assistant=None) -> None:
     """Start the Hermes MCP server on stdio."""
     if not _MCP_SERVER_AVAILABLE:
         print(f"Error: MCP server requires the 'mcp' package.\n{_MCP_INSTALL_HINT}", file=sys.stderr)
@@ -978,11 +978,15 @@ def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_ho
         from .hermes_tools import prepare_tool_process
         prepare_tool_process(accept_hooks=accept_hooks)
     # --tools-only serves no bridge tools, so it starts no event bridge (no state.db poller).
-    bridge = None if tools_only else EventBridge()
+    bridge = None if tools_only or assistant is not None else EventBridge()
     if bridge is not None:
         bridge.prime()  # baseline now; the first events_poll / events_wait starts the poll thread
         bridge._auto_start = True
-    server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
+    if assistant is not None:
+        server = MCPServer("hermes")
+        assistant.register(server)
+    else:
+        server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
     import asyncio
 
     async def _run():

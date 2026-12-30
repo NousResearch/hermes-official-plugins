@@ -1,0 +1,77 @@
+import argparse
+import asyncio
+import json
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from mcp_serve_plugin import assistant, bridge, cli
+
+
+def test_surface_is_separate_and_chat_requires_opt_in(require_mcp_2_sdk):
+    for session in (None, "test"):
+        server = bridge.MCPServer("test")
+        assistant.Assistant(["default"], session).register(server)
+        tools = {t.name for t in asyncio.run(server.list_tools())}
+        assert tools == {"gateway_status", "history_search", "history_read", "preferences_query"} | (
+            {"assistant_chat"} if session else set())
+        assert tools.isdisjoint(bridge._TOOL_NAMES)
+
+
+@pytest.mark.parametrize("args", [["--tools", "--assistant-only"], ["--assistant-session", "title"],
+                                  ["--history-profile", "other"], ["--assistant-only", "--tools-only"]])
+def test_flags_fail_closed(args):
+    parser = argparse.ArgumentParser()
+    cli.setup_cli(parser)
+    with pytest.raises(SystemExit):
+        cli.handle_cli(parser.parse_args(args))
+
+
+def test_history_scope(monkeypatch):
+    read = Mock(return_value={"success": True, "results": [{"snippet": "test", "extra": "private"}]})
+    monkeypatch.setattr(assistant, "_history", read)
+    a = assistant.Assistant(["one", "two"])
+    assert a.history_search("word", after="2026-01-01")["results"] == [
+        {"profile": n, "snippet": "test"} for n in ("one", "two")]
+    assert read.call_args.kwargs["after"] == "2026-01-01"
+    a.history_read("@session:two/abc123", 9)
+    read.assert_called_with(profile="two", session_id="abc123", around_message_id=9)
+    read.reset_mock()
+    for ref in ("other/123", "one/other/123", "../123", "@session:one/../123"):
+        with pytest.raises(ValueError):
+            a.history_read(ref)
+    with pytest.raises(ValueError):
+        a.history_search(profile="other")
+    read.assert_not_called()
+
+
+def test_chat_uses_stdin_and_operator_session(monkeypatch):
+    import hermes_cli.chat_launch
+    monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: ["hermes", *args])
+    result = {"type": "result", "exit_code": 0, "text": "ok"}
+    run = Mock(return_value=SimpleNamespace(stdout=json.dumps(result)))
+    monkeypatch.setattr(assistant.subprocess, "run", run)
+    monkeypatch.setenv("CONTROL_PLANE_API_KEY", "not-for-child")
+    a = assistant.Assistant(["one"], "example")
+    text = "  What's new?\n$(date) È  "
+    assert a.assistant_chat(text) == "ok"
+    cmd = run.call_args.args[0]
+    assert run.call_args.kwargs["input"] == text and text not in cmd
+    assert "CONTROL_PLANE_API_KEY" not in run.call_args.kwargs["env"]
+    assert cmd[cmd.index("--continue") + 1] == "example"
+    assert "memory,session_search,no_mcp" in cmd
+    assert a.preferences_query("What do I prefer?") == "ok"
+    assert "--continue" not in run.call_args.args[0] and "no_mcp" in run.call_args.args[0]
+    run.reset_mock()
+    run.side_effect = subprocess.TimeoutExpired(cmd, 40)
+    with pytest.raises(RuntimeError, match="unknown"):
+        a.assistant_chat(text)
+    assert run.call_count == 1
+
+
+@pytest.mark.parametrize("text", [" ", "x" * 8001, "/reset", "read @file:test", "(@file:test)", "a\0b"])
+def test_invalid_turn_rejected(text):
+    with pytest.raises(ValueError):
+        assistant.Assistant(["default"], "example").assistant_chat(text)

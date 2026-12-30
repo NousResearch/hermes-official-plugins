@@ -8,6 +8,28 @@ Part of [Hermes Official Plugins](https://github.com/NousResearch/hermes-officia
 
 Run Hermes as an MCP server. Any MCP client (Claude Code, Claude Desktop, Cursor, Codex, your own harness) launches `hermes mcp-serve` over stdio and gets your Hermes messaging conversations as tools: list and read conversations across Telegram, Discord, Slack, WhatsApp, Signal, Matrix and the rest, poll or wait for new messages, and send messages. With `--tools` it also gets Hermes' own web, vision, image generation, skills and text-to-speech tools.
 
+## Optional personal assistant mode
+
+For a trusted local client, `hermes mcp-serve --assistant-only` replaces the messaging
+bridge with `gateway_status` (loopback health), `history_search`, `history_read`
+and `preferences_query`. The last tool sends a question to the configured model
+with the profile's memory context and no enabled tools. It can incur charges and
+save a transcript. History uses Hermes session search including tool results.
+Treat this as access to private data. No messaging tools or event poller run in this mode.
+
+Use `--history-profile NAME` repeatedly to restrict history to an explicit set
+instead of the current profile. Hermes' own cross-profile access rules still apply.
+The client cannot select a different profile for model calls.
+
+`--assistant-session "Local assistant"` additionally enables `assistant_chat`.
+Choose a dedicated title: existing history under that name is resumed. This
+uses the Hermes launcher API and `chat --query-file -` with memory and session
+search enabled, MCP servers disabled. The model can change memory and search
+its own accessible history independently of the direct history tool filter.
+The plugin adds no instructions to the message. Commands and context references
+are rejected. Check history after a timeout before retrying. Don't share this
+mode or the chosen conversation between mutually untrusted clients.
+
 ## Install
 
 ```bash

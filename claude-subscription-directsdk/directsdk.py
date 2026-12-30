@@ -75,6 +75,16 @@ def _request_id(value):
 CACHE_WRITE_TIERS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')
 
 
+def _one_shot_auxiliary_task():
+    """Whether core marked a multi-turn auxiliary request whose history is never replayed."""
+    try:
+        from agent.auxiliary_client import _RELAY_AUX_CALL_CONTEXT
+        return (_RELAY_AUX_CALL_CONTEXT.get() or {}).get('task') in {'compression', 'title_generation'}
+    except Exception:
+        # Older cores have no task scope; retain their original single-frame behavior.
+        return False
+
+
 def cache_write_tiers(usage):
     """The API's split of a request's cache writes by tier (``usage.cache_creation``), its two counts only.
 
@@ -1506,9 +1516,10 @@ class Client:
                            CLAUDE_CODE_DISABLE_FILE_MENTIONS='1')
                 # The queried frame lets the relay keep the cache breakpoint off native's per-request context.
                 request.admission = relay(upstream, timeout, queried=frames[-1]['message']['content'])
-                # A Hermes auxiliary one-shot (summary, title: marked by the profile hook, one turn, no tools) is
-                # never replayed, so the relay drops its message cache marks instead of moving them.
-                request.admission.one_shot = kwargs.get('hermes_auxiliary') is True and not manifest and len(frames) == 1
+                # Titles and summaries are never replayed, even when lean compaction sends typed turns.
+                # MoA and unknown multi-frame calls keep their cache; older cores keep the single-frame fallback.
+                auxiliary = kwargs.get('hermes_auxiliary') is True and not manifest
+                request.admission.one_shot = auxiliary and (len(frames) == 1 or _one_shot_auxiliary_task())
                 env['ANTHROPIC_BASE_URL'] = request.admission.url
                 # Native settings apply env inside the process, avoiding execve's
                 # per-argument/environment-string limit for full Hermes schemas.

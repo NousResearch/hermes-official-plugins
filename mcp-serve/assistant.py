@@ -21,7 +21,7 @@ def _history(**kwargs):
     return data
 
 
-def _turn(text: str, session: str | None) -> str:
+def _turn(text: str, session: str | None, *, isolated=False) -> str:
     """Use the installed Hermes client, with per-turn tool restrictions and no shell."""
     from hermes_cli.chat_launch import hermes_command
 
@@ -29,9 +29,12 @@ def _turn(text: str, session: str | None) -> str:
         raise ValueError("Expected a non-empty message of up to 8000 characters")
     if text.lstrip().startswith("/") or re.search(r"(?<![\w/])@\S", text):
         raise ValueError("Commands and context references are not supported")
+    use_memory_tools = session and not isolated
     args = ["chat", "--oneshot", "--format", "stream-json", "--query-file", "-",
-            "--toolsets", "memory,session_search,no_mcp" if session else "no_mcp",
-            "--max-turns", "6" if session else "1"]
+            "--toolsets", "memory,session_search,no_mcp" if use_memory_tools else "no_mcp",
+            "--max-turns", "6" if use_memory_tools else "1"]
+    if isolated:
+        args.append("--ignore-rules")
     if session:
         args.extend(["--continue", session, "--create-if-missing"])
     env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "LANG", "HERMES_HOME",
@@ -49,7 +52,10 @@ def _turn(text: str, session: str | None) -> str:
 
 
 class Assistant:
-    def __init__(self, profiles=None, session=None):
+    def __init__(self, profiles=None, session=None, *, isolated=False):
+        if isolated and (not session or profiles):
+            raise ValueError("Isolated chat requires a dedicated title and no history profiles")
+        self.isolated = isolated
         if not profiles:
             from hermes_cli.profiles import get_active_profile_name
             profiles = [get_active_profile_name()]
@@ -62,6 +68,10 @@ class Assistant:
         self._lock = threading.Lock()
 
     def register(self, server):
+        if self.isolated:
+            server.tool(name="assistant_chat", description="Chat in a dedicated conversation without tools or profile memory.",
+                        annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.assistant_chat)
+            return
         for fn in (self.gateway_status, self.history_search, self.history_read):
             server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))(fn)
         server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.preferences_query)
@@ -124,4 +134,4 @@ class Assistant:
         if not self.session:
             raise ValueError("Assistant chat disabled")
         with self._lock:
-            return _turn(message, self.session)
+            return _turn(message, self.session, isolated=self.isolated)

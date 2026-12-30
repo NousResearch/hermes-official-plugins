@@ -30,6 +30,16 @@ The plugin adds no instructions to the message. Commands and context references
 are rejected. Check history after a timeout before retrying. Don't share this
 mode or the chosen conversation between mutually untrusted clients.
 
+## Dedicated chat without profile memory
+
+`hermes mcp-serve --isolated-chat "Dedicated peer"` serves only `assistant_chat`.
+It requests `chat --ignore-rules --toolsets no_mcp --max-turns 1` on each turn.
+This skips profile memory, identity and context files and disables agent tools.
+Use a **new, unique title per peer**: the named transcript is persisted and resumed,
+including any previous messages under that title. Never reuse a privileged session.
+This is a CLI policy, not an OS sandbox. The host and configured model provider
+still process the conversation. Do not rely on injected rules for isolation.
+
 ## Select individual MCP tools
 
 For a dedicated client, repeat `--allow-tool` once per exact tool name:

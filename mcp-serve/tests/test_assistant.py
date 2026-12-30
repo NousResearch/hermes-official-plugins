@@ -58,6 +58,31 @@ def test_cli_mixed_selection(monkeypatch):
     assert run.call_args.kwargs["assistant"].profiles == ("one",)
 
 
+def test_isolated_chat(require_mcp_2_sdk, monkeypatch):
+    import hermes_cli.chat_launch
+    monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: ["hermes", *args])
+    run = Mock(return_value=SimpleNamespace(stdout='{"type":"result","exit_code":0,"text":"ok"}'))
+    monkeypatch.setattr(assistant.subprocess, "run", run)
+    server = bridge.MCPServer("peer")
+    a = assistant.Assistant(session="peer", isolated=True)
+    a.register(server)
+    assert [t.name for t in asyncio.run(server.list_tools())] == ["assistant_chat"]
+    assert a.assistant_chat("original") == "ok"
+    args = run.call_args.args[0]
+    assert run.call_args.kwargs["input"] == "original"
+    assert "--ignore-rules" in args and args[args.index("--toolsets") + 1] == "no_mcp"
+    assert args[args.index("--continue") + 1] == "peer"
+
+
+@pytest.mark.parametrize("extra", ["--allow-tool messages_send", "--assistant-only", "--tools",
+                                   "--history-profile other", "--assistant-session other", "--accept-hooks"])
+def test_isolated_chat_excludes_other_flags(extra):
+    parser = argparse.ArgumentParser()
+    cli.setup_cli(parser)
+    with pytest.raises(SystemExit):
+        cli.handle_cli(parser.parse_args(["--isolated-chat", "peer", *extra.split()]))
+
+
 @pytest.mark.parametrize("flags", ["assistant_chat", "web_search", "channels_list --accept-hooks",
                                   "channels_list --tools-only", "channels_list --assistant-only"])
 def test_selection_requires_explicit_opt_ins(flags):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 
 def setup_cli(parser) -> None:
+    parser.add_argument("--isolated-chat", metavar="TITLE",
+                        help="Only assistant_chat in a dedicated session without tools, profile memory or rules")
     parser.add_argument("--allow-tool", action="append", metavar="NAME",
                         help="Serve exactly these MCP tools (repeatable). Can mix bridge and assistant tools; "
                              "curated Hermes tools also require --tools.")
@@ -31,6 +33,13 @@ def setup_cli(parser) -> None:
 
 def handle_cli(args) -> None:
     from .bridge import run_mcp_server
+
+    if args.isolated_chat is not None:
+        if (args.allow_tool or args.tools or args.tools_only or args.accept_hooks or args.assistant_only
+                or args.history_profile or args.assistant_session is not None):
+            raise SystemExit("--isolated-chat cannot be combined with other tool or session options")
+        from .assistant import Assistant
+        return run_mcp_server(verbose=args.verbose, assistant=Assistant(session=args.isolated_chat, isolated=True))
 
     if args.allow_tool:
         if args.assistant_only or args.tools_only:

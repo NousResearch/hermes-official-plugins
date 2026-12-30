@@ -47,6 +47,26 @@ def test_history_scope(monkeypatch):
     read.assert_not_called()
 
 
+def test_cli_mixed_selection(monkeypatch):
+    parser = argparse.ArgumentParser()
+    cli.setup_cli(parser)
+    run = Mock()
+    monkeypatch.setattr(bridge, "run_mcp_server", run)
+    cli.handle_cli(parser.parse_args(["--allow-tool", "history_read", "--allow-tool", "channels_list",
+                                      "--history-profile", "one"]))
+    assert run.call_args.kwargs["selected"] == {"history_read", "channels_list"}
+    assert run.call_args.kwargs["assistant"].profiles == ("one",)
+
+
+@pytest.mark.parametrize("flags", ["assistant_chat", "web_search", "channels_list --accept-hooks",
+                                  "channels_list --tools-only", "channels_list --assistant-only"])
+def test_selection_requires_explicit_opt_ins(flags):
+    parser = argparse.ArgumentParser()
+    cli.setup_cli(parser)
+    with pytest.raises(SystemExit):
+        cli.handle_cli(parser.parse_args(["--allow-tool", *flags.split()]))
+
+
 def test_chat_uses_stdin_and_operator_session(monkeypatch):
     import hermes_cli.chat_launch
     monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: ["hermes", *args])

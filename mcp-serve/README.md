@@ -30,6 +30,24 @@ The plugin adds no instructions to the message. Commands and context references
 are rejected. Check history after a timeout before retrying. Don't share this
 mode or the chosen conversation between mutually untrusted clients.
 
+## Select individual MCP tools
+
+For a dedicated client, repeat `--allow-tool` once per exact tool name:
+
+```sh
+hermes mcp-serve --allow-tool conversations_list --allow-tool history_search \
+  --allow-tool assistant_chat --assistant-session "Personal chat" \
+  --tools --allow-tool web_search
+```
+
+Only those four tools are callable. Unknown or unavailable names prevent startup.
+Omit `--tools` unless selecting curated Hermes tools. `--assistant-only` and
+`--tools-only` are separate presets and cannot be combined with `--allow-tool`.
+Without a selection, existing defaults are unchanged. Each client needs its own
+server invocation for a different selection. The filter controls MCP entry points,
+not data within a tool: chat can still search history and change memory, and
+bridge tools retain their own scope regardless of `--history-profile`.
+
 ## Install
 
 ```bash

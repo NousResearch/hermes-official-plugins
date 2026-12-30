@@ -4,10 +4,13 @@ from __future__ import annotations
 
 
 def setup_cli(parser) -> None:
+    parser.add_argument("--allow-tool", action="append", metavar="NAME",
+                        help="Serve exactly these MCP tools (repeatable). Can mix bridge and assistant tools; "
+                             "curated Hermes tools also require --tools.")
     parser.add_argument("--assistant-only", action="store_true",
                         help="Serve local history, preferences and gateway status instead of the messaging bridge")
     parser.add_argument("--assistant-session", metavar="TITLE",
-                        help="With --assistant-only, also allow chat in this operator-selected session (can update memory)")
+                        help="Fixed session for assistant_chat with --assistant-only or --allow-tool (can update memory)")
     parser.add_argument("--history-profile", action="append", metavar="NAME",
                         help="Allow history for this profile (repeatable, defaults to current profile only)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging on stderr")
@@ -28,6 +31,27 @@ def setup_cli(parser) -> None:
 
 def handle_cli(args) -> None:
     from .bridge import run_mcp_server
+
+    if args.allow_tool:
+        if args.assistant_only or args.tools_only:
+            raise SystemExit("--allow-tool cannot be combined with --assistant-only or --tools-only")
+        from .assistant import Assistant
+        from .bridge import _TOOL_NAMES
+        from .hermes_tools import EXPOSED_TOOLS
+
+        selected = frozenset(args.allow_tool)
+        curated = selected.intersection(EXPOSED_TOOLS)
+        if bool(curated) != args.tools or (args.accept_hooks and not curated):
+            raise SystemExit("Use --tools exactly when selecting curated Hermes tools")
+        if ("assistant_chat" in selected) != (args.assistant_session is not None):
+            raise SystemExit("Select assistant_chat and specify --assistant-session together")
+        if args.history_profile and not selected.intersection({"history_search", "history_read"}):
+            raise SystemExit("--history-profile requires a history tool")
+        assistant = None
+        if selected.difference(_TOOL_NAMES, curated):
+            assistant = Assistant(args.history_profile, args.assistant_session)
+        return run_mcp_server(verbose=args.verbose, include_tools=args.tools, accept_hooks=args.accept_hooks,
+                              assistant=assistant, selected=selected)
 
     if args.assistant_only:
         if args.tools or args.tools_only or args.accept_hooks:

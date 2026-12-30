@@ -1064,7 +1064,7 @@ export function NewScan({ onClose, onStarted }) {
         ...(options.tests ? { allow_tests: true } : {}),
         ...(options.context.trim() ? { context: options.context.trim() } : {}),
         ...(model ? { model, provider } : currentModel ? { model: String(currentModel) } : {}),
-        ...(options.delegate && routes.installed ? { delegate: { backend: routes.backend, name: options.delegate } } : {})
+        ...(options.delegate && routeChoices.length ? { delegate: { backend: routes.backend, name: options.delegate } } : {})
       }
       // Only the snapshot is taken before the reply (the dependency check runs after), but a large tree
       // still takes a while to read, and giving up early leaves a scan with no session to run it.
@@ -1135,18 +1135,16 @@ export function NewScan({ onClose, onStarted }) {
         jsx('small', { children: models.error ? 'The model list could not be loaded, so the scan uses your default model.'
           : routeChoices.length ? 'Runs the scan’s chat. Pick the subagents’ route below.' : 'Runs the scan’s chat. Subagents follow your delegation settings.' })
       ] }),
-      routes.installed
+      routeChoices.length
         ? jsxs('label', { className: 'hs-q', children: [
             jsx('span', { children: 'Subagents' }),
-            jsx(SelectField, { 'aria-label': 'Subagents', value: options.delegate, disabled: !routeChoices.length,
+            jsx(SelectField, { 'aria-label': 'Subagents', value: options.delegate,
               onChange: (e) => set('delegate')(e.target.value), children: [
                 jsx('option', { value: '', children: routes.default ? `Default (${routes.default})` : 'Let the agent choose' }, ''),
                 ...routeChoices.map((c) => jsx('option', { value: c.name,
                   children: `${c.name}${c.detail ? ' · ' + c.detail : ''}${c.description ? ' — ' + c.description : ''}` }, c.name))
               ] }),
-            jsx('small', { children: routeChoices.length
-              ? (routes.backend === 'profile_routes' ? 'Every reviewer runs as this Hermes profile.' : 'Every reviewer runs on this model route.')
-              : 'Picking a route here is not available in this version. Reviewers follow your delegation settings.' })
+            jsx('small', { children: routes.backend === 'profile_routes' ? 'Every reviewer runs as this Hermes profile.' : 'Every reviewer runs on this model route.' })
           ] })
         : null,
       jsxs('label', { className: 'hs-q', children: [

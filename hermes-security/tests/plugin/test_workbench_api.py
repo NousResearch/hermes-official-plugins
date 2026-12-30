@@ -1018,6 +1018,9 @@ def test_delegation_reports_the_backend_but_never_another_plugins_routes(api, tm
         # No route can be offered, so none is accepted either.
         response = client.post(PREFIX + '/scans', json={'path': str(root), 'delegate': {'backend': 'model_map', 'name': 'fast'}})
         assert response.status_code == 400
+        # A scan without one starts, and its reviewers follow the delegation settings.
+        started = client.post(PREFIX + '/scans', json={'path': str(root), 'dependency_check': False})
+        assert started.status_code == 200 and started.json()['scanId']
     module.test_dashboard.backends.__init__('gone')
     assert client.get(PREFIX + '/delegation').json()['available'] is False
 

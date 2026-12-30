@@ -888,7 +888,7 @@ test('a stalled open scan says so and why instead of waiting for the agent', () 
   assert.match(render(plugin.ScanDetail({ id: 'scan_stalled', onBack() {}, onFinding() {} })), /Running/)
 })
 
-test('model and subagent pickers reach the scan and its chat; subagents only with advanced-delegation', async () => {
+test('model and subagent pickers reach the scan and its chat; subagents only when there are routes to pick', async () => {
   env.fixtures['/repositories'] = { items: [{ repoKey: 'r1', root: '/remote/repo' }], total: 1 }
   env.fixtures['model-options'] = { model: 'claude-opus-5-5', provider: 'anthropic', providers: [
     { slug: 'anthropic', name: 'Anthropic', models: ['claude-opus-5-5', 'claude-sonnet-5-5'] },
@@ -927,10 +927,15 @@ test('model and subagent pickers reach the scan and its chat; subagents only wit
     assert.equal(plugin.scanChatTitle('scan_c9bf4ff6a0f8d33338f432c7', '/remote/repo'), 'Security scan · repo · c9bf4f')
     assert.notEqual(plugin.scanChatTitle('scan_c9bf4ff6a0f8d33338f432c7', '/remote/repo'),
       plugin.scanChatTitle('scan_669d51173ae3c7043e63b0e2', '/remote/repo'))
-    env.fixtures['/delegation'] = { installed: true, backend: 'default', available: true, choices: [], default: null }
-    const off = nodes(plugin.NewScan({})).find((n) => n.props?.['aria-label'] === 'Subagents')
-    assert.equal(off.props.disabled, true)
-    assert.match(render(plugin.NewScan({})), /Picking a route here is not available in this version/)
+    // Routes the server cannot list: no picker, and the scan starts without one even if a pick was left over.
+    env.fixtures['/delegation'] = { installed: true, backend: 'model_map', available: true, choices: [], default: null }
+    env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: 'deep' }, null, false]
+    const off = nodes(plugin.NewScan({}))
+    assert.equal(off.some((n) => n.props?.['aria-label'] === 'Subagents'), false)
+    assert.match(render(plugin.NewScan({})), /Subagents follow your delegation settings/)
+    assert.doesNotMatch(render(plugin.NewScan({})), /Pick the subagents/)
+    await off.find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
+    assert.deepEqual(env.calls.filter((c) => c.path === '/scans').at(-1).options.body, { path: '/remote/repo', mode: 'standard', model: 'claude-opus-5-5' })
   } finally {
     delete env.fixtures['model-options']
     delete env.fixtures['/delegation']

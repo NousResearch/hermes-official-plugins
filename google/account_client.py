@@ -57,8 +57,8 @@ def interactions_url(base_url: Any) -> str:
 
 
 def single_request(request: dict[str, Any], cap: int) -> dict[str, Any]:
-    """*request* as one stateless call: the final output budget capped at *cap*, one request's (the builder
-    raises it for long decode and then sets ``store: true``), and ``store`` forced off."""
+    """*request* as one stateless call: the final output budget capped at *cap*, one request's,
+    and ``store`` forced off."""
     generation = request["generation_config"]
     budget = min(int(generation["max_output_tokens"]), cap)
     return {**request, "store": False, "generation_config": {**generation, "max_output_tokens": budget}}

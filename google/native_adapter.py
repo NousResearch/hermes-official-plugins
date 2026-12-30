@@ -117,7 +117,12 @@ def probe_gemini_tier(
     if not key:
         return "unknown"
     base = normalize_gemini_base_url(base_url)
-    payload = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 1}}
+    payload: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "generationConfig": {"maxOutputTokens": 1},
+    }
+    if _supports_generate_content_store_flag(base):
+        payload["store"] = False
     headers = {"Content-Type": "application/json", "x-goog-api-key": key, "X-Goog-Api-Client": _api_client()}
     try:
         with httpx.Client(timeout=timeout) as client:
@@ -166,6 +171,15 @@ def _base_url_hostname(base_url: Any) -> str:
         return (parsed.hostname or "").lower().rstrip(".")
     except ValueError:  # malformed bracketed host or authority
         return ""
+
+
+def _supports_generate_content_store_flag(base_url: Any) -> bool:
+    """True on the official Google AI Studio host, where ``GenerateContentRequest.store`` is supported.
+
+    Vertex AI (``aiplatform.googleapis.com``) and custom proxies may reject unknown top-level request
+    fields, so ``store`` is omitted everywhere else.
+    """
+    return _base_url_hostname(base_url) == _GEMINI_STUDIO_HOST
 
 
 def wrong_gemini_surface_guidance(base_url: str, api_key: str, err_status: str) -> str:
@@ -509,7 +523,7 @@ def _translate_response_format(response_format: Any, *, json_schema: bool = Fals
 def build_gemini_request(
     *, messages: list[dict[str, Any]], tools: Any = None, tool_choice: Any = None, temperature: Optional[float] = None,
     max_tokens: Optional[int] = None, top_p: Optional[float] = None, stop: Any = None, thinking_config: Any = None,
-    response_format: Any = None, model: str = "", tools_as_json_schema: bool = False,
+    response_format: Any = None, model: str = "", tools_as_json_schema: bool = False, store: Optional[bool] = None,
 ) -> dict[str, Any]:
     # Gemini 3+ both requires tool-call ids and accepts multimodal functionResponse parts.
     is_gemini3 = gemini_requires_tool_call_ids(model)
@@ -536,6 +550,8 @@ def build_gemini_request(
                      "tool_choice forces function calling (mode ANY)" if forced_call else "pre-Gemini-3 model with tools")
         json_output = {}
     request["generationConfig"] = {**{k: v for k, v in generation if v is not None}, **json_output}
+    if store is not None:
+        request["store"] = store
     return request
 
 
@@ -931,6 +947,7 @@ class GeminiNativeClient:
             top_p=top_p, stop=stop, thinking_config=extra.get("thinking_config") or extra.get("thinkingConfig"),
             response_format=response_format or extra.get("response_format"), model=model,
             tools_as_json_schema=gemini_accepts_parameters_json_schema(self.base_url),
+            store=False if _supports_generate_content_store_flag(self.base_url) else None,
         )
         model = bare_gemini_model_id(model)
         url = f"{self.base_url}/models/{model}:"

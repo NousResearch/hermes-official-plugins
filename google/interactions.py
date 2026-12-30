@@ -1,14 +1,15 @@
 """Gemini Interactions API wire (``POST {base}/interactions``), translated to and from the OpenAI chat shape.
 
 Stateless by default (``store: false``): every request carries the whole conversation as typed steps, the
-same contract as ``generateContent``, so compaction, branching and model switches keep working and nothing
-is retained server-side. Thought signatures live in dedicated ``thought`` steps; they ride back to Hermes
-in ``extra_content.google.thought_signature`` (the slot the generateContent path already uses) and are
-replayed as ``thought`` steps ahead of the output they preceded.
+same contract as ``generateContent``, so compaction, branching and model switches keep working and calls
+opt out of Google AI Studio's project-level Interactions logging (separate from Google's abuse-monitoring
+logs and Gemini 4's non-ZDR implicit prefix cache). Thought signatures live in dedicated ``thought`` steps;
+they ride back to Hermes in ``extra_content.google.thought_signature`` (the slot the generateContent path
+already uses) and are replayed as ``thought`` steps ahead of the output they preceded.
 
-Long decode (a total output budget above one request's cap) is the one stored path: Google continues a
-``requires_continuation`` hop only from a stored interaction (``previous_interaction_id`` +
-``continuation_token``), so those requests set ``store: true``.
+Long decode (a total output budget above one request's cap) stays stateless (``store: false``): each
+``requires_continuation`` hop resends the original request (``input`` + ``continuation_token``) without
+``previous_interaction_id``.
 
 Spec: https://aistudio.google.com/api-reference/interactions.openapi.json
 """
@@ -284,14 +285,23 @@ def build_interactions_request(
     if fmt and not (choice == "any" or isinstance(choice, dict)):
         request["response_format"] = fmt
     request["generation_config"] = generation
-    if generation["max_output_tokens"] > SINGLE_REQUEST_OUTPUT_CAP:
-        request["store"] = True  # continuation hops resume only from a stored interaction
     return request
 
 
-def continuation_request(request: dict[str, Any], interaction_id: str, token: str) -> dict[str, Any]:
-    """The next long-decode hop: the same request continued from the stored hop."""
-    return {**request, "previous_interaction_id": interaction_id, "continuation_token": token}
+def continuation_request(request: dict[str, Any], interaction_id: Optional[str], token: str) -> dict[str, Any]:
+    """The next long-decode hop: resend with ``continuation_token``.
+
+    Stateless requests (``store: false``, the default) resend the original ``input`` with
+    ``continuation_token`` and omit ``previous_interaction_id``. Stored requests resume from
+    ``interaction_id`` via ``previous_interaction_id`` instead of resending ``input``.
+    """
+    if request.get("store") is False or not interaction_id:
+        next_req = {**request, "continuation_token": token}
+        next_req.pop("previous_interaction_id", None)
+        return next_req
+    next_req = {**request, "previous_interaction_id": interaction_id, "continuation_token": token}
+    next_req.pop("input", None)
+    return next_req
 
 
 # ── Interaction -> OpenAI response ───────────────────────────────────────────

@@ -43,7 +43,7 @@ TOOLS = [{'type': 'function', 'function': {'name': 'read_file', 'description': '
 REQUEST = {'model': 'sonnet', 'messages': [{'role': 'user', 'content': 'read a.txt'}], 'tools': TOOLS}
 
 
-def reply(fragments, stop, details=None):
+def reply(fragments, stop, details=None, *, closed=True):
     """One assistant turn: a short text, then a read_file call whose arguments stream as ``fragments``."""
     delta = {'stop_reason': stop, **({'stop_details': details} if details else {})}
     return [{'type': 'message_start', 'message': {'id': 'msg_1', 'role': 'assistant', 'content': [], 'usage': USAGE}},
@@ -52,7 +52,7 @@ def reply(fragments, stop, details=None):
             {'type': 'content_block_stop', 'index': 0},
             {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'tool_use', 'id': 'toolu_1', 'name': 'mcp__hermes__read_file', 'input': {}}},
             *({'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': f}} for f in fragments),
-            {'type': 'content_block_stop', 'index': 1},
+            *([{'type': 'content_block_stop', 'index': 1}] if closed else []),
             {'type': 'message_delta', 'delta': delta, 'usage': USAGE},
             {'type': 'message_stop'}]
 
@@ -112,6 +112,22 @@ def test_a_broken_tool_call_is_not_run_and_the_retry_streams_the_right_way(tmp_p
         ('toolu_1', 'read_file', broken)]
     assert retry.choices[0].finish_reason == 'tool_calls'
     assert eager(bodies[0]) == [True] and eager(bodies[1]) == ([None] if stop == 'tool_use' else [True])
+
+
+@pytest.mark.parametrize('fragments, arguments, stop', [
+    (['{"path": "/tm'], '{"path": "/tm', 'max_tokens'),
+    ([], '', 'max_tokens'),
+    (['{"path": "/tm'], '{"path": "/tm', 'model_context_window_exceeded'),
+])
+def test_a_tool_call_cut_without_content_block_stop_returns_length_and_keeps_streaming(tmp_path, fragments, arguments, stop):
+    with upstream(tmp_path, reply(fragments, stop, closed=False), reply(['{"path": "/tmp/a.txt"}'], 'tool_use')) as (client, bodies):
+        result = client.create(**REQUEST)
+        retry = client.create(**REQUEST)
+    assert result.choices[0].finish_reason == 'length'
+    assert [(c.id, c.function.name, c.function.arguments) for c in result.choices[0].message.tool_calls] == [
+        ('toolu_1', 'read_file', arguments)]
+    assert retry.choices[0].finish_reason == 'tool_calls'
+    assert eager(bodies[0]) == [True] and eager(bodies[1]) == [True]
 
 
 def tool_deltas(chunks):

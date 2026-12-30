@@ -696,9 +696,16 @@ class Capture:
             self.message, self.complete, self.unstreamed = message, True, True
 
     def _stop(self, event):
+        # A tool call cut at a limit ends without content_block_stop; keep its raw arguments for Hermes' length retry.
+        if self.part == 'tool_use' and self.message.get('stop_reason') in ('max_tokens', 'model_context_window_exceeded'):
+            index = len(self.message['content']) - 1
+            block = self.message['content'][index]
+            self.unparsed.append(index)
+            self.unparsed_calls.append((block.get('id'), block.get('name'), self.arguments.pop(index, '')))
+            self.part = None
         for index in sorted(self.unparsed, reverse=True):
             del self.message['content'][index]
-        self.complete = bool(self.message and self.message.get('stop_reason') and not self.arguments)
+        self.complete = bool(self.message and self.message.get('stop_reason') and not self.arguments and self.part != 'tool_use')
 
 
 def upstream_proxy(upstream):

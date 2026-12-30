@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool call cut at `max_tokens` or the model context limit no longer fails as "Incomplete upstream response". Anthropic sends no `content_block_stop` for the cut call; its raw arguments now come back with finish `length` and are never run, so Hermes can retry (#1313).
+
 ## [0.5.14] - 2026-12-29
 
 ### Changed

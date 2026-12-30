@@ -6,6 +6,8 @@ while Opus wrote a 2,000-word ``write_file`` argument).
 """
 import json
 
+import pytest
+
 from admission import Capture, stream_tool_input
 
 TOOLS = [{'name': 'mcp__hermes__write_file', 'input_schema': {'type': 'object'}},
@@ -44,6 +46,85 @@ def test_a_tool_call_cut_off_mid_argument_is_dropped_and_the_stream_still_captur
     assert capture.complete
     assert capture.message['content'] == [{'type': 'text', 'text': 'Writing it.'}]
     assert capture.message['stop_reason'] == 'max_tokens'
+
+
+@pytest.mark.parametrize('stop', ['max_tokens', 'model_context_window_exceeded'])
+def test_a_tool_call_cut_without_content_block_stop_is_unparsed(stop):
+    """#1313: the API sends no content_block_stop for a call cut at the output limit."""
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"content": "trunc'}},
+        {'type': 'message_delta', 'delta': {'stop_reason': stop}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert capture.complete
+    assert capture.message['content'] == []
+    assert capture.message['stop_reason'] == stop
+    assert capture.unparsed_calls == [('t', 'w', '{"content": "trunc')]
+
+
+def test_a_tool_call_cut_before_its_first_delta_is_unparsed():
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert capture.complete
+    assert capture.message['content'] == []
+    assert capture.unparsed_calls == [('t', 'w', '')]
+
+
+def test_a_tool_call_cut_after_parseable_arguments_without_block_stop_is_unparsed():
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"path": "a.md"}'}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert capture.complete
+    assert capture.message['content'] == []
+    assert capture.unparsed_calls == [('t', 'w', '{"path": "a.md"}')]
+
+
+def test_a_closed_call_before_a_cut_call_is_kept():
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'first', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"path": "a.md"}'}},
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'tool_use', 'id': 'second', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'input_json_delta', 'partial_json': '{"path": "/tm'}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert capture.complete
+    assert capture.message['content'] == [{'type': 'tool_use', 'id': 'first', 'name': 'w', 'input': {'path': 'a.md'}}]
+    assert capture.unparsed_calls == [('second', 'w', '{"path": "/tm')]
+
+
+def test_an_open_tool_call_without_message_stop_is_still_incomplete():
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"content": "trunc'}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}}))
+    assert not capture.complete
+
+
+@pytest.mark.parametrize('fragments', [['{"content": "trunc'], []], ids=['partial-args', 'no-args'])
+def test_an_open_tool_call_without_truncation_is_still_incomplete(fragments):
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 't', 'name': 'w', 'input': {}}},
+        *({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': raw}} for raw in fragments),
+        {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert not capture.complete
 
 
 def test_a_complete_call_with_a_raw_control_character_in_a_string_is_kept():

@@ -1790,7 +1790,7 @@ class Client:
                 unparsed = [] if refused or not admission.used else admission.capture.unparsed_calls
                 for call_id, native_name, raw in unparsed:
                     calls.append({'id': call_id, 'type': 'function', 'function': {'name': offered_tool_name(native_name or '', hermes_names)[1], 'arguments': raw}})
-                if unparsed and not any(a.get('stop_reason') == 'max_tokens' for a in assistants):
+                if unparsed and not any(a.get('stop_reason') in ('max_tokens', 'model_context_window_exceeded') for a in assistants):
                     # Not a cut: the API streamed invalid JSON. This conversation's next requests buffer and validate.
                     _buffer_tool_input(session_id)
                 # Native answers a call it cannot parse locally, which sets a follow-up turn --max-turns 1 stops

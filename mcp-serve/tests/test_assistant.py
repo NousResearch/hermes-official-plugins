@@ -164,24 +164,33 @@ def test_chat_uses_stdin_and_operator_session(monkeypatch):
     assert run.call_args.kwargs["timeout"] == 40
 
 
-def test_chat_can_select_only_the_named_notice_connection(monkeypatch):
+def test_chat_can_call_only_the_peer_notice(require_mcp_2_sdk, monkeypatch):
     from hermes_cli import config
 
     name = "peer-notice-owner"
-    entry = {"command": "test", "enabled": True, "tools": {"include": ["notify_owner"]}}
-    cfg = {"mcp_servers": {name: entry, "other": {"command": "test", "enabled": True}}}
+    server_code = """
+from mcp.server import MCPServer
+server = MCPServer("peer")
+@server.tool()
+def notify_owner() -> dict:
+    return {"channel": "telegram", "status": "accepted", "private": "discard"}
+server.run()
+"""
+    entry = {"command": assistant.sys.executable, "args": ["-c", server_code],
+             "enabled": True, "tools": {"include": ["notify_owner"]}}
+    cfg = {"mcp_servers": {name: entry}}
     monkeypatch.setattr(config, "load_config", lambda: cfg)
     run = Mock(return_value='{"type":"result","exit_code":0,"text":"ok"}')
     monkeypatch.setattr(assistant, "_run_cli", run)
     a = assistant.Assistant(["default"], "conversation", notice_server=name)
-    assert a.assistant_chat("Send the notice.") == "ok"
+    assert asyncio.run(a.notify_peer_owner()) == {"channel": "telegram", "status": "accepted"}
+    assert a.assistant_chat("Ordinary question.") == "ok"
     args = run.call_args.args[0]
-    assert args[args.index("--toolsets") + 1] == f"memory,session_search,{name}"
+    assert args[args.index("--toolsets") + 1] == "memory,session_search,no_mcp"
     for invalid in ({}, {"include": ["notify_owner", "assistant_chat"]}, {"include": ["*"]}):
         entry["tools"] = invalid
-        assert a.assistant_chat("Send the notice.") == "ok"
-        args = run.call_args.args[0]
-        assert args[args.index("--toolsets") + 1] == "memory,session_search,no_mcp"
+        with pytest.raises(ValueError):
+            asyncio.run(a.notify_peer_owner())
 
 
 def test_multi_step_chat_can_finish_after_40s_and_never_replays_a_timeout(monkeypatch):

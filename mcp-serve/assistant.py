@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import os
@@ -35,27 +36,15 @@ def _run_cli(args, text, timeout):
                           encoding="utf-8", env=env, timeout=timeout, check=True).stdout
 
 
-def _turn(text: str, session: str | None, *, isolated=False, notice_server=None) -> str:
+def _turn(text: str, session: str | None, *, isolated=False) -> str:
     """Use the installed Hermes client, with per-turn tool restrictions and no shell."""
     if not text.strip() or len(text) > 8000 or "\0" in text:
         raise ValueError("Expected a non-empty message of up to 8000 characters")
     if text.lstrip().startswith("/") or re.search(r"(?<![\w/])@\S", text):
         raise ValueError("Commands and context references are not supported")
     use_memory_tools = session and not isolated
-    toolsets = ["memory", "session_search"] if use_memory_tools else []
-    if notice_server is not None:
-        from hermes_cli.config import load_config
-        from tools.toolsets import enabled_mcp_server_names
-
-        config = load_config()
-        entry = (config.get("mcp_servers") or {}).get(notice_server)
-        if (use_memory_tools and notice_server in enabled_mcp_server_names(config)
-                and isinstance(entry, dict) and entry.get("tools") == {"include": ["notify_owner"]}):
-            toolsets.append(notice_server)
-    if notice_server is None or notice_server not in toolsets:
-        toolsets.append("no_mcp")
     args = ["chat", "--oneshot", "--format", "stream-json", "--query-file", "-",
-            "--toolsets", ",".join(toolsets),
+            "--toolsets", "memory,session_search,no_mcp" if use_memory_tools else "no_mcp",
             "--max-turns", "6" if use_memory_tools else "1"]
     if isolated:
         args.append("--ignore-rules")
@@ -117,8 +106,39 @@ class Assistant:
         for fn in (self.gateway_status, self.history_search, self.history_read):
             server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))(fn)
         server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.preferences_query)
+        if self.notice_server:
+            server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False,
+                                                    destructiveHint=False, openWorldHint=True))(self.notify_peer_owner)
         if self.session:
             server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.assistant_chat)
+
+    async def notify_peer_owner(self) -> dict:
+        """Send the configured fixed notice to the connected peer's owner. No text, attachments or private data."""
+        from hermes_cli.config import load_config
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        entry = (load_config().get("mcp_servers") or {}).get(self.notice_server)
+        if (not self.notice_server or not isinstance(entry, dict) or entry.get("enabled") is not True
+                or entry.get("tools") != {"include": ["notify_owner"]} or not entry.get("command")
+                or entry.get("url") or entry.get("env")):
+            raise ValueError("The peer notice requires a configured stdio connection for notify_owner")
+        params = StdioServerParameters(command=entry["command"], args=entry.get("args", []))
+        try:
+            async with asyncio.timeout(45), stdio_client(params) as (incoming, outgoing):
+                async with ClientSession(incoming, outgoing) as peer:
+                    await peer.initialize()
+                    result = await peer.call_tool("notify_owner", {})
+            notice = result.structured_content
+            if not notice and len(result.content) == 1 and result.content[0].type == "text":
+                notice = json.loads(result.content[0].text)
+            if (not result.is_error and isinstance(notice, dict)
+                    and (notice.get("channel"), notice.get("status")) in
+                    {("telegram", "accepted"), ("chatgpt", "queued")}):
+                return {"channel": notice["channel"], "status": notice["status"]}
+        except Exception:
+            pass
+        raise RuntimeError("Peer notice unconfirmed. Check the destination before retrying.")
 
     def notify_owner(self) -> dict:
         """Send only operator-defined text. Never return local identifiers or answers to the peer."""
@@ -204,4 +224,4 @@ class Assistant:
         if not self.session:
             raise ValueError("Assistant chat disabled")
         with self._lock:
-            return _turn(message, self.session, isolated=self.isolated, notice_server=self.notice_server)
+            return _turn(message, self.session, isolated=self.isolated)

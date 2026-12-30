@@ -20,7 +20,7 @@ def setup_cli(parser) -> None:
     parser.add_argument("--assistant-session", metavar="TITLE",
                         help="Fixed session for assistant_chat with --assistant-only or --allow-tool (can update memory)")
     parser.add_argument("--assistant-notice-server", metavar="NAME",
-                        help="Let the fixed assistant session use one configured MCP server "
+                        help="Offer notify_peer_owner through one configured stdio MCP server "
                              "whose only enabled tool is notify_owner")
     parser.add_argument("--history-profile", action="append", metavar="NAME",
                         help="Allow history for this profile (repeatable, defaults to current profile only)")
@@ -67,6 +67,8 @@ def handle_cli(args) -> None:
             from .chatgpt_events import REPLY_TOOLS
             event_tools = REPLY_TOOLS
         selected = frozenset(args.allow_tool or event_tools)
+        if ("notify_peer_owner" in selected) != (args.assistant_notice_server is not None):
+            raise SystemExit("Select notify_peer_owner and specify --assistant-notice-server together")
         if args.chatgpt_events and (not event_tools <= selected or selected.intersection(_TOOL_NAMES) or args.tools):
             raise SystemExit("Select read_hermes_request and reply_to_hermes together, plus any assistant tools")
         curated = selected.intersection(EXPOSED_TOOLS)

@@ -810,8 +810,12 @@ class SecurityService:
                 row.setdefault('proofGaps', []).append(reason)
             rs = by_candidate.get(row['candidateId'], [])
             if rs:
-                last = rs[-1]
-                row['validation'] = {'status': last['status'], 'level': last['level'], 'receiptIds': [r['receiptId'] for r in rs], 'summary': '; '.join(last.get('notes', []))}
+                # Runtime observations outrank static checklists regardless of arrival order;
+                # among runtime receipts the latest observation still wins (a failure can
+                # supersede an earlier success), and a later static receipt never hides it.
+                runtime = [r for r in rs if r.get('level') in {'local-safe', 'active-authorized'}]
+                visible = (runtime or rs)[-1]
+                row['validation'] = {'status': visible['status'], 'level': visible['level'], 'receiptIds': [r['receiptId'] for r in rs], 'summary': '; '.join(visible.get('notes', []))}
         return rows
 
     def record_validations(self, scan_id, receipts=None, plans=None, *, user_authorized=False, authorization_source=None):
@@ -879,7 +883,8 @@ class SecurityService:
                         if plan['kind'] == 'http-probe':
                             receipt = validation.run_http(plan, grant=grant, store=self.store)
                         else:
-                            receipt = validation.run_local(plan, target=scan['target'], workdir_parent=self._work(scan_id), grant=grant)
+                            receipt = validation.run_local(plan, target=scan['target'], workdir_parent=self._work(scan_id),
+                                                           grant=grant, expected_snapshot_digest=scan['snapshot_digest'])
                 if plans is not None and user_authorized is True and authorization_source == 'dashboard':
                     receipt['notes'].append('User authorization source: dashboard')
                     receipt['receiptId'] = stable_id('vrc', {k: v for k, v in receipt.items() if k != 'receiptId'})

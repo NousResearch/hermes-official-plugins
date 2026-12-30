@@ -39,7 +39,7 @@ def _run(ctx: ToolCall, suffix: str, params: ToolParams) -> str:
 
 @plugin.tool(toolset="security")
 def security_scan_start(ctx: ToolCall, params: StartParams) -> str:
-    """Start a security scan of a local repository. Usually only path is needed: standard reviews the whole codebase, diff reviews recent changes (base picked automatically), deep does extra passes."""
+    """Start a static security scan of a local repository. Usually only path is needed: standard reviews the whole codebase, diff reviews recent changes (base picked automatically), deep does extra passes. The user enables runtime tests through the application or CLI."""
     return _run(ctx, "start", params)
 
 
@@ -63,7 +63,7 @@ def security_scan_submit_worker_result(ctx: ToolCall, params: SubmitWorkerResult
 
 @plugin.tool(toolset="security")
 def security_scan_record_validations(ctx: ToolCall, params: RecordValidationsParams) -> str:
-    """Confirm findings. Send receipts for static checks, or plans to run: kind local-command (needs a scan started with allow_tests) or http-probe (needs the user to allow the app's address). Each plan needs a positiveControl and negativeControl."""
+    """Confirm findings. Send receipts for static checks, or plans to run: kind local-command needs tests enabled on the scan by the user; kind http-probe needs the user to allow the app's address. Each plan needs a positiveControl and negativeControl."""
     return _run(ctx, "record_validations", params)
 
 

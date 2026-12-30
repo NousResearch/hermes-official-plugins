@@ -42,12 +42,10 @@ ScanId = Annotated[str, Field(description="Existing scan ID returned by start.",
 class StartParams(ToolParams):
     path: str = Field(description="Repository folder to scan; never the home or filesystem root.", min_length=1)
     mode: Literal["standard", "deep", "diff"] = Field("standard", description="standard = full codebase, diff = recent changes, deep = more thorough full scan.")
-    allow_tests: Flag = Field(False, description="Set true only if the user asked to run tests/repros to confirm findings.")
     context: str = Field(default_factory=str, description="Optional extra context from the user (what the app does, areas to focus on).", max_length=8000)
     scope: list[str] = Field(default_factory=list, description="Optional: limit the scan to these folders or globs.")
     base: str = Field(default_factory=str, description="Advanced: diff base revision (default is automatic).")
     head: str = Field(default_factory=str, description="Advanced: diff head revision.")
-    safety_level: Literal["static", "local-safe", "active-authorized"] = Field(default_factory=lambda: "static", description="Advanced; prefer allow_tests.")
     dependency_check: Flag = Field(True, description="Advanced: false skips the dependency check, only if the user does not want package names and versions sent to OSV.")
     planner: Literal[3, 4] = Field(4, description="Advanced, standard mode: 4, the default, adds cross-file questions from an import map of the code; 3 plans by folder only.")
 

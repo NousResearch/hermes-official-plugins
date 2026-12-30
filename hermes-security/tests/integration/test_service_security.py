@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
 import pytest
 from tests.plugin_host import tool_handler
 from tests.support import make_link, outside_system_dir
@@ -159,3 +160,101 @@ def test_semantic_subsumption_schema_and_conservation(tmp_path):
 def test_public_misuse_is_domain_error(tmp_path, method, arguments):
     service = SecurityService(tmp_path / 'data')
     with pytest.raises(SecurityError): getattr(service, method)(**arguments)
+
+
+def test_agent_start_tool_cannot_enable_local_execution(tmp_path):
+    from tests.plugin_host import refused
+    root = tmp_path / 'repo'; root.mkdir()
+    (root / 'app.py').write_text('def get_invoice(invoice_id):\n    return invoices.get(invoice_id)\n')
+    service = SecurityService(tmp_path / 'data')
+    start = tool_handler(service, 'security_scan_start')
+    for extra in ({'allow_tests': True}, {'safety_level': 'local-safe'},
+                  {'allowLocalValidation': True}, {'user_authorized': True}):
+        assert refused(start({'path': str(root), **extra}))
+    assert service.summary()['scans'] == 0
+    started = json.loads(start({'path': str(root)}))
+    assert started['ok'] is True
+    plan = started['result']; sid = plan['scanId']
+    assert service.get_scan(sid)['safety_level'] == 'static'
+    service.submit_worker_result(worker(plan, [candidate_for(root)]))
+    cid = service.get_scan(sid, 'candidates')['items'][0]['candidateId']
+    marker = tmp_path / 'ran'
+    local = {'candidateId': cid, 'kind': 'local-command',
+             'commands': [[sys.executable, '-c', f"open({str(marker)!r}, 'w').write('ran'); print('MARKER')"],
+                          [sys.executable, '-c', 'print("negative")']],
+             'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
+             'negativeControl': {'commandIndex': 1}, 'timeoutS': 10}
+    result = json.loads(tool_handler(service, 'security_scan_record_validations')(
+        {'scan_id': sid, 'plans': [local]}))
+    assert result['ok'] is False
+    assert not marker.exists() and service.store.validations(sid) == []
+
+
+def test_static_receipt_cannot_downgrade_runtime_confirmed(tmp_path):
+    root, service, plan = setup(tmp_path, allow_tests=True)
+    sid = plan['scanId']
+    service.submit_worker_result(worker(plan, [candidate_for(root)]))
+    cid = service.get_scan(sid, 'candidates')['items'][0]['candidateId']
+    local = {'candidateId': cid, 'kind': 'local-command',
+             'commands': [[sys.executable, '-c', 'print("MARKER")'],
+                          [sys.executable, '-c', 'print("negative")']],
+             'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
+             'negativeControl': {'commandIndex': 1}, 'timeoutS': 10}
+    runtime = service.record_validations(sid, plans=[local])['receipts'][0]
+    assert runtime['status'] == 'passed' and runtime['level'] == 'local-safe'
+    static = {'candidateId': cid, 'kind': 'static', 'level': 'static',
+              'checks': {key: True for key in ('source', 'control', 'sink', 'boundary', 'counterevidence')}}
+    service.record_validations(sid, plans=[static])
+    candidate = service.get_scan(sid, 'candidates')['items'][0]
+    assert candidate['evidenceState'] == 'runtime_confirmed'
+    assert candidate['validation']['status'] == 'passed'
+    assert candidate['validation']['level'] == 'local-safe'
+    assert len(candidate['validation']['receiptIds']) == 2
+    assert service.finalize(sid)['manifest']['counts']['high'] == 1
+
+
+def test_failed_runtime_receipt_supersedes_earlier_runtime_success(tmp_path):
+    root, service, plan = setup(tmp_path, allow_tests=True)
+    sid = plan['scanId']
+    service.submit_worker_result(worker(plan, [candidate_for(root)]))
+    cid = service.get_scan(sid, 'candidates')['items'][0]['candidateId']
+    def local_plan(first_output):
+        return {'candidateId': cid, 'kind': 'local-command',
+                'commands': [[sys.executable, '-c', f'print({first_output!r})'],
+                             [sys.executable, '-c', 'print("negative")']],
+                'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
+                'negativeControl': {'commandIndex': 1}, 'timeoutS': 10}
+    passed = service.record_validations(sid, plans=[local_plan('MARKER')])['receipts'][0]
+    assert passed['status'] == 'passed'
+    failed = service.record_validations(sid, plans=[local_plan('WRONG')])['receipts'][0]
+    assert failed['status'] == 'failed'
+    candidate = service.get_scan(sid, 'candidates')['items'][0]
+    assert candidate['evidenceState'] == 'inconclusive'
+    assert candidate['validation']['status'] == 'failed' and candidate['validation']['level'] == 'local-safe'
+
+
+def test_local_validation_refuses_copy_changed_after_snapshot_check(tmp_path, monkeypatch):
+    from hermes_security.validation import runner
+    root, service, plan = setup(tmp_path, allow_tests=True)
+    sid = plan['scanId']
+    service.submit_worker_result(worker(plan, [candidate_for(root)]))
+    cid = service.get_scan(sid, 'candidates')['items'][0]['candidateId']
+    original = (root / 'app.py').read_text()
+    marker = tmp_path / 'ran'
+    local = {'candidateId': cid, 'kind': 'local-command',
+             'commands': [[sys.executable, '-c', f"open({str(marker)!r}, 'w').write('ran'); print('MARKER')"],
+                          [sys.executable, '-c', 'print("negative")']],
+             'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
+             'negativeControl': {'commandIndex': 1}, 'timeoutS': 10}
+    original_copy = runner._copy_target
+    mutated = []
+    def copy_after_snapshot_check(root_path, copy_path):
+        (root_path / 'app.py').write_text('MUTATED_AFTER_SNAPSHOT_CHECK\n')
+        original_copy(root_path, copy_path)
+        (root_path / 'app.py').write_text(original)
+        mutated.append(True)
+    monkeypatch.setattr(runner, '_copy_target', copy_after_snapshot_check)
+    with pytest.raises(PolicyDenied, match='snapshot'):
+        service.record_validations(sid, plans=[local])
+    assert mutated and (root / 'app.py').read_text() == original
+    assert not marker.exists() and service.store.validations(sid) == []

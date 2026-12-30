@@ -75,13 +75,17 @@ def static_receipt(candidate, *, checks):
     return r
 
 def next_evidence_state(current, receipt):
-    """Only successful executed paired controls can establish runtime evidence."""
+    """Only successful executed paired controls can establish runtime evidence.
+
+    A static or NOT_RUN observation can add source context but never erases
+    successful runtime evidence. A later runtime result may still supersede it.
+    """
     if current not in {'candidate','source_supported','runtime_confirmed','rejected','inconclusive'}:
         raise ValidationError('invalid evidence state')
     validate_receipt(receipt)
     if _confirmed(receipt): return 'runtime_confirmed'
     if receipt['level']=='static' or receipt['status']=='NOT_RUN':
-        if current=='runtime_confirmed': return 'source_supported'
+        if current=='runtime_confirmed': return 'runtime_confirmed'
         checks=receipt.get('checks',{})
         if current=='candidate' and checks and all(v.get('checked') is True for v in checks.values()): return 'source_supported'
         return current

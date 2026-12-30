@@ -247,7 +247,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "a89c6aa0649def73f815bac662c679cb07a00b71b995addb53ad1b6d8313022a",
-      "destinationSha256": "3b52556034ef3f2870102c0374cea98a221cb4dcbb8b63d3e80adb7fc4704549"
+      "destinationSha256": "fed5958b863ee7dc8f438eb4b0b5788788e15d11ab8374ef6e6bfadbfa5ab854"
     },
     {
       "source": "skills/deep-security-scan/SKILL.md",
@@ -255,7 +255,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "d6aed0d9b47065a1384a96d0a45c843b0cda8ba48e3d2cbe96c65357c6e55ee3",
-      "destinationSha256": "3b52556034ef3f2870102c0374cea98a221cb4dcbb8b63d3e80adb7fc4704549"
+      "destinationSha256": "fed5958b863ee7dc8f438eb4b0b5788788e15d11ab8374ef6e6bfadbfa5ab854"
     },
     {
       "source": "skills/security-scan/SKILL.md",
@@ -263,7 +263,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "71e05d106aac8895aaa328c3ee868ae56ddc4763657c170ad6779e376f162eba",
-      "destinationSha256": "3b52556034ef3f2870102c0374cea98a221cb4dcbb8b63d3e80adb7fc4704549"
+      "destinationSha256": "fed5958b863ee7dc8f438eb4b0b5788788e15d11ab8374ef6e6bfadbfa5ab854"
     },
     {
       "source": "skills/security-diff-scan/SKILL.md",
@@ -295,7 +295,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "78de933caef1c8d971dab83fbb71877602a1197a52eaa7a59d6ff7bc399d0bc7",
-      "destinationSha256": "a5e6fecbbf10b585002f4a6e558e294542da101bff241fb7c9621d8c035eed76"
+      "destinationSha256": "cb5eb4c419707c19e65189fb36dd2427331d8e78caecc6e5cb84416db6b03a9d"
     },
     {
       "source": "skills/triage-finding/SKILL.md",
@@ -303,7 +303,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "70b0e771f286443ea32bbf466ad378b36f9123b4aa171ab02c6680fdbdb704f9",
-      "destinationSha256": "a5e6fecbbf10b585002f4a6e558e294542da101bff241fb7c9621d8c035eed76"
+      "destinationSha256": "cb5eb4c419707c19e65189fb36dd2427331d8e78caecc6e5cb84416db6b03a9d"
     },
     {
       "source": "skills/validation/SKILL.md",
@@ -311,7 +311,7 @@
       "license": "Apache-2.0",
       "modified": true,
       "sourceSha256": "3c4660f79b12a92728e6bb25027064c3a911d0960d39aeafc8fda9e42ce517a5",
-      "destinationSha256": "a5e6fecbbf10b585002f4a6e558e294542da101bff241fb7c9621d8c035eed76"
+      "destinationSha256": "cb5eb4c419707c19e65189fb36dd2427331d8e78caecc6e5cb84416db6b03a9d"
     },
     {
       "source": "references/static-finding-assessment.md",

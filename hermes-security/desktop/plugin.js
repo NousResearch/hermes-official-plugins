@@ -1030,7 +1030,7 @@ export function NewScan({ onClose, onStarted }) {
     [...items(repos.data).map(pathOf), ...items(clones.data).map((c) => c.path), cwd],
     projectFolders(useProjects().data))
   const known = offered.known
-  const [options, setOptions] = useState({ path: '', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: '' })
+  const [options, setOptions] = useState({ path: '', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: null })
   const [error, setError] = useState(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
@@ -1052,6 +1052,9 @@ export function NewScan({ onClose, onStarted }) {
   const groups = modelGroups(models.data)
   const routes = delegation.data || {}
   const routeChoices = list(routes.choices)
+  // A pick belongs to the backend it was made under: a model route and a profile can share a name.
+  const picked = options.delegate
+  const route = picked?.backend === routes.backend && routeChoices.some((c) => c.name === picked.name) ? picked.name : ''
   const start = async () => {
     setBusy(true)
     setError(null)
@@ -1064,7 +1067,7 @@ export function NewScan({ onClose, onStarted }) {
         ...(options.tests ? { allow_tests: true } : {}),
         ...(options.context.trim() ? { context: options.context.trim() } : {}),
         ...(model ? { model, provider } : currentModel ? { model: String(currentModel) } : {}),
-        ...(options.delegate && routes.installed ? { delegate: { backend: routes.backend, name: options.delegate } } : {})
+        ...(route ? { delegate: { backend: routes.backend, name: route } } : {})
       }
       // Only the snapshot is taken before the reply (the dependency check runs after), but a large tree
       // still takes a while to read, and giving up early leaves a scan with no session to run it.
@@ -1133,22 +1136,22 @@ export function NewScan({ onClose, onStarted }) {
             jsx('option', { value: JSON.stringify([g.slug, m]), children: m }, m)) }, g.slug))
         ] }),
         jsx('small', { children: models.error ? 'The model list could not be loaded, so the scan uses your default model.'
-          : routes.installed ? 'Runs the scan’s chat. Pick the subagents’ route below.' : 'Runs the scan’s chat. Subagents follow your delegation settings.' })
+          : routeChoices.length ? 'Runs the scan’s chat. Pick the subagents’ route below.' : 'Runs the scan’s chat. Subagents follow your delegation settings.' })
       ] }),
-      routes.installed
+      routeChoices.length
         ? jsxs('label', { className: 'hs-q', children: [
             jsx('span', { children: 'Subagents' }),
-            jsx(SelectField, { 'aria-label': 'Subagents', value: options.delegate, disabled: !routeChoices.length,
-              onChange: (e) => set('delegate')(e.target.value), children: [
-                jsx('option', { value: '', children: routes.default ? `Default (${routes.default})` : 'Let the agent choose' }, ''),
-                ...routeChoices.map((c) => jsx('option', { value: c.name,
-                  children: `${c.name}${c.detail ? ' · ' + c.detail : ''}${c.description ? ' — ' + c.description : ''}` }, c.name))
+            jsx(SelectField, { 'aria-label': 'Subagents', value: route,
+              onChange: (e) => set('delegate')(e.target.value ? { backend: routes.backend, name: e.target.value } : null), children: [
+                jsx('option', { value: '', children: 'Follow my delegation settings' }, ''),
+                ...routeChoices.map((c) => jsx('option', { value: c.name, children: c.name }, c.name))
               ] }),
-            jsx('small', { children: routeChoices.length
-              ? (routes.backend === 'profile_routes' ? 'Every reviewer runs as this Hermes profile.' : 'Every reviewer runs on this model route.')
-              : 'Turn on Model routes or Profile routes (hermes delegation config) to pick one here.' })
+            route ? jsx('small', { children: routes.backend === 'profile_routes' ? 'Every reviewer runs as this Hermes profile.' : 'Every reviewer runs on this model route.' }) : null,
+            routes.help ? jsx('small', { className: 'hs-help', style: { whiteSpace: 'pre-line' }, children: routes.help }) : null
           ] })
-        : null,
+        : routes.not_loaded
+          ? jsx('p', { className: 'hs-muted', children: 'Your subagent choices are not loaded. If they don’t appear shortly, check that the Advanced Delegation plugin is on in this profile.' })
+          : null,
       jsxs('label', { className: 'hs-q', children: [
         jsx('span', { children: 'Additional context' }),
         jsx('small', { children: 'Optional. What the app does, what worries you, where to look first.' }),

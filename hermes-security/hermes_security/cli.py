@@ -5,60 +5,49 @@ import argparse
 import json
 from pathlib import Path
 
-from .commands import (HelpRequested, JsonArgumentParser, UsageError,
-                       add_authorization_parser, authorize, bounded_int)
+from .commands import (AUTHORIZATION_COMMANDS, Arg, Command, HelpRequested, JsonArgumentParser, UsageError,
+                       add_commands, authorize, bounded_int)
 from .errors import SecurityError, ValidationError
 from .tools import MAX_INPUT_BYTES, encode_result, error_envelope, export_document
 
 
+_SCAN = Arg("--scan", "Scan ID", dest="scan_id", required=True)
+_FILE = Arg("--file", "JSON input file", required=True)
+_PAGE = (Arg("--limit", kind=int, parse=bounded_int(500), default=50),
+         Arg("--offset", kind=int, parse=bounded_int(2**63 - 1, 0), default=0))
+
+COMMANDS = {
+    "start": Command("Start a security scan of a local repository", (
+        Arg("--path", "Repository folder", required=True),
+        Arg("--mode", "standard = full codebase, diff = recent changes, deep = more thorough",
+            choices=("standard", "deep", "diff"), default="standard"),
+        Arg("--tests", "Run tests to confirm findings", dest="allow_tests", flag=True),
+        Arg("--context", "Optional extra context for the reviewer"),
+        Arg("--scope", "Only scan this folder/glob (repeatable)", repeat=True),
+        # Advanced/legacy options.
+        Arg("--safety-level", choices=("static", "local-safe", "active-authorized"), hidden=True),
+        Arg("--base", hidden=True), Arg("--head", hidden=True), Arg("--allow-local", flag=True, hidden=True))),
+    "get": Command("Read a scan or one of its sections", (_SCAN, Arg("--section"), *_PAGE)),
+    "submit": Command("Submit a worker result", (_SCAN, _FILE)),
+    "checkpoint": Command("Save review coverage", (_SCAN, _FILE)),
+    "validate": Command("Record validation receipts or run plans", (_SCAN, _FILE, Arg("--allow-local", flag=True))),
+    "chains": Command("Propose or record attack chains", (_SCAN, Arg("--explanations"))),
+    "finalize": Command("Seal a reviewed scan", (_SCAN,)),
+    "cancel": Command("Cancel an unfinished scan", (_SCAN,)),
+    "resume": Command("Resume a canceled scan", (_SCAN,)),
+    "export": Command("Export a sealed scan", (
+        _SCAN, Arg("--format", dest="fmt", choices=("md", "sarif", "json", "csv"), required=True), Arg("--out"))),
+    "list": Command("List scans", (Arg("--q"), Arg("--status"), Arg("--repo-key"), *_PAGE)),
+    **AUTHORIZATION_COMMANDS,
+    "data-dir": Command("Print where scans are stored"),
+}
+
+
 def get_service():
-    from .plugin import get_service as resolve_service
-    return resolve_service()
-
-
-def setup_parser(parser):
-    """Configure a standalone or ctx.register_cli_command argparse parser."""
-    subs = parser.add_subparsers(dest="security_command", required=True,
-                                parser_class=(JsonArgumentParser if isinstance(parser, JsonArgumentParser)
-                                              else argparse.ArgumentParser))
-    start = subs.add_parser("start", help="Start a security scan of a local repository")
-    start.add_argument("--path", required=True)
-    start.add_argument("--mode", choices=["standard", "deep", "diff"], default="standard",
-                       help="standard = full codebase, diff = recent changes, deep = more thorough")
-    start.add_argument("--tests", dest="allow_tests", action="store_true", help="Run tests to confirm findings")
-    start.add_argument("--context", help="Optional extra context for the reviewer")
-    start.add_argument("--scope", action="append", help="Only scan this folder/glob (repeatable)")
-    # Advanced/legacy options.
-    start.add_argument("--safety-level", choices=["static", "local-safe", "active-authorized"], default=None, help=argparse.SUPPRESS)
-    start.add_argument("--base", help=argparse.SUPPRESS)
-    start.add_argument("--head", help=argparse.SUPPRESS)
-    start.add_argument("--allow-local", action="store_true", help=argparse.SUPPRESS)
-    for command in ("get", "submit", "checkpoint", "validate", "chains", "finalize", "cancel", "resume", "export"):
-        p = subs.add_parser(command)
-        p.add_argument("--scan", dest="scan_id", required=True)
-        if command in {"submit", "checkpoint", "validate"}:
-            p.add_argument("--file", required=True)
-        if command == "get":
-            p.add_argument("--section")
-            _pagination(p)
-        elif command == "validate":
-            p.add_argument("--allow-local", action="store_true")
-        elif command == "chains":
-            p.add_argument("--explanations")
-        elif command == "export":
-            p.add_argument("--format", dest="fmt", choices=["md", "sarif", "json", "csv"], required=True)
-            p.add_argument("--out")
-    listing = subs.add_parser("list")
-    for name in ("q", "status", "repo-key"):
-        listing.add_argument("--" + name)
-    _pagination(listing)
-    add_authorization_parser(subs)
-    subs.add_parser("data-dir")
-
-
-def _pagination(parser):
-    parser.add_argument("--limit", type=bounded_int(500), default=50)
-    parser.add_argument("--offset", type=bounded_int(2**63 - 1, 0), default=0)
+    """The store of the profile HERMES_HOME names, for ``python -m hermes_security``."""
+    from .config import resolve_data_dir
+    from .service import SecurityService
+    return SecurityService(resolve_data_dir())
 
 
 def read_json_file(filename):
@@ -96,11 +85,11 @@ def _object(value, allowed=None):
     return value
 
 
-def _execute(args, service_factory):
+def _execute(args, service_factory, services):
     command = args.security_command
     if command == "data-dir":
         from .config import resolve_data_dir
-        return {"data_dir": str(resolve_data_dir())}
+        return {"data_dir": str(resolve_data_dir(services))}
     # Read and check files before constructing a service or making any mutation.
     payload = read_json_file(args.file) if command in {"submit", "checkpoint", "validate"} else None
     if command == "submit":
@@ -167,27 +156,31 @@ def _execute(args, service_factory):
     raise UsageError("Unknown security command")
 
 
-def run_namespace(args, service_factory=None):
-    """Execute a parsed CLI invocation and print exactly one JSON envelope."""
+def _attempt(run):
+    """One JSON envelope and its exit status: 0 success, 2 usage, 3 domain, 1 internal."""
     try:
-        result = _execute(args, service_factory or get_service)
-        print(encode_result(result, cap=False))
-        return 0
+        return encode_result(run(), cap=False), 0
     except Exception as exc:
-        print(json.dumps(error_envelope(exc)))
-        return 2 if isinstance(exc, UsageError) else 3 if isinstance(exc, SecurityError) else 1
+        return json.dumps(error_envelope(exc)), 2 if isinstance(exc, UsageError) else 3 if isinstance(exc, SecurityError) else 1
+
+
+def run(name, values, service_factory, services):
+    """``hermes security-review <name>`` with the values Hermes parsed."""
+    return _attempt(lambda: _execute(COMMANDS[name].namespace(name, values), service_factory, services))
 
 
 def main(argv=None):
     """Standalone entry point; exit 0 success, 2 usage, 3 domain, 1 internal."""
     parser = JsonArgumentParser(prog="python -m hermes_security")
-    setup_parser(parser)
-    try:
-        args = parser.parse_args(argv)
-    except HelpRequested as exc:
-        print(encode_result({"help": exc.text}, cap=False))
-        return 0
-    except UsageError as exc:
-        print(json.dumps(error_envelope(exc)))
-        return 2
-    return run_namespace(args)
+    add_commands(parser.add_subparsers(dest="security_command", required=True), COMMANDS)
+
+    def execute():
+        try:
+            args = parser.parse_args(argv)
+        except HelpRequested as exc:
+            return {"help": exc.text}
+        return _execute(args, get_service, None)
+
+    text, status = _attempt(execute)
+    print(text)
+    return status

@@ -3,8 +3,8 @@ import time
 
 import pytest
 
-from hermes_security import tools
 from hermes_security.errors import ValidationError
+from hermes_security.plugin import plugin
 from hermes_security.service import SecurityService
 from test_end_to_end_static import worker
 
@@ -80,5 +80,6 @@ def test_a_workbench_scan_keeps_planner_4_after_its_background_inventory(tmp_pat
 
 
 def test_the_start_tool_defaults_to_planner_4():
-    field = tools._SCHEMAS['security_scan_start']['parameters']['properties']['planner']
+    schema = next(tool.schema for tool in plugin.tools if tool.name == 'security_scan_start')
+    field = schema['parameters']['properties']['planner']
     assert field['enum'] == [3, 4] and field['default'] == 4

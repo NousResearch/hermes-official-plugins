@@ -1,9 +1,11 @@
 """Host-authenticated, profile-local workbench API with explicit user consent.
 
-Hermes imports this file standalone and supplies /api/plugins/hermes-security.
+Hermes imports this file standalone, calls ``dashboard_backend.build_router`` once and
+serves the routes under /api/plugins/hermes-security for every profile that enables the plugin.
 Load only our sibling package by path; never depend on cwd or mutate sys.path.
 """
-import hashlib
+from __future__ import annotations
+
 import importlib
 import importlib.util
 import json
@@ -14,37 +16,56 @@ import sys
 import threading
 import logging
 import traceback
+import uuid
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Body, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 
-_PACKAGE_PATH = Path(__file__).resolve().parents[1] / 'hermes_security'
-_PACKAGE_NAME = '_hermes_security_dashboard_' + hashlib.sha256(str(_PACKAGE_PATH).encode()).hexdigest()[:16]
-if _PACKAGE_NAME not in sys.modules:
-    _spec = importlib.util.spec_from_file_location(_PACKAGE_NAME, _PACKAGE_PATH / '__init__.py', submodule_search_locations=[str(_PACKAGE_PATH)])
-    if _spec is None or _spec.loader is None:
-        raise ImportError('Security package unavailable')
-    _package = importlib.util.module_from_spec(_spec)
-    sys.modules[_PACKAGE_NAME] = _package
-    try:
-        _spec.loader.exec_module(_package)
-    except Exception:
-        sys.modules.pop(_PACKAGE_NAME, None)
-        raise
-SecurityService = importlib.import_module('.service', _PACKAGE_NAME).SecurityService
-resolve_data_dir = importlib.import_module('.config', _PACKAGE_NAME).resolve_data_dir
-SecurityError = importlib.import_module('.errors', _PACKAGE_NAME).SecurityError
-ValidationError = importlib.import_module('.errors', _PACKAGE_NAME).ValidationError
-TargetRefused = importlib.import_module('.errors', _PACKAGE_NAME).TargetRefused
-redact_secrets = importlib.import_module('.target', _PACKAGE_NAME).redact_secrets
+if TYPE_CHECKING:
+    from hermes_sdk.services import DashboardServices
 
+_PACKAGE_PATH = Path(__file__).resolve().parents[1] / 'hermes_security'
+# Unique per import: Hermes imports this file again when the plugin is updated while it runs, and a name
+# that was already in sys.modules would bind the new routes to the previous version's code. That version
+# keeps its own modules, which its running requests and background threads may still use.
+_PACKAGE_NAME = '_hermes_security_dashboard_' + uuid.uuid4().hex[:16]
+
+
+def _import_package():
+    """Everything the routes use, imported now: after an update the files on disk are another version's."""
+    spec = importlib.util.spec_from_file_location(_PACKAGE_NAME, _PACKAGE_PATH / '__init__.py', submodule_search_locations=[str(_PACKAGE_PATH)])
+    if spec is None or spec.loader is None:
+        raise ImportError('Security package unavailable')
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[_PACKAGE_NAME] = package
+    try:
+        spec.loader.exec_module(package)
+        return [importlib.import_module(name, _PACKAGE_NAME)
+                for name in ('.service', '.config', '.errors', '.target', '.commands', '.target.clone',
+                             *(('._win32', '._winproc') if sys.platform == 'win32' else ()))]
+    except BaseException:
+        for name in list(sys.modules):
+            if name == _PACKAGE_NAME or name.startswith(_PACKAGE_NAME + '.'):
+                sys.modules.pop(name, None)
+        raise
+
+
+_service, _config, _errors, _target, _commands, _clone, *_ = _import_package()
+SecurityService = _service.SecurityService
+resolve_data_dir = _config.resolve_data_dir
+SecurityError, ValidationError, TargetRefused = _errors.SecurityError, _errors.ValidationError, _errors.TargetRefused
+redact_secrets = _target.redact_secrets
+CloneError = _clone.CloneError
+
+# Set by build_router. Its ``services`` belong to the profile of the current request.
+_dashboard: DashboardServices | None = None
 _services = {}
 _services_lock = threading.Lock()
 _log = logging.getLogger('hermes_security.dashboard')
 MAX_JSON_BYTES = 2 * 1024 * 1024
-ADVANCED_DELEGATION = 'advanced-delegation'
 _ERRORS = {
     'invalid_input': (400, 'Invalid request.'),
     'not_found': (404, 'Requested record was not found.'),
@@ -57,14 +78,19 @@ _ERRORS = {
 _REFUSED_TARGET = (400, 'The selected folder cannot be scanned.')
 
 
+def _host():
+    if _dashboard is None:
+        raise RuntimeError('The dashboard routes are not mounted')
+    return _dashboard.services
+
+
 def get_service():
     """Resolve on every request: a cached service must not cross profile homes."""
-    directory = resolve_data_dir().resolve()
+    host = _host()
+    directory = resolve_data_dir(host).resolve()
     with _services_lock:
         if directory not in _services:
-            home = directory.parent.parent
-            profile = home.name if home.parent.name == 'profiles' else 'default'
-            _services[directory] = SecurityService(directory, profile=profile)
+            _services[directory] = SecurityService(directory, profile=host.profile)
         return _services[directory]
 
 
@@ -124,88 +150,73 @@ class SecurityRoute(APIRoute):
         return safe_handler
 
 
-router = APIRouter(route_class=SecurityRoute)
+_routes = APIRouter(route_class=SecurityRoute)
 
 
 def _broadcast(event, payload):
     try:
-        from hermes_cli.plugin_events import broadcast_plugin_event
-        broadcast_plugin_event('hermes-security', event, payload)
+        _host().events.emit(event, payload)
     except Exception:
         pass  # Optional delivery must never roll back an accepted action.
 
 
-@router.get('/health')
+@_routes.get('/health')
 def health():
     return {'ok': True, 'plugin': 'hermes-security'}
 
 
-@router.get('/summary')
+@_routes.get('/summary')
 def summary():
     return get_service().summary()
 
 
-@router.get('/scans')
+@_routes.get('/scans')
 def scans(q: str | None = None, status: str | None = None, mode: str | None = None, repo: str | None = None,
           limit: int = Query(50, ge=0, le=100), offset: int = Query(0, ge=0)):
     return get_service().workbench_scans(q=q, status=status, mode=mode, repo_key=repo, limit=limit, offset=offset)
 
 
 def _delegation_info():
-    """Subagent routes the user may pick for a scan, from the official advanced-delegation plugin.
+    """The routes a scan's reviewers can be given, as the model is offered them, for the start form.
 
-    Only the routes of the profile's active delegation mode are offered: delegate_task's per-task
-    parameter follows config.yaml, so a route of the other mode could not be passed anyway.
+    ``not_loaded``: the profile uses a routes backend that no loaded plugin provides. Hermes before
+    ``task_choices`` cannot say what the routes are, so it offers none and reports nothing.
     """
-    info = {'installed': False, 'backend': 'default', 'available': False, 'choices': [], 'default': None}
-    try:
-        from agent.delegation_backends import list_backends
-        from hermes_cli.config import load_config_readonly
-    except ImportError:
-        return info
-    config = load_config_readonly()
-    config = config if isinstance(config, dict) else {}
-    # The dashboard process may never load plugins, so its backend registry can be empty. Use it
-    # when it knows the backend; otherwise trust the profile's plugins.enabled list. Core still
-    # fails closed at delegate_task time if the backend cannot run.
-    backends = {b.name: b for b in list_backends()}
-    plugins = config.get('plugins') if isinstance(config.get('plugins'), dict) else {}
-    enabled = set(plugins.get('enabled') or []) - set(plugins.get('disabled') or [])
-    info['installed'] = bool({'model_map', 'profile_routes'} & backends.keys()) or ADVANCED_DELEGATION in enabled
-    delegation = config.get('delegation') if isinstance(config.get('delegation'), dict) else {}
-    backend = str(delegation.get('backend') or 'default').strip().lower() or 'default'
-    block = (delegation.get('backends') or {}).get(backend) or {}
-    available = backends[backend].available if backend in backends else (
-        info['installed'] and backend in ('model_map', 'profile_routes'))
-    info.update(backend=backend, available=bool(available))
-    rows = block.get('options') if backend == 'model_map' else block.get('profiles') if backend == 'profile_routes' else None
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, dict) and isinstance(row.get('name'), str) and row['name'].strip():
-            # Never return api_key or other route secrets: names, descriptions and the model only.
-            detail = '/'.join(str(row[k]) for k in ('provider', 'model') if isinstance(row.get(k), str) and row[k])
-            info['choices'].append({'name': row['name'].strip(), 'description': str(row.get('description') or ''), 'detail': detail})
-    info['default'] = block.get('default') if isinstance(block.get('default'), str) else None
-    return info
+    backends = _host().backends
+    params = SecurityService.DELEGATE_PARAMS
+    backend = backends.selected('delegation')
+    known = {b.name: b for b in backends.list('delegation')}
+    if backend in params and backend not in known:
+        # On a profile this process has not served yet, the first listing loads its plugins but still misses them.
+        known = {b.name: b for b in backends.list('delegation')}
+    offered = backend in params and hasattr(backends, 'task_choices')
+    field = next((c for c in backends.task_choices() if c.parameter == params[backend][0]), None) if offered else None
+    # ``detail`` and ``default`` stay empty: Hermes never tells a plugin another plugin's settings.
+    return {'installed': any(name in known for name in params), 'backend': backend,
+            'available': backend in known and known[backend].available,
+            'choices': [{'name': name, 'description': '', 'detail': ''} for name in field.values] if field else [],
+            'default': None, 'help': field.description if field else '',
+            'not_loaded': offered and backend not in known}
 
 
-@router.get('/delegation')
+@_routes.get('/delegation')
 def delegation():
     return _delegation_info()
 
 
-@router.get('/owner')
+@_routes.get('/owner')
 def owner():
     """The Hermes profile whose plugin store holds these scans: the agent that runs and fixes them.
     Chats are created on this profile explicitly; an omitted profile lands on the socket's launch profile."""
     return {'profile': get_service().profile}
 
 
-@router.post('/scans')
+@_routes.post('/scans')
 def start_scan(body: dict = Body(...)):
     service = get_service()
     opts = dict(body)
     if opts.get('delegate') is not None:
-        # Re-check against config.yaml: a route deleted since the page loaded must not reach the agent.
+        # Only a route offered right now may reach the agent; it can be gone since the form loaded.
         info, chosen = _delegation_info(), opts['delegate']
         if (not isinstance(chosen, dict) or not info['installed'] or chosen.get('backend') != info['backend'] or
                 chosen.get('name') not in {c['name'] for c in info['choices']}):
@@ -233,12 +244,12 @@ def _level_error(level):
     return JSONResponse({'error': {'code': 'policy_denied', 'message': 'This action requires a scan created for ' + ('testing on this computer.' if level == 'local-safe' else 'testing a running app.')}}, status_code=403)
 
 
-@router.get('/scans/{scan_id}/grants')
+@_routes.get('/scans/{scan_id}/grants')
 def grants(scan_id: str):
     return get_service().list_grants(scan_id)
 
 
-@router.post('/scans/{scan_id}/authorize-validation')
+@_routes.post('/scans/{scan_id}/authorize-validation')
 def authorize_validation(scan_id: str, body: dict = Body(...)):
     if body.get('confirm') != scan_id:
         return _consent_error()
@@ -249,10 +260,9 @@ def authorize_validation(scan_id: str, body: dict = Body(...)):
     if type(minutes) is not int or not 1 <= minutes <= 240 or type(cap) is not int or not 1 <= cap <= 200:
         raise ValidationError('invalid grant limits')
     # Share CLI origin syntax: do not silently discard paths or credentials.
-    commands = importlib.import_module('.commands', _PACKAGE_NAME)
     try:
-        origin = commands._origin(body.get('origin'))
-    except (ValueError, TypeError, AttributeError, commands.argparse.ArgumentTypeError):
+        origin = _commands._origin(body.get('origin'))
+    except (ValueError, TypeError, AttributeError, _commands.argparse.ArgumentTypeError):
         raise ValidationError('invalid origin') from None
     grant = service.mint_grant(scan_id, origins=[origin], actions=['http-probe'],
                               expires_in_s=minutes * 60, max_requests=cap, created_by='dashboard')
@@ -260,7 +270,7 @@ def authorize_validation(scan_id: str, body: dict = Body(...)):
     return service.store.get_grant(grant['grantId'])
 
 
-@router.post('/scans/{scan_id}/grants/{grant_id}/revoke')
+@_routes.post('/scans/{scan_id}/grants/{grant_id}/revoke')
 def revoke_grant(scan_id: str, grant_id: str, body: dict = Body(...)):
     if body.get('confirm') != scan_id:
         return _consent_error()
@@ -274,7 +284,7 @@ def revoke_grant(scan_id: str, grant_id: str, body: dict = Body(...)):
     return service.store.get_grant(grant_id)
 
 
-@router.post('/scans/{scan_id}/run-validation')
+@_routes.post('/scans/{scan_id}/run-validation')
 def run_validation(scan_id: str, body: dict = Body(...)):
     if body.get('confirm') != scan_id:
         return _consent_error()
@@ -291,13 +301,13 @@ def run_validation(scan_id: str, body: dict = Body(...)):
     return {'scanId': scan_id, 'receipts': [recorded[r['receiptId']] for r in result['receipts']]}
 
 
-@router.get('/scans/{scan_id}')
+@_routes.get('/scans/{scan_id}')
 def scan(scan_id: str, section: str | None = None,
          limit: int = Query(50, ge=0, le=100), offset: int = Query(0, ge=0)):
     return get_service().get_scan(scan_id, section=section, limit=limit, offset=offset)
 
 
-@router.post('/scans/{scan_id}/cancel')
+@_routes.post('/scans/{scan_id}/cancel')
 def cancel(scan_id: str):
     service = get_service()
     service.cancel(scan_id)
@@ -306,7 +316,7 @@ def cancel(scan_id: str):
     return result
 
 
-@router.post('/scans/{scan_id}/resume')
+@_routes.post('/scans/{scan_id}/resume')
 def resume(scan_id: str):
     service = get_service()
     service.resume(scan_id)
@@ -315,7 +325,7 @@ def resume(scan_id: str):
     return result
 
 
-@router.post('/scans/{scan_id}/delete')
+@_routes.post('/scans/{scan_id}/delete')
 def delete_scan(scan_id: str, body: dict = Body(...)):
     if body.get('confirm') != scan_id or set(body) != {'confirm'}:
         return _consent_error()
@@ -324,7 +334,7 @@ def delete_scan(scan_id: str, body: dict = Body(...)):
     return result
 
 
-@router.post('/scans/bulk-delete')
+@_routes.post('/scans/bulk-delete')
 def bulk_delete_scans(body: dict = Body(...)):
     """Delete several scans, each through the single-delete path.
 
@@ -343,12 +353,11 @@ def bulk_delete_scans(body: dict = Body(...)):
     return result
 
 
-@router.post('/clone')
+@_routes.post('/clone')
 def clone(body: dict = Body(...)):
     """Clone a repository URL into the profile (or update an earlier clone) for scanning."""
     if set(body) != {'url'}:
         raise ValidationError('url is required')
-    CloneError = importlib.import_module('.target.clone', _PACKAGE_NAME).CloneError
     try:
         return get_service().clone_repository(body['url'])
     except CloneError as exc:
@@ -356,12 +365,12 @@ def clone(body: dict = Body(...)):
         return JSONResponse({'error': {'code': 'clone_failed', 'message': str(exc)}}, status_code=400)
 
 
-@router.get('/clones')
+@_routes.get('/clones')
 def clones():
     return get_service().list_clones()
 
 
-@router.post('/scans/{scan_id}/session')
+@_routes.post('/scans/{scan_id}/session')
 def link_session(scan_id: str, body: dict = Body(...)):
     if set(body) - {'sessionId', 'storedSessionId'} or not isinstance(body.get('sessionId'), str):
         raise ValidationError('sessionId is required')
@@ -370,7 +379,7 @@ def link_session(scan_id: str, body: dict = Body(...)):
     return result
 
 
-@router.get('/folders')
+@_routes.get('/folders')
 def folders(path: str = Query(..., min_length=1, max_length=4096)):
     """Top-level folders of a repository, for the "Scan area" picker."""
     root = Path(path).expanduser()
@@ -385,7 +394,7 @@ def folders(path: str = Query(..., min_length=1, max_length=4096)):
     return {'root': str(root.resolve()), 'items': names[:500]}
 
 
-@router.get('/browse')
+@_routes.get('/browse')
 def browse(path: str | None = Query(None, min_length=1, max_length=4096)):
     """Subfolders of one folder on the gateway's machine, for the repository picker."""
     root = Path(path).expanduser() if path else Path.home()
@@ -413,17 +422,17 @@ def browse(path: str | None = Query(None, min_length=1, max_length=4096)):
             'items': items[:1000], 'truncated': len(items) > 1000}
 
 
-@router.get('/scans/{scan_id}/activity')
+@_routes.get('/scans/{scan_id}/activity')
 def activity(scan_id: str, after_id: int = Query(0, ge=0), limit: int = Query(200, ge=0, le=500)):
     return get_service().activity(scan_id, after_id=after_id, limit=limit)
 
 
-@router.get('/scans/{scan_id}/coverage')
+@_routes.get('/scans/{scan_id}/coverage')
 def coverage(scan_id: str):
     return get_service().coverage_view(scan_id)
 
 
-@router.get('/findings')
+@_routes.get('/findings')
 def findings(q: str | None = None, status: str | None = None, severity: str | None = None,
              evidenceState: str | None = None, validationLevel: str | None = None,
              repo: str | None = None, folder: str | None = None, owasp: str | None = None,
@@ -433,7 +442,7 @@ def findings(q: str | None = None, status: str | None = None, severity: str | No
         owasp=owasp, chained=chained, limit=limit, offset=offset)
 
 
-@router.post('/findings/bulk-triage')
+@_routes.post('/findings/bulk-triage')
 def bulk_triage(body: dict = Body(...)):
     """One triage state and note for several findings, applied as separate writes.
 
@@ -448,17 +457,17 @@ def bulk_triage(body: dict = Body(...)):
     return result
 
 
-@router.get('/finding-folders')
+@_routes.get('/finding-folders')
 def finding_folders(repo: str | None = None):
     return get_service().finding_folders(repo_key=repo)
 
 
-@router.get('/findings/{finding_id}')
+@_routes.get('/findings/{finding_id}')
 def finding(finding_id: str):
     return get_service().get_finding(finding_id)
 
 
-@router.post('/findings/{finding_id}/triage')
+@_routes.post('/findings/{finding_id}/triage')
 def triage(finding_id: str, body: dict = Body(...)):
     if set(body) - {'state', 'note'} or 'state' not in body:
         raise ValidationError('invalid triage body')
@@ -469,17 +478,17 @@ def triage(finding_id: str, body: dict = Body(...)):
     return result
 
 
-@router.get('/findings/{finding_id}/patch')
+@_routes.get('/findings/{finding_id}/patch')
 def patch(finding_id: str):
     return get_service().patch_preview(finding_id)
 
 
-@router.get('/repositories')
+@_routes.get('/repositories')
 def repositories(limit: int = Query(50, ge=0, le=100), offset: int = Query(0, ge=0)):
     return get_service().list_repositories(limit=limit, offset=offset)
 
 
-@router.get('/exports/{scan_id}/{format}')
+@_routes.get('/exports/{scan_id}/{format}')
 def export(scan_id: str, format: str, download: bool = False):
     if format not in {'md', 'sarif', 'json', 'csv'}:
         raise ValidationError('unsupported export format')
@@ -489,3 +498,15 @@ def export(scan_id: str, format: str, download: bool = False):
         return result
     return Response(result['content'], media_type=result['contentType'],
                     headers={'Content-Disposition': 'attachment; filename="' + result['filename'] + '"'})
+
+
+class Dashboard:
+    """Hermes builds the routes once per import of this file."""
+
+    def build_router(self, services: DashboardServices) -> APIRouter:
+        global _dashboard
+        _dashboard = services
+        return _routes
+
+
+dashboard_backend = Dashboard()

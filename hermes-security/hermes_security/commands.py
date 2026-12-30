@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .errors import ValidationError
@@ -72,15 +74,86 @@ def _origin(text):
     return text  # Preserve the supplied token; no silent origin repair.
 
 
-def add_authorization_parser(subparsers):
-    parser = subparsers.add_parser("authorize-validation", help="Let a scan test your running app (default: 1 hour, 200 requests)")
-    parser.add_argument("scan_id")
-    parser.add_argument("origin", type=_origin)
-    parser.add_argument("--actions", type=_actions, default=["http-probe"])
-    parser.add_argument("--minutes", type=bounded_int(240), default=60)
-    parser.add_argument("--max-requests", type=bounded_int(200), default=200)
-    revoke = subparsers.add_parser("revoke", help="Revoke a validation grant")
-    revoke.add_argument("grant_id")
+@dataclass(frozen=True)
+class Arg:
+    """One command argument, for the argparse parsers here and for the ``hermes security-review`` declaration.
+
+    ``kind`` is the value's type and ``parse`` an optional stricter check that runs after it.
+    """
+    name: str
+    help: str = ""
+    dest: str = ""
+    kind: type = str
+    parse: Callable | None = None
+    choices: tuple = ()
+    default: object = None
+    required: bool = False
+    flag: bool = False
+    repeat: bool = False
+    hidden: bool = False
+
+    @property
+    def is_option(self):
+        return self.name.startswith("--")
+
+    @property
+    def key(self):
+        """The name the commands read this value under."""
+        return self.dest or self.name.removeprefix("--").replace("-", "_")
+
+    def add_to(self, parser):
+        options: dict = {"help": argparse.SUPPRESS if self.hidden else self.help or None}
+        if self.is_option:
+            options["dest"] = self.key
+        if self.flag:
+            options["action"] = "store_true"
+        else:
+            options.update(type=self.parse or self.kind, default=self.default)
+            if self.is_option:
+                options["required"] = self.required
+            if self.choices:
+                options["choices"] = self.choices
+            if self.repeat:
+                options["action"] = "append"
+        parser.add_argument(self.name, **options)
+
+
+@dataclass(frozen=True)
+class Command:
+    help: str
+    args: tuple[Arg, ...] = ()
+
+    def namespace(self, name, values):
+        """Values Hermes parsed for ``hermes security-review``, checked the way argparse checks the others."""
+        found = argparse.Namespace(security_command=name)
+        for arg in self.args:
+            value = values.get(arg.name.removeprefix("--").replace("-", "_"))
+            if value is None and arg.required:
+                raise UsageError(f"{arg.name} is required")
+            if value is not None and arg.parse is not None:
+                try:
+                    value = arg.parse(value)
+                except argparse.ArgumentTypeError as exc:
+                    raise UsageError(f"{arg.name}: {exc}") from None
+            setattr(found, arg.key, list(value) if arg.repeat and value is not None else value)
+        return found
+
+
+AUTHORIZATION_COMMANDS = {
+    "authorize-validation": Command("Let a scan test your running app (default: 1 hour, 200 requests)", (
+        Arg("scan_id"), Arg("origin", parse=_origin),
+        Arg("--actions", parse=_actions, default="http-probe"),
+        Arg("--minutes", kind=int, parse=bounded_int(240), default=60),
+        Arg("--max-requests", kind=int, parse=bounded_int(200), default=200))),
+    "revoke": Command("Revoke a validation grant", (Arg("grant_id"),)),
+}
+
+
+def add_commands(subparsers, commands):
+    for name, command in commands.items():
+        parser = subparsers.add_parser(name, help=command.help)
+        for arg in command.args:
+            arg.add_to(parser)
 
 
 def authorize(service, args):
@@ -98,7 +171,7 @@ def make_command(get_service):
             subs = parser.add_subparsers(dest="command", required=True)
             subs.add_parser("help", add_help=False)
             subs.add_parser("status", add_help=False)
-            add_authorization_parser(subs)
+            add_commands(subs, AUTHORIZATION_COMMANDS)
             try:
                 tokens = shlex.split(raw_args)
             except ValueError:

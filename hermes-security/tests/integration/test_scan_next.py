@@ -2,7 +2,9 @@
 import json
 
 from hermes_security import tools
+from hermes_security.plugin import plugin
 from hermes_security.service import SecurityService
+from tests.plugin_host import tool_handler
 from test_end_to_end_static import candidate_for, worker
 
 
@@ -53,9 +55,10 @@ def test_canceled_scan_is_blocked_and_resume_reopens_it(tmp_path):
 
 def test_next_is_reachable_through_the_get_tool_under_the_cap(tmp_path):
     _, service, plan = start(tmp_path)
-    handler = tools.make_handler('security_scan_get', lambda: service)
+    handler = tool_handler(service, 'security_scan_get')
     raw = handler({'scan_id': plan['scanId'], 'section': 'next'})
     assert len(raw) < tools.MAX_RESULT_CHARS
     body = json.loads(raw)
     assert body['ok'] and body['result']['step'] == 'dispatch'
-    assert 'next' in tools._SCHEMAS['security_scan_get']['parameters']['properties']['section']['description']
+    schema = next(t.schema for t in plugin.tools if t.name == 'security_scan_get')
+    assert 'next' in schema['parameters']['properties']['section']['description']

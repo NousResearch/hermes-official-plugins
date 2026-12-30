@@ -439,6 +439,12 @@ that authentication. Body confirmation guards accidental requests; knowing a sca
 ID is not authentication. No new agent tools are registered. `tools.py` continues
 to pass `user_authorized=False` for validation regardless of scan options.
 
+When the plugin is updated while Hermes runs, the host imports `dashboard/plugin_api.py` again. Each import loads
+`hermes_security` under its own `_hermes_security_dashboard_<unique>` name, so the routes run the code they came with,
+and imports every module a route needs right away, because the files on disk belong to the new version from then on.
+The previous copy stays in memory for requests and background checks that are still running. The host only imports the
+file again when something under `dashboard/` changed; the version in `dashboard/manifest.json` makes every release do so.
+
 - `POST /scans`: accepts service options plus `safetyLevel` (alias of
   `safety_level`, reject both together). To opt into `local-safe`, require literal
   `allowLocalValidation: true` and `confirm: "local-safe"`; missing/mismatched

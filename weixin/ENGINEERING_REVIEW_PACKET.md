@@ -16,10 +16,10 @@ The required invariants are:
 ## Base and code head
 
 - Base: `33c891aec59b045d53af2ac72910421b17b1d489` (`upstream/main`).
-- Reviewed code head: `f976e697bdf7b83d99179757a7692e25e7443b19`.
+- Reviewed adapter head: `f976e697bdf7b83d99179757a7692e25e7443b19`. Its changes are limited to `adapter.py`; later test and documentation commits leave the adapter byte-identical.
 - Branch: `fix/weixin-group-approval-authorization`.
 
-The code-head commit changes only `adapter.py` and `tests/test_weixin_plaintext_approval_replies.py`. The gate is placed at the adapter trust boundary, before persistent or approval-related work. The alternative `dm_approved OR sender_authorized` was rejected because ordinary group admission already makes `dm_approved=True`, so it cannot close the bypass.
+The adapter-head commit changes only `adapter.py` and `tests/test_weixin_plaintext_approval_replies.py`. The gate is placed at the adapter trust boundary, before persistent or approval-related work. The alternative `dm_approved OR sender_authorized` was rejected because ordinary group admission already makes `dm_approved=True`, so it cannot close the bypass.
 
 ## Verification
 
@@ -28,8 +28,9 @@ All target-controlled tests ran inside `bwrap` with no external network, read-on
 | Check | Status | Evidence |
 |---|---|---|
 | Unpatched reproduction | PASS (failed as required) | Excluded sender reached `handle_message` once; patched behavior must reject it |
-| Focused approval suite | PASS | 7 passed: denied/unknown/error rejection, no-check compatibility, and authorized-member approval |
-| Complete Weixin suite | PASS | 303 passed, 3 skipped after final edits and mutation restoration |
+| Focused approval suite | PASS | 8 passed: production global-allowlist rejection/acceptance, denied/unknown/error rejection, no-check compatibility, and authorized-member approval |
+| Complete Weixin suite | PASS | 304 passed, 3 skipped after final edits and mutation restoration |
+| Production red/green proof | PASS | `GATEWAY_ALLOWED_USERS=allowed-member` uses the real `runner._make_adapter_auth_check`; without the gate, `excluded-member` reached `handle_message` once despite the callback returning `False`; restored gate rejects it |
 | Targeted mutation check | PASS (failed as required) | `is not True` changed to `is False`; unknown/error cases failed and were restored. This is a focused mutation, not a full `mutmut` score |
 | Admission validator | PASS | `validate_plugin_dir(Path("weixin"))`: all manifest, isolated `register()`, declaration, and security-scan checks passed |
 | Python syntax | PASS | Both changed files compiled in memory |
@@ -44,7 +45,7 @@ The admission validator retains its existing private-core-import warning; it int
 - **Authorization bypass:** group-chat admission was incorrectly used as sender authorization for final dispatch. Fixed at the adapter boundary before side effects.
 - **Fail-closed behavior:** denied, unknown, and failed authorization results all reject. Explicitly covered by the new parameterized tests.
 - **Compatibility:** the no-check legacy group path and permitted plaintext approvals are retained.
-- **Independent reviewer:** pending. Two reviewer-role attempts returned no findings before being stopped; a standard independent audit is in progress. Its verdict and any findings must be resolved before merge; this packet does not represent review as complete.
+- **Independent reassessment: Ready, no Critical/Important findings in the sender-restricted scope.** The reviewer checked `f976697` against `33c891ae` and the production-wired test, distinguishing intentional room-only member approval from the actual global sender-allowlist bypass. The gate rejects every non-literal-`True` result before side effects while retaining no-check and DM behavior. The reviewer did not execute tests and incorporated the red/green execution results above.
 
 ## Recovery
 

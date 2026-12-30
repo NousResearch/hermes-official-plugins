@@ -518,8 +518,10 @@ def _filter_and_summarize(
                 # area assigned): keep the name/attribute match so nothing main found
                 # disappears.
                 attrs = s.get("attributes", {})
+                # A sensor's custom area attribute can be a measurement, not a room.
+                area_attr = attrs.get("area")
                 return (area_lower in (attrs.get("friendly_name", "") or "").lower()
-                        or area_lower in (attrs.get("area", "") or "").lower())
+                        or (isinstance(area_attr, str) and area_lower in area_attr.lower()))
 
             states = [s for s in states if _in_area(s)]
         if name:

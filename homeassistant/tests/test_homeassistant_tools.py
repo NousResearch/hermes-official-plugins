@@ -770,6 +770,21 @@ class TestTargetedEntityIdFilter:
 
 
 class TestNameAreaFilter:
+    def test_area_search_ignores_numeric_sensor_area(self, monkeypatch):
+        _reset_filter_mirrors(monkeypatch)
+        # A REST sensor can import a measured area via json_attributes.
+        states = [
+            {"entity_id": "sensor.cleaned", "state": "done", "attributes": {"area": 42.5}},
+            {"entity_id": "light.ceiling", "state": "on", "attributes": {}},
+        ]
+        monkeypatch.setattr(ha_tool, "_api_json", AsyncMock(return_value=states))
+        registry = AsyncMock(return_value=({"light.ceiling": "Kitchen"}, {}))
+        monkeypatch.setattr(ha_tool, "_registry_area_map", registry)
+
+        response = json.loads(_handle_list_entities({"area": "kitchen"}))
+        assert "error" not in response
+        assert [e["entity_id"] for e in response["result"]["entities"]] == ["light.ceiling"]
+
     def test_name_substring_matches_friendly_name_and_entity_id(self, monkeypatch):
         _reset_filter_mirrors(monkeypatch)
         result = _filter_and_summarize(ZOMBY_STATES, name="kitchen")

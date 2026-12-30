@@ -97,7 +97,7 @@ def test_the_scrub_finds_the_policy_module_under_either_name(monkeypatch, caplog
     monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
     with caplog.at_level(logging.WARNING):
         assert directsdk_setup.scrub_hermes_internal_env(_merged()) == KEPT
-    assert not [r for r in caplog.records if "child-env policy is unavailable" in r.getMessage()]
+    assert not [r for r in caplog.records if "child-env policy could not be imported" in r.getMessage()]
 
 
 def test_without_the_core_policy_module_the_env_passes_through(monkeypatch, caplog):
@@ -112,4 +112,21 @@ def test_without_the_core_policy_module_the_env_passes_through(monkeypatch, capl
         assert directsdk_setup.scrub_hermes_internal_env(env) == env
         assert directsdk_setup.scrub_hermes_internal_env(dict(env)) == env
     # Fail-open, but said once: a core rename must not silently turn the scrub off.
-    assert sum("child-env policy is unavailable" in r.getMessage() for r in caplog.records) == 1
+    assert sum("child-env policy could not be imported" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_without_the_core_policy_the_version_check_gets_a_minimal_env(monkeypatch, caplog):
+    """`claude --version` needs no login or setting, so it fails closed where core's rules cannot be imported."""
+    import directsdk_setup
+
+    for name in (POLICY_MODULE, OLD_POLICY_MODULE):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setattr(directsdk_setup, "_scrub_unavailable_logged", False)
+    needed = dict(PATH="/bin", HOME="/home/x", SystemRoot="C:/Windows", LC_ALL="C.UTF-8", XDG_DATA_HOME="/home/x/data")
+    env = dict(_merged(), **needed)
+    before = dict(env)
+    with caplog.at_level(logging.WARNING):
+        assert directsdk_setup._version_env(env) == needed
+    assert env == before  # the caller's env is not mutated
+    assert "`claude --version` check gets a minimal environment" in caplog.text
+    assert not any(value in caplog.text for value in SECRETS.values())

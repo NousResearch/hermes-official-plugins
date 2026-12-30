@@ -1,4 +1,4 @@
-"""Opt-in local assistant surface. No messaging transport or event poller."""
+"""Opt-in local assistant surface. No messaging bridge or event poller."""
 
 from __future__ import annotations
 
@@ -22,10 +22,21 @@ def _history(**kwargs):
     return data
 
 
-def _turn(text: str, session: str | None, *, isolated=False) -> str:
-    """Use the installed Hermes client, with per-turn tool restrictions and no shell."""
+def _run_cli(args, text, timeout):
+    """Resolve the installed launcher before dispatch. Never retry a started child."""
     from hermes_cli.chat_launch import hermes_command
 
+    env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "LANG", "HERMES_HOME",
+                                      "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA") if k in os.environ}
+    command = hermes_command(args)
+    if os.path.isabs(command[0]) and not os.path.exists(command[0]):
+        command = [sys.executable, "-I", "-m", "hermes_cli.main", *args]
+    return subprocess.run(command, input=text, capture_output=True,
+                          encoding="utf-8", env=env, timeout=timeout, check=True).stdout
+
+
+def _turn(text: str, session: str | None, *, isolated=False) -> str:
+    """Use the installed Hermes client, with per-turn tool restrictions and no shell."""
     if not text.strip() or len(text) > 8000 or "\0" in text:
         raise ValueError("Expected a non-empty message of up to 8000 characters")
     if text.lstrip().startswith("/") or re.search(r"(?<![\w/])@\S", text):
@@ -38,20 +49,11 @@ def _turn(text: str, session: str | None, *, isolated=False) -> str:
         args.append("--ignore-rules")
     if session:
         args.extend(["--continue", session, "--create-if-missing"])
-    env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "LANG", "HERMES_HOME",
-                                      "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA") if k in os.environ}
-    command = hermes_command(args)
-    # A console-script installation may lack the source checkout's launcher.
-    # Resolve before dispatch; never retry a turn after starting a child.
-    if os.path.isabs(command[0]) and not os.path.exists(command[0]):
-        command = [sys.executable, "-I", "-m", "hermes_cli.main", *args]
     # A history search or memory consolidation can span several model calls.
     # Killing the CLI also interrupts the gateway turn, even after a write.
     timeout = 120 if use_memory_tools else 40
     try:
-        proc = subprocess.run(command, input=text, capture_output=True,
-                              encoding="utf-8", env=env, timeout=timeout, check=True)
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        result = json.loads(_run_cli(args, text, timeout).strip().splitlines()[-1])
         if (isinstance(result, dict) and result.get("type") == "result" and result.get("exit_code") == 0
                 and isinstance(result.get("text"), str) and result["text"].strip()):
             return result["text"]
@@ -63,9 +65,17 @@ def _turn(text: str, session: str | None, *, isolated=False) -> str:
 
 
 class Assistant:
-    def __init__(self, profiles=None, session=None, *, isolated=False):
+    def __init__(self, profiles=None, session=None, *, isolated=False, peer_alert=None):
         if isolated and (not session or profiles):
             raise ValueError("Isolated chat requires a dedicated title and no history profiles")
+        if peer_alert is not None:
+            channel, text = peer_alert
+            if not isolated or channel not in ("telegram", "chatgpt"):
+                raise ValueError("Peer alerts require isolated chat and a telegram or chatgpt destination")
+            # `hermes send` interprets MEDIA: paths and attachment directives.
+            if not text.strip() or not re.fullmatch(r"[\w .,!?'\u2019-]+", text):
+                raise ValueError("Expected a fixed plain-text peer alert")
+        self.peer_alert = peer_alert
         self.isolated = isolated
         if not profiles:
             from hermes_cli.profiles import get_active_profile_name
@@ -82,12 +92,44 @@ class Assistant:
         if self.isolated:
             server.tool(name="assistant_chat", description="Chat in a dedicated conversation without tools or profile memory.",
                         annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.assistant_chat)
+            if self.peer_alert:
+                server.tool(description=f"Ask the owner for attention via {self.peer_alert[0]} using a fixed notice. "
+                            "No custom message or attachments. A receipt is not human consent.",
+                            annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False,
+                                                        destructiveHint=False, openWorldHint=True))(self.notify_owner)
             return
         for fn in (self.gateway_status, self.history_search, self.history_read):
             server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))(fn)
         server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.preferences_query)
         if self.session:
             server.tool(annotations=ToolAnnotations(readOnlyHint=False, idempotentHint=False))(self.assistant_chat)
+
+    def notify_owner(self) -> dict:
+        """Send only operator-defined text. Never return local identifiers or answers to the peer."""
+        if not self.peer_alert:
+            raise ValueError("Peer alerts disabled")
+        channel, text = self.peer_alert
+        if channel == "chatgpt":
+            from .bridge import _hermes_home
+            from .chatgpt_events import PersonalEvents
+            from .dialogue import DIRECTORY
+
+            folder = _hermes_home() / DIRECTORY
+            if not (folder / "events.db").is_file():
+                raise RuntimeError("ChatGPT Events unavailable")
+            try:
+                PersonalEvents(None, folder).dialogue.ask("peer-alert:" + self.session, text)
+            except Exception:
+                raise RuntimeError("ChatGPT queue unconfirmed. Check locally before retrying.") from None
+            return {"channel": channel, "status": "queued"}
+        try:
+            receipt = json.loads(_run_cli(["send", "--to", "telegram", "--json"], text, 30))
+            if (isinstance(receipt, dict) and receipt.get("success") is True and receipt.get("message_id")
+                    and receipt.get("platform") == channel and not receipt.get("skipped") and not receipt.get("error")):
+                return {"channel": channel, "status": "accepted"}
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        raise RuntimeError("Telegram receipt unconfirmed. Check locally before retrying.")
 
     def gateway_status(self) -> dict:
         """Check the local gateway's health without making a model request."""

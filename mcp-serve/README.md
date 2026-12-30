@@ -48,6 +48,26 @@ including any previous messages under that title. Never reuse a privileged sessi
 This is a CLI policy, not an OS sandbox. The host and configured model provider
 still process the conversation. Do not rely on injected rules for isolation.
 
+For a trusted peer, optionally add **one** `--peer-alert CHANNEL TEXT` to
+`--isolated-chat`. This adds `notify_owner()` alongside `assistant_chat`.
+Both the route and the plain text are set locally at launch. The remote caller
+supplies no arguments and receives only a channel and status. For example:
+
+```sh
+hermes mcp-serve --isolated-chat "Peer A" --peer-alert telegram "Peer A is calling."
+hermes mcp-serve --isolated-chat "Peer B" --peer-alert chatgpt "Can you show the owner that Peer B is calling?"
+```
+
+- `telegram` uses `hermes send` to the configured Telegram home channel.
+  Verify that this is the intended private chat. `accepted` requires a Telegram
+  message ID. Check the chat before retrying an uncertain send.
+- `chatgpt` requires the local Events server and one active `hermes.request`
+  subscription (below). `queued` confirms local storage only. Identical pending
+  questions for the same peer coalesce. The answer stays on the receiving host.
+
+Alerts are repeatable. Neither a receipt nor an automated answer establishes
+that a person has read or approved anything. Keep the peer connection private.
+
 ## Select individual MCP tools
 
 For a dedicated client, repeat `--allow-tool` once per exact tool name:

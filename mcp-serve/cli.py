@@ -8,7 +8,10 @@ def setup_cli(parser) -> None:
                         help="Enable signed MCP Events on a private single-owner ChatGPT connection. "
                              "Alone this serves only read_hermes_request and reply_to_hermes.")
     parser.add_argument("--isolated-chat", metavar="TITLE",
-                        help="Only assistant_chat in a dedicated session without tools, profile memory or rules")
+                        help="Dedicated assistant_chat without agent tools, profile memory or rules")
+    parser.add_argument("--peer-alert", nargs=2, metavar=("CHANNEL", "TEXT"),
+                        help="With --isolated-chat, also offer a fixed notice to the Telegram home "
+                             "channel (telegram) or a fixed question to the local subscriber (chatgpt)")
     parser.add_argument("--allow-tool", action="append", metavar="NAME",
                         help="Serve exactly these MCP tools (repeatable). Can mix bridge and assistant tools; "
                              "curated Hermes tools also require --tools.")
@@ -37,12 +40,15 @@ def setup_cli(parser) -> None:
 def handle_cli(args) -> None:
     from .bridge import run_mcp_server
 
+    if args.peer_alert and args.isolated_chat is None:
+        raise SystemExit("--peer-alert requires --isolated-chat")
     if args.isolated_chat is not None:
         if (args.chatgpt_events or args.allow_tool or args.tools or args.tools_only or args.accept_hooks or args.assistant_only
                 or args.history_profile or args.assistant_session is not None):
             raise SystemExit("--isolated-chat cannot be combined with other tool or session options")
         from .assistant import Assistant
-        return run_mcp_server(verbose=args.verbose, assistant=Assistant(session=args.isolated_chat, isolated=True))
+        return run_mcp_server(verbose=args.verbose, assistant=Assistant(
+            session=args.isolated_chat, isolated=True, peer_alert=args.peer_alert))
 
     if args.allow_tool or args.chatgpt_events:
         if args.assistant_only or args.tools_only:

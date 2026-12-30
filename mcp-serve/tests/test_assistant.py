@@ -75,6 +75,45 @@ def test_isolated_chat(require_mcp_2_sdk, monkeypatch):
     assert args[args.index("--continue") + 1] == "peer"
 
 
+def test_fixed_peer_notice(require_mcp_2_sdk, monkeypatch):
+    parser = argparse.ArgumentParser()
+    cli.setup_cli(parser)
+    run = Mock()
+    monkeypatch.setattr(bridge, "run_mcp_server", run)
+    flag = ["--peer-alert", "telegram", "Peer is calling."]
+    with pytest.raises(SystemExit):
+        cli.handle_cli(parser.parse_args(flag))
+    cli.handle_cli(parser.parse_args(["--isolated-chat", "peer", *flag]))
+    a = run.call_args.kwargs["assistant"]
+    server = bridge.MCPServer("test")
+    a.register(server)
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert set(tools) == {"assistant_chat", "notify_owner"}
+    assert not tools["notify_owner"].input_schema.get("properties")
+    receipt = {"platform": "telegram", "success": True, "message_id": "56", "chat_id": "private"}
+    send = Mock(return_value=json.dumps(receipt))
+    monkeypatch.setattr(assistant, "_run_cli", send)
+    assert a.notify_owner() == {"channel": "telegram", "status": "accepted"}
+    send.assert_called_once_with(["send", "--to", "telegram", "--json"], flag[-1], 30)
+    for bad in ({"skipped": True}, {"error": "private"}, {"message_id": None}, {"success": False}):
+        send.return_value = json.dumps({**receipt, **bad})
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            a.notify_owner()
+    send.reset_mock()
+    send.side_effect = subprocess.TimeoutExpired(["hermes"], 30)
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        a.notify_owner()
+    assert send.call_count == 1
+
+
+@pytest.mark.parametrize("alert", [("telegram", "MEDIA:file"), ("telegram", "  "), ("other", "text")])
+def test_invalid_peer_notice(alert):
+    with pytest.raises(ValueError):
+        assistant.Assistant(session="peer", isolated=True, peer_alert=alert)
+    with pytest.raises(ValueError):
+        assistant.Assistant(session="ordinary", peer_alert=("telegram", "text"))
+
+
 def test_missing_source_launcher_uses_current_environment(tmp_path, monkeypatch):
     import hermes_cli.chat_launch
     monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: [str(tmp_path / "absent"), *args])

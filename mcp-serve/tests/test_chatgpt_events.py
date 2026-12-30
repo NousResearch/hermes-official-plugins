@@ -24,7 +24,7 @@ if __name__ == "__main__":
     from conftest import _load_plugin_package
     _load_plugin_package()
 
-from mcp_serve_plugin import bridge, cli, register
+from mcp_serve_plugin import assistant, bridge, cli, register
 from mcp_serve_plugin.chatgpt_events import CallbackError, NAME, OpenAIOnly, PersonalEvents, REPLY_TOOLS
 from mcp_serve_plugin.dialogue import DIRECTORY, REQUEST, PROBE, TTL
 
@@ -61,6 +61,29 @@ def test_actual_cli_registry(extra, tmp_path, monkeypatch):
     with patch.object(bridge, "EventBridge", side_effect=AssertionError("unexpected messaging bridge")):
         cli.handle_cli(parser.parse_args(args))
     assert observed == REPLY_TOOLS | set(extra)
+
+
+def test_peer_alert_uses_only_local_subscriber(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "_hermes_home", lambda: tmp_path)
+    text = "Can you show the owner a missed call?"
+    peer = assistant.Assistant(session="peer", isolated=True, peer_alert=("chatgpt", text))
+    with pytest.raises(RuntimeError, match="unavailable"):
+        peer.notify_owner()
+    events = PersonalEvents(None, tmp_path / DIRECTORY)
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        peer.notify_owner()
+    events.http.post = lambda url, body, headers: (200, body)
+    callback = {"mode": "webhook", "url": "https://chatgpt.com/fixture",
+                "secret": "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()}
+    events.subscribe(events.owner, {"name": REQUEST, "delivery": callback})
+    assert events.dispatch()["delivered"] == 1  # subscription probe
+    for _ in range(2):
+        assert peer.notify_owner() == {"channel": "chatgpt", "status": "queued"}
+    assert events.dispatch()["delivered"] == 1
+    ticket = events.recent_events(events.owner, name=REQUEST)[0]["data"]["request_id"]
+    assert events.dialogue.exchange(ticket)["question"] == text
+    events.dialogue.exchange(ticket, "private answer")
+    assert peer.notify_owner() == {"channel": "chatgpt", "status": "queued"}
 
 
 def test_native_tools_and_hook(tmp_path, monkeypatch):

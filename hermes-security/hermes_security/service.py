@@ -884,7 +884,8 @@ class SecurityService:
                             receipt = validation.run_http(plan, grant=grant, store=self.store)
                         else:
                             receipt = validation.run_local(plan, target=scan['target'], workdir_parent=self._work(scan_id),
-                                                           grant=grant, expected_snapshot_digest=scan['snapshot_digest'])
+                                                           grant=grant, expected_snapshot_digest=scan['snapshot_digest'],
+                                                           expected_snapshot_files=self.store.inventory(scan_id))
                 if plans is not None and user_authorized is True and authorization_source == 'dashboard':
                     receipt['notes'].append('User authorization source: dashboard')
                     receipt['receiptId'] = stable_id('vrc', {k: v for k, v in receipt.items() if k != 'receiptId'})

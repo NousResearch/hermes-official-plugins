@@ -190,6 +190,24 @@ def test_agent_start_tool_cannot_enable_local_execution(tmp_path):
     assert not marker.exists() and service.store.validations(sid) == []
 
 
+def test_new_file_after_scan_start_does_not_block_local_validation(tmp_path):
+    root, service, plan = setup(tmp_path, allow_tests=True)
+    sid = plan['scanId']
+    service.submit_worker_result(worker(plan, [candidate_for(root)]))
+    cid = service.get_scan(sid, 'candidates')['items'][0]['candidateId']
+    local = {'candidateId': cid, 'kind': 'local-command',
+             'commands': [[sys.executable, '-c', 'print("MARKER")'],
+                          [sys.executable, '-c', 'print("negative")']],
+             'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
+             'negativeControl': {'commandIndex': 1}, 'timeoutS': 10}
+    # An added file was never in scope (the same rule as target.changed_files);
+    # validation still runs against the reviewed snapshot files.
+    (root / 'new_notes.txt').write_text('added after the scan started\n')
+    receipt = service.record_validations(sid, plans=[local])['receipts'][0]
+    assert receipt['status'] == 'passed'
+    assert service.get_scan(sid, 'candidates')['items'][0]['evidenceState'] == 'runtime_confirmed'
+
+
 def test_static_receipt_cannot_downgrade_runtime_confirmed(tmp_path):
     root, service, plan = setup(tmp_path, allow_tests=True)
     sid = plan['scanId']

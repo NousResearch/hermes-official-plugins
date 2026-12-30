@@ -232,20 +232,30 @@ def _walk_links(top):
         for name in files:
             if is_link(Path(directory)/name): yield Path(directory)/name
 
-def _verify_snapshot_copy(target, copy, expected):
-    """Refuse a disposable copy whose content differs from the accepted scan snapshot."""
+def _verify_snapshot_copy(target, copy, expected, expected_files=None):
+    """Refuse a disposable copy whose reviewed files differ from the accepted scan snapshot.
+
+    Only files recorded in the scan snapshot are compared: a new file added after
+    the scan started is out of scope (the same rule as target.changed_files).
+    """
     if not isinstance(target,dict) or not isinstance(expected,str) or not expected.startswith('sha256:'):
         raise PolicyDenied('local validation requires an accepted snapshot identity')
     copied_target={**target,'root':str(copy)}
     try:
         copied=build_inventory(copied_target,with_signals=False)
+        if expected_files is not None:
+            expected_map={f['path']: f['sha256'] for f in expected_files}
+            actual_map={f['path']: f['sha256'] for f in copied['files'] if f['path'] in expected_map}
+            if actual_map != expected_map:
+                raise PolicyDenied('validation copy does not match the accepted snapshot')
+            return
         actual=snapshot_digest(copied,copied_target)
     except (TargetError,OSError,ValueError) as exc:
         raise PolicyDenied('validation copy could not be verified against the accepted snapshot') from exc
     if actual != expected:
         raise PolicyDenied('validation copy does not match the accepted snapshot')
 
-def run_local(plan, *, target, workdir_parent, grant=None, expected_snapshot_digest=None):
+def run_local(plan, *, target, workdir_parent, grant=None, expected_snapshot_digest=None, expected_snapshot_files=None):
     """Run argv in a fresh copy. Caller must establish explicit user opt-in."""
     check_plan(plan,grant=grant,safety_level=plan.get('level','static'),now=utcnow())
     if plan.get('kind')!='local-command': raise PolicyDenied('run_local requires local-command')
@@ -265,7 +275,7 @@ def run_local(plan, *, target, workdir_parent, grant=None, expected_snapshot_dig
         # Production passes the scan target metadata and its accepted digest. Direct
         # trusted library callers using a plain path retain the historical contract.
         if expected_snapshot_digest is not None or isinstance(target,dict):
-            _verify_snapshot_copy(target,copy,expected_snapshot_digest)
+            _verify_snapshot_copy(target,copy,expected_snapshot_digest,expected_snapshot_files)
             notes.append('snapshot verified: disposable copy matches the accepted digest')
         isolated=network_isolation_available()
         notes.append('network isolation: unshare -rn' if isolated else 'network isolation: best-effort')

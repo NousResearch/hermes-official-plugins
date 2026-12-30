@@ -302,6 +302,75 @@ def test_unreadable_config_refused_by_model_config_too(tmp_path: Path):
     assert items and items[0]["status"] == mod.STATUS_ERROR
 
 
+@pytest.mark.parametrize("allow_secrets", [False, True], ids=["without-consent", "explicit-consent"])
+def test_mcp_credentials_follow_the_secret_migration_consent(tmp_path: Path, allow_secrets: bool):
+    """Default MCP migration keeps configuration, never literal credentials."""
+    mod = load_module()
+    source = tmp_path / ".openclaw"
+    target = tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    literals = {
+        name: f"fixture-{name}-secret"
+        for name in ("env", "header", "header-list", "auth", "ref-extra", "basic", "scalar")
+    }
+    (source / "openclaw.json").write_text(json.dumps({"mcp": {"servers": {
+        "stdio": {"command": "fixture-server",
+                   "env": {"TZ": "UTC", "MCP_API_TOKEN": literals["env"], "MCP_FROM_ENV": "${MCP_FROM_ENV}"}},
+        "remote": {"url": "https://mcp.example.invalid",
+                    "headers": {"X-Workspace": "one", "Authorization": "${MCP_AUTH_TOKEN}",
+                                 "X-Proxy-Auth": f"Bearer {literals['header']}",
+                                 "X-Context": [{"Authorization": f"Bearer {literals['header-list']}"}]},
+                    "auth": {"type": "bearer", "token": literals["auth"],
+                              "refresh_token": {"source": "env", "id": "MCP_REFRESH_TOKEN",
+                                                 "token": literals["ref-extra"]}}},
+        "unknown-auth": {"url": "https://mcp.example.invalid",
+                          "auth": {"type": "basic", "value": literals["basic"]}},
+        "scalar-auth": {"url": "https://mcp.example.invalid", "auth": literals["scalar"]},
+    }}}), encoding="utf-8")
+
+    report = mod.Migrator(
+        source_root=source, target_root=target, execute=True, workspace_target=None,
+        overwrite=False, migrate_secrets=allow_secrets, output_dir=target / "migration-report",
+        preset_name="user-data",
+    ).migrate()
+    servers = mod.load_yaml_file(target / "config.yaml")["mcp_servers"]
+
+    if allow_secrets:
+        assert servers["stdio"]["env"]["MCP_API_TOKEN"] == literals["env"]
+        assert servers["remote"]["headers"]["Authorization"] == "${MCP_AUTH_TOKEN}"
+        assert servers["remote"]["headers"]["X-Proxy-Auth"] == f"Bearer {literals['header']}"
+        assert servers["remote"]["headers"]["X-Context"][0]["Authorization"] == f"Bearer {literals['header-list']}"
+        assert servers["remote"]["auth"]["token"] == literals["auth"]
+        assert servers["remote"]["auth"]["refresh_token"] == {
+            "source": "env", "id": "MCP_REFRESH_TOKEN", "token": literals["ref-extra"],
+        }
+        assert servers["unknown-auth"]["auth"]["value"] == literals["basic"]
+        assert servers["scalar-auth"]["auth"] == literals["scalar"]
+        assert not [item for item in report["items"] if item["kind"] == "mcp-server-credentials"]
+    else:
+        assert servers["stdio"]["env"] == {"TZ": "UTC", "MCP_FROM_ENV": "${MCP_FROM_ENV}"}
+        assert servers["remote"]["headers"] == {"X-Workspace": "one", "Authorization": "${MCP_AUTH_TOKEN}"}
+        assert servers["remote"]["auth"] == {"type": "bearer"}
+        assert servers["unknown-auth"]["auth"] == {"type": "basic"}
+        assert "auth" not in servers["scalar-auth"]
+        for literal in literals.values():
+            assert literal not in (target / "config.yaml").read_text(encoding="utf-8")
+            assert literal not in json.dumps(report)
+        omitted = {
+            item["source"]: set(item["details"]["fields"])
+            for item in report["items"]
+            if item["kind"] == "mcp-server-credentials" and item["status"] == "skipped"
+        }
+        assert omitted == {
+            "mcp.servers.stdio": {"env.MCP_API_TOKEN"},
+            "mcp.servers.remote": {"headers.X-Proxy-Auth", "headers.X-Context.0.Authorization",
+                                   "auth.token", "auth.refresh_token"},
+            "mcp.servers.unknown-auth": {"auth.value"},
+            "mcp.servers.scalar-auth": {"auth"},
+        }
+
+
 def test_migrator_optionally_imports_supported_secrets_and_messaging_settings(tmp_path: Path):
     mod = load_module()
     source = tmp_path / ".openclaw"

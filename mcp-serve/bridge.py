@@ -990,7 +990,7 @@ async def _selected_server(selected, bridge, assistant, include_tools):
 
 
 def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False,
-                   tools_only: bool = False, assistant=None, selected=None) -> None:
+                   tools_only: bool = False, assistant=None, selected=None, chatgpt_events=False) -> None:
     """Start the Hermes MCP server on stdio."""
     if not _MCP_SERVER_AVAILABLE:
         print(f"Error: MCP server requires the 'mcp' package.\n{_MCP_INSTALL_HINT}", file=sys.stderr)
@@ -1009,6 +1009,11 @@ def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_ho
 
     async def _run():
         try:
+            if chatgpt_events:
+                from .chatgpt_events import REPLY_TOOLS, serve
+                other = selected - REPLY_TOOLS
+                server = await _selected_server(other, None, assistant, False) if other else MCPServer("hermes")
+                return await serve(server, _hermes_home(), selected)
             if selected is not None:
                 server = await _selected_server(selected, bridge, assistant, include_tools)
             elif assistant is not None:

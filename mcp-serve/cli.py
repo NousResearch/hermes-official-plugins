@@ -4,6 +4,9 @@ from __future__ import annotations
 
 
 def setup_cli(parser) -> None:
+    parser.add_argument("--chatgpt-events", action="store_true",
+                        help="Enable signed MCP Events on a private single-owner ChatGPT connection. "
+                             "Alone this serves only read_hermes_request and reply_to_hermes.")
     parser.add_argument("--isolated-chat", metavar="TITLE",
                         help="Only assistant_chat in a dedicated session without tools, profile memory or rules")
     parser.add_argument("--allow-tool", action="append", metavar="NAME",
@@ -35,20 +38,26 @@ def handle_cli(args) -> None:
     from .bridge import run_mcp_server
 
     if args.isolated_chat is not None:
-        if (args.allow_tool or args.tools or args.tools_only or args.accept_hooks or args.assistant_only
+        if (args.chatgpt_events or args.allow_tool or args.tools or args.tools_only or args.accept_hooks or args.assistant_only
                 or args.history_profile or args.assistant_session is not None):
             raise SystemExit("--isolated-chat cannot be combined with other tool or session options")
         from .assistant import Assistant
         return run_mcp_server(verbose=args.verbose, assistant=Assistant(session=args.isolated_chat, isolated=True))
 
-    if args.allow_tool:
+    if args.allow_tool or args.chatgpt_events:
         if args.assistant_only or args.tools_only:
             raise SystemExit("--allow-tool cannot be combined with --assistant-only or --tools-only")
         from .assistant import Assistant
         from .bridge import _TOOL_NAMES
         from .hermes_tools import EXPOSED_TOOLS
 
-        selected = frozenset(args.allow_tool)
+        event_tools = frozenset()
+        if args.chatgpt_events:
+            from .chatgpt_events import REPLY_TOOLS
+            event_tools = REPLY_TOOLS
+        selected = frozenset(args.allow_tool or event_tools)
+        if args.chatgpt_events and (not event_tools <= selected or selected.intersection(_TOOL_NAMES) or args.tools):
+            raise SystemExit("Select read_hermes_request and reply_to_hermes together, plus any assistant tools")
         curated = selected.intersection(EXPOSED_TOOLS)
         if bool(curated) != args.tools or (args.accept_hooks and not curated):
             raise SystemExit("Use --tools exactly when selecting curated Hermes tools")
@@ -57,10 +66,10 @@ def handle_cli(args) -> None:
         if args.history_profile and not selected.intersection({"history_search", "history_read"}):
             raise SystemExit("--history-profile requires a history tool")
         assistant = None
-        if selected.difference(_TOOL_NAMES, curated):
+        if selected.difference(_TOOL_NAMES, curated, event_tools):
             assistant = Assistant(args.history_profile, args.assistant_session)
         return run_mcp_server(verbose=args.verbose, include_tools=args.tools, accept_hooks=args.accept_hooks,
-                              assistant=assistant, selected=selected)
+                              assistant=assistant, selected=selected, chatgpt_events=args.chatgpt_events)
 
     if args.assistant_only:
         if args.tools or args.tools_only or args.accept_hooks:

@@ -12,5 +12,5 @@ description: >
   terminal, file and kanban tools are never exposed. Formerly built into
   Hermes core as `hermes mcp serve`.
 requires_hermes: ">=0.22.0"
-provides_tools: []
+provides_tools: [ask_chatgpt, get_chatgpt_response, notify_chatgpt]
 provides_hooks: []

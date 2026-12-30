@@ -8,7 +8,10 @@ authors = [{ name = "Nous Research" }]
 requires-python = ">=3.11"
 dependencies = [
   # mcp 2.x moved FastMCP to mcp.server.MCPServer, which the server is built on.
-  "mcp>=2.0,<3",
+  "mcp>=2.2,<3",
+  # Webhook verification, signing, subscriptions and the SQLite delivery outbox.
+  "mcp-webhook-events==0.2.0",
+  "filelock>=3.12,<5",
   # bridge.py's attachment TypedDict: pydantic refuses typing.TypedDict on Python < 3.12.
   "typing_extensions>=4.6,<5",
 ]

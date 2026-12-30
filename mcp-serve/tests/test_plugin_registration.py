@@ -1,5 +1,4 @@
-"""register(ctx) wiring: ``hermes mcp-serve`` goes through the public plugin API, and the plugin
-registers no model tools (its tools live on the MCP wire, not in the agent's tool list)."""
+"""By default only the CLI is registered. The local sender needs a separate profile opt-in."""
 
 from __future__ import annotations
 
@@ -15,7 +14,10 @@ class RecordingCtx:
     def register_cli_command(self, **kwargs):
         self.cli.append(kwargs)
 
-    def register_tool(self, **kwargs):  # pragma: no cover - must never be called
+    def get_config(self, key, default=None):
+        return default
+
+    def register_tool(self, **kwargs):
         self.tools.append(kwargs)
 
 
@@ -31,3 +33,4 @@ def test_registers_only_the_mcp_serve_command():
     assert (defaults.tools, defaults.tools_only, defaults.verbose, defaults.accept_hooks) == (False, False, False, False)
     assert parser.parse_args(["--tools", "-v"]).tools is True
     assert parser.parse_args(["--tools-only"]).tools_only is True
+    assert not defaults.chatgpt_events

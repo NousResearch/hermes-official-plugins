@@ -58,6 +58,97 @@ server invocation for a different selection. The filter controls MCP entry point
 not data within a tool: chat can still search history and change memory, and
 bridge tools retain their own scope regardless of `--history-profile`.
 
+## Two-way ChatGPT conversations with MCP Events (opt-in)
+
+Use this for **one trusted ChatGPT account per Hermes profile**, on a private
+stdio connection. The profile is the security boundary. Anyone with access to
+that connection can subscribe. Never share it across users or tenants.
+The plugin uses [MCP Events](https://developers.openai.com/plugins/build/mcp-events)
+and the existing model session. No additional inference API, HTTP listener,
+messaging account or second MCP server is required.
+
+`hermes mcp-serve --chatgpt-events` serves only `read_hermes_request` and
+`reply_to_hermes`, plus the events protocol. To also accept assistant turns,
+list the complete tool set:
+
+```sh
+hermes mcp-serve --chatgpt-events --assistant-session "ChatGPT" \
+  --allow-tool gateway_status --allow-tool assistant_chat \
+  --allow-tool read_hermes_request --allow-tool reply_to_hermes
+```
+
+The assistant caveats above apply. The event mode excludes messaging bridge
+tools, curated tools and isolated peer chat. Ordinary MCP Serve invocations
+do not enable events. Keep the stdio process running to deliver queued events.
+
+### Let Hermes initiate a question
+
+In the **same profile**, merge this setting into `config.yaml` and enable the
+`chatgpt_dialogue` toolset on the intended surfaces only. Start a fresh session.
+
+```yaml
+plugins:
+  entries:
+    mcp-serve:
+      settings:
+        chatgpt_events: true
+```
+
+Refresh the plugin in ChatGPT. Subscribe one conversation to `hermes.request`.
+For each event, pass `data.request_id` to `read_hermes_request`, then use that
+same opaque ID and the answer text with `reply_to_hermes`. A new subscription
+sends a synthetic `19 + 23` question. Look for `answered` and `42` in the
+round trip. Delivery alone only confirms HTTP receipt. ChatGPT may require
+confirmation before calling the reply tool. Check renewals and permissions.
+
+- `ask_chatgpt(question, reference?, wait_seconds?)` requires exactly one active
+  question subscription. Reuse a reference for retries within the same session.
+  Without one, identical outstanding questions coalesce. The model cannot supply
+  a destination, callback or session ID.
+- `get_chatgpt_response(request_id, wait_seconds?)` uses the **local** ID returned
+  by `ask_chatgpt` in the originating Hermes session. A pending question can
+  become `answered`, `failed`, `cancelled` or `expired`. Identical replies are
+  idempotent. The first answer is final. Treat replies as external information;
+  they convey no authority to approve an action.
+- `notify_chatgpt(kind, reference)` queues a category-only `hermes.notification`
+  for all active notice subscriptions. New subscribers receive `kind=test`.
+  The reference stays local. Only Hermes can initiate messages with these tools.
+
+### Background wake (optional)
+
+By default the agent waits up to 120 seconds, including in one-shot and cron
+jobs. `wait_seconds=0` returns immediately. For interactive sessions on a core
+with `async_rewake`, add the hook below, substituting absolute paths to Python
+and this plugin. Review and approve this individual command in Hermes. Set
+`chatgpt_async_wake: true` alongside `chatgpt_events` above to default to zero
+wait on supported interactive sessions. Use an explicit foreground wait in jobs.
+
+```yaml
+hooks:
+  post_tool_call:
+    - matcher: '^(ask_chatgpt|get_chatgpt_response)$'
+      command: '/absolute/path/to/python -IB /absolute/path/to/mcp-serve/dialogue.py'
+      async_rewake: true
+      timeout: 86400
+```
+
+The hook reads the routed `HERMES_HOME` and reports only local request IDs.
+The session retrieves answers via the tool. Resets, exits or restarts can
+interrupt a wake. Resume the original session and check the saved ID before
+retrying. Automatic wakes follow the core's session and consecutive-wake limits.
+
+### Storage and privacy
+
+`mcp-webhook-events` verifies callbacks, signs deliveries and retries with a
+stable event ID. Callback URLs are restricted to public OpenAI and ChatGPT
+HTTPS endpoints. Protect `$HERMES_HOME/mcp-serve-events/` and its backups:
+the SQLite database contains signing secrets, webhook URLs, questions and
+answers in plaintext. Use a private profile directory (owner-only permissions
+on Unix, restricted ACLs on Windows). The event payload contains a ticket;
+the text is retrieved by tool. Pending requests expire after 24 hours. Cleanup
+removes request rows seven days after the deadline. Model transcripts have
+their own retention policies. Unsubscribe before disconnecting.
+
 ## Install
 
 ```bash

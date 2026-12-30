@@ -6,7 +6,6 @@ Load only our sibling package by path; never depend on cwd or mutate sys.path.
 """
 from __future__ import annotations
 
-import hashlib
 import importlib
 import importlib.util
 import json
@@ -17,6 +16,7 @@ import sys
 import threading
 import logging
 import traceback
+import uuid
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Body, Query
@@ -28,24 +28,37 @@ if TYPE_CHECKING:
     from hermes_sdk.services import DashboardServices
 
 _PACKAGE_PATH = Path(__file__).resolve().parents[1] / 'hermes_security'
-_PACKAGE_NAME = '_hermes_security_dashboard_' + hashlib.sha256(str(_PACKAGE_PATH).encode()).hexdigest()[:16]
-if _PACKAGE_NAME not in sys.modules:
-    _spec = importlib.util.spec_from_file_location(_PACKAGE_NAME, _PACKAGE_PATH / '__init__.py', submodule_search_locations=[str(_PACKAGE_PATH)])
-    if _spec is None or _spec.loader is None:
+# Unique per import: Hermes imports this file again when the plugin is updated while it runs, and a name
+# that was already in sys.modules would bind the new routes to the previous version's code. That version
+# keeps its own modules, which its running requests and background threads may still use.
+_PACKAGE_NAME = '_hermes_security_dashboard_' + uuid.uuid4().hex[:16]
+
+
+def _import_package():
+    """Everything the routes use, imported now: after an update the files on disk are another version's."""
+    spec = importlib.util.spec_from_file_location(_PACKAGE_NAME, _PACKAGE_PATH / '__init__.py', submodule_search_locations=[str(_PACKAGE_PATH)])
+    if spec is None or spec.loader is None:
         raise ImportError('Security package unavailable')
-    _package = importlib.util.module_from_spec(_spec)
-    sys.modules[_PACKAGE_NAME] = _package
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[_PACKAGE_NAME] = package
     try:
-        _spec.loader.exec_module(_package)
-    except Exception:
-        sys.modules.pop(_PACKAGE_NAME, None)
+        spec.loader.exec_module(package)
+        return [importlib.import_module(name, _PACKAGE_NAME)
+                for name in ('.service', '.config', '.errors', '.target', '.commands', '.target.clone',
+                             *(('._win32', '._winproc') if sys.platform == 'win32' else ()))]
+    except BaseException:
+        for name in list(sys.modules):
+            if name == _PACKAGE_NAME or name.startswith(_PACKAGE_NAME + '.'):
+                sys.modules.pop(name, None)
         raise
-SecurityService = importlib.import_module('.service', _PACKAGE_NAME).SecurityService
-resolve_data_dir = importlib.import_module('.config', _PACKAGE_NAME).resolve_data_dir
-SecurityError = importlib.import_module('.errors', _PACKAGE_NAME).SecurityError
-ValidationError = importlib.import_module('.errors', _PACKAGE_NAME).ValidationError
-TargetRefused = importlib.import_module('.errors', _PACKAGE_NAME).TargetRefused
-redact_secrets = importlib.import_module('.target', _PACKAGE_NAME).redact_secrets
+
+
+_service, _config, _errors, _target, _commands, _clone, *_ = _import_package()
+SecurityService = _service.SecurityService
+resolve_data_dir = _config.resolve_data_dir
+SecurityError, ValidationError, TargetRefused = _errors.SecurityError, _errors.ValidationError, _errors.TargetRefused
+redact_secrets = _target.redact_secrets
+CloneError = _clone.CloneError
 
 # Set by build_router. Its ``services`` belong to the profile of the current request.
 _dashboard: DashboardServices | None = None
@@ -247,10 +260,9 @@ def authorize_validation(scan_id: str, body: dict = Body(...)):
     if type(minutes) is not int or not 1 <= minutes <= 240 or type(cap) is not int or not 1 <= cap <= 200:
         raise ValidationError('invalid grant limits')
     # Share CLI origin syntax: do not silently discard paths or credentials.
-    commands = importlib.import_module('.commands', _PACKAGE_NAME)
     try:
-        origin = commands._origin(body.get('origin'))
-    except (ValueError, TypeError, AttributeError, commands.argparse.ArgumentTypeError):
+        origin = _commands._origin(body.get('origin'))
+    except (ValueError, TypeError, AttributeError, _commands.argparse.ArgumentTypeError):
         raise ValidationError('invalid origin') from None
     grant = service.mint_grant(scan_id, origins=[origin], actions=['http-probe'],
                               expires_in_s=minutes * 60, max_requests=cap, created_by='dashboard')
@@ -346,7 +358,6 @@ def clone(body: dict = Body(...)):
     """Clone a repository URL into the profile (or update an earlier clone) for scanning."""
     if set(body) != {'url'}:
         raise ValidationError('url is required')
-    CloneError = importlib.import_module('.target.clone', _PACKAGE_NAME).CloneError
     try:
         return get_service().clone_repository(body['url'])
     except CloneError as exc:

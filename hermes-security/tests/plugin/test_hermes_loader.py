@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -135,3 +136,69 @@ def test_routes_of_the_advanced_delegation_plugin_reach_the_form(tmp_path, isola
         assert report[backend]['unknown'][0] == 400
     assert report['default']['delegation'][1]['choices'] == [] and report['default']['started'][0] == 400
     assert report['removed'][0] == 400
+
+
+def make_version(base, name, *changes):
+    """A copy of this plugin whose scan service names itself: /owner and /summary return that name."""
+    copy = base / name / 'hermes-security'
+    copy_plugin(ROOT, base / name)
+    (base / name / 'plugins' / 'hermes-security').rename(copy)
+    for path, old, new in (('hermes_security/service.py', r'self\.profile = profile\n', f'self.profile = {name!r}\n'),
+                           ('dashboard/manifest.json', '"version": "', f'"version": "{name}-'), *changes):
+        text = (copy / path).read_text(encoding='utf-8')
+        changed = re.sub(old, lambda _: new, text, count=1)
+        assert changed != text, (path, old)
+        (copy / path).write_text(changed, encoding='utf-8')
+    return copy
+
+
+# Releases before 0.2.0 named their private package after the folder alone, and it stays in memory.
+FOLDER_NAMED = ('dashboard/plugin_api.py', '_PACKAGE_NAME = .*', "_PACKAGE_NAME = '_hermes_security_dashboard_' + "
+                "__import__('hashlib').sha256(str(_PACKAGE_PATH).encode()).hexdigest()[:16]")
+# The new code does not import, and what the routes import on demand differs from the running version's.
+BROKEN = (('hermes_security/service.py', r'\Z', "\nraise ImportError('broken version')\n"),
+          ('hermes_security/commands.py', r'def _origin\(text\):', "def _origin(text):\n    raise RuntimeError('broken version')"),
+          ('hermes_security/target/clone.py', r'\A', "raise ImportError('broken version')\n"))
+
+
+def update_while_running(tmp_path, isolation, first, *versions):
+    home, repo = tmp_path.resolve() / 'home', tmp_path / 'repo'
+    (home / 'no-bundled-plugins').mkdir(parents=True)
+    copy_plugin(first, home)
+    (home / 'config.yaml').write_text(json.dumps({'plugins': {'enabled': ['hermes-security'], 'isolation': isolation}}))
+    repo.mkdir(); (repo / 'app.py').write_text('x = 1\n')
+    run = subprocess.run([sys.executable, str(Path(__file__).with_name('update_driver.py')), str(home), str(repo), *map(str, versions)],
+                         cwd=tmp_path, env={**os.environ, 'HERMES_SECURITY_DEPENDENCY_CHECK': 'off'},
+                         capture_output=True, text=True, timeout=240)
+    assert run.returncode == 0, run.stderr[-4000:]
+    return json.loads((home / 'report.json').read_text(encoding='utf-8'))
+
+
+def who_answers(answers, scan_id):
+    """The version behind each route, or the failed answer; the scan made before the updates is still listed."""
+    listed = answers['scans'][1].get('items')
+    return [answers[route][1].get('profile') or answers[route] for route in ('owner', 'summary')] + [
+        [row['scan_id'] for row in listed] == [scan_id] if listed is not None else answers['scans']]
+
+
+@pytest.mark.parametrize('isolation', MODES)
+def test_an_update_while_hermes_runs_serves_the_new_code(tmp_path, isolation):
+    report = update_while_running(tmp_path, isolation, make_version(tmp_path, 'old', FOLDER_NAMED),
+                                  make_version(tmp_path, 'current'), make_version(tmp_path, 'later'))
+    served = [who_answers(answers, report['scan_id']) for answers in (report['first'], *report['updates'])]
+    assert served == [['old', 'old', True], ['current', 'current', True], ['later', 'later', True]]
+    assert [answers['remount'] for answers in report['updates']] == [{'remounted': ['hermes-security'], 'failed': []}] * 2
+    assert report['grant'][0] == 400 and report['clone'][1]['error']['code'] == 'clone_failed'
+
+
+@pytest.mark.parametrize('isolation', MODES)
+def test_an_update_that_does_not_import_leaves_the_running_version_whole(tmp_path, isolation):
+    report = update_while_running(tmp_path, isolation, make_version(tmp_path, 'current'), make_version(tmp_path, 'broken', *BROKEN))
+    answers = report['updates'][0]
+    assert answers['remount'] == {'remounted': [], 'failed': ['hermes-security']}
+    assert who_answers(answers, report['scan_id']) == ['current', 'current', True]
+    # The files on disk are the broken version's now; these routes must not pick them up.
+    assert report['grant'] == [400, {'error': {'code': 'invalid_input', 'message': 'Invalid request.'}}]
+    assert report['clone'][0] == 400 and report['clone'][1]['error']['code'] == 'clone_failed'
+    if isolation == 'in_process':   # with ``host`` the package is in the plugin's own process
+        assert len(report['packages']) == 1

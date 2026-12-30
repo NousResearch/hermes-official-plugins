@@ -3,8 +3,6 @@ import importlib.util
 import hashlib
 import json
 import pytest
-import sys
-import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,9 +18,9 @@ def test_manifest_identity_and_tools():
     # JSON is a YAML subset: keep this contract independent of a YAML package.
     manifest = json.loads((ROOT / "plugin.yaml").read_text(encoding='utf-8'))
     assert manifest["name"] == "hermes-security"
-    assert manifest["version"] == "0.1.10"
+    assert manifest["version"] == "0.2.0"
     assert manifest["license"] == "Apache-2.0"
-    assert manifest["requires_hermes"] == ">=0.21.5"
+    assert manifest["requires_hermes"] == ">=1.1.0"
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == TOOLS
     assert len(manifest["provides_tools"]) == len(TOOLS)
@@ -72,22 +70,12 @@ def test_provenance_pins_match_the_shipped_files():
     assert stale == [], f"update destinationSha256 in UPSTREAM_PROVENANCE.json for {stale}"
 
 
-def test_register_is_lazy_and_forwards_context(monkeypatch):
-    # Load the way Hermes does: synthetic package name with the plugin dir as its search path.
-    name = "security_scaffold_entry"
-    spec = importlib.util.spec_from_file_location(name, ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
-    spec.loader.exec_module(module)
-    assert callable(module.register)
-    assert f"{name}.hermes_security" not in sys.modules
-    calls = []
-    plugin = types.ModuleType(f"{name}.hermes_security.plugin")
-    plugin.register = calls.append
-    monkeypatch.setitem(sys.modules, f"{name}.hermes_security.plugin", plugin)
-    ctx = object()
-    module.register(ctx)
-    assert calls == [ctx]
+def test_one_version_everywhere():
+    import tomllib
+    from hermes_security import __version__
+    recorded = {json.loads((ROOT / name).read_text(encoding="utf-8"))["version"] for name in ("plugin.yaml", "dashboard/manifest.json")}
+    recorded.add(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+    assert recorded == {__version__}
 
 
 def test_provenance_regeneration_and_drift(tmp_path):

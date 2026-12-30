@@ -12,7 +12,7 @@ the report so you can see what was ruled out and why.
 
 ## Install
 
-You need Hermes 0.21.5 or later and Python 3.11 or later.
+You need Hermes 1.1.0 or later. On an older Hermes, version 0.1.10 of the plugin stays installed and keeps working.
 
 ```sh
 hermes plugins install hermes-security --enable
@@ -65,8 +65,11 @@ In chat, ask something like "scan this repo for security issues". Or open the
    of the repository.
 6. **Model** (optional): the model for the scan's chat. It defaults to the one
    your chats use.
-7. **Subagents** (optional): shown when the advanced-delegation plugin is
-   enabled. It picks the model route or Hermes profile every reviewer runs on.
+7. **Subagents** (optional): shown when the Advanced Delegation plugin offers
+   model routes or Hermes profiles and your Hermes version lets this plugin list
+   them; 1.1.0 does not. Every reviewer then runs on your pick. Left on **Follow
+   my delegation settings**, the scan asks for no particular route. The form
+   lists the names and their descriptions, not the provider and model behind them.
 8. **Additional context** (optional): what the app does, what worries you, and
    where to look first.
 
@@ -240,10 +243,17 @@ subcommands. For example:
 python -m hermes_security start --path <repo> [--mode diff|deep] [--tests] [--context ...]
 ```
 
+With `plugins.isolation: host`, `hermes security-review` runs in the profile's
+plugin process, whose working directory is the profile folder. Give it absolute
+paths for `--path`, `--file`, `--explanations` and `--out` there. A usage error
+exits with status 2 and prints a JSON error, or argparse's message when Hermes
+rejects the command line itself.
+
 ## Data and limits
 
 Scans and reports are stored in the active profile at
-`$HERMES_HOME/plugin-data/agent-plugin-hermes-security-974429e7`.
+`$HERMES_HOME/plugin-data/agent-plugin-hermes-security-974429e7`. The folder is
+the same in every version, so updating the plugin keeps your scans.
 `python -m hermes_security data-dir` prints the exact path. Nothing is uploaded
 to a findings service or ticket system, and exports go only where you save them.
 
@@ -271,10 +281,17 @@ the hermes-official-plugins checkout:
 
 ```sh
 HERMES_AGENT_REPO=../../hermes-agent PYTHONPATH=../../hermes-agent python -m pytest -q
-hermes plugins validate .
+hermes plugins manifest . --check
+hermes plugins validate . --require-sdk
 hermes plugins doctor .
 python scripts/provenance.py --check
 ```
+
+The plugin uses only the public Python plugin SDK (`hermes_sdk`). `plugin.py`
+declares the tools, commands, hooks and skills, and `params.py` the tool inputs.
+After changing a declaration, `hermes plugins manifest . --check` names a stale
+list in `plugin.yaml`. Edit that list by hand: without `--check` the command
+rewrites the file, which has to stay valid JSON, as YAML.
 
 `docs/CONTRACT.md` describes the implementation contract.
 

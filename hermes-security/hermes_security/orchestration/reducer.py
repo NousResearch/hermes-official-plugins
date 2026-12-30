@@ -130,12 +130,18 @@ def possible_duplicates(rows, distinct=()):
     ids = [r.get('candidateId') or r.get('findingId') for r in live]
     judged = {tuple(pair) for pair in distinct}
     judged.update(tuple(sorted((cid, other))) for cid, r in zip(ids, live) for other in r.get('provenance', {}).get('distinctFrom') or [])
+    # Only candidates that share a path can overlap; comparing every pair stalls the whole process.
+    spans = [_spans(r) for r in live]
+    by_path = {}
+    for i, own in enumerate(spans):
+        for path in {span[0] for span in own}:
+            by_path.setdefault(path, []).append(i)
     pairs = []
-    for i, a in enumerate(live):
-        for j, b in enumerate(live[i + 1:], i + 1):
+    for i, own in enumerate(spans):
+        for j in sorted({j for path in {span[0] for span in own} for j in by_path[path] if j > i}):
             if tuple(sorted((ids[i], ids[j]))) in judged:
                 continue
-            overlaps = [(pa, [max(sa, sb), min(ea, eb)]) for pa, sa, ea in _spans(a) for pb, sb, eb in _spans(b)
+            overlaps = [(pa, [max(sa, sb), min(ea, eb)]) for pa, sa, ea in own for pb, sb, eb in spans[j]
                         if pa == pb and sa <= eb and sb <= ea]
             if overlaps:
                 path, lines = min(overlaps, key=lambda o: (o[0] or '', o[1]))

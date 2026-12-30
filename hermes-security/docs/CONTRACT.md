@@ -7,10 +7,12 @@ build disjoint modules in parallel. It supersedes the original product plan (not
 
 - Repo: https://github.com/NousResearch/hermes-official-plugins, folder `hermes-security/` (public, Apache-2.0).
 - Plugin id / manifest name: `hermes-security`. Python package: `hermes_security`. Toolset: `security`.
-- Runtime: Python 3.11+, **stdlib only** in `hermes_security/` (no jsonschema, no pydantic).
+- Runtime: Python 3.11+, **stdlib only** in `hermes_security/` (no jsonschema), except `plugin.py` and `params.py`,
+  which declare the plugin with the public `hermes_sdk` and pydantic. Never import another Hermes module.
+  `python -m hermes_security` must work without Hermes, so no other module may import those two.
   `dashboard/plugin_api.py` may import `fastapi` (available in the Hermes venv).
 - Test interpreter: a Python 3.11+ environment with pytest (the Hermes venv works), `python -m pytest` from the repo root.
-  Tests must not need network, Hermes runtime, or external scanners; skip cleanly when a tool is absent.
+  Tests need a Hermes 1.1.0+ checkout on `PYTHONPATH`, but no network or external scanners; skip cleanly when a tool is absent.
 - Upstream source (Apache-2.0) is pinned in `scripts/provenance.py`. To run it, check out that commit and pass
   `--source-root` or set `HERMES_SECURITY_UPSTREAM`. The completed-scan example the compat tests need is vendored under
   `tests/fixtures/upstream/` so those tests never depend on scratch.
@@ -48,7 +50,7 @@ hermes_security/
   reports/               finalize/markdown/sarif/export/copy         [W1-reports]
   orchestration/         standard/deep/diff/reducer/coverage/worker_protocol [W2-service]
   service.py             SecurityService (the only orchestrator)     [W2-service]
-  tools.py commands.py cli.py plugin.py config.py                    [W2-service]
+  tools.py params.py commands.py cli.py plugin.py config.py          [W2-service]
 skills/<name>/SKILL.md  references/**                                 [W1-skills]
 dashboard/manifest.json dashboard/plugin_api.py                       [W3-workbench]
 desktop/plugin.js                                                     [W3-workbench]
@@ -415,12 +417,13 @@ report), `checkpoint(...)`,
 `record_chains(scan_id, explanations)`, `finalize(scan_id)`, `cancel(scan_id)`, `resume(scan_id)`, `export(scan_id, fmt)`,
 `summary()`, `list_scans(...)`, `activity(scan_id, after_id, limit)`, `coverage(scan_id)`, `list_findings(...)`,
 `get_finding(finding_id)`, `triage(finding_id, state, note)`, `patch_preview(finding_id)`, `list_repositories(...)`.
-Data dir resolution (config.py): `ctx.state.data_dir` inside Hermes; outside (dashboard API, CLI) use
-`$HERMES_HOME/plugin-data/agent-plugin-hermes-security-974429e7`, computed exactly the way
-`hermes_cli.plugins_state.PluginState.data_dir` does (import it when available; fall back to the same formula).
-The directory name was confirmed by the host, not assumed from the plugin ID.
+Data dir resolution (config.py): `Services.legacy_data_dir` for tools, hooks, commands, the CLI and the dashboard
+routes. It is the folder releases before 0.2.0 used; the SDK's `data_dir` is a different one and must not be used.
+`python -m hermes_security` has no services and computes the same path,
+`$HERMES_HOME/plugin-data/agent-plugin-hermes-security-974429e7`; a test compares it with the folder Hermes reports.
 
-Agent tools (toolset `security`, every handler returns a JSON string `{"ok":true,...}` or `{"ok":false,"error":{code,message}}`):
+Agent tools (toolset `security`, every handler returns a JSON string `{"ok":true,...}` or `{"ok":false,"error":{code,message}}`;
+Hermes refuses arguments that don't match the schema before the handler, with `{"error":...,"error_type":"invalid_arguments"}`):
 `security_scan_start, security_scan_get, security_scan_checkpoint, security_scan_submit_worker_result,
 security_scan_record_validations, security_scan_record_chains,
 security_scan_finalize, security_scan_cancel, security_scan_export`.
@@ -429,11 +432,18 @@ CLI `hermes security-review ...` and `python -m hermes_security ...` expose the 
 
 ## Dashboard user consent and execution
 
-The host mounts `dashboard/plugin_api.py` beneath `/api/plugins/hermes-security`
+The host calls `dashboard_backend.build_router(DashboardServices)` in `dashboard/plugin_api.py` and mounts the
+routes beneath `/api/plugins/hermes-security`
 behind its session-token authentication. Do not mount this router publicly without
 that authentication. Body confirmation guards accidental requests; knowing a scan
 ID is not authentication. No new agent tools are registered. `tools.py` continues
 to pass `user_authorized=False` for validation regardless of scan options.
+
+When the plugin is updated while Hermes runs, the host imports `dashboard/plugin_api.py` again. Each import loads
+`hermes_security` under its own `_hermes_security_dashboard_<unique>` name, so the routes run the code they came with,
+and imports every module a route needs right away, because the files on disk belong to the new version from then on.
+The previous copy stays in memory for requests and background checks that are still running. The host only imports the
+file again when something under `dashboard/` changed; the version in `dashboard/manifest.json` makes every release do so.
 
 - `POST /scans`: accepts service options plus `safetyLevel` (alias of
   `safety_level`, reject both together). To opt into `local-safe`, require literal
@@ -443,6 +453,14 @@ to pass `user_authorized=False` for validation regardless of scan options.
   `options.authorizationSource="dashboard"`. This creates a snapshot, not a test.
   Static/default starts and active-authorized starts have no execution authority.
   Client-supplied `user_authorized`/`authorization_source` are rejected.
+- `GET /delegation`: `{installed, backend, available, choices: [{name, description, detail}], default, help,
+  not_loaded}`. `choices` and `help` come from `services.backends.task_choices()`, for the field that
+  `SecurityService.DELEGATE_PARAMS` names for the active backend. They are empty for any other backend and on a
+  Hermes without that call (test `hasattr`, never a version). `description` and `detail` are always empty and
+  `default` null: Hermes does not share another plugin's settings, and config must not be read for them. `help` is
+  plain text. `not_loaded` means no loaded plugin provides the selected routes backend.
+- `POST /scans` with `delegate: {backend, name}` returns 400 unless that route is in the current `choices`. A stored
+  `options.delegate` stays valid after the route list changes.
 - `GET /scans/{scan_id}/grants`: `{items: [grant, ...]}` for this profile and scan,
   including expiry, used/maxRequests, and revoked state.
 - `POST /scans/{scan_id}/authorize-validation`: `{confirm: scan_id, origin,

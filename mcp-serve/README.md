@@ -68,6 +68,14 @@ hermes mcp-serve --isolated-chat "Peer B" --peer-alert chatgpt "Can you show the
 Alerts are repeatable. Neither a receipt nor an automated answer establishes
 that a person has read or approved anything. Keep the peer connection private.
 
+To make an alert callable during a fixed assistant conversation, configure the
+receiving peer as a separate source-side MCP entry named `peer-notice-…` with
+`tools: {include: [notify_owner]}`. Pass `--assistant-notice-server NAME` along
+with `--assistant-session TITLE` on that conversation's MCP Serve process.
+This selects only that MCP entry during assistant turns. If the entry is missing,
+disabled or has a different tool filter, the conversation keeps its default
+tools with no MCP connections.
+
 ## Select individual MCP tools
 
 For a dedicated client, repeat `--allow-tool` once per exact tool name:

@@ -164,6 +164,26 @@ def test_chat_uses_stdin_and_operator_session(monkeypatch):
     assert run.call_args.kwargs["timeout"] == 40
 
 
+def test_chat_can_select_only_the_named_notice_connection(monkeypatch):
+    from hermes_cli import config
+
+    name = "peer-notice-owner"
+    entry = {"command": "test", "enabled": True, "tools": {"include": ["notify_owner"]}}
+    cfg = {"mcp_servers": {name: entry, "other": {"command": "test", "enabled": True}}}
+    monkeypatch.setattr(config, "load_config", lambda: cfg)
+    run = Mock(return_value='{"type":"result","exit_code":0,"text":"ok"}')
+    monkeypatch.setattr(assistant, "_run_cli", run)
+    a = assistant.Assistant(["default"], "conversation", notice_server=name)
+    assert a.assistant_chat("Send the notice.") == "ok"
+    args = run.call_args.args[0]
+    assert args[args.index("--toolsets") + 1] == f"memory,session_search,{name}"
+    for invalid in ({}, {"include": ["notify_owner", "assistant_chat"]}, {"include": ["*"]}):
+        entry["tools"] = invalid
+        assert a.assistant_chat("Send the notice.") == "ok"
+        args = run.call_args.args[0]
+        assert args[args.index("--toolsets") + 1] == "memory,session_search,no_mcp"
+
+
 def test_multi_step_chat_can_finish_after_40s_and_never_replays_a_timeout(monkeypatch):
     import hermes_cli.chat_launch
     monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: ["hermes", *args])

@@ -35,15 +35,27 @@ def _run_cli(args, text, timeout):
                           encoding="utf-8", env=env, timeout=timeout, check=True).stdout
 
 
-def _turn(text: str, session: str | None, *, isolated=False) -> str:
+def _turn(text: str, session: str | None, *, isolated=False, notice_server=None) -> str:
     """Use the installed Hermes client, with per-turn tool restrictions and no shell."""
     if not text.strip() or len(text) > 8000 or "\0" in text:
         raise ValueError("Expected a non-empty message of up to 8000 characters")
     if text.lstrip().startswith("/") or re.search(r"(?<![\w/])@\S", text):
         raise ValueError("Commands and context references are not supported")
     use_memory_tools = session and not isolated
+    toolsets = ["memory", "session_search"] if use_memory_tools else []
+    if notice_server is not None:
+        from hermes_cli.config import load_config
+        from tools.toolsets import enabled_mcp_server_names
+
+        config = load_config()
+        entry = (config.get("mcp_servers") or {}).get(notice_server)
+        if (use_memory_tools and notice_server in enabled_mcp_server_names(config)
+                and isinstance(entry, dict) and entry.get("tools") == {"include": ["notify_owner"]}):
+            toolsets.append(notice_server)
+    if notice_server is None or notice_server not in toolsets:
+        toolsets.append("no_mcp")
     args = ["chat", "--oneshot", "--format", "stream-json", "--query-file", "-",
-            "--toolsets", "memory,session_search,no_mcp" if use_memory_tools else "no_mcp",
+            "--toolsets", ",".join(toolsets),
             "--max-turns", "6" if use_memory_tools else "1"]
     if isolated:
         args.append("--ignore-rules")
@@ -65,9 +77,13 @@ def _turn(text: str, session: str | None, *, isolated=False) -> str:
 
 
 class Assistant:
-    def __init__(self, profiles=None, session=None, *, isolated=False, peer_alert=None):
+    def __init__(self, profiles=None, session=None, *, isolated=False, peer_alert=None, notice_server=None):
         if isolated and (not session or profiles):
             raise ValueError("Isolated chat requires a dedicated title and no history profiles")
+        if notice_server is not None and (isolated or not session
+                or not re.fullmatch(r"peer-notice-[a-z0-9-]{1,48}", notice_server)):
+            raise ValueError("Expected a peer-notice- MCP server for a fixed assistant session")
+        self.notice_server = notice_server
         if peer_alert is not None:
             channel, text = peer_alert
             if not isolated or channel not in ("telegram", "chatgpt"):
@@ -188,4 +204,4 @@ class Assistant:
         if not self.session:
             raise ValueError("Assistant chat disabled")
         with self._lock:
-            return _turn(message, self.session, isolated=self.isolated)
+            return _turn(message, self.session, isolated=self.isolated, notice_server=self.notice_server)

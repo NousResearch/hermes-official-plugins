@@ -19,6 +19,9 @@ def setup_cli(parser) -> None:
                         help="Serve local history, preferences and gateway status instead of the messaging bridge")
     parser.add_argument("--assistant-session", metavar="TITLE",
                         help="Fixed session for assistant_chat with --assistant-only or --allow-tool (can update memory)")
+    parser.add_argument("--assistant-notice-server", metavar="NAME",
+                        help="Let the fixed assistant session use one configured MCP server "
+                             "whose only enabled tool is notify_owner")
     parser.add_argument("--history-profile", action="append", metavar="NAME",
                         help="Allow history for this profile (repeatable, defaults to current profile only)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging on stderr")
@@ -42,6 +45,8 @@ def handle_cli(args) -> None:
 
     if args.peer_alert and args.isolated_chat is None:
         raise SystemExit("--peer-alert requires --isolated-chat")
+    if args.assistant_notice_server is not None and args.assistant_session is None:
+        raise SystemExit("--assistant-notice-server requires --assistant-session")
     if args.isolated_chat is not None:
         if (args.chatgpt_events or args.allow_tool or args.tools or args.tools_only or args.accept_hooks or args.assistant_only
                 or args.history_profile or args.assistant_session is not None):
@@ -73,7 +78,8 @@ def handle_cli(args) -> None:
             raise SystemExit("--history-profile requires a history tool")
         assistant = None
         if selected.difference(_TOOL_NAMES, curated, event_tools):
-            assistant = Assistant(args.history_profile, args.assistant_session)
+            assistant = Assistant(args.history_profile, args.assistant_session,
+                                  notice_server=args.assistant_notice_server)
         return run_mcp_server(verbose=args.verbose, include_tools=args.tools, accept_hooks=args.accept_hooks,
                               assistant=assistant, selected=selected, chatgpt_events=args.chatgpt_events)
 
@@ -81,7 +87,8 @@ def handle_cli(args) -> None:
         if args.tools or args.tools_only or args.accept_hooks:
             raise SystemExit("--assistant-only cannot be combined with tool or hook flags")
         from .assistant import Assistant
-        return run_mcp_server(verbose=args.verbose, assistant=Assistant(args.history_profile, args.assistant_session))
+        return run_mcp_server(verbose=args.verbose, assistant=Assistant(
+            args.history_profile, args.assistant_session, notice_server=args.assistant_notice_server))
     if args.history_profile or args.assistant_session is not None:
         raise SystemExit("--history-profile and --assistant-session require --assistant-only")
 

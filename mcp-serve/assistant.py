@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 
 from mcp.types import ToolAnnotations
@@ -39,8 +40,13 @@ def _turn(text: str, session: str | None, *, isolated=False) -> str:
         args.extend(["--continue", session, "--create-if-missing"])
     env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "LANG", "HERMES_HOME",
                                       "SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA") if k in os.environ}
+    command = hermes_command(args)
+    # A console-script installation may lack the source checkout's launcher.
+    # Resolve before dispatch; never retry a turn after starting a child.
+    if os.path.isabs(command[0]) and not os.path.exists(command[0]):
+        command = [sys.executable, "-I", "-m", "hermes_cli.main", *args]
     try:
-        proc = subprocess.run(hermes_command(args), input=text, capture_output=True,
+        proc = subprocess.run(command, input=text, capture_output=True,
                               encoding="utf-8", env=env, timeout=40, check=True)
         result = json.loads(proc.stdout.strip().splitlines()[-1])
         if (isinstance(result, dict) and result.get("type") == "result" and result.get("exit_code") == 0

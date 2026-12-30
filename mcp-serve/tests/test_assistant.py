@@ -74,6 +74,17 @@ def test_isolated_chat(require_mcp_2_sdk, monkeypatch):
     assert args[args.index("--continue") + 1] == "peer"
 
 
+def test_missing_source_launcher_uses_current_environment(tmp_path, monkeypatch):
+    import hermes_cli.chat_launch
+    monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: [str(tmp_path / "absent"), *args])
+    run = Mock(return_value=SimpleNamespace(stdout='{"type":"result","exit_code":0,"text":"ok"}'))
+    monkeypatch.setattr(assistant.subprocess, "run", run)
+    assert assistant.Assistant(session="peer", isolated=True).assistant_chat("hello") == "ok"
+    assert run.call_count == 1
+    assert run.call_args.args[0][:5] == [assistant.sys.executable, "-I", "-m", "hermes_cli.main", "chat"]
+    assert "--ignore-rules" in run.call_args.args[0]
+
+
 @pytest.mark.parametrize("extra", ["--allow-tool messages_send", "--assistant-only", "--tools",
                                    "--history-profile other", "--assistant-session other", "--accept-hooks"])
 def test_isolated_chat_excludes_other_flags(extra):

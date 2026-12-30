@@ -1,0 +1,285 @@
+[
+ {
+  "name": "security_scan_start",
+  "description": "Start a security scan of a local repository. Usually only path is needed: standard reviews the whole codebase, diff reviews recent changes (base picked automatically), deep does extra passes.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "path": {
+     "type": "string",
+     "description": "Repository folder to scan; never the home or filesystem root.",
+     "minLength": 1
+    },
+    "mode": {
+     "type": "string",
+     "description": "standard = full codebase, diff = recent changes, deep = more thorough full scan.",
+     "enum": [
+      "standard",
+      "deep",
+      "diff"
+     ],
+     "default": "standard"
+    },
+    "allow_tests": {
+     "type": "boolean",
+     "description": "Set true only if the user asked to run tests/repros to confirm findings.",
+     "default": false
+    },
+    "context": {
+     "type": "string",
+     "description": "Optional extra context from the user (what the app does, areas to focus on).",
+     "maxLength": 8000
+    },
+    "scope": {
+     "type": "array",
+     "description": "Optional: limit the scan to these folders or globs.",
+     "items": {
+      "type": "string"
+     }
+    },
+    "base": {
+     "type": "string",
+     "description": "Advanced: diff base revision (default is automatic)."
+    },
+    "head": {
+     "type": "string",
+     "description": "Advanced: diff head revision."
+    },
+    "safety_level": {
+     "type": "string",
+     "description": "Advanced; prefer allow_tests.",
+     "enum": [
+      "static",
+      "local-safe",
+      "active-authorized"
+     ]
+    },
+    "dependency_check": {
+     "type": "boolean",
+     "description": "Advanced: false skips the dependency check, only if the user does not want package names and versions sent to OSV.",
+     "default": true
+    },
+    "planner": {
+     "type": "integer",
+     "description": "Advanced, standard mode: 4, the default, adds cross-file questions from an import map of the code; 3 plans by folder only.",
+     "enum": [
+      3,
+      4
+     ],
+     "default": 4
+    }
+   },
+   "required": [
+    "path"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_get",
+  "description": "Read scan state or one paginated section before continuing a review. Read every page; incomplete coverage is not a clean result.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    },
+    "section": {
+     "type": "string",
+     "description": "Section to read: next (the one step to do now: dispatch, wait, validate, chains, finalize, done or blocked, with its items; read it first on every turn of a scan), summary (scan header: digest, methodology, submit instructions, packet IDs), packets, inventory, candidates, coverage, workers, validations, chains, activity, findings, manifest, or report. Use summary then packets when a start or get result is truncated."
+    },
+    "limit": {
+     "type": "integer",
+     "description": "Maximum records per page; reduce if the response is truncated.",
+     "minimum": 1,
+     "maximum": 500,
+     "default": 50
+    },
+    "offset": {
+     "type": "integer",
+     "description": "Zero-based page offset.",
+     "minimum": 0,
+     "default": 0
+    }
+   },
+   "required": [
+    "scan_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_checkpoint",
+  "description": "Save review coverage and an optional progress note during analysis. Mark units reviewed only when supported by actual review.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    },
+    "coverage": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "Coverage units with unit, state, and note. Optional deployment:<inventory path>#<key> units carry structured deployment detail; parent checkpoints resolve or defer pending evidence (see worker-packet.md)."
+    },
+    "note": {
+     "type": "string",
+     "description": "Progress note without literal secrets.",
+     "maxLength": 4000
+    },
+    "blocked": {
+     "type": "boolean",
+     "description": "True when the scan cannot go on (for example a plugin error after one retry); the note becomes the plain reason the workbench shows.",
+     "default": false
+    }
+   },
+   "required": [
+    "scan_id",
+    "coverage"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_submit_worker_result",
+  "description": "Submit a worker result after reviewing its assigned snapshot. Citations must match that snapshot; never include literal secrets or invented evidence.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "payload": {
+     "type": "object",
+     "description": "Canonical worker result with scanId, attemptId, workerRole, snapshotDigest, methodologyVersion, candidates and coverage."
+    }
+   },
+   "required": [
+    "payload"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_record_validations",
+  "description": "Confirm findings. Send receipts for static checks, or plans to run: kind local-command (needs a scan started with allow_tests) or http-probe (needs the user to allow the app's address). Each plan needs a positiveControl and negativeControl.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    },
+    "receipts": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "Validation receipts to record; the service checks their evidence."
+    },
+    "plans": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "Validation plans subject to the existing scan policy and grants."
+    }
+   },
+   "required": [
+    "scan_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_record_chains",
+  "description": "Compose and record evidence-linked chains after primitive findings are reviewed. Explanations cannot invent edges or upgrade unsupported evidence.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    },
+    "explanations": {
+     "type": "object",
+     "description": "Optional title and summary explanations keyed by existing chain ID."
+    }
+   },
+   "required": [
+    "scan_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_finalize",
+  "description": "Validate and seal a reviewed scan into immutable reports. Call after workers finish; preserve missing coverage and never report a partial scan as clean.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    }
+   },
+   "required": [
+    "scan_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_cancel",
+  "description": "Cancel an unfinished scan when the review must stop. Retain collected evidence; sealed reports cannot be changed.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    }
+   },
+   "required": [
+    "scan_id"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "security_scan_export",
+  "description": "Read a sealed scan export for delivery after finalization. Keep secret values redacted and do not modify the sealed artifacts.",
+  "parameters": {
+   "type": "object",
+   "properties": {
+    "scan_id": {
+     "type": "string",
+     "description": "Existing scan ID returned by start.",
+     "minLength": 1
+    },
+    "fmt": {
+     "type": "string",
+     "description": "Export format.",
+     "enum": [
+      "md",
+      "sarif",
+      "json",
+      "csv"
+     ]
+    }
+   },
+   "required": [
+    "scan_id",
+    "fmt"
+   ],
+   "additionalProperties": false
+  }
+ }
+]

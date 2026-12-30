@@ -1,4 +1,4 @@
-"""Real profile-local workbench HTTP acceptance; no live Hermes required."""
+"""Real profile-local workbench HTTP acceptance against the SDK's offline services."""
 import importlib.util
 import json
 import os
@@ -10,28 +10,83 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from hermes_sdk import BackendInfo
+from hermes_sdk.testing import FakeServices
+
 from hermes_security.tools import encode_result
+from tests.plugin_host import refused, tool_handler
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = '/api/plugins/hermes-security'
 
 
+class FakeBackends:
+    """The delegation facts Hermes gives any plugin."""
+
+    def __init__(self, backend='default', registered=()):
+        self.backend = backend
+        self.rows = tuple(BackendInfo(name, name, available=ok) for name, ok in [('default', True), *registered])
+
+    def list(self, family):
+        assert family == 'delegation'
+        return self.rows
+
+    def selected(self, family):
+        assert family == 'delegation'
+        return self.backend
+
+
+class FakeProfile(FakeServices):
+    """Keeps scans in the test's own folder: a background check can outlive the request that started it."""
+
+    def __init__(self, root, name, **ports):
+        super().__init__(profile=name, **ports)
+        self.store = root / name / 'store'
+
+    @property
+    def legacy_data_dir(self):
+        return self.store
+
+
+class FakeDashboard:
+    """Stands in for DashboardServices: ``services`` answers for the profile a request acts for."""
+
+    def __init__(self, root):
+        self.root, self.profiles, self.profile, self.backends = root, {}, 'default', FakeBackends()
+
+    @property
+    def fake(self):
+        if self.profile not in self.profiles:
+            self.profiles[self.profile] = FakeProfile(self.root, self.profile, backends=self.backends)
+        return self.profiles[self.profile]
+
+    @property
+    def services(self):
+        return self.fake.to_services()
+
+    @property
+    def emitted(self):
+        return self.fake.events.emitted
+
+    def close(self):
+        for fake in self.profiles.values():
+            fake.dispose()
+
+
 @pytest.fixture
 def api(tmp_path, monkeypatch):
-    import types
-    # Never import/start the real gateway transport during offline tests, even
-    # when earlier host-parser tests have added the Hermes source to sys.path.
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: None))
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'profile'))
     monkeypatch.chdir('/')
     spec = importlib.util.spec_from_file_location('test_security_dashboard', ROOT / 'dashboard/plugin_api.py')
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    dashboard = FakeDashboard(tmp_path / 'profiles')
     app = FastAPI()
-    app.include_router(module.router, prefix=PREFIX)
+    app.include_router(module.dashboard_backend.build_router(dashboard), prefix=PREFIX)
+    module.test_dashboard = dashboard
     with TestClient(app) as client:
         yield module, client
+    dashboard.close()
 
 
 def test_empty_workbench_reads_succeed(api):
@@ -46,12 +101,11 @@ def test_empty_workbench_reads_succeed(api):
         assert response.json()['items'] == []
 
 
-def test_owner_names_the_profile_that_holds_the_scans(api, tmp_path, monkeypatch):
+def test_owner_names_the_profile_that_holds_the_scans(api):
     module, client = api
     assert client.get(PREFIX + '/owner').json() == {'profile': 'default'}
     # A named profile's home: the chats this page starts must run as that agent.
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'profiles' / 'other-agent'))
-    monkeypatch.setattr(module, 'resolve_data_dir', lambda: tmp_path / 'profiles' / 'other-agent' / 'plugin-data' / 'hs')
+    module.test_dashboard.profile = 'other-agent'
     assert client.get(PREFIX + '/owner').json() == {'profile': 'other-agent'}
 
 
@@ -297,7 +351,7 @@ def test_coverage_view_counts_exclusions_it_lists_in_full(api, tmp_path):
 
 
 def test_coverage_tools_keep_counts_when_a_full_preview_overflows(api, tmp_path):
-    from hermes_security.tools import MAX_RESULT_CHARS, make_handler
+    from hermes_security.tools import MAX_RESULT_CHARS
     module, _ = api
     service = module.get_service()
     root = tmp_path / 'repo'; root.mkdir()
@@ -308,8 +362,8 @@ def test_coverage_tools_keep_counts_when_a_full_preview_overflows(api, tmp_path)
         path.parent.mkdir(parents=True); path.write_text('x = 1\n')
     sid = service.start_scan(path=str(root))['scanId']
     assert len(json.dumps({'ok': True, 'result': service.coverage_view(sid)})) > MAX_RESULT_CHARS
-    get = json.loads(make_handler('security_scan_get', lambda: service)({'scan_id': sid, 'section': 'coverage'}))
-    checkpoint = json.loads(make_handler('security_scan_checkpoint', lambda: service)({'scan_id': sid, 'coverage': []}))
+    get = json.loads(tool_handler(service, 'security_scan_get')({'scan_id': sid, 'section': 'coverage'}))
+    checkpoint = json.loads(tool_handler(service, 'security_scan_checkpoint')({'scan_id': sid, 'coverage': []}))
     for body, coverage in [(get, get.get('result')), (checkpoint, (checkpoint.get('result') or {}).get('coverage'))]:
         assert 'result_omitted' not in body, body
         files = coverage['files']
@@ -324,10 +378,8 @@ def test_summarized_leaves_rows_without_an_exclusion_list_alone(api):
 
 
 def test_scan_actions_policy_and_events(api, tmp_path, monkeypatch):
-    import types
     module, client = api
-    events = []
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    events = module.test_dashboard.emitted
     root = tmp_path / 'repo'; root.mkdir(); (root / 'a.py').write_text('x = 1\n')
     # The "Run tests to confirm findings" checkbox is the only consent needed.
     response = client.post(PREFIX + '/scans', json={'path': str(root), 'allow_tests': True})
@@ -341,14 +393,14 @@ def test_scan_actions_policy_and_events(api, tmp_path, monkeypatch):
         # A running scan's timing is live (durationSeconds can tick between the two reads).
         live = {k: v for k, v in client.get(PREFIX + '/scans/' + sid).json().items() if k != 'timing'}
         assert {k: v for k, v in response.json().items() if k != 'timing'} == live
-    assert events == [('hermes-security', 'scan.updated', {'scanId': sid})] * 3
+    assert events == [('scan.updated', {'scanId': sid})] * 3
     rows = client.get(PREFIX + '/scans/' + sid + '/activity', params={'limit': 1}).json()['items']
     assert len(rows) == 1
     after = rows[0]['id']
     assert all(r['id'] > after for r in client.get(PREFIX + '/scans/' + sid + '/activity', params={'after_id': after}).json()['items'])
     def broken(*args):
         raise RuntimeError('no transport')
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=broken))
+    monkeypatch.setattr(module.test_dashboard.fake.events, 'emit', broken)
     assert client.post(PREFIX + '/scans/' + sid + '/cancel').status_code == 200
 
 
@@ -559,28 +611,26 @@ def test_error_mapping_and_unexposed_internal_routes(populated, monkeypatch):
         assert response.status_code == status and secret not in response.text and '/private' not in response.text
 
 
-def test_profile_isolation(api, tmp_path, monkeypatch):
+def test_profile_isolation(api, tmp_path):
     module, client = api
     first = module.get_service()
     root = tmp_path / 'repo'; root.mkdir(); (root / 'a.py').write_text('x=1\n')
     sid = client.post(PREFIX + '/scans', json={'path': str(root)}).json()['scanId']
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'profiles' / 'second'))
+    module.test_dashboard.profile = 'second'
     assert client.get(PREFIX + '/summary').json()['scans'] == 0
     assert client.get(PREFIX + '/summary').json()['profile'] == 'second'
     assert client.get(PREFIX + '/scans/' + sid).status_code == 404
     assert module.get_service() is not first
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'profile'))
+    module.test_dashboard.profile = 'default'
     assert module.get_service() is first
     assert client.get(PREFIX + '/scans/' + sid).status_code == 200
 
 
 def test_triage_event_and_output_bound(populated, monkeypatch):
-    import types
     module, client, root, sid, fid, secret = populated
-    events = []
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    events = module.test_dashboard.emitted
     assert client.post(PREFIX + '/findings/' + fid + '/triage', json={'state': 'closed'}).status_code == 200
-    assert events == [('hermes-security', 'finding.updated', {'findingId': fid})]
+    assert events == [('finding.updated', {'findingId': fid})]
     monkeypatch.setattr(module.get_service(), 'summary', lambda: {'tooLarge': 'a' * module.MAX_JSON_BYTES})
     assert client.get(PREFIX + '/summary').status_code == 500
 
@@ -612,12 +662,16 @@ def test_sql_trace_filters_precede_limit(populated, monkeypatch):
 def test_isolated_import_without_repo_on_sys_path(tmp_path):
     import os
     import subprocess
-    code = '''import importlib.util, sys
+    code = '''import importlib.util, os, sys, types
+from pathlib import Path
 spec = importlib.util.spec_from_file_location('standalone_dashboard', sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 assert module.SecurityService.__module__.startswith('_hermes_security_dashboard_')
+host = types.SimpleNamespace(legacy_data_dir=Path(os.environ['HERMES_HOME']) / 'store', profile='default')
+assert module.dashboard_backend.build_router(types.SimpleNamespace(services=host)).routes
+assert not hasattr(module, 'router') and 'hermes_sdk' not in sys.modules
 assert module.get_service().summary()['scans'] == 0
 print(module.health())
 '''
@@ -683,12 +737,10 @@ def test_tests_allowed_scan_runs_local_controls_from_dashboard_and_agent(api, tm
             'positiveControl': {'commandIndex': 0, 'expectedMarker': 'MARKER'},
             'negativeControl': {'commandIndex': 1, 'expectedMarker': 'MARKER'},
             'cleanup': {'disposable': True}, 'timeoutS': 2}
-    tools = importlib.import_module('.tools', module._PACKAGE_NAME)
-    handler = tools.make_handler('security_scan_record_validations', lambda: service)
+    handler = tool_handler(service, 'security_scan_record_validations')
     # Agents cannot smuggle authority fields through the tool schema.
     for extra in [{'user_authorized': True}, {'authorization_source': 'dashboard'}]:
-        result = json.loads(handler({'scan_id': sid, 'plans': [plan], **extra}))
-        assert result['ok'] is False
+        assert refused(handler({'scan_id': sid, 'plans': [plan], **extra}))
     assert service.store.validations(sid) == []
     url = PREFIX + '/scans/' + sid + '/run-validation'
     for body in [{}, {'confirm': 'wrong', 'plans': [plan]}]:
@@ -767,8 +819,7 @@ def test_dashboard_http_grant_runs_bounded_agent_plan(api, tmp_path):
             'requests': [{'method': 'GET', 'url': origin + '/positive'}, {'method': 'GET', 'url': origin + '/negative'}],
             'positiveControl': {'requestIndex': 0, 'expectedMarker': 'MARKER'}, 'negativeControl': {'requestIndex': 1},
             'cleanup': {'responses': 'close'}, 'timeoutS': 2}
-        tools = importlib.import_module('.tools', module._PACKAGE_NAME)
-        handler = tools.make_handler('security_scan_record_validations', lambda: service)
+        handler = tool_handler(service, 'security_scan_record_validations')
         result = json.loads(handler({'scan_id': sid, 'plans': [http_plan]}))
         assert result['ok'] is True and result['result']['receipts'][0]['status'] == 'passed'
         assert requests == ['/positive', '/negative']
@@ -954,47 +1005,26 @@ def test_scan_subagent_route_is_checked_and_reaches_the_agent(api, tmp_path, mon
     assert 'delegate' not in client.get(PREFIX + '/scans/' + plain['scanId'], params={'section': 'next'}).json()
 
 
-def _fake_host(monkeypatch, config, registered=()):
-    import types
-    backends = types.ModuleType('agent.delegation_backends')
-    backends.list_backends = lambda: [types.SimpleNamespace(name=n, available=a) for n, a in registered]
-    cfg = types.ModuleType('hermes_cli.config')
-    cfg.load_config_readonly = lambda: config
-    monkeypatch.setitem(sys.modules, 'agent', types.ModuleType('agent'))
-    monkeypatch.setitem(sys.modules, 'agent.delegation_backends', backends)
-    monkeypatch.setitem(sys.modules, 'hermes_cli', types.ModuleType('hermes_cli'))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.config', cfg)
+def test_delegation_reports_the_backend_but_never_another_plugins_routes(api, tmp_path):
+    module, client = api
+    # Without advanced-delegation the start form has no Subagents field.
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': False, 'backend': 'default', 'available': True, 'choices': [], 'default': None}
+    root = tmp_path / 'repo'; root.mkdir(); (root / 'a.py').write_text('x = 1\n')
+    for ok in (True, False):
+        module.test_dashboard.backends.__init__('model_map', [('model_map', ok), ('profile_routes', True)])
+        assert client.get(PREFIX + '/delegation').json() == {
+            'installed': True, 'backend': 'model_map', 'available': ok, 'choices': [], 'default': None}
+        # No route can be offered, so none is accepted either.
+        response = client.post(PREFIX + '/scans', json={'path': str(root), 'delegate': {'backend': 'model_map', 'name': 'fast'}})
+        assert response.status_code == 400
+    module.test_dashboard.backends.__init__('gone')
+    assert client.get(PREFIX + '/delegation').json()['available'] is False
 
 
-def test_delegation_routes_come_from_config_when_the_dashboard_loaded_no_plugins(api, monkeypatch):
-    module, _ = api
-    config = {'plugins': {'enabled': ['advanced-delegation']},
-              'delegation': {'backend': 'model_map', 'backends': {'model_map': {
-                  'default': 'fast', 'options': [{'name': 'fast', 'provider': 'p', 'model': 'm', 'api_key': 'sk-secret'}]}}}}
-    _fake_host(monkeypatch, config)
-    info = module._delegation_info()
-    assert info == {'installed': True, 'backend': 'model_map', 'available': True, 'default': 'fast',
-                    'choices': [{'name': 'fast', 'description': '', 'detail': 'p/m'}]}
-    assert 'sk-secret' not in json.dumps(info)
-
-
-def test_delegation_registry_wins_and_disabled_plugin_offers_nothing(api, monkeypatch):
-    module, _ = api
-    config = {'plugins': {'enabled': ['advanced-delegation'], 'disabled': ['advanced-delegation']},
-              'delegation': {'backend': 'model_map', 'backends': {'model_map': {'options': [{'name': 'fast'}]}}}}
-    _fake_host(monkeypatch, config)
-    assert module._delegation_info()['installed'] is False
-    assert module._delegation_info()['available'] is False
-    _fake_host(monkeypatch, config, registered=[('default', True), ('model_map', False)])
-    info = module._delegation_info()
-    assert info['installed'] is True and info['available'] is False
-
-
-def test_bulk_triage_stores_what_a_single_dismiss_stores(populated, monkeypatch):
-    import types
+def test_bulk_triage_stores_what_a_single_dismiss_stores(populated):
     module, client, root, sid, fid, secret = populated
-    events = []
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    events = module.test_dashboard.emitted
     single = client.post(PREFIX + '/findings/' + fid + '/triage', json={'state': 'false_positive', 'note': 'Inherited from upstream.'})
     assert single.status_code == 200, single.text
     missing = 'hsf_' + '0' * 24
@@ -1010,7 +1040,7 @@ def test_bulk_triage_stores_what_a_single_dismiss_stores(populated, monkeypatch)
     row = client.get(PREFIX + '/findings/' + fid).json()
     assert set(row['triage']) == set(single.json()['triage']), 'a bulk dismiss stores exactly the record a single dismiss stores'
     assert (row['triage']['state'], row['triage']['note']) == ('accepted_risk', 'Accepted for this fork.')
-    assert events[-1] == ('hermes-security', 'finding.updated', {'findingId': fid})
+    assert events[-1] == ('finding.updated', {'findingId': fid})
 
 
 def test_bulk_triage_refuses_a_body_it_cannot_apply_and_writes_nothing(populated):
@@ -1027,11 +1057,9 @@ def test_bulk_triage_refuses_a_body_it_cannot_apply_and_writes_nothing(populated
     assert client.get(PREFIX + '/findings/' + fid).json()['triage'] == before
 
 
-def test_bulk_delete_takes_the_single_delete_path_and_keeps_an_open_scan(populated, tmp_path, monkeypatch):
-    import types
+def test_bulk_delete_takes_the_single_delete_path_and_keeps_an_open_scan(populated, tmp_path):
     module, client, root, sid, fid, secret = populated
-    events = []
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugin_events', types.SimpleNamespace(broadcast_plugin_event=lambda *args: events.append(args)))
+    events = module.test_dashboard.emitted
     service = module.get_service()
     other = tmp_path / 'second'; other.mkdir(); (other / 'b.py').write_text('y = 2\n')
     stopped = settled(module, service.start_scan(path=str(other))['scanId'])
@@ -1049,7 +1077,7 @@ def test_bulk_delete_takes_the_single_delete_path_and_keeps_an_open_scan(populat
     assert [row['scanId'] for row in body['failed']] == [running, missing]
     assert client.get(PREFIX + '/scans/' + running).json()['status'] == 'awaiting_analysis'
     assert secret not in response.text
-    assert events == [('hermes-security', 'scan.updated', {'scanId': scan_id}) for scan_id in (sid, stopped)]
+    assert events == [('scan.updated', {'scanId': scan_id}) for scan_id in (sid, stopped)]
     assert client.get(PREFIX + '/scans/' + sid).status_code == 404
     assert all(row['scan_id'] != sid for row in client.get(PREFIX + '/findings').json()['items'])
 

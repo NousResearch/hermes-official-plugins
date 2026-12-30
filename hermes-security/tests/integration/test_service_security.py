@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import pytest
+from tests.plugin_host import tool_handler
 from tests.support import make_link, outside_system_dir
 from hermes_security.errors import SecurityError, ValidationError, Conflict, PolicyDenied
 from hermes_security.service import SecurityService
@@ -77,7 +78,6 @@ def test_runtime_receipt_cannot_be_forged_by_worker_or_tool(tmp_path):
 @pytest.mark.parametrize('safety', ['static', 'active-authorized'])
 def test_grant_cannot_run_local_commands_from_agent_tool(tmp_path, safety):
     import sys
-    from hermes_security.tools import make_handler
     from hermes_security.validation import mint_grant
     root, service, plan = setup(tmp_path, safety_level=safety)
     sid = plan['scanId']
@@ -87,7 +87,7 @@ def test_grant_cannot_run_local_commands_from_agent_tool(tmp_path, safety):
     grant = mint_grant(service.store, sid, origins=['http://127.0.0.1:9'], actions=['local-command'],
                        expires_in_s=600, max_requests=5, created_by='user-command')
     sentinel = tmp_path / 'ran'
-    handler = make_handler('security_scan_record_validations', lambda: service)
+    handler = tool_handler(service, 'security_scan_record_validations')
     out = json.loads(handler({'scan_id': sid, 'plans': [{
         'candidateId': cid, 'kind': 'local-command', 'level': 'active-authorized', 'grantId': grant['grantId'],
         'commands': [[sys.executable, '-c', f"open({str(sentinel)!r},'w');print('MARK')"], [sys.executable, '-c', 'print(1)']],

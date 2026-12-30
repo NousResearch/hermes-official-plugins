@@ -1,8 +1,13 @@
-import argparse
 import json
 
 import pytest
 
+from hermes_sdk import CliResult
+from hermes_sdk.testing import FakeServices, TestHost
+
+from hermes_security import cli as security_cli
+from hermes_security import plugin as declarations
+from hermes_security.commands import JsonArgumentParser, add_commands
 from hermes_security.errors import NotFound
 
 
@@ -183,7 +188,7 @@ def test_cli_data_dir_is_lazy(tmp_path, monkeypatch, capsys):
     import sys
     from types import SimpleNamespace
     from hermes_security import cli
-    monkeypatch.setitem(sys.modules, "hermes_security.config", SimpleNamespace(resolve_data_dir=lambda: tmp_path))
+    monkeypatch.setitem(sys.modules, "hermes_security.config", SimpleNamespace(resolve_data_dir=lambda services=None: tmp_path))
     monkeypatch.setattr(cli, "get_service", lambda: (_ for _ in ()).throw(AssertionError("eager service")))
     assert cli.main(["data-dir"]) == 0
     assert json.loads(capsys.readouterr().out)["result"]["data_dir"] == str(tmp_path)
@@ -197,17 +202,72 @@ def test_slash_expected_and_unexpected_errors():
     assert slash(s, "status")["error"] == {"code": "internal_error", "message": "Security operation failed"}
 
 
-def test_registered_cli_preserves_exit_code(tmp_path, monkeypatch, capsys):
-    from hermes_security import plugin
-    from test_registration import FakeContext
+def registered(service, monkeypatch, name, argv):
+    """`hermes security-review <name>` through its SDK declaration."""
+    monkeypatch.setattr(declarations, "get_service", lambda services: service)
+    with TestHost(declarations.plugin, services=FakeServices()) as host:
+        result = host.run_command(f"security-review {name}", argv)
+    assert isinstance(result, CliResult)
+    return json.loads(result.text), result.status
+
+
+def test_registered_cli_preserves_exit_codes(monkeypatch):
     s = FakeService()
+    assert registered(s, monkeypatch, "get", ["--scan", "s"])[1] == 0
     s.error = NotFound("Missing")
-    monkeypatch.setattr(plugin, "get_service", lambda ctx=None: s)
-    ctx = FakeContext(tmp_path)
-    plugin.register(ctx)
-    setup, handler = ctx.cli["security-review"]
-    parser = argparse.ArgumentParser()
-    setup(parser)
-    args = parser.parse_args(["get", "--scan", "s"])
-    assert handler(args) == 3
-    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not_found"
+    body, status = registered(s, monkeypatch, "get", ["--scan", "s"])
+    assert status == 3 and body["error"]["code"] == "not_found"
+    s.error = RuntimeError("secret text")
+    body, status = registered(s, monkeypatch, "get", ["--scan", "s"])
+    assert status == 1 and "secret text" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("name,argv", [
+    ("get", []), ("start", []), ("submit", ["--scan", "s"]), ("export", ["--scan", "s"]),
+    ("get", ["--scan", "s", "--limit", "501"]), ("list", ["--offset", "-1"]),
+    ("authorize-validation", ["s", "https://user:pw@example.test"]),
+    ("authorize-validation", ["s", "https://example.test", "--minutes", "241"]),
+    ("authorize-validation", ["s", "https://example.test", "--actions", "local-command"])])
+def test_registered_cli_usage_errors_exit_2_before_the_service(monkeypatch, name, argv):
+    s = FakeService()
+    body, status = registered(s, monkeypatch, name, argv)
+    assert status == 2 and body["error"]["code"] == "invalid_input" and "user:pw" not in json.dumps(body)
+    assert not s.calls
+
+
+@pytest.mark.parametrize("argv", [
+    ["start", "--path", "/repo"],
+    ["start", "--path", "/repo", "--mode", "deep", "--tests", "--context", "c", "--scope", "a", "--scope", "b",
+     "--safety-level", "static", "--base", "x", "--head", "y", "--allow-local"],
+    ["get", "--scan", "s"], ["get", "--scan", "s", "--section", "next", "--limit", "5", "--offset", "7"],
+    ["submit", "--scan", "s", "--file", "f"], ["checkpoint", "--scan", "s", "--file", "f"],
+    ["validate", "--scan", "s", "--file", "f"], ["validate", "--scan", "s", "--file", "f", "--allow-local"],
+    ["chains", "--scan", "s"], ["chains", "--scan", "s", "--explanations", "f"],
+    ["finalize", "--scan", "s"], ["cancel", "--scan", "s"], ["resume", "--scan", "s"],
+    ["export", "--scan", "s", "--format", "sarif", "--out", "o"],
+    ["list"], ["list", "--q", "q", "--status", "failed", "--repo-key", "k", "--limit", "9"],
+    ["authorize-validation", "s", "https://example.test"],
+    ["authorize-validation", "s", "https://example.test", "--actions", "http-probe", "--minutes", "5", "--max-requests", "6"],
+    ["revoke", "g"], ["data-dir"]])
+def test_both_command_lines_read_the_same_values(argv, monkeypatch):
+    parser = JsonArgumentParser()
+    add_commands(parser.add_subparsers(dest="security_command", required=True), security_cli.COMMANDS)
+    seen = []
+    monkeypatch.setattr(security_cli, "_execute", lambda args, factory, services: seen.append(vars(args)) or {})
+    registered(FakeService(), monkeypatch, argv[0], argv[1:])
+    assert seen == [vars(parser.parse_args(argv))]
+
+
+def test_every_command_is_registered_below_security_review():
+    names = {item.name for item in declarations.plugin.extensions if item.name.startswith("security-review")}
+    assert names == {f"security-review {name}" for name in security_cli.COMMANDS}
+
+
+def test_slash_command_is_declared_with_its_hint(monkeypatch):
+    s = FakeService()
+    monkeypatch.setattr(declarations, "get_service", lambda services: s)
+    with TestHost(declarations.plugin, services=FakeServices()) as host:
+        assert json.loads(host.run_command("security", ""))["ok"]
+    assert [c[0] for c in s.calls] == ["summary", "list_scans"]
+    declared = next(item for item in declarations.plugin.extensions if item.name == "security")
+    assert declared.args_hint == "status | authorize-validation | revoke | help"

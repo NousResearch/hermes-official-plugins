@@ -1133,7 +1133,7 @@ export function NewScan({ onClose, onStarted }) {
             jsx('option', { value: JSON.stringify([g.slug, m]), children: m }, m)) }, g.slug))
         ] }),
         jsx('small', { children: models.error ? 'The model list could not be loaded, so the scan uses your default model.'
-          : routes.installed ? 'Runs the scan’s chat. Pick the subagents’ route below.' : 'Runs the scan’s chat. Subagents follow your delegation settings.' })
+          : routeChoices.length ? 'Runs the scan’s chat. Pick the subagents’ route below.' : 'Runs the scan’s chat. Subagents follow your delegation settings.' })
       ] }),
       routes.installed
         ? jsxs('label', { className: 'hs-q', children: [
@@ -1146,7 +1146,7 @@ export function NewScan({ onClose, onStarted }) {
               ] }),
             jsx('small', { children: routeChoices.length
               ? (routes.backend === 'profile_routes' ? 'Every reviewer runs as this Hermes profile.' : 'Every reviewer runs on this model route.')
-              : 'Turn on Model routes or Profile routes (hermes delegation config) to pick one here.' })
+              : 'Picking a route here is not available in this version. Reviewers follow your delegation settings.' })
           ] })
         : null,
       jsxs('label', { className: 'hs-q', children: [

@@ -23,3 +23,21 @@ def tmp_data_dir(tmp_path):
     data_dir = tmp_path / "plugin-data" / "hermes-security"
     data_dir.mkdir(parents=True, mode=0o700)
     return data_dir
+
+
+class _RepoRootIsNotATestPackage:
+    """The plugin root has an ``__init__.py`` with a relative import, so pytest would collect it as a
+    test ``Package`` and import it standalone during setup. Collect the root as a plain directory.
+
+    Registered as a global plugin (not a conftest hook) because the root directory's collector is
+    created through its parent's hook proxy, which never sees a conftest inside it.
+    """
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collect_directory(self, path, parent):
+        return pytest.Dir.from_parent(parent, path=path) if path == ROOT else None
+
+
+def pytest_configure(config):
+    if not config.pluginmanager.hasplugin("hermes-security-repo-root"):
+        config.pluginmanager.register(_RepoRootIsNotATestPackage(), "hermes-security-repo-root")

@@ -65,46 +65,20 @@ def test_real_http_grant_budget_and_concurrent_owner_isolation(tmp_path):
         server.shutdown(); server.server_close(); thread.join(timeout=5)
 
 
-def test_config_context_and_importable_hermes_state(tmp_path, monkeypatch):
-    import os
-    import sys
-    import types
-    assert resolve_data_dir(SimpleNamespace(state=SimpleNamespace(data_dir=tmp_path / 'context'))) == tmp_path / 'context'
-    module = types.ModuleType('hermes_cli.plugins_state')
-    class PluginState:
-        def __init__(self, plugin_id):
-            assert plugin_id == 'hermes-security'
-        @property
-        def data_dir(self):
-            from pathlib import Path
-            return Path(os.environ['HERMES_HOME']) / 'plugin-data/hermes-security'
-    module.PluginState = PluginState
-    monkeypatch.setitem(sys.modules, 'hermes_cli', types.ModuleType('hermes_cli'))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugins_state', module)
-    for label in ('A', 'B'):
-        monkeypatch.setenv('HERMES_HOME', str(tmp_path / label))
-        assert resolve_data_dir() == tmp_path / label / 'plugin-data/hermes-security'
+def test_data_dir_comes_from_the_profiles_services(tmp_path):
+    assert resolve_data_dir(SimpleNamespace(legacy_data_dir=tmp_path / 'context')) == tmp_path / 'context'
 
 
-def test_standalone_data_dir_matches_hermes_plugin_state(tmp_path, monkeypatch):
-    # The standalone CLI must write where agent tools (ctx.state) and the dashboard read.
-    import os
-    import sys
-    from pathlib import Path
-    from hermes_security.config import data_namespace, resolve_data_dir
-    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setitem(sys.modules, 'hermes_cli.plugins_state', None)
-    fallback = resolve_data_dir()
-    assert fallback == tmp_path / 'plugin-data' / data_namespace()
-    agent = Path(os.environ.get('HERMES_AGENT_SRC', Path.home() / '.hermes' / 'hermes-agent'))
-    if not (agent / 'hermes_cli' / 'plugins_manifest.py').is_file():
-        pytest.skip('Hermes source not available')
-    monkeypatch.syspath_prepend(str(agent))
-    try:
-        from hermes_cli.plugins_manifest import _portable_skill_namespace
-    except ImportError:
-        pytest.skip('Hermes manifest module not importable here')
-    assert data_namespace() == _portable_skill_namespace('hermes-security')
+@pytest.mark.parametrize('home', ['{root}/plain', ' {root}/padded ', '~/tilde', '$SECURITY_TEST_ROOT/variable', '', '   '])
+def test_standalone_data_dir_matches_the_folder_hermes_gives_the_plugin(tmp_path, monkeypatch, home):
+    # The standalone CLI must write where the tools and the dashboard read, without importing Hermes.
+    from hermes_cli.plugins_state import PluginState
+    for name in ('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'SECURITY_TEST_ROOT'):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv('HERMES_HOME', home.replace('{root}', str(tmp_path)))
+    assert resolve_data_dir() == PluginState('hermes-security').data_dir
+    monkeypatch.setenv('HERMES_DATA_DIR_SUFFIX', '-test')
+    assert resolve_data_dir() == PluginState('hermes-security').data_dir
 
 
 def test_resume_reissues_canceled_deep_attempt(tmp_path):

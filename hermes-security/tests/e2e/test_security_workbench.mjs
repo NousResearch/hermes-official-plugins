@@ -930,7 +930,7 @@ test('model and subagent pickers reach the scan and its chat; subagents only wit
     env.fixtures['/delegation'] = { installed: true, backend: 'default', available: true, choices: [], default: null }
     const off = nodes(plugin.NewScan({})).find((n) => n.props?.['aria-label'] === 'Subagents')
     assert.equal(off.props.disabled, true)
-    assert.match(render(plugin.NewScan({})), /Turn on Model routes or Profile routes/)
+    assert.match(render(plugin.NewScan({})), /Picking a route here is not available in this version/)
   } finally {
     delete env.fixtures['model-options']
     delete env.fixtures['/delegation']

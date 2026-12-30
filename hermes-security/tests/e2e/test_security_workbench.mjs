@@ -767,6 +767,11 @@ test('page owner and queries distinguish same-named remote profiles', async () =
   env.connectionId = 'remote-b'
   const after = plugin.SecurityPage()
   assert.notEqual(before.key, after.key)
+  // Another profile is a new page too, so a half-filled scan form never carries over.
+  const profile = env.profile
+  env.profile = 'someone-else'
+  assert.notEqual(plugin.SecurityPage().key, after.key)
+  env.profile = profile
   await assert.rejects(staleQuery.queryFn(), /Backend changed/)
   assert.notDeepEqual(
     plugin.queryKey('default', '/summary', {}, 'remote-a'),
@@ -894,8 +899,8 @@ test('model and subagent pickers reach the scan and its chat; subagents only whe
     { slug: 'anthropic', name: 'Anthropic', models: ['claude-opus-5-5', 'claude-sonnet-5-5'] },
     { slug: 'openrouter', name: 'OpenRouter', models: ['x/fast'], authenticated: true },
     { slug: 'nokey', name: 'No key', models: ['m'], authenticated: false }] }
-  env.fixtures['/delegation'] = { installed: true, backend: 'model_map', available: true, default: 'fast',
-    choices: [{ name: 'fast', description: 'Cheap and quick', detail: 'openrouter/x/fast' }, { name: 'deep', description: '', detail: '' }] }
+  env.fixtures['/delegation'] = { installed: true, backend: 'model_map', available: true, default: null, not_loaded: false,
+    help: 'Which model runs it.\nfast: <b>quick</b>', choices: [{ name: 'fast', description: '', detail: '' }, { name: 'deep', description: '', detail: '' }] }
   try {
     const view = nodes(plugin.NewScan({}))
     const model = view.find((n) => n.props?.['aria-label'] === 'Model')
@@ -904,10 +909,33 @@ test('model and subagent pickers reach the scan and its chat; subagents only whe
     assert.match(render(model), /Same as my chats \(claude-opus-5-5\)/)
     const routes = view.find((n) => n.props?.['aria-label'] === 'Subagents')
     assert.deepEqual(nodes(routes.props.children).filter((n) => n.type === 'option').map((n) => n.props.value), ['', 'fast', 'deep'])
-    assert.match(render(routes), /Default \(fast\)/)
-    assert.match(render(routes), /fast · openrouter\/x\/fast — Cheap and quick/)
+    // Picks go through the select's own handler, as a user's do.
+    const pick = (select, name) => {
+      env.stateWrites = []
+      select.props.onChange({ target: { value: name } })
+      const { delegate } = env.stateWrites.pop()({})
+      delete env.stateWrites
+      return delegate
+    }
+    // The form after a refresh with this pick: what the select shows, and what Start scan sends.
+    const afterRefresh = async (delegate) => {
+      env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate }, null, false]
+      const form = nodes(plugin.NewScan({}))
+      await form.find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
+      const select = form.find((n) => n.props?.['aria-label'] === 'Subagents')
+      return { select, shown: select.props.value, sent: env.calls.filter((c) => c.path === '/scans').at(-1).options.body.delegate }
+    }
+    const modelRoute = pick(routes, 'deep')
+    // Without a pick the plugin asks for nothing, so the first option must not name a route.
+    assert.deepEqual(nodes(routes.props.children).filter((n) => n.type === 'option').map((n) => n.props.children),
+      ['Follow my delegation settings', 'fast', 'deep'])
+    // The routes' own help is one plain text block with its line breaks, never markup.
+    const help = view.find((n) => n.props?.className === 'hs-help')
+    assert.equal(help.props.children, 'Which model runs it.\nfast: <b>quick</b>')
+    assert.equal(help.props.dangerouslySetInnerHTML, undefined)
+    assert.deepEqual(help.props.style, { whiteSpace: 'pre-line' })
     env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '',
-      model: JSON.stringify(['openrouter', 'x/fast']), delegate: 'deep' }, null, false]
+      model: JSON.stringify(['openrouter', 'x/fast']), delegate: modelRoute }, null, false]
     env.rpc = []
     await nodes(plugin.NewScan({})).find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
     const create = env.calls.filter((c) => c.path === '/scans').at(-1)
@@ -927,13 +955,40 @@ test('model and subagent pickers reach the scan and its chat; subagents only whe
     assert.equal(plugin.scanChatTitle('scan_c9bf4ff6a0f8d33338f432c7', '/remote/repo'), 'Security scan · repo · c9bf4f')
     assert.notEqual(plugin.scanChatTitle('scan_c9bf4ff6a0f8d33338f432c7', '/remote/repo'),
       plugin.scanChatTitle('scan_669d51173ae3c7043e63b0e2', '/remote/repo'))
+    // A model route is not a profile, even when a refresh offers one with the same name, and the other way round.
+    env.fixtures['/delegation'].backend = 'profile_routes'
+    let form = await afterRefresh(modelRoute)
+    assert.deepEqual([form.shown, form.sent], ['', undefined])
+    const profileRoute = pick(form.select, 'deep')
+    form = await afterRefresh(profileRoute)
+    assert.deepEqual([form.shown, form.sent], ['deep', { backend: 'profile_routes', name: 'deep' }])
+    env.fixtures['/delegation'].backend = 'model_map'
+    form = await afterRefresh(profileRoute)
+    assert.deepEqual([form.shown, form.sent], ['', undefined])
+    // Back on the backend it was picked under, the pick is shown and sent again, until the user clears it.
+    form = await afterRefresh(modelRoute)
+    assert.deepEqual([form.shown, form.sent], ['deep', { backend: 'model_map', name: 'deep' }])
+    form = await afterRefresh(pick(form.select, ''))
+    assert.deepEqual([form.shown, form.sent], ['', undefined])
+    // A picked route that is gone is neither shown nor sent.
+    env.fixtures['/delegation'].choices = [{ name: 'fast', description: '', detail: '' }]
+    env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: modelRoute }, null, false]
+    const stale = nodes(plugin.NewScan({}))
+    assert.equal(stale.find((n) => n.props?.['aria-label'] === 'Subagents').props.value, '')
+    await stale.find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
+    assert.equal('delegate' in env.calls.filter((c) => c.path === '/scans').at(-1).options.body, false)
     // Routes the server cannot list: no picker, and the scan starts without one even if a pick was left over.
     env.fixtures['/delegation'] = { installed: true, backend: 'model_map', available: true, choices: [], default: null }
-    env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: 'deep' }, null, false]
+    env.states = [{ path: '/remote/repo', otherPath: '', changes: false, deep: false, tests: false, folder: '', context: '', model: '', delegate: modelRoute }, null, false]
     const off = nodes(plugin.NewScan({}))
     assert.equal(off.some((n) => n.props?.['aria-label'] === 'Subagents'), false)
     assert.match(render(plugin.NewScan({})), /Subagents follow your delegation settings/)
-    assert.doesNotMatch(render(plugin.NewScan({})), /Pick the subagents/)
+    assert.doesNotMatch(render(plugin.NewScan({})), /Pick the subagents|not loaded/)
+    // The plugin that holds the routes is not loaded: say so, still without a picker.
+    env.fixtures['/delegation'] = { ...env.fixtures['/delegation'], installed: false, not_loaded: true }
+    const cold = nodes(plugin.NewScan({}))
+    assert.equal(cold.some((n) => n.props?.['aria-label'] === 'Subagents'), false)
+    assert.match(render(plugin.NewScan({})), /Your subagent choices are not loaded\. If they don’t appear shortly, check that the Advanced Delegation plugin is on in this profile\./)
     await off.find((n) => n.type === 'button' && n.props.children === 'Start scan').props.onClick()
     assert.deepEqual(env.calls.filter((c) => c.path === '/scans').at(-1).options.body, { path: '/remote/repo', mode: 'standard', model: 'claude-opus-5-5' })
   } finally {

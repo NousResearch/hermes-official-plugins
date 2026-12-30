@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -1005,24 +1006,113 @@ def test_scan_subagent_route_is_checked_and_reaches_the_agent(api, tmp_path, mon
     assert 'delegate' not in client.get(PREFIX + '/scans/' + plain['scanId'], params={'section': 'next'}).json()
 
 
-def test_delegation_reports_the_backend_but_never_another_plugins_routes(api, tmp_path):
-    module, client = api
-    # Without advanced-delegation the start form has no Subagents field.
-    assert client.get(PREFIX + '/delegation').json() == {
-        'installed': False, 'backend': 'default', 'available': True, 'choices': [], 'default': None}
+NO_CHOICES = {'choices': [], 'default': None, 'help': '', 'not_loaded': False}
+FAST = {'name': 'fast', 'description': '', 'detail': ''}
+
+
+class RouteBackends(FakeBackends):
+    """A Hermes with ``task_choices``: ``offered`` maps a per-task field to its values and its help text."""
+
+    def __init__(self, backend='default', registered=(), offered=None):
+        super().__init__(backend, registered)
+        self.offered = offered or {}
+
+    def task_choices(self, family='delegation'):
+        assert family == 'delegation'
+        return tuple(SimpleNamespace(parameter=name, values=values, description=text)
+                     for name, (values, text) in self.offered.items())
+
+
+@pytest.fixture
+def repo(tmp_path):
     root = tmp_path / 'repo'; root.mkdir(); (root / 'a.py').write_text('x = 1\n')
+    return str(root)
+
+
+def start(client, root, *route):
+    delegate = {'delegate': dict(zip(('backend', 'name'), route))} if route else {}
+    return client.post(PREFIX + '/scans', json={'path': root, 'dependency_check': False, **delegate})
+
+
+def test_no_routes_are_offered_by_a_hermes_without_task_choices(api, repo):
+    module, client = api
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': False, 'backend': 'default', 'available': True, **NO_CHOICES}
     for ok in (True, False):
-        module.test_dashboard.backends.__init__('model_map', [('model_map', ok), ('profile_routes', True)])
+        module.test_dashboard.backends = FakeBackends('model_map', [('model_map', ok), ('profile_routes', True)])
+        module.test_dashboard.profiles.clear()
         assert client.get(PREFIX + '/delegation').json() == {
-            'installed': True, 'backend': 'model_map', 'available': ok, 'choices': [], 'default': None}
+            'installed': True, 'backend': 'model_map', 'available': ok, **NO_CHOICES}
         # No route can be offered, so none is accepted either.
-        response = client.post(PREFIX + '/scans', json={'path': str(root), 'delegate': {'backend': 'model_map', 'name': 'fast'}})
-        assert response.status_code == 400
+        assert start(client, repo, 'model_map', 'fast').status_code == 400
         # A scan without one starts, and its reviewers follow the delegation settings.
-        started = client.post(PREFIX + '/scans', json={'path': str(root), 'dependency_check': False})
-        assert started.status_code == 200 and started.json()['scanId']
-    module.test_dashboard.backends.__init__('gone')
-    assert client.get(PREFIX + '/delegation').json()['available'] is False
+        assert start(client, repo).json()['scanId']
+    module.test_dashboard.backends.__init__('model_map')
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': False, 'backend': 'model_map', 'available': False, **NO_CHOICES}
+
+
+@pytest.mark.parametrize('backend,parameter', [('model_map', 'option'), ('profile_routes', 'profile')])
+def test_the_active_backends_routes_are_offered_and_stored(api, repo, backend, parameter):
+    module, client = api
+    text = 'Which one runs it.\nfast: <b>quick</b>\ndeep: slow'
+    other = {'option': 'profile', 'profile': 'option'}[parameter]
+    routes = module.test_dashboard.backends = RouteBackends(
+        backend, [(backend, True)], {other: (('wrong',), 'no'), parameter: (('fast', 'deep'), text)})
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': True, 'backend': backend, 'available': True, 'default': None, 'help': text, 'not_loaded': False,
+        'choices': [FAST, {**FAST, 'name': 'deep'}]}
+    started = start(client, repo, backend, 'fast')
+    assert started.status_code == 200, started.text
+    scan_id = settled(module, started.json()['scanId'])
+    assert client.get(PREFIX + '/scans/' + scan_id).json()['options']['delegate'] == {'backend': backend, 'name': 'fast'}
+    service = module.get_service()
+    step = service.get_scan(scan_id, section='next')
+    assert step['step'] == 'dispatch' and f'Set "{parameter}": "fast" on every delegate_task task' in step['how']
+    # The check follows the live list: a route removed after the form loaded is refused.
+    routes.offered = {parameter: (('deep',), text)}
+    for refused in ((backend, 'fast'), ('profile_routes' if backend == 'model_map' else 'model_map', 'deep'), ('default', 'deep')):
+        assert start(client, repo, *refused).status_code == 400
+    # The scan that already has the route keeps it, also on a Hermes that can no longer list routes.
+    module.test_dashboard.backends = FakeBackends()
+    module.test_dashboard.profiles.clear()
+    assert client.get(PREFIX + '/scans/' + scan_id).json()['options']['delegate']['name'] == 'fast'
+    assert f'"{parameter}": "fast"' in service.get_scan(scan_id, section='next')['how']
+
+
+@pytest.mark.parametrize('backend,offered', [
+    ('elsewhere', {'option': (('fast',), 'x')}), ('model_map', {}), ('model_map', {'profile': (('fast',), 'x')}),
+    ('default', {})])
+def test_other_backends_and_empty_answers_offer_nothing(api, repo, backend, offered):
+    module, client = api
+    module.test_dashboard.backends = RouteBackends(backend, [('model_map', True), ('elsewhere', True)], offered)
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': True, 'backend': backend, 'available': True, **NO_CHOICES}
+    assert start(client, repo, backend, 'fast').status_code == 400
+
+
+def test_a_backend_whose_plugin_is_not_loaded_is_reported(api, repo):
+    module, client = api
+    backends = module.test_dashboard.backends = RouteBackends('model_map')
+    assert client.get(PREFIX + '/delegation').json() == {
+        'installed': False, 'backend': 'model_map', 'available': False, **NO_CHOICES, 'not_loaded': True}
+    assert start(client, repo).status_code == 200
+    # Only for a backend this form could offer routes of.
+    backends.backend = 'elsewhere'
+    assert client.get(PREFIX + '/delegation').json()['not_loaded'] is False
+
+
+def test_routes_appear_when_listing_the_backends_loads_the_profiles_plugins(api):
+    module, client = api
+
+    class Loading(RouteBackends):
+        def list(self, family):
+            rows = super().list(family)
+            self.__init__('model_map', [('model_map', True)], {'option': (('fast',), 'help')})
+            return rows
+    module.test_dashboard.backends = Loading('model_map')
+    body = client.get(PREFIX + '/delegation').json()
+    assert body['choices'] == [FAST] and body['installed'] and body['available'] and body['not_loaded'] is False
 
 
 def test_bulk_triage_stores_what_a_single_dismiss_stores(populated):

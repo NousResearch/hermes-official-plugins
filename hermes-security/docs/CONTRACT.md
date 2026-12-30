@@ -447,6 +447,14 @@ to pass `user_authorized=False` for validation regardless of scan options.
   `options.authorizationSource="dashboard"`. This creates a snapshot, not a test.
   Static/default starts and active-authorized starts have no execution authority.
   Client-supplied `user_authorized`/`authorization_source` are rejected.
+- `GET /delegation`: `{installed, backend, available, choices: [{name, description, detail}], default, help,
+  not_loaded}`. `choices` and `help` come from `services.backends.task_choices()`, for the field that
+  `SecurityService.DELEGATE_PARAMS` names for the active backend. They are empty for any other backend and on a
+  Hermes without that call (test `hasattr`, never a version). `description` and `detail` are always empty and
+  `default` null: Hermes does not share another plugin's settings, and config must not be read for them. `help` is
+  plain text. `not_loaded` means no loaded plugin provides the selected routes backend.
+- `POST /scans` with `delegate: {backend, name}` returns 400 unless that route is in the current `choices`. A stored
+  `options.delegate` stays valid after the route list changes.
 - `GET /scans/{scan_id}/grants`: `{items: [grant, ...]}` for this profile and scan,
   including expiry, used/maxRequests, and revoked state.
 - `POST /scans/{scan_id}/authorize-validation`: `{confirm: scan_id, origin,

@@ -53,7 +53,6 @@ _services = {}
 _services_lock = threading.Lock()
 _log = logging.getLogger('hermes_security.dashboard')
 MAX_JSON_BYTES = 2 * 1024 * 1024
-ROUTE_BACKENDS = ('model_map', 'profile_routes')
 _ERRORS = {
     'invalid_input': (400, 'Invalid request.'),
     'not_found': (404, 'Requested record was not found.'),
@@ -165,17 +164,26 @@ def scans(q: str | None = None, status: str | None = None, mode: str | None = No
 
 
 def _delegation_info():
-    """The profile's delegation backend, for the start form.
+    """The routes a scan's reviewers can be given, as the model is offered them, for the start form.
 
-    ``choices`` and ``default`` stay empty: Hermes gives a plugin only the settings of delegation
-    backends it registered itself, and the routes belong to the advanced-delegation plugin. A scan
-    therefore cannot be started on a chosen route; its subagents follow the delegation settings.
+    ``not_loaded``: the profile uses a routes backend that no loaded plugin provides. Hermes before
+    ``task_choices`` cannot say what the routes are, so it offers none and reports nothing.
     """
     backends = _host().backends
-    known = {b.name: b for b in backends.list('delegation')}
+    params = SecurityService.DELEGATE_PARAMS
     backend = backends.selected('delegation')
-    return {'installed': any(name in known for name in ROUTE_BACKENDS), 'backend': backend,
-            'available': backend in known and known[backend].available, 'choices': [], 'default': None}
+    known = {b.name: b for b in backends.list('delegation')}
+    if backend in params and backend not in known:
+        # On a profile this process has not served yet, the first listing loads its plugins but still misses them.
+        known = {b.name: b for b in backends.list('delegation')}
+    offered = backend in params and hasattr(backends, 'task_choices')
+    field = next((c for c in backends.task_choices() if c.parameter == params[backend][0]), None) if offered else None
+    # ``detail`` and ``default`` stay empty: Hermes never tells a plugin another plugin's settings.
+    return {'installed': any(name in known for name in params), 'backend': backend,
+            'available': backend in known and known[backend].available,
+            'choices': [{'name': name, 'description': '', 'detail': ''} for name in field.values] if field else [],
+            'default': None, 'help': field.description if field else '',
+            'not_loaded': offered and backend not in known}
 
 
 @_routes.get('/delegation')
@@ -195,7 +203,7 @@ def start_scan(body: dict = Body(...)):
     service = get_service()
     opts = dict(body)
     if opts.get('delegate') is not None:
-        # Only a route this server offers may reach the agent.
+        # Only a route offered right now may reach the agent; it can be gone since the form loaded.
         info, chosen = _delegation_info(), opts['delegate']
         if (not isinstance(chosen, dict) or not info['installed'] or chosen.get('backend') != info['backend'] or
                 chosen.get('name') not in {c['name'] for c in info['choices']}):

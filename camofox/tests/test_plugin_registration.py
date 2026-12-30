@@ -121,6 +121,18 @@ def test_session_finalize_closes_the_ephemeral_session(camofox):
     assert len(camofox.calls("DELETE")) == 1
 
 
+def test_session_finalize_closes_only_the_tasks_tab_under_managed_persistence(camofox, write_config):
+    write_config("browser:\n  camofox:\n    managed_persistence: true\n")
+    ctx = _Ctx()
+    camofox_plugin.register(ctx)
+    ctx.tools["browser_navigate"]["handler"]({"url": "https://example.com"}, task_id="sess-1")
+    ctx.hooks["on_session_end"](session_id="sess-1", task_id="sess-1", completed=True)
+    assert camofox.calls("DELETE") == []
+    ctx.hooks["on_session_finalize"](session_id="sess-1", platform="cli")
+    assert [c["path"] for c in camofox.calls("DELETE")] == ["/tabs/tab-1"]
+    assert camofox.tabs == {}
+
+
 @pytest.fixture
 def core_with_camofox(tmp_path, monkeypatch):
     """Simulate a core that still ships ``tools/browser_camofox.py``."""

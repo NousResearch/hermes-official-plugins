@@ -248,3 +248,111 @@ class TestDurableAgentIdentity:
         write_config(self.ENABLED)
         monkeypatch.delenv("CAMOFOX_URL")
         assert client.forget_agent_identity("cron:job9")["session_closed"] is False
+
+
+class TestManagedPersistenceTabLifecycle:
+    """Issue #1303: managed persistence shares one userId across tasks, so finished tasks must not
+    exhaust MAX_TABS_PER_SESSION and starve later tasks with opaque HTTP 429s."""
+
+    MANAGED = "browser:\n  camofox:\n    managed_persistence: true\n"
+
+    def test_finalize_closes_managed_tabs_without_closing_the_session(self, camofox, write_config):
+        write_config(self.MANAGED + "    adopt_existing_tab: true\n")
+        assert json.loads(t.browser_navigate("https://example.com", task_id="s1"))["success"] is True
+        tab_id = client.get_session("s1")["tab_id"]
+        user_id = client.get_session("s1")["user_id"]
+
+        # End of a turn keeps the tab open so the next turn can continue on the same page.
+        t.cleanup_task("s1")
+        assert tab_id in camofox.tabs
+        assert camofox.calls("DELETE") == []
+        assert json.loads(t.browser_snapshot(task_id="s1"))["success"] is True
+
+        # Finalizing the session closes only this task's tab, never /sessions/<user>.
+        t.cleanup_task("s1", finalize=True)
+        assert tab_id not in camofox.tabs
+        deletes = camofox.calls("DELETE")
+        assert len(deletes) == 1
+        assert deletes[0]["path"] == f"/tabs/{tab_id}"
+        assert deletes[0]["query"] == {"userId": [user_id]}
+
+        # Repeating finalize or finalizing a session that never browsed makes no server call.
+        t.cleanup_task("s1", finalize=True)
+        t.cleanup_task("never-browsed", finalize=True)
+        assert len(camofox.calls("DELETE")) == 1
+
+    def test_finalize_leaves_external_and_durable_agent_tabs_alone(self, camofox, monkeypatch, write_config):
+        write_config("browser:\n  camofox:\n    durable_agent_identity: true\n")
+        t.browser_navigate("https://example.com", task_id="cron:job1:exec-1")
+        t.cleanup_task("cron:job1:exec-1", finalize=True)
+        assert camofox.calls("DELETE") == []
+
+        monkeypatch.setenv("CAMOFOX_USER_ID", "shared-user")
+        t.browser_navigate("https://example.com", task_id="ext-1")
+        t.cleanup_task("ext-1", finalize=True)
+        assert camofox.calls("DELETE") == []
+
+    def test_429_recycles_oldest_idle_task_tab_and_preserves_live_and_foreign_tabs(self, camofox, write_config):
+        write_config(self.MANAGED)
+        camofox.max_tabs_per_session = 3
+        user_id = client.get_camofox_identity("probe")["user_id"]
+        # Foreign (non-task_) tab sits first; it must never be touched even on 429.
+        camofox.tabs["foreign-1"] = {"userId": user_id, "listItemId": "external-app",
+                                     "url": "https://keep.example", "title": "Keep"}
+
+        # t1 finishes (idle); t2 stays live in _sessions.
+        client.ensure_tab("t1", "https://example.com/1")
+        idle_tab = client.get_session("t1")["tab_id"]
+        t.cleanup_task("t1")
+        live_session, _ = client.ensure_tab("t2", "https://example.com/2")
+        live_tab = live_session["tab_id"]
+
+        # Server is now at 3/3 tabs. t3 hits 429, skips foreign-1 and live t2, recycles idle t1.
+        s3, created = client.ensure_tab("t3", "https://example.com/3")
+        assert created["tabId"] == s3["tab_id"]
+        assert "foreign-1" in camofox.tabs
+        assert live_tab in camofox.tabs
+        assert idle_tab not in camofox.tabs
+        assert [c["path"] for c in camofox.calls("DELETE")] == [f"/tabs/{idle_tab}"]
+
+    def test_429_without_idle_tabs_reports_the_tab_limit(self, camofox, write_config):
+        write_config(self.MANAGED)
+        camofox.max_tabs_per_session = 2
+        client.ensure_tab("live-1", "https://example.com/1")
+        client.ensure_tab("live-2", "https://example.com/2")
+
+        result = json.loads(t.browser_navigate("https://example.com/3", task_id="live-3"))
+        assert result["success"] is False
+        assert "429" in result["error"] and "MAX_TABS_PER_SESSION" in result["error"]
+        assert camofox.calls("DELETE") == []
+        assert len(camofox.tabs) == 2
+
+    def test_429_never_recycles_tabs_for_external_user_override(self, camofox, monkeypatch):
+        monkeypatch.setenv("CAMOFOX_USER_ID", "shared-user")
+        camofox.max_tabs_per_session = 1
+        camofox.tabs["ext-tab"] = {"userId": "shared-user", "listItemId": "task_other",
+                                   "url": "https://example.com", "title": "Other"}
+
+        result = json.loads(t.browser_navigate("https://example.com/new", task_id="t1"))
+        assert result["success"] is False
+        assert "MAX_TABS_PER_SESSION" in result["error"]
+        assert "ext-tab" in camofox.tabs
+        assert camofox.calls("DELETE") == []
+
+    def test_concurrent_429_recycling_succeeds_for_both_waiters(self, camofox, write_config):
+        from concurrent.futures import ThreadPoolExecutor
+
+        write_config(self.MANAGED)
+        camofox.max_tabs_per_session = 2
+        for tid in ("old-1", "old-2"):
+            client.ensure_tab(tid, f"https://example.com/{tid}")
+            t.cleanup_task(tid)
+
+        with ThreadPoolExecutor(2) as pool:
+            f1 = pool.submit(client.ensure_tab, "new-1", "https://example.com/new-1")
+            f2 = pool.submit(client.ensure_tab, "new-2", "https://example.com/new-2")
+            s1, c1 = f1.result()
+            s2, c2 = f2.result()
+        assert c1["tabId"] == s1["tab_id"] and c2["tabId"] == s2["tab_id"]
+        assert s1["tab_id"] != s2["tab_id"]
+        assert len(camofox.tabs) == 2

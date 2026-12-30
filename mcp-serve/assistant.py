@@ -45,13 +45,18 @@ def _turn(text: str, session: str | None, *, isolated=False) -> str:
     # Resolve before dispatch; never retry a turn after starting a child.
     if os.path.isabs(command[0]) and not os.path.exists(command[0]):
         command = [sys.executable, "-I", "-m", "hermes_cli.main", *args]
+    # A history search or memory consolidation can span several model calls.
+    # Killing the CLI also interrupts the gateway turn, even after a write.
+    timeout = 120 if use_memory_tools else 40
     try:
         proc = subprocess.run(command, input=text, capture_output=True,
-                              encoding="utf-8", env=env, timeout=40, check=True)
+                              encoding="utf-8", env=env, timeout=timeout, check=True)
         result = json.loads(proc.stdout.strip().splitlines()[-1])
         if (isinstance(result, dict) and result.get("type") == "result" and result.get("exit_code") == 0
                 and isinstance(result.get("text"), str) and result["text"].strip()):
             return result["text"]
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Hermes timed out after {timeout}s. Outcome unknown. Check history before retrying.") from None
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         pass
     raise RuntimeError("Outcome unknown. Check history before retrying.")
@@ -136,7 +141,8 @@ class Assistant:
         return _turn(question, None)
 
     def assistant_chat(self, message: str) -> str:
-        """Ask Hermes in the configured conversation. May update memory and use session search."""
+        """Send a message to a persistent Hermes conversation. Hermes can search conversation history
+        for details. Its compact profile memory is separate and may be updated for lasting preferences."""
         if not self.session:
             raise ValueError("Assistant chat disabled")
         with self._lock:

@@ -27,8 +27,16 @@ uses the Hermes launcher API and `chat --query-file -` with memory and session
 search enabled, MCP servers disabled. The model can change memory and search
 its own accessible history independently of the direct history tool filter.
 The plugin adds no instructions to the message. Commands and context references
-are rejected. Check history after a timeout before retrying. Don't share this
-mode or the chosen conversation between mutually untrusted clients.
+are rejected. Don't share this mode or the chosen conversation between mutually
+untrusted clients.
+
+Hermes records messages in the named conversation. Its searchable transcript
+is separate from the compact profile notes. For long material, send the details
+as a message and ask about them later in that conversation or from another
+authorized session. A full profile does not prevent transcript storage.
+Multi-step assistant turns have a 120-second local timeout; preference queries
+and isolated chat retain 40 seconds. Clients may time out sooner. A write can
+complete before a reply is interrupted. Check history before retrying.
 
 ## Dedicated chat without profile memory
 

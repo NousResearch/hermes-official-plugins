@@ -70,6 +70,7 @@ def test_isolated_chat(require_mcp_2_sdk, monkeypatch):
     assert a.assistant_chat("original") == "ok"
     args = run.call_args.args[0]
     assert run.call_args.kwargs["input"] == "original"
+    assert run.call_args.kwargs["timeout"] == 40
     assert "--ignore-rules" in args and args[args.index("--toolsets") + 1] == "no_mcp"
     assert args[args.index("--continue") + 1] == "peer"
 
@@ -121,10 +122,31 @@ def test_chat_uses_stdin_and_operator_session(monkeypatch):
     assert "--no-restore-cwd" not in cmd  # unsupported by gateway CLI turns
     assert a.preferences_query("What do I prefer?") == "ok"
     assert "--continue" not in run.call_args.args[0] and "no_mcp" in run.call_args.args[0]
+    assert run.call_args.kwargs["timeout"] == 40
+
+
+def test_multi_step_chat_can_finish_after_40s_and_never_replays_a_timeout(monkeypatch):
+    import hermes_cli.chat_launch
+    monkeypatch.setattr(hermes_cli.chat_launch, "hermes_command", lambda args: ["hermes", *args])
+    chat = assistant.Assistant(["default"], "example")
+    text = "Synthetic archive entry. " * 150
+
+    def simulate_turn(command, *, timeout, **kwargs):
+        if timeout < 45:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return SimpleNamespace(stdout='{"type":"result","exit_code":0,"text":"done"}')
+
+    run = Mock(side_effect=simulate_turn)
+    monkeypatch.setattr(assistant.subprocess, "run", run)
+    assert chat.assistant_chat(text) == "done"
+    assert run.call_count == 1
+    assert run.call_args.kwargs["input"] == text
+    assert run.call_args.kwargs["timeout"] == 120
     run.reset_mock()
-    run.side_effect = subprocess.TimeoutExpired(cmd, 40)
-    with pytest.raises(RuntimeError, match="unknown"):
-        a.assistant_chat(text)
+    run.side_effect = subprocess.TimeoutExpired(["hermes"], 120, output="private unfinished turn")
+    with pytest.raises(RuntimeError, match="timed out after 120s.*unknown.*history") as exc:
+        chat.assistant_chat(text)
+    assert "private" not in str(exc.value)
     assert run.call_count == 1
 
 

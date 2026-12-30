@@ -1062,10 +1062,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         authorized = (await authorization_ready(self)
                       and self._is_sender_authorized(member, "group", group_openid) is True)
         mentioned = self._addresses_bot(event_type, d)
-        if self._requires_mention(group_openid) and not mentioned:
-            if not d.get("mentions") and has_mention_tag(content):
-                await self._learn_own_openid(group_openid)
-                mentioned = self._addresses_bot(event_type, d)
+        gated = self._requires_mention(group_openid) and not mentioned
+        # Always mode also needs our id to strip a leading bot tag before a slash command.
+        if not mentioned and not d.get("mentions") and has_mention_tag(content):
+            await self._learn_own_openid(group_openid)
+            mentioned = self._addresses_bot(event_type, d)
+        if gated:
             if msg_id not in self._gated_group_ids:
                 return  # its @-event already claimed it while this task was waiting
             if mentioned:

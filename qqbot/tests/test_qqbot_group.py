@@ -241,6 +241,17 @@ BOT_OPENID, OTHER_OPENID = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D", "A1B2C3D4E5F6A1B2
 
 
 @pytest.mark.asyncio
+async def test_always_mode_strips_own_openid_before_command_dispatch():
+    adapter = _adapter(group_require_mention=False)
+    adapter._api_request = mock.AsyncMock(return_value={"member_openid": BOT_OPENID})
+    for msg_id, text in enumerate([f"<@{BOT_OPENID}> /help", f"<@{OTHER_OPENID}> hi"]):
+        await adapter._on_message("GROUP_MESSAGE_CREATE", {**_group(text, msg_id=str(msg_id)), "mentions": None})
+
+    assert [call.args[0].text for call in adapter.handle_message.await_args_list] == ["/help", f"<@{OTHER_OPENID}> hi"]
+    adapter._api_request.assert_awaited_once_with("GET", "/v2/groups/g1/bot_state")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bot_state, answered", [
     ({"member_openid": BOT_OPENID}, ["what is <@%s> on?" % OTHER_OPENID]),
     (RuntimeError("bot_state unavailable"), []),

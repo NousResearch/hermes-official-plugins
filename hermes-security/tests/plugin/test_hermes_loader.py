@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 
+from hermes_sdk.services import Backends
 import pytest
 
 from hermes_security.service import SecurityService
@@ -16,9 +17,13 @@ MODES = ['in_process', pytest.param('host', marks=pytest.mark.skipif(
     sys.platform == 'win32', reason='the plugin host tests run on POSIX, as in Hermes itself'))]
 
 
-def install(home, isolation):
-    shutil.copytree(ROOT, home / 'plugins' / 'hermes-security',
+def copy_plugin(source, home):
+    shutil.copytree(source, home / 'plugins' / source.name,
                     ignore=shutil.ignore_patterns('tests', 'evals', '__pycache__', '.pytest_cache'))
+
+
+def install(home, isolation):
+    copy_plugin(ROOT, home)
     (home / 'config.yaml').write_text(json.dumps({'plugins': {
         'enabled': ['hermes-security'], 'isolation': isolation,
         'entries': {'hermes-security': {'allow_gateway_injection': True}}}}))
@@ -90,3 +95,43 @@ def test_hooks_track_workers_and_queue_one_continue_into_the_calling_chat(report
     # One of two turn ends queued a continue, for the chat bound to the turn and not the inherited key.
     assert [call['session_key'] for call in hooks['injected']] == ['agent:main:telegram:dm:1']
     assert hooks['injected'][0]['content'].startswith('Continue security scan ' + report['scan_id'])
+
+
+ADVANCED_DELEGATION = ROOT.parent / 'advanced-delegation'
+
+
+@pytest.mark.skipif(not hasattr(Backends, 'task_choices'), reason='this Hermes cannot list delegation routes')
+@pytest.mark.skipif(not ADVANCED_DELEGATION.is_dir(), reason='needs the advanced-delegation plugin beside this one')
+@pytest.mark.parametrize('isolation', MODES)
+def test_routes_of_the_advanced_delegation_plugin_reach_the_form(tmp_path, isolation):
+    home, repo = tmp_path.resolve() / 'home', tmp_path / 'repo'
+    copy_plugin(ROOT, home)
+    copy_plugin(ADVANCED_DELEGATION, home)
+    (home / 'no-bundled-plugins').mkdir()
+    repo.mkdir(); (repo / 'app.py').write_text('x = 1\n')
+    private = {'api_key': 'route-key-for-this-test', 'base_url': 'https://route-host.invalid/v1'}
+    (home / 'config.yaml').write_text(json.dumps({
+        'plugins': {'enabled': ['hermes-security', 'advanced-delegation'], 'isolation': isolation},
+        'delegation': {'backends': {
+            'model_map': {'default': 'fast', 'options': [
+                {'name': 'fast', 'description': 'Cheap', 'provider': 'openrouter', 'model': 'x/route-model', **private},
+                {'name': 'deep', 'description': 'Careful', 'provider': 'openrouter', 'model': 'x/route-model'}]},
+            'profile_routes': {'profiles': [{'name': 'reviewer', 'description': 'Reviews code'}]}}}}))
+    run = subprocess.run([sys.executable, str(Path(__file__).with_name('routes_driver.py')), str(home), str(repo)],
+                         cwd=tmp_path, env={**os.environ, 'HERMES_SECURITY_DEPENDENCY_CHECK': 'off'},
+                         capture_output=True, text=True, timeout=240)
+    assert run.returncode == 0, run.stderr[-4000:]
+    raw = (home / 'report.json').read_text(encoding='utf-8')
+    assert not any(value in raw for value in (*private.values(), 'route-key', 'route-host', 'route-model'))
+    report = json.loads(raw)
+    for backend, names, chosen, line in (('model_map', ['fast', 'deep'], 'deep', 'fast: Cheap'),
+                                         ('profile_routes', ['reviewer'], 'reviewer', 'reviewer: Reviews code')):
+        status, body = report[backend]['delegation']
+        assert status == 200 and line in body.pop('help').splitlines()
+        assert body == {'installed': True, 'backend': backend, 'available': True, 'default': None, 'not_loaded': False,
+                        'choices': [{'name': name, 'description': '', 'detail': ''} for name in names]}
+        status, scan = report[backend]['started']
+        assert status == 200 and scan['options']['delegate'] == {'backend': backend, 'name': chosen}
+        assert report[backend]['unknown'][0] == 400
+    assert report['default']['delegation'][1]['choices'] == [] and report['default']['started'][0] == 400
+    assert report['removed'][0] == 400

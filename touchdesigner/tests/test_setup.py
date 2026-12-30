@@ -24,8 +24,10 @@ def _run_setup(
     *,
     td_running: bool,
     python3_rc: int | None = None,
+    curl_rc: int | None = None,
     hang: bool = False,
     cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     release = threading.Event()
 
@@ -48,6 +50,11 @@ def _run_setup(
     pgrep_rc = 0 if td_running else 1
     python3_override = f"python3() {{ return {python3_rc}; }}" if python3_rc is not None else ""
     curl_extra = "--max-time 0.5" if hang else ""
+    curl_override = (
+        f"curl() {{ return {curl_rc}; }}"
+        if curl_rc is not None
+        else f'curl() {{ command curl --connect-to "localhost:40404:127.0.0.1:$PORT" "$@" {curl_extra}; }}'
+    )
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
@@ -62,7 +69,7 @@ def _run_setup(
                     pgrep() {{ return {pgrep_rc}; }}
                     nc() {{ return 0; }}
                     {python3_override}
-                    curl() {{ command curl --noproxy '*' --connect-to "localhost:40404:127.0.0.1:$PORT" "$@" {curl_extra}; }}
+                    {curl_override}
                     source "$1"
                     ''',
                     "bash",
@@ -73,6 +80,7 @@ def _run_setup(
                     HOME=str(tmp_path),
                     HERMES_HOME=str(tmp_path / "hermes"),
                     PORT=str(server.server_port),
+                    **(extra_env or {}),
                 ),
                 cwd=str(cwd) if cwd is not None else None,
                 capture_output=True,
@@ -189,3 +197,29 @@ def test_setup_ignores_shadowing_json_module_in_cwd(tmp_path):
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Fully configured" not in result.stdout
     assert "does not look like a twozero MCP hub" in result.stdout
+
+
+def test_setup_active_hub_ready_ignores_http_proxy(tmp_path):
+    result = _run_setup(
+        tmp_path,
+        200,
+        HUB,
+        td_running=True,
+        extra_env={
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "http_proxy": "http://127.0.0.1:9",
+            "ALL_PROXY": "http://127.0.0.1:9",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MCP endpoint responded at http://localhost:40404/mcp" in result.stdout
+    assert "Fully configured! twozero MCP is ready to use." in result.stdout
+
+
+def test_setup_reports_missing_curl_when_port_open(tmp_path):
+    result = _run_setup(tmp_path, 200, HUB, td_running=False, curl_rc=127)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Port 40404 is open, but curl is not available" in result.stdout
+    assert "Install curl, then rerun setup.sh" in result.stdout
+    assert "did not return a complete HTTP response" not in result.stdout
+    assert "curl -fs http://localhost:40404/mcp" not in result.stdout

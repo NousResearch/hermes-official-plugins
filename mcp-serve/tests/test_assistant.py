@@ -62,6 +62,7 @@ def test_chat_uses_stdin_and_operator_session(monkeypatch):
     assert "CONTROL_PLANE_API_KEY" not in run.call_args.kwargs["env"]
     assert cmd[cmd.index("--continue") + 1] == "example"
     assert "memory,session_search,no_mcp" in cmd
+    assert "--no-restore-cwd" not in cmd  # unsupported by gateway CLI turns
     assert a.preferences_query("What do I prefer?") == "ok"
     assert "--continue" not in run.call_args.args[0] and "no_mcp" in run.call_args.args[0]
     run.reset_mock()

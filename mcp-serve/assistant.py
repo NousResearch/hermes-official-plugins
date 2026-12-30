@@ -31,7 +31,7 @@ def _turn(text: str, session: str | None) -> str:
         raise ValueError("Commands and context references are not supported")
     args = ["chat", "--oneshot", "--format", "stream-json", "--query-file", "-",
             "--toolsets", "memory,session_search,no_mcp" if session else "no_mcp",
-            "--max-turns", "6" if session else "1", "--no-restore-cwd"]
+            "--max-turns", "6" if session else "1"]
     if session:
         args.extend(["--continue", session, "--create-if-missing"])
     env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "LANG", "HERMES_HOME",

@@ -377,6 +377,23 @@ def test_fallback_reasoning_is_validated(config_file):
     assert config_file.read_bytes() == before
 
 
+def test_edit_restored_route_keeps_priority_tier(config_file, monkeypatch):
+    from advanced_delegation_plugin import cli
+
+    route = {"name": "deep", "description": "Hard work", "provider": "anthropic",
+             "model": "claude-opus-5", "service_tier": "priority"}
+    store.save_routes([route], "deep")
+    store.save_preset("work")
+    store.save_routes([OPTION], "local")
+    store.use_preset("work")
+    restored, = store.routes(section(config_file))
+    monkeypatch.setattr(cli, "_ask", lambda prompt, current: current)
+    monkeypatch.setattr(cli, "_pick_where", lambda entry: {k: entry[k] for k in ("provider", "model")})
+    monkeypatch.setattr(cli, "_pick_effort", lambda route, current: None)
+    monkeypatch.setattr(cli, "_radio", lambda prompt, rows, selected: selected)
+    assert cli._edit_route(restored, []) == route
+
+
 def test_daybreak_preset_with_non_codex_fallback(config_file, monkeypatch):
     monkeypatch.setattr(store, "offered_daybreak", lambda route: True)
     route = {"name": "deep", "description": "Hard work", "provider": "openai-codex",

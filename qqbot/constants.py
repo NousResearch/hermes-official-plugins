@@ -27,6 +27,8 @@ OPEN_GATEWAY_TIMEOUT_SECONDS = 60.0
 # aiohttp transport-level ping interval (seconds). No pong within 2x this closes the
 # socket, catching a dead peer before the application-level op-11 ACK window does.
 TRANSPORT_HEARTBEAT_SECONDS = 20.0
+# A replaced HTTP client stays open this long: a send or a large upload may still be running on it.
+RETIRED_HTTP_CLIENT_SECONDS = 1800.0
 RECONNECT_BACKOFF = [2, 5, 10, 30, 60]
 MAX_RECONNECT_ATTEMPTS = 100
 # Once the active backoff budget (MAX_RECONNECT_ATTEMPTS) is exhausted the adapter does NOT

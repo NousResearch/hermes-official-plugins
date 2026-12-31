@@ -570,10 +570,11 @@ def headed_mode() -> bool:
     return policy._truthy(policy._browser_cfg("headed"))
 
 
-def cleanup_task(task_id: Optional[str]) -> None:
-    """End-of-session cleanup: managed identities keep their server-side profile, ephemeral
-    sessions are deleted on the server."""
-    if not client.soft_cleanup(task_id):
+def cleanup_task(task_id: Optional[str], *, finalize: bool = False) -> None:
+    """End-of-turn / end-of-session cleanup: managed identities keep their server-side profile
+    (closing only this task's own tabs on finalize under managed persistence), ephemeral sessions
+    are deleted on the server."""
+    if not client.soft_cleanup(task_id, close_tabs=finalize):
         warning = client.close_session(task_id)
         if warning:
             logger.debug("Camofox close for task %s: %s", task_id, warning)

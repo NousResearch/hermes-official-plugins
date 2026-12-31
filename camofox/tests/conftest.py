@@ -56,10 +56,12 @@ def _isolated_home(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     from camofox_plugin import camofox_client as client
     client._sessions.clear()
+    client._open_managed_tabs.clear()
     client._vnc_url_by_camofox_url.clear()
     client._vnc_missing_at.clear()
     yield home
     client._sessions.clear()
+    client._open_managed_tabs.clear()
     client._vnc_url_by_camofox_url.clear()
     client._vnc_missing_at.clear()
 
@@ -98,6 +100,7 @@ class FakeCamofox:
         self.no_session_users: set[str] = set()    # userIds GET storage_state must 404 for
         self.evaluate_result = "Example Domain"
         self.navigate_title: str | None = None
+        self.max_tabs_per_session: int | None = None
         self._next = 0
         fake = self
 
@@ -152,12 +155,30 @@ class FakeCamofox:
                 {"tabId": tid, "targetId": tid, "listItemId": t["listItemId"], "url": t["url"], "title": t["title"]}
                 for tid, t in self.tabs.items() if t["userId"] == user]}
         if method == "POST" and path == "/tabs":
+            user_id = body.get("userId")
+            session_key = body.get("listItemId") or body.get("sessionKey")
+            if self.max_tabs_per_session is not None:
+                user_tabs = [(tid, t) for tid, t in self.tabs.items() if t["userId"] == user_id]
+                if len(user_tabs) >= self.max_tabs_per_session:
+                    same_group = [tid for tid, t in user_tabs if t["listItemId"] == session_key]
+                    if same_group:
+                        del self.tabs[same_group[0]]
+                    else:
+                        return 429, {"error": "Internal server error", "retryable": False}
             self._next += 1
             tid = f"tab-{self._next}"
-            self.tabs[tid] = {"userId": body.get("userId"), "listItemId": body.get("listItemId") or body.get("sessionKey"),
+            self.tabs[tid] = {"userId": user_id, "listItemId": session_key,
                               "url": body.get("url", "about:blank"), "title": "Example Domain"}
-            self.no_session_users.discard(body.get("userId"))
+            self.no_session_users.discard(user_id)
             return 200, {"tabId": tid, "url": body.get("url")}
+        if method == "DELETE" and len(parts) == 2 and parts[0] == "tabs":
+            user_id = query.get("userId", [""])[0] or body.get("userId")
+            if not user_id:
+                return 400, {"error": "userId required (query or body)"}
+            tid = parts[1]
+            if tid in self.tabs and self.tabs[tid]["userId"] == user_id:
+                del self.tabs[tid]
+            return 200, {"ok": True}
         if method == "DELETE" and parts[0] == "sessions":
             for tid in [t for t, v in self.tabs.items() if v["userId"] == parts[1]]:
                 del self.tabs[tid]

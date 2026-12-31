@@ -340,8 +340,9 @@ def get_raw(path: str, params: Optional[dict] = None, timeout: Optional[int] = N
     return request("get", path, timeout, params=params)
 
 
-def delete(path: str, body: Optional[dict] = None, timeout: Optional[int] = None) -> dict:
-    return request("delete", path, timeout, json=body).json()
+def delete(path: str, body: Optional[dict] = None, timeout: Optional[int] = None,
+           *, params: Optional[dict] = None) -> dict:
+    return request("delete", path, timeout, params=params, json=body).json()
 
 
 # Cold-start retry budget (seconds) for the first tab create of an idle server: the retry must
@@ -400,10 +401,16 @@ def connection_error_message() -> str:
 
 # ---- Sessions ----
 
-# (profile home key, task_id) -> {"user_id", "tab_id", "session_key", "managed", "adopt_existing_tab"}
+# (profile home key, task_id) -> {"user_id", "tab_id", "session_key", "managed",
+# "managed_persistence", "adopt_existing_tab"}
 _sessions: dict[tuple[str, str], dict[str, Any]] = {}
+# Tabs opened by managed-persistence tasks whose per-turn soft_cleanup dropped _sessions[key],
+# kept so on_session_finalize can still close only those tabs without touching the server session.
+_open_managed_tabs: dict[tuple[str, str], set[tuple[str, str]]] = {}
+_OPEN_MANAGED_TABS_CAP = 256
 _sessions_lock = threading.Lock()
 _tab_locks = weakref.WeakValueDictionary()
+_recycle_locks = weakref.WeakValueDictionary()
 
 
 def _session_key(task_id: Optional[str]) -> tuple[str, str]:
@@ -455,6 +462,7 @@ def get_session(task_id: Optional[str]) -> dict[str, Any]:
             return _sessions[key]
         camofox_cfg = get_camofox_config()
         task_scoped = False
+        managed_persistence = False
         identity = _camofox_identity_override(key[1], camofox_cfg)
         if identity is None and _durable_agent_identity_enabled(camofox_cfg):
             agent_key = agent_key_from_task(key[1])
@@ -462,6 +470,7 @@ def get_session(task_id: Optional[str]) -> dict[str, Any]:
                 identity = get_agent_identity(agent_key)
         if identity is None and _managed_persistence_enabled(camofox_cfg):
             identity = get_camofox_identity(key[1])
+            managed_persistence = True
         if identity is None:
             # Task-scoped, not profile-scoped: derived from (this profile,
             # this task) so a call in a separate process resolves to the
@@ -478,7 +487,7 @@ def get_session(task_id: Optional[str]) -> dict[str, Any]:
         else:
             managed, adopt = True, _flag("CAMOFOX_ADOPT_EXISTING_TAB", camofox_cfg, "adopt_existing_tab")
         session = {"user_id": identity["user_id"], "tab_id": None, "session_key": identity["session_key"],
-                   "managed": managed, "adopt_existing_tab": adopt}
+                   "managed": managed, "managed_persistence": managed_persistence, "adopt_existing_tab": adopt}
         _sessions[key] = session
     return _adopt_existing_tab(session, task_scoped=task_scoped)
 
@@ -503,6 +512,107 @@ def resync_tab(session: dict[str, Any]) -> bool:
     return bool(mine)
 
 
+def close_tab(user_id: str, tab_id: str) -> bool:
+    """Close a single tab on Camofox without closing the browser session; returns True on success."""
+    if not tab_id or not user_id or not get_camofox_url():
+        return False
+    try:
+        delete(f"/tabs/{tab_id}", timeout=5, params={"userId": user_id})
+        return True
+    except Exception as exc:
+        logger.debug("Camofox tab close failed for %s (%s): %s", tab_id, user_id, exc)
+        return False
+
+
+def _record_managed_tab(key: tuple[str, str], user_id: str, tab_id: str) -> None:
+    with _sessions_lock:
+        tabs = _open_managed_tabs.setdefault(key, set())
+        tabs.add((user_id, tab_id))
+        while len(_open_managed_tabs) > _OPEN_MANAGED_TABS_CAP:
+            _open_managed_tabs.pop(next(iter(_open_managed_tabs)))
+
+
+def _drop_managed_tab_id(user_id: str, tab_id: str) -> None:
+    pair = (user_id, tab_id)
+    with _sessions_lock:
+        for key in list(_open_managed_tabs):
+            tabs = _open_managed_tabs[key]
+            tabs.discard(pair)
+            if not tabs:
+                _open_managed_tabs.pop(key, None)
+
+
+def _is_tab_limit_error(exc: requests.HTTPError) -> bool:
+    return exc.response is not None and exc.response.status_code == 429
+
+
+def _tab_limit_error(exc: requests.HTTPError) -> requests.HTTPError:
+    text = str(exc).lower()
+    if "tab limit" in text or "maximum tabs" in text:
+        return exc
+    return requests.HTTPError(
+        f"{exc}: Camofox tab limit reached (MAX_TABS_PER_SESSION or MAX_TABS_GLOBAL); "
+        "close idle tabs or raise MAX_TABS_PER_SESSION",
+        response=exc.response,
+    )
+
+
+def _recycle_idle_tab(session: dict[str, Any]) -> bool:
+    """Close the oldest tab of this managed-persistence user whose session key does not belong to
+    any live in-process task, freeing one slot before retrying ``POST /tabs``."""
+    user_id = session["user_id"]
+    try:
+        tabs = get("/tabs", params=user_params(session), timeout=5).get("tabs", [])
+    except Exception as exc:
+        logger.debug("Camofox idle-tab listing failed for %s: %s", user_id, exc)
+        return False
+    if not isinstance(tabs, list):
+        return False
+    with _sessions_lock:
+        live_keys = {
+            s.get("session_key") for s in _sessions.values()
+            if s.get("user_id") == user_id and s.get("session_key")
+        }
+    live_keys.add(session.get("session_key"))
+    for tab in tabs:
+        if not isinstance(tab, dict):
+            continue
+        tab_id = tab.get("tabId")
+        list_item_id = tab.get("listItemId")
+        if (isinstance(tab_id, str) and tab_id
+                and isinstance(list_item_id, str) and list_item_id.startswith("task_")
+                and list_item_id not in live_keys):
+            if close_tab(user_id, tab_id):
+                _drop_managed_tab_id(user_id, tab_id)
+                logger.info("Camofox recycled idle tab %s (%s) for %s after HTTP 429",
+                            tab_id, list_item_id, user_id)
+                return True
+            return False
+    return False
+
+
+def _create_tab_for_session(session: dict[str, Any], url: str) -> dict:
+    body = {"userId": session["user_id"], "listItemId": session["session_key"], "url": url}
+    try:
+        return create_tab(body)
+    except requests.HTTPError as exc:
+        if not _is_tab_limit_error(exc):
+            raise
+        if not session.get("managed_persistence"):
+            raise _tab_limit_error(exc) from exc
+        with _sessions_lock:
+            recycle_lock = _recycle_locks.setdefault(session["user_id"], threading.Lock())
+        with recycle_lock:
+            if not _recycle_idle_tab(session):
+                raise _tab_limit_error(exc) from exc
+            try:
+                return create_tab(body)
+            except requests.HTTPError as retry_exc:
+                if _is_tab_limit_error(retry_exc):
+                    raise _tab_limit_error(retry_exc) from retry_exc
+                raise
+
+
 def ensure_tab(task_id: Optional[str], url: str = "about:blank") -> tuple[dict[str, Any], dict]:
     """The task's session with a tab, creating one at ``url`` if needed.
 
@@ -516,7 +626,7 @@ def ensure_tab(task_id: Optional[str], url: str = "about:blank") -> tuple[dict[s
     with lock:
         session = get_session(task_id)
         if not session["tab_id"]:
-            data = create_tab({"userId": session["user_id"], "listItemId": session["session_key"], "url": url})
+            data = _create_tab_for_session(session, url)
             session["tab_id"] = data.get("tabId")
             return session, data
         return session, {}
@@ -551,17 +661,30 @@ def forget_agent_identity(agent_key: str) -> dict[str, Any]:
     return result
 
 
-def soft_cleanup(task_id: Optional[str] = None) -> bool:
-    """Drop only the local entry (``True``) for identities whose browser profile has to outlive the
+def soft_cleanup(task_id: Optional[str] = None, *, close_tabs: bool = False) -> bool:
+    """Drop the local entry (``True``) for identities whose browser profile has to outlive the
     task — managed persistence, an externally owned browser, or a scheduled agent's own profile —
-    and ``False`` for ephemeral sessions, so the caller closes the server session."""
+    and ``False`` for ephemeral sessions, so the caller closes the server session.
+
+    With ``close_tabs=True`` (session finalized), closes the task's own tabs under managed
+    persistence while keeping the server session and its cookies alive."""
     camofox_cfg = get_camofox_config()
     durable = (_durable_agent_identity_enabled(camofox_cfg) and agent_key_from_task(task_id) is not None)
-    if _managed_persistence_enabled(camofox_cfg) or _camofox_identity_override(task_id, camofox_cfg) or durable:
-        drop_session(task_id)
-        logger.debug("Camofox soft cleanup for task %s (managed persistence)", task_id)
-        return True
-    return False
+    if not (_managed_persistence_enabled(camofox_cfg) or _camofox_identity_override(task_id, camofox_cfg) or durable):
+        return False
+    key = _session_key(task_id)
+    session = drop_session(task_id)
+    if close_tabs:
+        with _sessions_lock:
+            tabs = _open_managed_tabs.pop(key, set())
+        if session and session.get("managed_persistence") and session.get("tab_id"):
+            tabs.add((session["user_id"], session["tab_id"]))
+        for user_id, tab_id in sorted(tabs):
+            close_tab(user_id, tab_id)
+    elif session and session.get("managed_persistence") and session.get("tab_id"):
+        _record_managed_tab(key, session["user_id"], session["tab_id"])
+    logger.debug("Camofox soft cleanup for task %s (managed persistence, close_tabs=%s)", task_id, close_tabs)
+    return True
 
 
 def close_session(task_id: Optional[str] = None) -> Optional[str]:

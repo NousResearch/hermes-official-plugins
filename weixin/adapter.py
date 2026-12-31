@@ -1524,6 +1524,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             await _record_message(self._account_id, effective_chat_id, message_id, body_text, own_media)
         if not text and not reply_kwargs and not media_paths and not failed_downloads:
             if dm_approved:
+                # Types only: what is in an item the adapter cannot read must not reach the log.
+                types = ", ".join(sorted({str(item.get("type")) for item in item_list})) or "none"
+                logger.warning("[%s] inbound from=%s has nothing this plugin can read (item types: %s); not passed on",
+                               self.name, _safe_id(sender_id), types)
                 return
             text = "[Pending pairing]"
         if failed_downloads:

@@ -68,6 +68,27 @@ async def test_correct_key_with_matching_md5_is_cached_byte_for_byte(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_text_and_an_upload_work_where_md5_is_forbidden_for_security(monkeypatch, tmp_path):
+    """FIPS systems refuse a plain ``hashlib.md5()``; none of ours is used for security."""
+    real = hashlib.md5
+
+    def fips_md5(*args, usedforsecurity=True):
+        if usedforsecurity:
+            raise ValueError("disabled for FIPS")
+        return real(*args, usedforsecurity=False)
+
+    monkeypatch.setattr(weixin.hashlib, "md5", fips_md5)
+    adapter, delivered = _adapter(), []
+    adapter._enqueue_text_event = delivered.append
+    await adapter._process_message({"from_user_id": "u", "message_id": "m", "item_list": [{"type": 1, "text_item": {"text": "hi"}}]})
+    assert [event.text for event in delivered] == ["hi"]
+    source = tmp_path / "a.txt"
+    source.write_bytes(b"abc")
+    with open(tmp_path / "out", "wb") as out:
+        assert weixin._encrypt_file_to_fd(str(source), out, bytes(16))[1] == real(b"abc").hexdigest()
+
+
+@pytest.mark.asyncio
 async def test_missing_md5_keeps_previous_behavior(monkeypatch):
     plaintext = b"%PDF-1.7\n"
     key = bytes(range(16))

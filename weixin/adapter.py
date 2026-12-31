@@ -225,7 +225,7 @@ def _encrypt_file_to_fd(src_path: str, dest: Any, key: bytes, chunk_size: int = 
     which OOM-killed a 2 GB host on a 386 MB attachment.
     """
     encryptor = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend()).encryptor()
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)
     rawsize = 0
     ciphertext_size = 0
     pending = b""
@@ -1488,14 +1488,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
             def _fingerprint(created: Optional[int]) -> str:
                 dedup_material = json.dumps(
-                    [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode()).hexdigest(), created,
+                    [sender_id, chat_type, dedup_chat_id, hashlib.md5(text.encode(), usedforsecurity=False).hexdigest(), created,
                      _inbound_media_refs(item_list),
                      # Distinct quoted messages can render the same preview.
                      [_quoted_message_id(item["ref_msg"]) for item in item_list if item.get("ref_msg")]],
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
-                return f"content:v2:{hashlib.md5(dedup_material.encode()).hexdigest()}"
+                return f"content:v2:{hashlib.md5(dedup_material.encode(), usedforsecurity=False).hexdigest()}"
 
             if is_approval_reply:
                 # Remember the bare text too: iLink's re-send of this answer may land after the prompt is gone.

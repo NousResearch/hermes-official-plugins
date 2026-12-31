@@ -35,6 +35,7 @@ class _Feishu:
         self.refuse_types, self.cut_after, self.stall = (), None, 0
         self.refusal = {"code": 234001, "msg": "Invalid request param."}
         self.requests, self.token_calls, self.sent = [], 0, 0
+        self.uploads = []
         self.client_left, self.release = threading.Event(), threading.Event()
         feishu = self
 
@@ -51,7 +52,11 @@ class _Feishu:
                 self.wfile.write(body)
 
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/im/v1/files"):
+                    feishu.uploads.append(body)
+                    self._json(400, feishu.refusal)
+                    return
                 feishu.token_calls += 1
                 self._json(200, {"code": 0, "msg": "ok", "tenant_access_token": "t-loopback", "expire": 7200})
 
@@ -342,3 +347,14 @@ def test_skipped_attachment_of_a_quoted_message_is_named(feishu, adapter, text):
 
     assert event.text.startswith("summarize this" if "summarize" in text else _QUOTED_BARE_MENTION_TEXT)
     assert event.text.count("report.pdf (512.0 KB) was not downloaded") == 1
+
+
+def test_refused_upload_names_the_file_and_reports_feishus_reason(feishu, adapter, tmp_path):
+    feishu.refusal = {"code": 99991672, "msg": "Access denied"}
+    (tmp_path / "cached.bin").write_bytes(b"x")
+
+    result = asyncio.run(adapter.send_document("oc_1", str(tmp_path / "cached.bin"), file_name="report.pdf"))
+
+    assert b'name="file"; filename="report.pdf"' in feishu.uploads[0]
+    assert not result.success
+    assert "[99991672] Access denied" in result.error

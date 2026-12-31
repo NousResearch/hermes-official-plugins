@@ -4992,10 +4992,11 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     def _response_error_result(
         self, response: Any, *, default_message: str, override_error: Optional[str] = None,
     ) -> SendResult:
-        if override_error:
-            return SendResult(success=False, error=override_error, raw_response=response)
         code = getattr(response, "code", "unknown")
         msg = getattr(response, "msg", default_message)
+        if override_error:
+            error = override_error if self._response_succeeded(response) else f"{override_error}: [{code}] {msg}"
+            return SendResult(success=False, error=error, raw_response=response)
         return SendResult(success=False, error=f"[{code}] {msg}", raw_response=response)
 
     def _finalize_send_result(self, response: Any, default_message: str) -> SendResult:
@@ -5355,7 +5356,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     def _build_file_upload_body(*, file_type: str, file_name: str, file: Any, duration: int = 0) -> Any:
         if CreateFileRequestBody is None:
             return SimpleNamespace(file_type=file_type, file_name=file_name, file=file, duration=duration)
-        fields: dict[str, Any] = {"file_type": file_type, "file_name": file_name, "file": file}
+        # Named: SDK 1.7 sends a bare file object without a filename, which Feishu refuses for large files.
+        fields: dict[str, Any] = {"file_type": file_type, "file_name": file_name, "file": (file_name, file)}
         if duration > 0:
             fields["duration"] = duration
         return _sdk_build(CreateFileRequestBody, **fields)

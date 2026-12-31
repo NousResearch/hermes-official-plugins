@@ -22,7 +22,11 @@ def test_worker_exit_clears_live_status_flags(tmp_path, monkeypatch, admitted):
         url="https://meet.google.com/abc-defg-hij", out_dir=tmp_path,
         realtime=False, headed=False, auth_state=None, caption_language="",
     ))
-    monkeypatch.setattr(meet_bot, "_join", lambda page, cfg, state, **kwargs: state.set(lobby_waiting=True))
+    def join_action(page, cfg, state, **kwargs):
+        state.set(lobby_waiting=True)
+        return True
+
+    monkeypatch.setattr(meet_bot, "_join", join_action)
 
     def drain(page, cfg, state, rt, stop_flag):
         if admitted:

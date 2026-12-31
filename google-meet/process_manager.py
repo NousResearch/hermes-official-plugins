@@ -167,11 +167,17 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
             env[var] = value
     # Resolve the realtime key at SPAWN time in the parent, where the profile secret scope
     # (a contextvar) is installed; the detached child inherits env, not scope.
-    if not realtime_api_key:
+    if mode == "gemini-live":
         from agent.secret_scope import get_secret
-        realtime_api_key = get_secret("HERMES_MEET_REALTIME_KEY") or get_secret("OPENAI_API_KEY")
-    if realtime_api_key:
-        env["HERMES_MEET_REALTIME_KEY"] = realtime_api_key
+        env.pop("HERMES_MEET_REALTIME_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+        env["GEMINI_API_KEY"] = get_secret("GEMINI_API_KEY") or ""
+    else:
+        if not realtime_api_key:
+            from agent.secret_scope import get_secret
+            realtime_api_key = get_secret("HERMES_MEET_REALTIME_KEY") or get_secret("OPENAI_API_KEY")
+        if realtime_api_key:
+            env["HERMES_MEET_REALTIME_KEY"] = realtime_api_key
     log_path = out / "bot.log"
     # Detach: stdout/stderr → log file, new session so parent signals don't propagate.
     with open(log_path, "ab", buffering=0) as log_fh:
@@ -246,6 +252,8 @@ def enqueue_say(text: str) -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
+    if active.get("mode") in {"gpt-live", "gemini-live"}:
+        return {"ok": False, "reason": "Live dialogue does not use the queued meet_say channel"}
     if active.get("mode") != "realtime":
         return {"ok": False, "reason": ("active meeting is in transcribe mode — pass mode='realtime' "
                                         "to meet_join to enable agent speech")}

@@ -58,10 +58,12 @@ MEET_JOIN_SCHEMA = _schema(
     "with meet_status and read captions with meet_transcript. Reminder to the agent: you "
     "should announce yourself in the meeting (there is no automatic consent announcement).",
     {"url": _str("Full https://meet.google.com/... URL. Required."),
-     "mode": {"type": "string", "enum": ["transcribe", "realtime"],
+     "mode": {"type": "string", "enum": ["transcribe", "realtime", "gpt-live", "gemini-live"],
               "description": ("transcribe (default): listen-only, scrape captions. "
                               "realtime: also enable agent speech via meet_say "
-                              "(requires OpenAI Realtime key + platform audio bridge).")},
+                              "(requires OpenAI Realtime key + platform audio bridge). "
+                              "Local dialogue sends room audio to OpenAI (gpt-live) or Google (gemini-live) after admission. "
+                              "Only with explicit permission, participant consent and budget approval.")},
      "guest_name": _str("Display name to use when joining as guest. Omit to use the configured default."),
      "duration": _str("Optional max duration before auto-leave (e.g. '30m', "
                       "'2h', '90s'). Omit to stay until meet_leave is called."),
@@ -144,8 +146,8 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     if not url:
         return _err("url is required")
     mode = (args.get("mode") or "transcribe").strip().lower()
-    if mode not in {"transcribe", "realtime"}:
-        return _err(f"mode must be 'transcribe' or 'realtime' (got {mode!r})")
+    if mode not in {"transcribe", "realtime", "gpt-live", "gemini-live"}:
+        return _err(f"mode must be 'transcribe', 'realtime' 'gpt-live' or 'gemini-live' (got {mode!r})")
     duration = args.get("duration")
     if duration == "":  # models fill an unused optional string with ""
         duration = None
@@ -160,6 +162,8 @@ def handle_meet_join(args: dict[str, Any], **_kw) -> str:
     if not isinstance(use_saved_auth, bool):
         return _err("use_saved_auth must be a boolean")
     node = args.get("node")
+    if node and mode in {"gpt-live", "gemini-live"}:
+        return _err("Live audio requires a local meeting")
     if use_saved_auth and node:
         return _err("use_saved_auth is not supported with remote nodes yet — omit `node` to join locally")
     guest_name = str(args.get("guest_name") or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"

@@ -457,11 +457,14 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+def _has_open_dialog(page) -> bool:
+    return any(_visible(page.get_by_role(role)) is not None for role in ("alertdialog", "dialog"))
+
+
 def _dismiss_popups(page) -> None:
     """Close exact known hints outside dialogs; never click a consent or other modal action."""
-    for role in ("alertdialog", "dialog"):
-        if _visible(page.get_by_role(role)) is not None:
-            return
+    if _has_open_dialog(page):
+        return
     for label in ("Got it", "Dismiss"):
         for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
             if _quiet(el.is_visible):
@@ -556,13 +559,17 @@ def _post_join_notice(page, text: str) -> bool | None:
 
 
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
-    """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
+    """Continue the unauthenticated guest path, fill its name field, then submit the join action.
+
+    Click the exact 'Continue as guest' button only without saved Google auth and outside dialogs.
+    Mute before that click, then keep polling for the guest name and 'Join now' / 'Ask to join'.
+    Also expand 'Other ways to join' →
     'Join here too' when Meet shows 'Switch here' because the same account is already in the call
     (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
     *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
     deadline = time.time() + timeout
+    guest_continue_clicked = False
     while True:
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
@@ -578,6 +585,14 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
                 return
+        if (not getattr(cfg, "auth_state", "") and not guest_continue_clicked
+                and not _has_open_dialog(page)):
+            continue_guest = _visible(page.get_by_role("button", name="Continue as guest", exact=True))
+            if continue_guest is not None:
+                _mute_local_av(page, keep_mic=keep_mic)
+                if _quiet(lambda: (continue_guest.click(timeout=3_000), True)):
+                    guest_continue_clicked = True
+                    continue
         join_here = _visible_join_here_too(page)
         if join_here is not None:
             _mute_local_av(page, keep_mic=keep_mic)
@@ -735,8 +750,6 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
 
 _CONTEXT_ARGS = {
     "viewport": {"width": 1280, "height": 800},
-    "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
 
 

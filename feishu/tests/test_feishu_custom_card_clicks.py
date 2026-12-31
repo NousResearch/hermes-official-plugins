@@ -119,3 +119,18 @@ async def test_reaction_synthetic_event_marks_reply_expected_false():
     event = mock_handle.call_args[0][0]
     assert event.text == "reaction:added:THUMBSUP"
     assert event.reply_expected is False
+
+
+@pytest.mark.asyncio
+async def test_webhook_click_keeps_its_form_fields():
+    adapter = FeishuAdapter(PlatformConfig(enabled=True))
+    adapter._loop = SimpleNamespace(is_closed=lambda: False)
+    clicks = []
+    adapter._handle_card_action_event = clicks.append
+    adapter._submit_on_loop = lambda loop, coro: True
+
+    adapter._on_webhook_card_action({"event": {
+        "token": "t", "action": {"tag": "button", "value": {"step": "submit"}, "form_value": {"owner": "alice"}}}})
+
+    assert clicks[0].event.action.value == {"step": "submit"}
+    assert clicks[0].event.action.form_value == {"owner": "alice"}

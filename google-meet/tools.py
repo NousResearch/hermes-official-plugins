@@ -90,11 +90,17 @@ MEET_STATUS_SCHEMA = _schema(
 
 MEET_TRANSCRIPT_SCHEMA = _schema(
     "meet_transcript",
-    "Read the scraped transcript for the active Meet session. Returns "
-    "full transcript unless 'last' is set, in which case returns the last N lines only.",
-    {"last": {"type": "integer",
-              "description": ("Optional: return only the last N caption lines. Useful "
-                              "for polling during a meeting without re-reading the whole transcript."),
+    "Read captions scraped for the active Meet session, or explicitly request an official Google "
+    "Meet REST transcript with source='official' and a conference_record ID. Official transcripts "
+    "require HERMES_MEET_REST_ACCESS_TOKEN in the local Hermes process with meetings.space.readonly "
+    "scope. Official transcript entries are available only when configured in Meet and may be deleted "
+    "30 days after the conference. Official text is returned to this model as tool output.",
+    {"source": {"type": "string", "enum": ["captions", "official"], "default": "captions",
+                "description": "Use official only to retrieve a completed/configured Google Meet REST transcript."},
+     "conference_record": {"type": "string", "description": "Google Meet conference record ID, required for source=official."},
+     "transcript_id": {"type": "string", "description": "Optional official Google Meet transcript ID to select a specific artifact."},
+     "last": {"type": "integer",
+              "description": "Optional: return only the last N caption or official transcript entries.",
               "minimum": 1},
      "node": _NODE_PROP})
 
@@ -197,6 +203,21 @@ def handle_meet_transcript(args: dict[str, Any], **_kw) -> str:
         last = None
     if last is not None and last < 1:
         last = None
+    source = args.get("source", "captions")
+    if source == "official":
+        if args.get("node"):
+            return _err("source='official' uses the local Google REST token and cannot run on a remote meet node")
+        conference_record = str(args.get("conference_record") or "").strip()
+        if not conference_record:
+            return _err("conference_record is required when source='official'")
+        try:
+            from .official_transcript import MeetRestError, read_official_transcript
+            result = read_official_transcript(conference_record, transcript_id=args.get("transcript_id"), last=last)
+        except MeetRestError as exc:
+            return _err(str(exc))
+        return _json({"ok": True, **result})
+    if source != "captions":
+        return _err("source must be 'captions' or 'official'")
     return _dispatch(args.get("node"), "transcript", lambda c: c.transcript(last=last),
                      lambda: pm.transcript(last=last))
 

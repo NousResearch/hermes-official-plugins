@@ -3,7 +3,7 @@
   setup / install — preflight and install prerequisites
   auth            — open a browser to sign into Google, save storage state
   join <url>      — join a Meet URL (locally or on a remote node)
-  status / transcript / say / stop — drive the active bot
+  status / transcript / transcript-api / say / stop — drive the active bot
   node            — remote node host management (see node/cli.py)
 """
 
@@ -28,6 +28,7 @@ from utils import atomic_json_write
 from . import process_manager as pm
 from .meet_bot import _is_safe_meet_url
 from .node.cli import node_command, register_cli as _register_node_cli
+from .official_transcript import MeetRestError, read_official_transcript
 from .tools import resolve_node
 
 
@@ -60,6 +61,7 @@ _SUBCOMMAND_HELP = (
     ("join", "Join a Meet URL"),
     ("status", "Print current Meet bot state"),
     ("transcript", "Print the scraped transcript"),
+    ("transcript-api", "Read an official transcript through the Google Meet REST API"),
     ("say", "Speak text in an active realtime meeting"),
     ("stop", "Leave the current meeting"),
     ("node", "Manage remote meet node hosts (run/list/approve/remove/status/ping)"))
@@ -82,6 +84,12 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
+    p["transcript-api"].add_argument("--conference-record", required=True,
+                                     help="Google Meet conference record ID (not the meet.google.com code)")
+    p["transcript-api"].add_argument("--transcript", default=None,
+                                     help="Optional Google Meet transcript ID. Default: newest transcript")
+    p["transcript-api"].add_argument("--last", type=int, default=None,
+                                     help="Print only the last N transcript entries")
     p["say"].add_argument("text", help="what to say")
     p["say"].add_argument("--node", default=None)
     _register_node_cli(p["node"])
@@ -96,6 +104,8 @@ _DISPATCH = {
                                 mode=a.mode, node=a.node),
     "status": lambda a: _print_result(pm.status()),
     "transcript": lambda a: _cmd_transcript(last=a.last),
+    "transcript-api": lambda a: _cmd_transcript_api(
+        conference_record=a.conference_record, transcript_id=a.transcript, last=a.last),
     "say": lambda a: _cmd_say(text=a.text, node=a.node),
     "stop": lambda a: _print_result(pm.stop(reason="hermes meet stop")),
     "node": node_command}  # node subparsers are required=True, so a sub-command is always present
@@ -332,6 +342,18 @@ def _cmd_transcript(last: Optional[int]) -> int:
         print(ln)
     return 0
 
+
+def _cmd_transcript_api(conference_record: str, transcript_id: Optional[str], last: Optional[int]) -> int:
+    try:
+        result = read_official_transcript(conference_record, transcript_id=transcript_id, last=last)
+    except MeetRestError as exc:
+        print(f"official transcript unavailable: {exc}")
+        return 1
+    if result["text"]:
+        print(result["text"])
+    else:
+        print("The official transcript is available but has no readable entries.")
+    return 0
 
 if __name__ == "__main__":  # pragma: no cover
     parser = argparse.ArgumentParser(prog="hermes meet")

@@ -1457,7 +1457,7 @@ async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, A
     import socket as _socket
     from urllib.parse import urlparse as _urlparse
 
-    if kwargs.get("host") is not None:  # caller already pinned the dial target
+    if kwargs.get("host") is not None or kwargs.get("sock") is not None:  # caller already pinned the dial target
         return await connect(uri, **kwargs)
     parsed = _urlparse(uri)
     host = parsed.hostname
@@ -1468,17 +1468,51 @@ async def _connect_with_ip_failover(uri: str, connect: Any, kwargs: "dict[str, A
         infos = _socket.getaddrinfo(host, port, type=_socket.SOCK_STREAM)
     except OSError:
         return await connect(uri, **kwargs)
-    unique_ips = list(dict.fromkeys(sa[0] for *_, sa in infos))
-    if len(unique_ips) <= 1:
+    ip_infos: "dict[str, tuple[Any, ...]]" = {}
+    for info in infos:
+        ip_infos.setdefault(info[4][0], info)
+    if len(ip_infos) <= 1:
         return await connect(uri, **kwargs)
-    last_exc: "Optional[Exception]" = None
-    for ip in unique_ips:
-        per_ip: "dict[str, Any]" = dict(kwargs)
-        per_ip["open_timeout"] = None  # the per-IP deadline is asyncio.wait_for below
-        if ip != host:
-            per_ip["host"], per_ip["port"] = ip, port
+
+    async def _dial_via_sock(info: "tuple[Any, ...]") -> Any:
+        family, socktype, proto, _, sockaddr = info
+        sock = _socket.socket(family, socktype, proto)
+        sock.setblocking(False)
         try:
-            return await asyncio.wait_for(connect(uri, **per_ip), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+            loop = asyncio.get_running_loop()
+            await asyncio.wait_for(loop.sock_connect(sock, sockaddr), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+            per_sock: "dict[str, Any]" = dict(kwargs)
+            per_sock["open_timeout"] = None
+            per_sock["sock"] = sock
+            if parsed.scheme == "wss":
+                per_sock.setdefault("server_hostname", host)
+            return await asyncio.wait_for(connect(uri, **per_sock), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    last_exc: "Optional[Exception]" = None
+    use_sock = False
+    for ip, info in ip_infos.items():
+        try:
+            if use_sock and ip != host:
+                return await _dial_via_sock(info)
+            per_ip: "dict[str, Any]" = dict(kwargs)
+            per_ip["open_timeout"] = None  # the per-IP deadline is asyncio.wait_for below
+            if ip != host:
+                per_ip["host"], per_ip["port"] = ip, port
+            try:
+                return await asyncio.wait_for(connect(uri, **per_ip), timeout=_WS_CONNECT_PER_IP_TIMEOUT)
+            except TypeError as exc:
+                # websockets >= 15 forwards unknown host/port kwargs to loop.create_connection(),
+                # raising TypeError("... got multiple values for argument 'host'").
+                if ip != host and ("host" in str(exc) or "port" in str(exc)):
+                    use_sock = True
+                    return await _dial_via_sock(info)
+                raise
         except Exception as exc:
             last_exc = exc
             logger.debug(

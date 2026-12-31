@@ -149,3 +149,58 @@ def test_thread_local_ping_overrides_still_merge(monkeypatch: pytest.MonkeyPatch
 
     assert dials[0]["kwargs"]["ping_interval"] == 7
     assert dials[0]["kwargs"]["ping_timeout"] == 11
+
+
+async def test_websockets15_host_kwarg_typeerror_falls_back_to_sock_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1315: websockets >= 15 rejects host/port kwargs in loop.create_connection(); failover
+    must fall back to a pre-connected socket with server_hostname and try the next resolved IP."""
+    import asyncio
+
+    dials: list[dict[str, Any]] = []
+    sock_connects: list[tuple[str, int]] = []
+    closed_socks: list[Any] = []
+    sentinel = object()
+
+    class _FakeSock(socket.socket):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.closed = False
+            self.peer: tuple[str, int] | None = None
+
+        def setblocking(self, flag: bool) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+            closed_socks.append(self)
+
+    monkeypatch.setattr(socket, "socket", _FakeSock)
+
+    async def fake_sock_connect(sock: _FakeSock, sockaddr: tuple[str, int]) -> None:
+        sock.peer = sockaddr
+        sock_connects.append(sockaddr)
+        if sockaddr[0] == "203.0.113.1":
+            raise TimeoutError("black-holed edge 203.0.113.1")
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "sock_connect", fake_sock_connect)
+
+    async def websockets15_connect(uri: str, **kwargs: Any) -> Any:
+        dials.append({"uri": uri, "kwargs": dict(kwargs)})
+        if "host" in kwargs or "port" in kwargs:
+            raise TypeError("BaseEventLoop.create_connection() got multiple values for argument 'host'")
+        return sentinel
+
+    client_mod = _install_fake_lark(monkeypatch, websockets15_connect)
+    _fake_resolver(monkeypatch, ["203.0.113.1", "203.0.113.2"])
+
+    result = await client_mod.websockets.connect(WS_URI, ping_interval=5)
+
+    assert result is sentinel
+    assert sock_connects == [("203.0.113.1", 443), ("203.0.113.2", 443)]
+    assert len(closed_socks) == 1 and closed_socks[0].peer == ("203.0.113.1", 443)
+    assert dials[-1]["kwargs"]["sock"].peer == ("203.0.113.2", 443)
+    assert dials[-1]["kwargs"]["server_hostname"] == "msg-frontier.feishu.cn"
+    assert "host" not in dials[-1]["kwargs"] and "port" not in dials[-1]["kwargs"]
+    assert dials[-1]["kwargs"]["ping_interval"] == 5

@@ -1,4 +1,5 @@
 """Tests for Feishu custom interactive-card clicks and form_value forwarding."""
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -134,3 +135,22 @@ async def test_webhook_click_keeps_its_form_fields():
 
     assert clicks[0].event.action.value == {"step": "submit"}
     assert clicks[0].event.action.form_value == {"owner": "alice"}
+
+
+@pytest.mark.parametrize("value", ["yes", {"step": "submit"}])
+def test_sdk_delivers_a_click_whatever_the_button_value_is(value):
+    pytest.importorskip("lark_oapi")
+    from feishu_plugin import adapter as module
+
+    assert module._load_lark_oapi()
+    adapter = FeishuAdapter(PlatformConfig(enabled=True))
+    adapter._loop = SimpleNamespace(is_closed=lambda: False)
+    clicks = []
+    adapter._handle_card_action_event = clicks.append
+    adapter._submit_on_loop = lambda loop, coro: True
+    click = {"schema": "2.0", "header": {"event_type": "card.action.trigger", "token": ""},
+             "event": {"token": "t", "action": {"tag": "button", "value": value}}}
+
+    adapter._build_event_handler()._do_without_validation(json.dumps(click).encode())
+
+    assert clicks[0].event.action.value == value

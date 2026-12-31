@@ -21,9 +21,13 @@ def test_handed_off_process_stays_tracked_until_its_pipes_are_closed(monkeypatch
     worker = Mock()
     thread = Mock(return_value=worker)
     monkeypatch.setattr(directsdk, '_draining', draining)
-    monkeypatch.setattr(directsdk, 'threading', SimpleNamespace(Thread=thread))
+    monkeypatch.setattr(directsdk, 'threading', SimpleNamespace(Thread=thread, current_thread=lambda: None))
 
-    directsdk._hand_off(process, Mock(), reader, err_drain, Mock(), tmp_path / 'request')
+    # Session-steer's hand-off takes the Native that owns the process; its release() is what closes the relay and pipes.
+    native = object.__new__(directsdk.Native)
+    native.process, native.reader, native.err_drain, native.slot = process, reader, err_drain, Mock()
+    native.admission, native.launch_dir, native.watch, native.idle = Mock(), tmp_path / 'request', None, None
+    directsdk._hand_off(native)
     assert process in draining
     # Run the captured worker without relying on a Windows scheduling race.
     thread.call_args.kwargs['target']()

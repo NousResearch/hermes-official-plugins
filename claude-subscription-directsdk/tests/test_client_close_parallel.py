@@ -26,6 +26,8 @@ def _client_with(fake_requests):
     c = object.__new__(Client)
     c._lock = threading.Lock()
     c._requests = set(fake_requests)
+    # Session mode: close() also ends the client's kept process (none here) and counts the close.
+    c._close_epoch, c._session, c._kept = 0, None, {'native': None}
     return c
 
 

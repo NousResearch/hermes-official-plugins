@@ -95,3 +95,50 @@ def test_chromium_webrtc_to_provider_and_virtual_mic(monkeypatch):
                 live.pump(page, {"stop": False})
         finally:
             browser.close()
+
+
+def test_worklet_playout_when_receiver_is_silent(monkeypatch):
+    import array
+    from playwright.sync_api import Error, sync_playwright
+
+    captured = []
+    fake = SimpleNamespace(connect=lambda: None, send_audio=captured.append, last_error=None)
+    monkeypatch.setitem(live_audio.PROVIDERS, "gpt-live", lambda *a, **kw: fake)
+    live = live_audio.LiveAudio("gpt-live", "fixture", "")
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"])
+        except Error as exc:
+            if "Executable doesn't exist" in str(exc) and not os.getenv("MEET_REQUIRE_BROWSER"):
+                pytest.skip("Install Playwright Chromium")
+            raise
+        try:
+            page = browser.new_page()
+            live.install(page)
+            page.route("**/*", lambda r: r.fulfill(content_type="text/html", body="<body></body>"))
+            page.goto("https://meet.google.com/abc-defg-hij")
+            page.evaluate(_PAIR.replace("tone.connect(dest);", ""))
+            page.wait_for_function("peers[0].connectionState === 'connected'", timeout=8000)
+            page.evaluate("""async () => {
+                const js = 'registerProcessor("render", class extends AudioWorkletProcessor {' +
+                    'process(i,o) {o[0][0].fill(0.12);return true;}});';
+                const ac = new AudioContext({sampleRate:48000});
+                await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([js], {type:'text/javascript'})));
+                const out = new AudioWorkletNode(ac, "render");
+                window.gate = ac.createGain();
+                out.connect(gate).connect(ac.destination);
+                const fed = new AudioWorkletNode(ac, "render");
+                ac.createGain().connect(fed).connect(ac.createGain()).connect(ac.destination);
+                await ac.resume();
+            }""")
+            assert page.evaluate("__hermesMeetPlayout().length") == 1
+            assert not captured
+            live.start(page)
+            live.pump(page, {"stop": False})
+            assert max(max(array.array("h", f)) for f in captured) > 2000
+            page.evaluate("gate.disconnect()")
+            assert page.evaluate("__hermesMeetPlayout().length") == 0
+            live.pump(page, {"stop": False})
+            assert not any(any(f) for f in captured[-3:])
+        finally:
+            browser.close()

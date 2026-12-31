@@ -25,6 +25,7 @@ class LiveAudio:
         ), audio_output=self)
 
     def install(self, page):
+        page.add_init_script(path=Path(__file__).with_name("meet_playout.js"))
         page.add_init_script(path=Path(__file__).with_suffix(".js"))
 
     def start(self, page):

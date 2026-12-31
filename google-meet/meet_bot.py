@@ -180,8 +180,8 @@ _CAPTION_OBSERVER_JS = r"""
 # Captions are turned on after admission by a real (trusted) Playwright click on the toolbar toggle while it
 # offers the positive action. A synthetic ``KeyboardEvent`` is ``isTrusted: false`` and Meet ignores it, and in
 # the lobby there is no toggle yet. Its label flips to "Turn off captions" once they are on. English only.
-_CAPTIONS_ON_RE = re.compile(r"Turn on captions", re.IGNORECASE)
-_CAPTIONS_OFF_RE = re.compile(r"Turn off captions", re.IGNORECASE)
+_CAPTIONS_ON_RE = re.compile(r"Turn on (?:live )?captions", re.IGNORECASE)
+_CAPTIONS_OFF_RE = re.compile(r"Turn off (?:live )?captions", re.IGNORECASE)
 
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
@@ -476,8 +476,17 @@ def _visible_join_here_too(page):
     return None
 
 
+def _normalize_caption_language(language: str) -> str:
+    """Translate common Turkish names and BCP 47 tags to Meet's English UI label."""
+    requested = " ".join(str(language or "").split())
+    if requested.casefold() in {"tr", "tr-tr", "turkish", "türkçe", "turkce"}:
+        return "Turkish (Turkey)"
+    return requested
+
+
 def _set_caption_language(page, language: str) -> bool:
     """Select Meet's per-participant caption language from its English settings panel."""
+    language = _normalize_caption_language(language)
     combo = page.get_by_role("combobox", name=re.compile(r"Meeting language", re.IGNORECASE)).first
     option = page.get_by_role("option", name=language, exact=True).first
     if not option.is_visible():
@@ -485,7 +494,8 @@ def _set_caption_language(page, language: str) -> bool:
             region = _visible(page.locator('[role="region"][aria-label*="aption" i]'))
             if region is not None:
                 _quiet(region.hover, timeout=1_000)
-            settings = _visible(page.get_by_role("button", name=re.compile(r"Open caption settings", re.IGNORECASE)))
+            settings = _visible(page.get_by_role(
+                "button", name=re.compile(r"Open caption settings|Captions and translation", re.IGNORECASE)))
             if settings is not None:
                 settings.click(timeout=2_000)
             else:
@@ -502,16 +512,40 @@ def _set_caption_language(page, language: str) -> bool:
                 page.wait_for_timeout(800)
                 combo = [c for c in page.get_by_role("combobox").all()
                          if c.is_visible() and "Meeting language" in c.inner_text()][0]
-        # Meet overlays can intercept pointer events on the combobox: fall back to keyboard.
+
+    def selected() -> bool:
+        # Meet exposes the current choice as text inside its combobox (for example,
+        # "Meeting language\nTurkish (Turkey)"). A visible option alone is not proof
+        # that the setting changed.
+        if not _quiet(combo.is_visible):
+            return False
+        value = _quiet(combo.inner_text) or ""
+        return any(line.strip().casefold() == language.casefold() for line in value.splitlines())
+
+    if selected():
+        return True
+
+    # In current Meet the captions dialog may remain open after captions are enabled.
+    # The first interaction with the combobox dismisses that overlay, and only the next
+    # interaction opens the language list. Re-check the option after every interaction.
+    for _ in range(3):
+        if _quiet(option.is_visible):
+            break
+        if not _quiet(combo.is_visible):
+            return False
         if not _quiet(lambda: (combo.click(timeout=2_000), True)):
-            combo.focus(timeout=2_000)
-            page.keyboard.press("Enter")
-        page.wait_for_timeout(600)
+            if not _quiet(lambda: (combo.focus(timeout=2_000), page.keyboard.press("Enter"), True)):
+                return False
+        page.wait_for_timeout(250)
+
+    if not _quiet(option.is_visible):
+        return False
     if not _quiet(lambda: (option.click(timeout=2_000), True)):
-        option.scroll_into_view_if_needed(timeout=2_000)
-        option.click(timeout=2_000, force=True)
-    page.wait_for_timeout(500)
-    page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(250)
+    if not selected():
+        return False
+    _quiet(page.keyboard.press, "Escape")
     return True
 
 

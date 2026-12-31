@@ -26,6 +26,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
+from . import control
+
 # Short three-segment code, a lookup URL, or /new. Anything else is rejected.
 MEET_URL_RE = re.compile(
     r"^https://meet\.google\.com/([a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{3,}|lookup/[^/?#]+|new)"
@@ -95,6 +97,8 @@ class _BotState:
     def record_caption(self, speaker: str, text: str) -> None:
         """Append a caption line unless this exact (speaker, text) was already seen."""
         speaker, text = (speaker or "").strip() or "Unknown", (text or "").strip()
+        if text:
+            self.speaker_sample = (speaker[:200] if speaker != "Unknown" else None, time.monotonic())
         key = f"{speaker}|{text}"
         if not text or key in self._seen:
             return
@@ -137,7 +141,23 @@ _CAPTION_OBSERVER_JS = r"""
     });
   }
 
+  // Current captions keep earlier speakers mounted while a later row changes.
+  // Ignore unrelated mutations so a stale row cannot refresh the speaker timer.
+  const seenRows = new WeakMap();
   function scan(root) {
+    const current = root.querySelectorAll('div.nMcdL');
+    if (current.length) {
+      current.forEach(row => {
+        const text = row.querySelector('div.ygicle')?.innerText.trim();
+        if (!text) { seenRows.delete(row); return; }
+        const speaker = row.querySelector('div.KcIKyf')?.innerText.trim() || '';
+        const last = seenRows.get(row);
+        if (last && last.speaker === speaker && last.text === text) return;
+        seenRows.set(row, {speaker, text});
+        pushEntry(speaker, text);
+      });
+      return;
+    }
     // Meet captions render as rows of speaker label + text block. Selectors
     // vary across Meet rewrites; try a few shapes and fall back to raw text.
     const rows = root.querySelectorAll('div[jsname="dsyhDe"], div.CNusmb, div.TBMuR');
@@ -387,6 +407,7 @@ def _config_from_env() -> _BotConfig:
         headed=env("HERMES_MEET_HEADED", "").lower() in {"1", "true", "yes"},
         auth_state=env("HERMES_MEET_AUTH_STATE", "").strip(),
         guest_name=env("HERMES_MEET_GUEST_NAME", "Hermes Agent"),
+        allow=tuple(filter(None, env("_HERMES_MEET_CONTROLS", "").split(","))),
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
@@ -662,6 +683,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
                           leave_reason="denied")
                 return
+        if rt.get("controls") is not None:
+            control.poll(rt["controls"], page, cfg, state)
         if state.in_call and notice and now >= next_notice:
             notice_attempts, next_notice = notice_attempts + 1, now + 10.0
             posted = _quiet(_post_join_notice, page, notice)
@@ -799,7 +822,8 @@ def run_bot() -> int:
             state.set(captioning=True, join_attempted_at=time.time())
             if rt["enabled"]:
                 _start_realtime_speaker(rt, cfg, stop_flag, state)
-            _drain_loop(page, cfg, state, rt, stop_flag)
+            with control.listen(cfg) as rt["controls"]:
+                _drain_loop(page, cfg, state, rt, stop_flag)
             _quiet(page.evaluate, _LEAVE_CALL_JS)
             context.close()
             browser.close()

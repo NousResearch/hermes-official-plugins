@@ -973,6 +973,28 @@ class TestWeixinPollLoopSyncBuf:
         assert [buf for buf, _ in saves] == ["buf-1"]
         assert all(thread != loop_thread for _, thread in saves)
 
+    @pytest.mark.asyncio
+    async def test_a_message_being_handled_is_held_until_it_is_done(self, monkeypatch):
+        """asyncio keeps only a weak reference to a task, so an unreferenced one can be collected with its message."""
+        adapter = _make_adapter()
+        adapter._running, adapter._poll_session, release = True, Mock(), asyncio.Event()
+
+        async def _process(_message):
+            await release.wait()
+
+        async def _get_updates(*args, **kwargs):
+            adapter._running = False
+            return {"ret": 0, "msgs": [{"message_id": "m1"}]}
+
+        monkeypatch.setattr(adapter, "_process_message_safe", _process)
+        monkeypatch.setattr(weixin, "_get_updates", _get_updates)
+        await adapter._poll_loop()
+        held = list(adapter._inbound_tasks)
+        assert len(held) == 1 and not held[0].done()
+        release.set()
+        await asyncio.gather(*held)
+        assert not adapter._inbound_tasks
+
     def test_unchanged_cursor_is_not_rewritten(self, monkeypatch):
         # Empty long-polls (and the timeout sentinel) echo the current buffer back.
         saves, _ = self._run_polls(monkeypatch, ["buf-0", "buf-1", "buf-1", "buf-2"])

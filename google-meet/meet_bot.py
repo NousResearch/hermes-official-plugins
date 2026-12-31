@@ -595,6 +595,7 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
     *timeout* seconds instead of checking once. True means there is evidence a join action was taken,
     the bot is already waiting, or admission is visible. False means the attempt stopped or was blocked."""
     deadline = time.time() + timeout
+    decision_deadline = None
     while True:
         if stop_flag is not None and stop_flag.get("stop"):
             return False
@@ -611,9 +612,15 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         if prompt is not None and "dialog" in getattr(cfg, "allow", ()):
             if getattr(state, "prejoin_prompt", None) != prompt:
                 state.set(prejoin_prompt=prompt)
-            control.poll(state.control_server, page, cfg, state)
-            if time.time() < deadline:
+            # Give the operator a bounded decision window only when a dialog is present.
+            # Changing prompts cannot renew it. The join controls may still need time to load.
+            now = time.time()
+            if decision_deadline is None:
+                decision_deadline = now + getattr(cfg, "lobby_timeout", timeout)
+            if now < decision_deadline:
+                control.poll(state.control_server, page, cfg, state)
                 time.sleep(0.15)
+                deadline += time.time() - now
                 continue
         if prompt is not None:
             state.set(prejoin_prompt=prompt, error="Meet is waiting for a dialog decision; no dialog action was taken",

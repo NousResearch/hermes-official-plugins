@@ -44,3 +44,29 @@ def test_ambiguous_modal_choice_is_rejected(meet_page):
     token = dialog.run(meet_page, ["read"], ctx)["token"]
     with pytest.raises(control.Refused):
         dialog.run(meet_page, ["choose", token, "OK"], ctx)
+
+
+def test_dialog_wait_uses_configured_timeout_only_while_operator_is_needed(meet_page, monkeypatch, tmp_path):
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", meet_page.url)
+    state.control_server = object()
+    cfg = SimpleNamespace(allow=("dialog",), guest_name="Guest", lobby_timeout=120)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(meet_bot, "time", SimpleNamespace(
+        time=lambda: clock.now, sleep=lambda _: setattr(clock, "now", clock.now + 10)))
+    polls = []
+    monkeypatch.setattr(control, "poll", lambda *_: polls.append(clock.now))
+
+    meet_page.set_content("<p>Loading</p>")
+    assert not meet_bot._join(meet_page, cfg, state, timeout=20)
+    assert clock.now == 20
+    assert state.leave_reason == "join_controls_unavailable"
+    assert not polls
+
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", meet_page.url)
+    state.control_server = object()
+    meet_page.set_content('<dialog open>Read carefully<button>Accept</button></dialog>')
+    assert not meet_bot._join(meet_page, cfg, state, timeout=20)
+    assert clock.now == 140
+    assert polls[0] == 20 and polls[-1] == 130
+    assert state.leave_reason == "prejoin_prompt"
+    assert state.join_attempted_at is None

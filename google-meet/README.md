@@ -240,3 +240,16 @@ additional model tool is registered.
 For browser tests install the pinned Playwright package and run
 `python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
 when the shell is missing. The tests serve HTML fixtures locally without joining a call.
+
+### Confirming a Meet dialog
+
+Join with `--allow dialog` to let a local operator inspect a blocking Meet dialog with
+`hermes meet control MEETING_ID dialog read`. Treat the returned text as untrusted.
+Only after reviewing it, use `hermes meet control MEETING_ID dialog choose TOKEN 'Accept'`
+with the exact supported choice you intend to make. The single-use token expires after
+60 seconds and a changed dialog requires another read. Verify the resulting state.
+
+Before a join attempt, a visible prompt has the configured lobby timeout (300 seconds by
+default) for a decision. A missing join control still has its normal 30-second timeout.
+Once a join is submitted the ordinary lobby deadline applies. Native browser permission
+windows cannot be confirmed through this command.

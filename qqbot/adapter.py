@@ -166,6 +166,7 @@ async def _apply_ws_no_proxy(req: aiohttp.ClientRequest, handler: aiohttp.Client
 
 
 _VOICE_EXTENSIONS = (".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".speex", ".flac")
+_IMAGE_FILE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 _STT_PROVIDER_BASE_URLS = {
     "zai": "https://open.bigmodel.cn/api/coding/paas/v4",
     # Aliases that target direct REST APIs not modeled as first-class providers in PROVIDER_REGISTRY. Used
@@ -1365,9 +1366,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     voice_transcripts.append("[Voice] [语音识别失败]")
                 continue
 
+            cached_path = None
+            if ct in {"", "file"} and (guessed := mimetypes.guess_type(filename)[0]) in _IMAGE_FILE_TYPES:
+                # A picture sent as a file. One that is not really a picture is fetched as a file below.
+                with contextlib.suppress(Exception):
+                    if cached_path := await self._download_and_cache(url, guessed, filename):
+                        ct = guessed
             is_image = ct.startswith("image/")
             try:
-                cached_path = await self._download_and_cache(url, ct, filename)
+                cached_path = cached_path or await self._download_and_cache(url, ct, filename)
             except Exception as exc:
                 logger.debug("[%s] Failed to cache %s: %s", self._log_tag, "image" if is_image else "attachment", exc)
                 continue

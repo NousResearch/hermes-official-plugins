@@ -1659,3 +1659,131 @@ async def test_self_chat_handshake_names_the_conversation_for_the_real_sdk():
     assert api.key_changes and api.key_changes[0][0] == "999"
     keys = api.key_changes[0][1]["conversation_participant_keys"]
     assert [k["user_id"] for k in keys] == ["999"]
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_sender_and_unmentioned_group_skip_attachment_fetch(monkeypatch, tmp_path):
+    """Unauthorized senders and unmentioned group messages must never fetch/decrypt attachments."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("XCHAT_REQUIRE_MENTION", "true")
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    captured = _capture(adapter, monkeypatch)
+    adapter._conversation_keys["111-999"] = {"1": b"k"}
+    adapter._conversation_keys["g555"] = {"1": b"k"}
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+    api.media_blobs["mhk-1"] = b"ENC" + png
+    monkeypatch.setattr(xchat_adapter, "detect_mime_type", lambda _b: "image/png")
+
+    fetched: List[str] = []
+    real_download = api.media_download
+
+    async def tracked_download(conv_id, key):
+        fetched.append(key)
+        return await real_download(conv_id, key)
+
+    monkeypatch.setattr(api, "media_download", tracked_download)
+
+    # 1. Unmentioned group message with attachment -> dropped before _fetch_attachments.
+    group_ev = {
+        "type": "Message", "id": "m1", "sender_id": "111", "conversation_id": "g555",
+        "key_version": "1",
+        "content": {"text": "chatter", "attachments": [{"media_hash_key": "mhk-1"}]},
+    }
+    assert await adapter._deliver_message("g555", group_ev, "B64", {}, "m1") is False
+    assert fetched == [] and captured == [] and adapter._event_cache == {}
+
+    # 2. Unauthorized DM sender with text + attachment -> text dispatches, attachment skipped.
+    adapter.set_authorization_check(lambda uid, ct, cid: uid == "222")
+    unauth_ev = {
+        "type": "Message", "id": "m2", "sender_id": "111", "conversation_id": "111:999",
+        "key_version": "1",
+        "content": {"text": "hi", "attachments": [{"media_hash_key": "mhk-1"}]},
+    }
+    assert await adapter._deliver_message("111-999", unauth_ev, "B64", {}, "m2") is True
+    assert fetched == []
+    assert len(captured) == 1 and captured[0].media_urls == []
+
+    # 3. Unauthorized attachment-only DM -> skipped completely without downloading or caching.
+    unauth_media_only = {
+        "type": "Message", "id": "m3", "sender_id": "111", "conversation_id": "111:999",
+        "key_version": "1",
+        "content": {"text": "", "attachments": [{"media_hash_key": "mhk-1"}]},
+    }
+    assert await adapter._deliver_message("111-999", unauth_media_only, "B64", {}, "m3") is False
+    assert fetched == [] and "m3" not in adapter._event_cache.get("111-999", {})
+
+    # 4. Raising authorization check fails closed -> attachment skipped.
+    def _boom(*_args):
+        raise RuntimeError("auth check failed")
+
+    adapter.set_authorization_check(_boom)
+    assert await adapter._deliver_message("111-999", unauth_media_only, "B64", {}, "m3b") is False
+    assert fetched == []
+
+    # 5. Authorized DM sender -> attachment fetched and decrypted normally.
+    adapter.set_authorization_check(lambda uid, ct, cid: uid == "222")
+    auth_ev = {
+        "type": "Message", "id": "m4", "sender_id": "222", "conversation_id": "111:999",
+        "key_version": "1",
+        "content": {"text": "look", "attachments": [{"media_hash_key": "mhk-1"}]},
+    }
+    assert await adapter._deliver_message("111-999", auth_ev, "B64", {}, "m4") is True
+    assert fetched == ["mhk-1"]
+    assert len(captured[-1].media_urls) == 1
+
+
+@pytest.mark.asyncio
+async def test_multiplex_empty_secret_scope_does_not_inherit_launch_env(monkeypatch):
+    """Under multiplexing, a secondary profile with an empty secret scope must never borrow
+    XCHAT_* credentials from the launch process's os.environ."""
+    from agent.secret_scope import (
+        is_multiplex_active,
+        reset_secret_scope,
+        set_multiplex_active,
+        set_secret_scope,
+    )
+
+    monkeypatch.setenv("XCHAT_ACCESS_TOKEN", "launch-token")
+    monkeypatch.setenv("XCHAT_REFRESH_TOKEN", "launch-refresh")
+    monkeypatch.setenv("XCHAT_CLIENT_ID", "launch-client")
+    monkeypatch.setenv("XCHAT_CLIENT_SECRET", "launch-secret")
+    monkeypatch.setenv("XCHAT_USER_ID", "999")
+    monkeypatch.setenv("XCHAT_PRIVATE_KEYS_B64", "YmxvYg==")
+    monkeypatch.setenv("XCHAT_BEARER_TOKEN", "launch-bearer")
+    monkeypatch.setenv("XCHAT_HOME_CHANNEL", "111-999")
+    monkeypatch.setenv("XCHAT_REQUIRE_MENTION", "true")
+
+    prev_multiplex = is_multiplex_active()
+    set_multiplex_active(True)
+    token = set_secret_scope({})
+    try:
+        cfg = PlatformConfig(enabled=True, token="", extra={})
+        assert xchat_adapter._read_key_blob() == ""
+        assert xchat_adapter.check_requirements() is False
+        assert xchat_adapter.validate_config(cfg) is False
+        assert xchat_adapter.is_connected(cfg) is False
+        assert xchat_adapter._env_enablement() is None
+
+        adapter = XChatAdapter(cfg)
+        assert adapter._access_token == ""
+        assert adapter._refresh_token == ""
+        assert adapter._client_id == ""
+        assert adapter._client_secret == ""
+        assert adapter._bot_user_id == ""
+        assert adapter._stream_bearer == ""
+        assert adapter.require_mention is False
+
+        out = await xchat_adapter._standalone_send(cfg, "111", "hello")
+        assert "XCHAT_ACCESS_TOKEN" in out["error"]
+
+        # A secondary profile with its own scoped credentials reads them, not launch env.
+        reset_secret_scope(token)
+        token = set_secret_scope({"XCHAT_ACCESS_TOKEN": "profile-b-token", "XCHAT_USER_ID": "222"})
+        assert xchat_adapter.validate_config(cfg) is True
+        adapter_b = XChatAdapter(cfg)
+        assert adapter_b._access_token == "profile-b-token"
+        assert adapter_b._bot_user_id == "222"
+    finally:
+        reset_secret_scope(token)
+        set_multiplex_active(prev_multiplex)

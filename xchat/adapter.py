@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from gateway.config import Platform, PlatformConfig
+from gateway.platforms._shared import extra_or_secret, get_scoped_secret
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -313,9 +314,13 @@ def _event_id_newer(a: str, b: str) -> bool:
         return str(a) > str(b)
 
 
+def _scoped_env(name: str, default: str = "") -> str:
+    return str(get_scoped_secret(name, default))
+
+
 def _read_key_blob() -> str:
     """Private-key blob: env override first, then the setup-written file."""
-    env_blob = os.getenv("XCHAT_PRIVATE_KEYS_B64", "").strip()
+    env_blob = _scoped_env("XCHAT_PRIVATE_KEYS_B64").strip()
     if env_blob:
         return env_blob
     blob_path = _state_dir() / "private_keys.b64"
@@ -333,21 +338,19 @@ def check_requirements() -> bool:
     """
     if not HTTPX_AVAILABLE:
         return False
-    if not os.getenv("XCHAT_ACCESS_TOKEN", "").strip():
+    if not _scoped_env("XCHAT_ACCESS_TOKEN").strip():
         return False
     return bool(_read_key_blob())
 
 
 def validate_config(config) -> bool:
     extra = getattr(config, "extra", {}) or {}
-    token = extra.get("access_token") or os.getenv("XCHAT_ACCESS_TOKEN", "")
-    return bool(token)
+    return bool(extra_or_secret(extra, "access_token", "XCHAT_ACCESS_TOKEN"))
 
 
 def is_connected(config) -> bool:
     extra = getattr(config, "extra", {}) or {}
-    token = os.getenv("XCHAT_ACCESS_TOKEN") or extra.get("access_token", "")
-    return bool(token)
+    return bool(extra_or_secret(extra, "access_token", "XCHAT_ACCESS_TOKEN"))
 
 
 def _compile_mention_patterns(raw: Any) -> List[re.Pattern]:
@@ -401,36 +404,35 @@ class XChatAdapter(BasePlatformAdapter):
         super().__init__(config=config, platform=platform)
 
         extra = config.extra or {}
-        self._access_token: str = (
-            extra.get("access_token") or os.getenv("XCHAT_ACCESS_TOKEN", "")
+        self._access_token: str = str(
+            extra_or_secret(extra, "access_token", "XCHAT_ACCESS_TOKEN")
         ).strip()
-        self._refresh_token: str = (
-            extra.get("refresh_token") or os.getenv("XCHAT_REFRESH_TOKEN", "")
+        self._refresh_token: str = str(
+            extra_or_secret(extra, "refresh_token", "XCHAT_REFRESH_TOKEN")
         ).strip()
-        self._client_id: str = (
-            extra.get("client_id") or os.getenv("XCHAT_CLIENT_ID", "")
+        self._client_id: str = str(
+            extra_or_secret(extra, "client_id", "XCHAT_CLIENT_ID")
         ).strip()
-        self._client_secret: str = (
-            extra.get("client_secret") or os.getenv("XCHAT_CLIENT_SECRET", "")
+        self._client_secret: str = str(
+            extra_or_secret(extra, "client_secret", "XCHAT_CLIENT_SECRET")
         ).strip()
         self._bot_user_id: str = str(
-            extra.get("user_id") or os.getenv("XCHAT_USER_ID", "")
+            extra_or_secret(extra, "user_id", "XCHAT_USER_ID")
         ).strip()
         self._signing_key_version: str = str(
-            extra.get("signing_key_version")
-            or os.getenv("XCHAT_SIGNING_KEY_VERSION", "1")
+            extra_or_secret(extra, "signing_key_version", "XCHAT_SIGNING_KEY_VERSION", "1")
         ).strip() or "1"
 
         try:
             self._poll_interval = float(
-                extra.get("poll_interval") or os.getenv("XCHAT_POLL_INTERVAL", "") or DEFAULT_POLL_INTERVAL
+                extra_or_secret(extra, "poll_interval", "XCHAT_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
             )
         except (TypeError, ValueError):
             self._poll_interval = DEFAULT_POLL_INTERVAL
         self._poll_interval = max(2.0, self._poll_interval)
 
         # Pinned conversations (skip discovery when set).
-        conv_raw = extra.get("conversation_ids") or os.getenv("XCHAT_CONVERSATION_IDS", "")
+        conv_raw = extra_or_secret(extra, "conversation_ids", "XCHAT_CONVERSATION_IDS", "")
         if isinstance(conv_raw, list):
             self._pinned_conversations = [str(c).strip() for c in conv_raw if str(c).strip()]
         else:
@@ -439,19 +441,19 @@ class XChatAdapter(BasePlatformAdapter):
             ]
 
         # Group mention gating.
-        env_require = os.getenv("XCHAT_REQUIRE_MENTION")
+        env_require = get_scoped_secret("XCHAT_REQUIRE_MENTION", None)
         if env_require is not None:
-            self.require_mention = env_require.strip().lower() in {"1", "true", "yes"}
+            self.require_mention = str(env_require).strip().lower() in {"1", "true", "yes"}
         else:
             self.require_mention = bool(extra.get("require_mention", False))
         self._mention_patterns = _compile_mention_patterns(
-            extra.get("mention_patterns") or os.getenv("XCHAT_MENTION_PATTERNS")
+            extra_or_secret(extra, "mention_patterns", "XCHAT_MENTION_PATTERNS", None)
         )
 
         # App Bearer token: when set, inbound arrives live on the X Activity API stream and the
         # poll drops to a backstop cadence while the stream is connected (#228).
-        self._stream_bearer: str = (
-            extra.get("bearer_token") or os.getenv("XCHAT_BEARER_TOKEN", "")
+        self._stream_bearer: str = str(
+            extra_or_secret(extra, "bearer_token", "XCHAT_BEARER_TOKEN")
         ).strip()
 
         # Runtime state
@@ -489,22 +491,22 @@ class XChatAdapter(BasePlatformAdapter):
         # send(reply_to=...) build a native threaded reply.
         self._event_cache: Dict[str, Dict[str, str]] = {}
         # The account's own messages in its self-chat ("message yourself") reach the agent.
-        env_self = os.getenv("XCHAT_ALLOW_SELF_CHAT")
+        env_self = get_scoped_secret("XCHAT_ALLOW_SELF_CHAT", None)
         if env_self is not None:
-            self._allow_self_chat = env_self.strip().lower() not in {"0", "false", "no", "off"}
+            self._allow_self_chat = str(env_self).strip().lower() not in {"0", "false", "no", "off"}
         else:
             self._allow_self_chat = bool(extra.get("allow_self_chat", True))
         self._sent_ids: Set[str] = set(_load_sent_ids())
-        if self._allow_self_chat and self._bot_user_id and not os.getenv("XCHAT_ALLOWED_USERS", "").strip():
+        if self._allow_self_chat and self._bot_user_id and not _scoped_env("XCHAT_ALLOWED_USERS").strip():
             # With no allowlist configured the owner still reaches their own agent from the self-chat;
             # strangers keep the gateway's normal unknown-sender handling.
             if config.extra is None:
                 config.extra = {}
             config.extra.setdefault("allowed_users", self._bot_user_id)
         # Read receipts (privacy default: off).
-        env_read = os.getenv("XCHAT_SEND_READ_RECEIPTS")
+        env_read = get_scoped_secret("XCHAT_SEND_READ_RECEIPTS", None)
         if env_read is not None:
-            self._send_read_receipts = env_read.strip().lower() in {"1", "true", "yes"}
+            self._send_read_receipts = str(env_read).strip().lower() in {"1", "true", "yes"}
         else:
             self._send_read_receipts = bool(extra.get("send_read_receipts", False))
 
@@ -963,20 +965,30 @@ class XChatAdapter(BasePlatformAdapter):
         if sender_id == self._bot_user_id and not self._is_owner_self_chat_message(canonical_conv, event):
             # Our own replies, and the account's messages in its other conversations.
             return False
-        self._cache_event(canonical_conv, message_id, event_b64)
-
-        # Encrypted media attachments: download + decrypt + cache locally
-        # so vision / the agent can read them.
-        media_urls, media_types = await self._fetch_attachments(conv_id, event, raw)
-
         text = message_text(event) or ""
         for url in self._shared_post_urls(event):
             # A longer numeric post ID can start with the entire shared URL.
             if not re.search(re.escape(url) + r"(?![0-9])", text):
                 text = f"{text}\n{url}".strip()
+
+        is_group = canonical_conv.startswith("g")
+        chat_type = "group" if is_group else "dm"
+        if is_group and self.require_mention and not self._message_matches_mention_patterns(text):
+            return False
+
+        # Encrypted media attachments: download + decrypt + cache locally only
+        # after authorization approves the sender (when the gateway registered one).
+        if getattr(self, "_authorization_check", None) is None or self._is_sender_authorized(
+            sender_id, chat_type, canonical_conv
+        ) is True:
+            media_urls, media_types = await self._fetch_attachments(conv_id, event, raw)
+        else:
+            media_urls, media_types = [], []
+
         if not text and not media_urls:
             return False
 
+        self._cache_event(canonical_conv, message_id, event_b64)
         await self._dispatch_inbound(
             conv_id=canonical_conv,
             sender_id=sender_id,
@@ -1565,7 +1577,7 @@ class XChatAdapter(BasePlatformAdapter):
 
 def _env_enablement() -> Optional[dict]:
     """Seed ``PlatformConfig.extra`` from env vars during gateway config load."""
-    token = os.getenv("XCHAT_ACCESS_TOKEN", "").strip()
+    token = _scoped_env("XCHAT_ACCESS_TOKEN").strip()
     if not token:
         return None
     seed: dict = {"access_token": token}
@@ -1579,14 +1591,14 @@ def _env_enablement() -> Optional[dict]:
         ("XCHAT_POLL_INTERVAL", "poll_interval"),
         ("XCHAT_SEND_READ_RECEIPTS", "send_read_receipts"),
     ):
-        val = os.getenv(env, "").strip()
+        val = _scoped_env(env).strip()
         if val:
             seed[key] = val
-    home = os.getenv("XCHAT_HOME_CHANNEL", "").strip()
+    home = _scoped_env("XCHAT_HOME_CHANNEL").strip()
     if home:
         seed["home_channel"] = {
             "chat_id": home,
-            "name": os.getenv("XCHAT_HOME_CHANNEL_NAME", home),
+            "name": _scoped_env("XCHAT_HOME_CHANNEL_NAME", home),
         }
     return seed
 
@@ -1614,23 +1626,23 @@ async def _standalone_send(
         return {"error": "xchat standalone send: httpx not installed"}
 
     extra = getattr(pconfig, "extra", {}) or {}
-    access_token = (extra.get("access_token") or os.getenv("XCHAT_ACCESS_TOKEN", "")).strip()
+    access_token = str(extra_or_secret(extra, "access_token", "XCHAT_ACCESS_TOKEN")).strip()
     if not access_token:
         return {"error": "xchat standalone send: XCHAT_ACCESS_TOKEN not configured"}
     key_blob = _read_key_blob()
     if not key_blob:
         return {"error": "xchat standalone send: private-key blob missing — run `hermes xchat setup`"}
-    user_id = str(extra.get("user_id") or os.getenv("XCHAT_USER_ID", "")).strip()
+    user_id = str(extra_or_secret(extra, "user_id", "XCHAT_USER_ID")).strip()
     key_version = str(
-        extra.get("signing_key_version") or os.getenv("XCHAT_SIGNING_KEY_VERSION", "1")
+        extra_or_secret(extra, "signing_key_version", "XCHAT_SIGNING_KEY_VERSION", "1")
     ).strip() or "1"
 
     api = XChatApi(
         access_token,
         on_token_refresh=persist_rotated_tokens,
-        refresh_token=(extra.get("refresh_token") or os.getenv("XCHAT_REFRESH_TOKEN", "")).strip(),
-        client_id=(extra.get("client_id") or os.getenv("XCHAT_CLIENT_ID", "")).strip(),
-        client_secret=(extra.get("client_secret") or os.getenv("XCHAT_CLIENT_SECRET", "")).strip(),
+        refresh_token=str(extra_or_secret(extra, "refresh_token", "XCHAT_REFRESH_TOKEN")).strip(),
+        client_id=str(extra_or_secret(extra, "client_id", "XCHAT_CLIENT_ID")).strip(),
+        client_secret=str(extra_or_secret(extra, "client_secret", "XCHAT_CLIENT_SECRET")).strip(),
     )
     try:
         if not user_id:

@@ -4416,8 +4416,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if self._require_mention_for(chat_id, thread_id) != _MENTION_FIRST:
             return
         try:
-            await asyncio.to_thread(self._joined_topics.mark, thread_id)
-        except OSError:  # still joined in memory; the message being handled must not fail over this
+            await self._joined_topics.mark_async(thread_id)
+        except Exception:  # joined in memory either way; the message being handled must not fail over the file
             logger.warning("[Feishu] Could not save joined topic %s", thread_id, exc_info=True)
 
     async def _join_topic_by_first_message(self, sender: Any, message: Any) -> bool:

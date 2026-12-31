@@ -6,6 +6,7 @@ message API is faked.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -147,6 +148,16 @@ async def test_joined_topics_survive_a_restart(monkeypatch):
     restarted = _Feishu(monkeypatch)
     assert await restarted.hears()
     assert restarted.lookups == []
+
+
+async def test_topic_is_joined_even_when_it_cannot_be_saved(monkeypatch):
+    """A stopped default executor refuses the write: no message is lost and the topic stays open."""
+    bot = _Feishu(monkeypatch, reply_topic="omt_sent")
+    await asyncio.get_running_loop().shutdown_default_executor()
+    assert await bot.hears(ME)
+    assert await bot.hears()
+    assert (await bot.adapter.send(GROUP, "report")).success
+    assert await bot.hears(thread_id="omt_sent")
 
 
 async def test_group_rule_decides_which_groups_use_it(monkeypatch):

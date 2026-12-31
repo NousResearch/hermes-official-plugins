@@ -119,7 +119,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
           auth_state: Optional[str] = None, guest_name: str = "Hermes Agent", duration: Optional[str] = None,
           session_id: Optional[str] = None, mode: str = "transcribe", realtime_model: Optional[str] = None,
           realtime_voice: Optional[str] = None, realtime_instructions: Optional[str] = None,
-          realtime_api_key: Optional[str] = None) -> dict[str, Any]:
+          realtime_api_key: Optional[str] = None, allow=()) -> dict[str, Any]:
     """Spawn the meet_bot subprocess for *url*, stopping any running bot first (one active meeting)."""
     from .meet_bot import _is_safe_meet_url, _meeting_id_from_url
     if not _is_safe_meet_url(url):
@@ -152,6 +152,7 @@ def start(url: str, *, out_dir: Optional[Path] = None, headed: bool = False,
     env = {**served_profile_child_env(), "HERMES_MEET_URL": url, "HERMES_MEET_OUT_DIR": str(out),
            "HERMES_MEET_GUEST_NAME": guest_name}
     env["_HERMES_MEET_CAPTION_LANGUAGE"] = plugin_setting("caption_language")
+    env["_HERMES_MEET_CONTROLS"] = ",".join(allow)
     env["_HERMES_MEET_JOIN_NOTICE"] = plugin_setting("join_notice")
     if os.environ.get("PYTHONPATH"):
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]

@@ -985,6 +985,40 @@ class TestWeixinPollLoopSyncBuf:
         assert all(thread != loop_thread for _, thread in saves)
 
     @pytest.mark.asyncio
+    async def test_a_picture_is_handled_before_the_text_sent_after_it(self, monkeypatch):
+        """Only the same person's ordinary messages wait: a command, another person and a stuck download do not."""
+        adapter, done, download = _make_adapter(), [], asyncio.Event()
+
+        async def _process(message):
+            if message["message_id"] == "picture":
+                await download.wait()
+            done.append(message["message_id"])
+
+        def deliver(message_id, item, sender="wxid_a"):
+            message = {"from_user_id": sender, "message_id": message_id, "item_list": [item]}
+            return asyncio.create_task(adapter._process_message_safe(message))
+
+        def text(body):
+            return {"type": weixin.ITEM_TEXT, "text_item": {"text": body}}
+
+        monkeypatch.setattr(adapter, "_process_message", _process)
+        tasks = [deliver("picture", {"type": weixin.ITEM_IMAGE}), deliver("caption", text("what is this?")),
+                 deliver("stop", text("/stop")), deliver("other", text("hi"), sender="wxid_b")]
+        await asyncio.gather(*tasks[2:])
+        assert done == ["stop", "other"]
+        download.set()
+        await asyncio.gather(*tasks)
+        assert done == ["stop", "other", "picture", "caption"]
+
+        download.clear()
+        monkeypatch.setattr(weixin, "INBOUND_ORDER_WAIT_SECONDS", 0.01)
+        stuck = deliver("picture", {"type": weixin.ITEM_IMAGE})
+        await deliver("later", text("hello?"))
+        assert done[-1] == "later"
+        download.set()
+        await stuck
+
+    @pytest.mark.asyncio
     async def test_polls_without_an_answer_are_logged_and_get_a_new_connection(self, monkeypatch):
         """hermes-agent#155978: they looked like a quiet chat for ever. An empty answer in between is a quiet chat."""
         adapter, silent, warnings = _make_adapter(), {"timed_out": True}, []

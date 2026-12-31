@@ -12,6 +12,26 @@ from push_plugin import load_dashboard_api, load_device_module
 bridge = load_device_module("device_bridge", "bridge.py")
 
 
+@pytest.mark.parametrize("operation, field, extra, invalid", [
+    ("calendar.events", "end", {"start": "2026-10-20T09:00:00Z"}, "2026-10-20T11:00:00"),
+    ("calendar.create", "start", {"title": "Meeting", "end": "2026-10-20T11:00:00Z"}, "2026-10-20T10:00:00+05:60"),
+    ("health.summary", "start", {"end": "2026-10-20T11:00:00Z"}, "2026-10-20"),
+    ("health.log", "date", {"entries": [{"metric": "water", "value": 250}]}, "yesterday"),
+    ("alarms.create", "at", {}, "2026-10-20T07:00:00"),
+])
+def test_rejects_invalid_instants_before_queueing(tmp_path, operation, field, extra, invalid):
+    store = bridge.Store(tmp_path / "bridge.db")
+    grants = ["calendar.read", "calendar.write", "health.read", "health.write", "alarms.manage"]
+    scope = {"calendar_ids": ["home"], "health_metrics": ["steps"], "health_write_metrics": ["water"]}
+    store.register("phone", "Phone", grants, "a" * 32, scope)
+    args = {**extra, field: "2026-10-20T15:00:00+05:45"}
+    key = "action-1" if operation in bridge.WRITES else None
+    with pytest.raises(bridge.BridgeError, match=field):
+        store.request(operation, {**args, field: invalid}, idempotency_key=key)
+    assert store.claim("phone", "a" * 32) == []
+    assert store.request(operation, args, idempotency_key=key)["arguments"] == args
+
+
 def test_request_survives_restart_and_stays_in_its_profiles_store(tmp_path):
     store = bridge.Store(tmp_path / "default" / "bridge.db")
     other = bridge.Store(tmp_path / "other" / "bridge.db", "other")

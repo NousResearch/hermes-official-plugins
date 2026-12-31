@@ -80,3 +80,11 @@ def test_sharing_realtime_keeps_real_audio_bridge_without_fake_devices():
 
     assert "--use-fake-ui-for-media-stream" not in args
     assert "--use-fake-device-for-media-stream" not in args
+
+
+def test_picker_rejection_is_reported_instead_of_a_requested_state(meet_page):
+    ctx = SimpleNamespace(cfg=SimpleNamespace(headed=True))
+    meet_page.set_content("""<button onclick="document.querySelector('h2').hidden=false">Share screen</button>
+        <h2 hidden>Can't share your screen</h2>""")
+    with pytest.raises(Refused, match="rejected"):
+        share_screen.run(meet_page, ["start"], ctx)

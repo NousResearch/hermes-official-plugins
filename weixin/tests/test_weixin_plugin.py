@@ -933,7 +933,7 @@ class TestWeixinApiTimeout:
                 timeout_ms=1,
             )
         )
-        assert result == {"ret": 0, "msgs": [], "get_updates_buf": "buf-123"}
+        assert result == {"ret": 0, "msgs": [], "get_updates_buf": "buf-123", "timed_out": True}
 
 
 class TestWeixinPollLoopSyncBuf:
@@ -972,6 +972,25 @@ class TestWeixinPollLoopSyncBuf:
         saves, loop_thread = self._run_polls(monkeypatch, ["buf-1"])
         assert [buf for buf, _ in saves] == ["buf-1"]
         assert all(thread != loop_thread for _, thread in saves)
+
+    @pytest.mark.asyncio
+    async def test_polls_without_an_answer_are_logged_and_get_a_new_connection(self, monkeypatch):
+        """hermes-agent#155978: they looked like a quiet chat for ever. An empty answer in between is a quiet chat."""
+        adapter, silent, warnings = _make_adapter(), {"timed_out": True}, []
+        adapter._running, adapter._poll_session = True, Mock()
+        adapter._recycle_poll_session = AsyncMock()
+        answers = iter([silent, silent, {"ret": 0}, silent, silent, silent, silent])
+
+        async def _get_updates(*args, **kwargs):
+            answer = next(answers, None)
+            adapter._running = answer is not None
+            return answer or {"ret": 0}
+
+        monkeypatch.setattr(weixin, "_get_updates", _get_updates)
+        monkeypatch.setattr(weixin.logger, "log", lambda level, text, *args: warnings.append((level, text % args)))
+        await adapter._poll_loop()
+        adapter._recycle_poll_session.assert_awaited_once()
+        assert len(warnings) == 1 and warnings[0][0] == weixin.logging.WARNING and "last 3 checks" in warnings[0][1]
 
     @pytest.mark.asyncio
     async def test_a_message_being_handled_is_held_until_it_is_done(self, monkeypatch):

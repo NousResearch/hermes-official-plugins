@@ -97,6 +97,8 @@ class _BotState:
     def record_caption(self, speaker: str, text: str) -> None:
         """Append a caption line unless this exact (speaker, text) was already seen."""
         speaker, text = (speaker or "").strip() or "Unknown", (text or "").strip()
+        if text:
+            self.speaker_sample = (speaker[:200] if speaker != "Unknown" else None, time.monotonic())
         key = f"{speaker}|{text}"
         if not text or key in self._seen:
             return

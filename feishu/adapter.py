@@ -366,7 +366,7 @@ _SUPPORTED_CARD_TEXT_KEYS = (
 )
 _RICH_BLOCK_TAGS = {
     "plain_text", "lark_md", "markdown", "note", "div", "column_set", "column", "action", "button", "select_static",
-    "date_picker",
+    "date_picker", "text", "a",
 }
 _SKIP_TEXT_KEYS = {
     "tag", "type", "msg_type", "message_type", "chat_id", "open_chat_id", "share_chat_id", "file_key", "image_key",
@@ -1130,6 +1130,17 @@ def _card_display_fields(node: Any) -> Any:
     return cleaned
 
 
+def _card_source(payload: dict[str, Any]) -> dict[str, Any]:
+    """The card as its sender wrote it: ``user_dsl`` holds that as JSON text next to a simplified copy."""
+    card = payload.get("card") if isinstance(payload.get("card"), dict) else payload
+    for holder in (payload, card):
+        if isinstance(raw := holder.get("user_dsl"), str):
+            source = _load_feishu_payload(raw)
+            if any(key in source for key in ("body", "elements", "header", "i18n_elements")):
+                return source
+    return card
+
+
 def _card_text_value(value: Any) -> str:
     if isinstance(value, str):
         return _normalize_feishu_text(value)
@@ -1139,20 +1150,26 @@ def _card_text_value(value: Any) -> str:
 
 
 def _normalize_interactive_message(message_type: str, payload: dict[str, Any]) -> FeishuNormalizedMessage:
-    card_payload = payload.get("card") if isinstance(payload.get("card"), dict) else payload
-    card_payload = _card_display_fields(card_payload)
+    source = _card_source(payload)
+    card_payload = _card_display_fields(source)
     title = _first_non_empty_text(
         _find_header_title(card_payload), payload.get("title"),
         _find_first_text(card_payload, keys=("title", "summary", "subtitle")),
     )
     actions = _collect_action_labels(card_payload)
-    lines = ([title] if title else []) + [line for line in _collect_card_lines(card_payload) if line != title]
+    body = [line for line in _collect_card_lines(card_payload) if line != title]
+    lines = ([title] if title else []) + body
     if actions:
         lines.append(f"Actions: {', '.join(actions)}")
+    lines.extend(_collect_card_links(source))
+    # Events carry Feishu's simplified copy of a card: rows of elements, at worst only an "upgrade your
+    # client" line. A card as written has no rows.
+    elements = source.get("elements")
+    simplified = not body or (isinstance(elements, list) and any(isinstance(row, list) for row in elements))
     return FeishuNormalizedMessage(
         raw_type=message_type,
-        text_content="\n".join(lines[:12]).strip() or FALLBACK_INTERACTIVE_TEXT,
-        relation_kind="interactive", metadata={"title": title, "actions": actions},
+        text_content="\n".join(lines).strip() or FALLBACK_INTERACTIVE_TEXT,
+        relation_kind="interactive", metadata={"title": title, "actions": actions, "simplified": simplified},
     )
 
 
@@ -1212,6 +1229,43 @@ def _collect_action_labels(payload: Any) -> list[str]:
     return _unique_lines(labels)
 
 
+def _collect_card_links(payload: Any) -> list[str]:
+    """``label: address`` for link buttons, menu entries and links. Callback values are not included."""
+    links: list[str] = []
+    for node in _walk_nodes(payload):
+        tag = str(node.get("tag", "") or "").strip().lower() if isinstance(node, dict) else ""
+        options = node.get("options") if tag == "overflow" else [node] if tag in {"button", "a"} else None
+        for item in options if isinstance(options, list) else []:
+            if not isinstance(item, dict):
+                continue
+            behaviors = item.get("behaviors")
+            opened = [b.get("default_url") for b in behaviors if isinstance(b, dict)] if isinstance(behaviors, list) else []
+            multi_url = item.get("multi_url") if isinstance(item.get("multi_url"), dict) else {}
+            candidates = (item.get("url"), item.get("href"), multi_url.get("url"), multi_url.get("pc_url"), *opened)
+            url = next((u.strip() for u in candidates if isinstance(u, str) and u.strip().startswith(("http://", "https://"))), "")
+            if url:
+                label = _card_text_value(item.get("text"))
+                links.append(f"{label}: {url}" if label and label != url else url)
+    return _unique_lines(links)
+
+
+def _card_cell_text(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(filter(None, map(_card_cell_text, value)))
+    if value is None or isinstance(value, dict):
+        return _card_text_value(value)
+    return _normalize_feishu_text(str(value))
+
+
+def _card_table_text(table: dict[str, Any]) -> str:
+    """A native table as one line per row, headed by the column names."""
+    columns, rows = (value if isinstance(value, list) else [] for value in (table.get("columns"), table.get("rows")))
+    columns = [column for column in columns if isinstance(column, dict) and column.get("name")]
+    lines = [[str(column.get("display_name") or column["name"]) for column in columns]]
+    lines += [[_card_cell_text(row.get(column["name"])) for column in columns] for row in rows if isinstance(row, dict)]
+    return "\n".join(" | ".join(line) for line in lines)
+
+
 def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     if isinstance(value, str):
         return [_normalize_feishu_text(value)] if in_rich_block else []
@@ -1220,6 +1274,8 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     if not isinstance(value, dict):
         return []
     tag = str(value.get("tag", "") or value.get("type", "")).strip().lower()
+    if tag == "table":
+        return [_card_table_text(value)]
     next_in_rich_block = in_rich_block or tag in _RICH_BLOCK_TAGS
     segments: list[str] = []
     if next_in_rich_block:
@@ -3903,6 +3959,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = str(getattr(message, "message_id", "") or "")
         logger.info("[Feishu] Received raw message type=%s message_id=%s", raw_type, message_id)
         normalized = self._normalize(raw_type, raw_content, getattr(message, "mentions", None))
+        if normalized.metadata.get("simplified"):
+            fetched = await self._fetch_parent_message(message_id)  # asks for the card as written
+            if fetched and fetched[1] and fetched[1].metadata.get("simplified") is False:
+                normalized = fetched[1]
         notices: list[str] = []
         media_urls, media_types = await self._download_feishu_message_resources(
             message_id=message_id, normalized=normalized, notices=notices,

@@ -222,6 +222,8 @@ For production use, set an allowlist of Feishu Open IDs:
 FEISHU_ALLOWED_USERS=ou_xxx,ou_yyy
 ```
 
+`FEISHU_ALLOWED_USERS=*` allows everyone, in direct messages and in groups under the `allowlist` policy. Groups with their own `group_rules` entry, `disabled` and `admin_only` still apply.
+
 If you leave the allowlist empty, anyone who can reach the bot may be able to use it. In group chats, the allowlist is checked against the sender's open_id before the message is processed.
 
 #### Webhook Encryption Key

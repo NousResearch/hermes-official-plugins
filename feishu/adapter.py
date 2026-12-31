@@ -4516,7 +4516,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             # default profile's value.
             # Empty FEISHU_ALLOWED_USERS is setup's pairing-mode default: forward DMs so the
             # pairing handshake can run (gateway auth fail-closes until approval).
-            if self._allow_all_dm or not self._allowed_group_users:
+            if self._allow_all_dm or not self._allowed_group_users or (sender_ids and "*" in self._allowed_group_users):
                 return None
             return None if sender_ids & self._allowed_group_users else "dm_policy_rejected"
         if not self._allow_group_message(getattr(sender, "sender_id", None), chat_id, is_bot=is_bot):
@@ -4587,6 +4587,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if policy == "open" or is_bot:
             return True
         if policy == "allowlist":
+            if rule is None and "*" in allowlist:  # FEISHU_ALLOWED_USERS=*; a group's own list names people
+                return bool(sender_ids)
             return bool(sender_ids and (sender_ids & allowlist))
         if policy == "blacklist":
             return bool(sender_ids and not (sender_ids & blacklist))

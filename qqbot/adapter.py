@@ -933,7 +933,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             parsed["user_id"] = parts[5]
         return parsed
 
-    def _is_authorized_interaction_for_session(self, event: InteractionEvent, session_key: str) -> bool:
+    def _is_authorized_interaction_for_session(
+        self,
+        event: InteractionEvent,
+        session_key: str,
+        *,
+        allow_shared_group: bool = False,
+    ) -> bool:
         """Authorize approval/update interactions against session + operator."""
         parsed = self._parse_gateway_session_key(session_key)
         operator = str(event.operator_openid or "").strip()
@@ -950,7 +956,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if not event_chat or event_chat != chat_id:
                 return False
             session_user = str(parsed.get("user_id", "")).strip()
-            return bool(session_user) and operator == session_user
+            if session_user:
+                return operator == session_user
+            # Shared group/guild sessions have a 5-segment key (no :user_id): the clicker must be someone who may
+            # use the bot in this group, as for a typed /approve. The buttons themselves are open to every member.
+            return (allow_shared_group and self._is_group_allowed(chat_id, operator)
+                    and self._is_sender_authorized(operator, "group", chat_id) is True)
         return False
 
     def _update_prompt_session_key(self, event: InteractionEvent, chat: str) -> str:
@@ -1018,7 +1029,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if choice is None:
                 logger.warning("[%s] Unknown approval decision %r (session=%s)", self._log_tag, decision, session_key)
                 return
-            if not self._is_authorized_interaction_for_session(event, session_key):
+            await authorization_ready(self)
+            if not self._is_authorized_interaction_for_session(event, session_key, allow_shared_group=True):
                 logger.warning(
                     "[%s] Rejected unauthorized approval click for session %s (operator=%s)",
                     self._log_tag, session_key, event.operator_openid)

@@ -593,13 +593,22 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
     (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
     *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
-    deadline = time.time() + timeout
+    deadline = time.time() + (max(90, timeout) if "dialog" in getattr(cfg, "allow", ()) else timeout)
     while True:
         prompt = _prejoin_prompt(page)
+        if prompt is not None and "dialog" in getattr(cfg, "allow", ()):
+            if getattr(state, "prejoin_prompt", None) != prompt:
+                state.set(prejoin_prompt=prompt)
+            control.poll(state.control_server, page, cfg, state)
+            if time.time() < deadline:
+                time.sleep(0.15)
+                continue
         if prompt is not None:
             state.set(prejoin_prompt=prompt, error="Meet is waiting for a dialog decision; no dialog action was taken",
                       leave_reason="prejoin_prompt")
             return
+        if getattr(state, "prejoin_prompt", None):
+            state.set(prejoin_prompt=None)
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
@@ -675,11 +684,20 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             return
         if not state.in_call:
             prompt = _prejoin_prompt(page)
+            if prompt is not None and "dialog" in getattr(cfg, "allow", ()):
+                if getattr(state, "prejoin_prompt", None) != prompt:
+                    state.set(prejoin_prompt=prompt)
+                if now < lobby_deadline:
+                    control.poll(rt["controls"], page, cfg, state)
+                    time.sleep(0.15)
+                    continue
             if prompt is not None:
                 state.set(prejoin_prompt=prompt,
                           error="Meet is waiting for a dialog decision; no dialog action was taken",
                           leave_reason="prejoin_prompt")
                 return
+            if getattr(state, "prejoin_prompt", None):
+                state.set(prejoin_prompt=None)
         if state.in_call and (now - last_presence_check) > 3.0:
             last_presence_check = now
             out = _out_of_call(page)
@@ -828,7 +846,8 @@ def run_bot() -> int:
         context_args["storage_state"] = cfg.auth_state
     exit_details = {}
     try:
-        with sync_playwright() as pw:
+        with sync_playwright() as pw, control.listen(cfg) as server:
+            rt["controls"] = state.control_server = server
             browser = pw.chromium.launch(
                 channel="chromium", executable_path=chromium_executable(),
                 headless=not cfg.headed, args=chrome_args,
@@ -852,8 +871,7 @@ def run_bot() -> int:
             state.set(captioning=True, join_attempted_at=time.time())
             if rt["enabled"]:
                 _start_realtime_speaker(rt, cfg, stop_flag, state)
-            with control.listen(cfg) as rt["controls"]:
-                _drain_loop(page, cfg, state, rt, stop_flag)
+            _drain_loop(page, cfg, state, rt, stop_flag)
             _quiet(page.evaluate, _LEAVE_CALL_JS)
             context.close()
             browser.close()

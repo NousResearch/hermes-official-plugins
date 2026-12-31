@@ -77,7 +77,7 @@ def _dispatch(message, page, cfg, state):
     if type(sent) not in (int, float) or not 0 <= now - sent < 5:
         raise Refused("Expired request")
     url = urlsplit(page.url)
-    if not state.in_call or url.netloc != "meet.google.com" or url.scheme != "https":
+    if url.netloc != "meet.google.com" or url.scheme != "https":
         raise Refused("Not in a Meet call")
     if len(state.meeting_id.split("-")) == 3 and url.path.strip("/") != state.meeting_id:
         raise Refused("The Meet page changed calls")
@@ -85,6 +85,8 @@ def _dispatch(message, page, cfg, state):
     if not isinstance(argv, list) or not argv or not all(isinstance(v, str) for v in argv):
         raise Refused("Invalid arguments")
     name, *words = argv
+    if not state.in_call and name != "dialog":
+        raise Refused("Not admitted")
     if name not in cfg.allow or name not in commands():
         raise Refused("Control not enabled for this meeting")
     return commands()[name].run(page, words, SimpleNamespace(cfg=cfg, state=state))

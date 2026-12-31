@@ -70,3 +70,29 @@ def test_dialog_wait_uses_configured_timeout_only_while_operator_is_needed(meet_
     assert polls[0] == 20 and polls[-1] == 130
     assert state.leave_reason == "prejoin_prompt"
     assert state.join_attempted_at is None
+
+
+def test_same_account_notice_requires_review_and_never_transfers_call(meet_page, monkeypatch, tmp_path):
+    state = meet_bot._BotState(tmp_path, "abc-defg-hij", meet_page.url)
+    state.control_server = object()
+    cfg = SimpleNamespace(allow=("dialog",), auth_state="saved", guest_name="Guest", lobby_timeout=10)
+    meet_page.set_content("""
+        <button onclick="document.title='transferred'">Switch here without camera</button>
+        <button onclick="document.getElementById('join').hidden=false">Other ways to join</button>
+        <button id="join" hidden onclick="document.title+='joined'">Join here too</button>
+        <div role="dialog" aria-label="Switch the call here">
+          <h2>Switch the call here</h2>
+          <button onclick="this.parentNode.remove()">Got it</button>
+        </div>""")
+
+    def operator(*_):
+        assert "Switch the call here" in state.prejoin_prompt["text"]
+        ctx = SimpleNamespace(state=state)
+        result = dialog.run(meet_page, ["read"], ctx)
+        assert result["choices"] == ["Got it"]
+        dialog.run(meet_page, ["choose", result["token"], "Got it"], ctx)
+
+    monkeypatch.setattr(control, "poll", operator)
+    assert meet_bot._join(meet_page, cfg, state)
+    assert meet_page.title() == "joined"
+    assert state.prejoin_prompt is None

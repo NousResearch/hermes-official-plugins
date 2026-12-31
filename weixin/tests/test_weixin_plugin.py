@@ -44,6 +44,17 @@ class TestWeixinFormatting:
         assert adapter.format_message(content) == content.strip()
 
 
+    @pytest.mark.parametrize("line", [
+        "Read " + "the notes " * 11 + "in [the release notes of this version](https://example.com/a) today",
+        "- " + " ".join(f"knowledge-base-detail-{index}" for index in range(18)),
+        "10. " + " ".join(f"knowledge-base-detail-{index}" for index in range(18)),
+        "这个 Hermes 插件会把 WeChat 消息转发给 agent 处理，" * 5,
+        "Run " + "this and " * 13 + "then `git log --oneline --all --graph` once",
+    ], ids=["link", "bullet", "numbered", "chinese", "inline-code"])
+    def test_format_message_leaves_wrapping_to_the_phone_where_a_newline_breaks_the_text(self, line):
+        assert len(line) > weixin.WEIXIN_COPY_LINE_WIDTH
+        assert _make_adapter().format_message(line) == line
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("split_per_line", [False, True])
     async def test_send_preserves_trailing_whitespace_inside_fenced_code(self, split_per_line):

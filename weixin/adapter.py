@@ -87,6 +87,9 @@ _LIVE_ADAPTERS: dict[str, Any] = {}
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _FENCE_RE = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
+# Lines the phone has to wrap itself: a newline added inside a list item or Chinese text shows as a new paragraph,
+# inside a Markdown link or inline code it breaks them.
+_NO_WRAP_RE = re.compile(r"^\s*(?:[-+*•]|\d+[.)]|[（(]\d+[）)])\s|\]\([^)]+\)|`|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 
 def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Optional[str]) -> bool:
@@ -681,14 +684,14 @@ def _normalize_markdown_blocks(content: str) -> str:
 
 
 def _wrap_copy_friendly_lines_for_weixin(content: str) -> str:
-    """Wrap long display lines that are hard to copy in WeChat clients (not code/table lines)."""
+    """Wrap long display lines that are hard to copy in WeChat clients (not code, tables or ``_NO_WRAP_RE``)."""
     if not content:
         return content
     wrapped: list[str] = []
     for line, is_fence, in_code_block in _walk_markdown_lines(content):
         stripped = line.strip()
         keep = is_fence or in_code_block or len(line) <= WEIXIN_COPY_LINE_WIDTH or not stripped or stripped.startswith("|")
-        if keep or _TABLE_RULE_RE.match(stripped):
+        if keep or _TABLE_RULE_RE.match(stripped) or _NO_WRAP_RE.search(line):
             wrapped.append(line)
         else:
             wrapped.extend(textwrap.wrap(

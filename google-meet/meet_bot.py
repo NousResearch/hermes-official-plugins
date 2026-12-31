@@ -26,6 +26,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
+from . import control
+
 # Short three-segment code, a lookup URL, or /new. Anything else is rejected.
 MEET_URL_RE = re.compile(
     r"^https://meet\.google\.com/([a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{3,}|lookup/[^/?#]+|new)"
@@ -71,7 +73,8 @@ _STATUS_FIELDS = (
     ("lobbyWaiting", "lobby_waiting", False), ("joinAttemptedAt", "join_attempted_at", None),
     ("joinedAt", "joined_at", None), ("lastCaptionAt", "last_caption_at", None),
     ("transcriptLines", "transcript_lines", 0), ("transcriptPath", "transcript_path", None),
-    ("error", "error", None), ("exited", "exited", False), ("pid", None, None),
+    ("error", "error", None), ("preJoinPrompt", "prejoin_prompt", None),
+    ("exited", "exited", False), ("pid", None, None),
     # realtime telemetry
     ("realtime", "realtime", False), ("realtimeReady", "realtime_ready", False),
     ("realtimeDevice", "realtime_device", None), ("audioBytesOut", "audio_bytes_out", 0),
@@ -196,10 +199,12 @@ _LEAVE_CALL_JS = (
 # or participant list visible.
 _ADMISSION_PROBE_JS = r"""
     (() => {
-      if (document.querySelector('button[aria-label*="eave call" i]')) return true;
-      if (window.__hermesMeetInstalled && document.querySelector(
+      const visible = selector => [...document.querySelectorAll(selector)].some(el =>
+        el.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0);
+      if (visible('button[aria-label*="Leave call" i]')) return true;
+      if (window.__hermesMeetInstalled && visible(
           '[role="region"][aria-label*="aption" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
-      return !!document.querySelector('[aria-label*="articipants" i]');
+      return visible('[role="list"][aria-label="Participants" i]');
     })();
     """
 
@@ -387,6 +392,7 @@ def _config_from_env() -> _BotConfig:
         headed=env("HERMES_MEET_HEADED", "").lower() in {"1", "true", "yes"},
         auth_state=env("HERMES_MEET_AUTH_STATE", "").strip(),
         guest_name=env("HERMES_MEET_GUEST_NAME", "Hermes Agent"),
+        allow=tuple(filter(None, env("_HERMES_MEET_CONTROLS", "").split(","))),
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
@@ -457,12 +463,62 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+def _has_open_dialog(page) -> bool:
+    return any(_visible(page.get_by_role(role)) is not None for role in ("alertdialog", "dialog"))
+
+
 def _dismiss_popups(page) -> None:
-    """Close Meet's hint bubbles ("Got it" / "Dismiss") that can sit on top of the join buttons."""
+    """Close exact known hints outside dialogs; never click a consent or other modal action."""
+    if _has_open_dialog(page):
+        return
     for label in ("Got it", "Dismiss"):
         for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
             if _quiet(el.is_visible):
                 _quiet(el.click, timeout=1_500)
+
+
+_CONSENT_PROMPT_RE = re.compile(r"\b(consent|record(?:ing)?|transcrib(?:e|ing)|capture|privacy|terms of use)\b", re.I)
+
+
+def _prejoin_prompt(page) -> Optional[dict[str, str]]:
+    """Describe an unresolved accessible dialog without clicking it or treating page text as trusted."""
+    for role in ("alertdialog", "dialog"):
+        locator = page.get_by_role(role)
+        dialog = _visible(locator) or _quiet(lambda: next((el for el in locator.all() if el.is_visible()), None))
+        if dialog is None:
+            continue
+        # Meet can expose the actual pre-join controls inside a dialog. Let the existing
+        # explicit Join now / Ask to join / Join here too path handle those controls.
+        has_join_action = False
+        for label in ("Join now", "Ask to join", "Join here too"):
+            scoped = _quiet(lambda: dialog.get_by_role("button", name=label, exact=False))
+            if scoped is not None and _visible(scoped) is not None:
+                has_join_action = True
+                break
+        if has_join_action:
+            continue
+        text = " ".join((_quiet(dialog.inner_text) or "").split())[:1_200]
+        # Meet may expose an optional, nonmodal notes panel over an admitted call.
+        # Leave its recording and transcription settings entirely untouched.
+        if (role == "dialog" and text.startswith("Let Gemini take notes for this meeting")
+                and dialog.get_attribute("aria-modal") != "true"
+                and _visible(dialog.get_by_role("button", name=re.compile(r"^Start taking notes(?: \(.*\))?$")))
+                and all(_visible(page.get_by_role("button", name=label, exact=True)) is not None
+                        for label in ("Leave call", "People", "Take notes with Gemini"))
+                and not _in_lobby(page)):
+            continue
+        # An admitted participant may see an availability notice over the toolbar.
+        # Leave it untouched. A real decision, a lobby or a different dialog still blocks.
+        if (role == "dialog" and text.startswith("Gemini is available")
+                and _quiet(lambda: dialog.get_by_role("button").count()) == 1
+                and _visible(dialog.get_by_role("button", name="Close", exact=True)) is not None
+                and _visible(page.get_by_role("button", name="Leave call", exact=True)) is not None
+                and _visible(page.get_by_role("button", name="Chat with everyone", exact=True)) is not None
+                and not _in_lobby(page)):
+            continue
+        category = "consent" if _CONSENT_PROMPT_RE.search(text) else "unknown"
+        return {"category": category, "text": text}
+    return None
 
 
 def _visible_join_here_too(page):
@@ -552,33 +608,82 @@ def _post_join_notice(page, text: str) -> bool | None:
     return shown
 
 
-def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
-    """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
+def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False,
+          stop_flag: Optional[dict] = None) -> bool:
+    """Continue the unauthenticated guest path, fill its name field, then submit the join action.
+
+    Click the exact 'Continue as guest' button only without saved Google auth and outside dialogs.
+    Mute before that click, then keep polling for the guest name and 'Join now' / 'Ask to join'.
+    Also expand 'Other ways to join' →
     'Join here too' when Meet shows 'Switch here' because the same account is already in the call
     (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
-    *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
+    *timeout* seconds instead of checking once. True means there is evidence a join action was taken,
+    the bot is already waiting, or admission is visible. False means the attempt stopped or was blocked."""
     deadline = time.time() + timeout
+    decision_deadline = None
+    guest_continue_clicked = False
     while True:
+        if stop_flag is not None and stop_flag.get("stop"):
+            return False
+        if _in_lobby(page):
+            state.set(lobby_waiting=True)
+            return True
+        if _probe(page, _DENIED_PROBE_JS):
+            state.set(error="Meet refused the join before a supported join action appeared",
+                      leave_reason="denied")
+            return False
+        if _probe(page, _ADMISSION_PROBE_JS):
+            return True
+        prompt = _prejoin_prompt(page)
+        if prompt is not None and "dialog" in getattr(cfg, "allow", ()):
+            if getattr(state, "prejoin_prompt", None) != prompt:
+                state.set(prejoin_prompt=prompt)
+            # Give the operator a bounded decision window only when a dialog is present.
+            # Changing prompts cannot renew it. The join controls may still need time to load.
+            now = time.time()
+            if decision_deadline is None:
+                decision_deadline = now + getattr(cfg, "lobby_timeout", timeout)
+            if now < decision_deadline:
+                control.poll(state.control_server, page, cfg, state)
+                time.sleep(0.15)
+                deadline += time.time() - now
+                continue
+        if prompt is not None:
+            state.set(prejoin_prompt=prompt, error="Meet is waiting for a dialog decision; no dialog action was taken",
+                      leave_reason="prejoin_prompt")
+            return False
+        if getattr(state, "prejoin_prompt", None):
+            state.set(prejoin_prompt=None)
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
         for label in ("Join now", "Ask to join"):
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
+                # Meet can place its non-blocking "Got it" / "Dismiss" hints over either
+                # primary join button. Dismiss only those known hints before the trusted click.
+                _dismiss_popups(page)
                 _mute_local_av(page, keep_mic=keep_mic)
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
-                return
+                return True
+        if (not getattr(cfg, "auth_state", "") and not guest_continue_clicked
+                and not _has_open_dialog(page)):
+            continue_guest = _visible(page.get_by_role("button", name="Continue as guest", exact=True))
+            if continue_guest is not None:
+                _mute_local_av(page, keep_mic=keep_mic)
+                if _quiet(lambda: (continue_guest.click(timeout=3_000), True)):
+                    guest_continue_clicked = True
+                    continue
         join_here = _visible_join_here_too(page)
         if join_here is not None:
             _mute_local_av(page, keep_mic=keep_mic)
             _dismiss_popups(page)
             if (_quiet(lambda: (join_here.click(timeout=3_000), True))
                     or _quiet(lambda: (join_here.click(timeout=3_000, force=True), True))):
-                return
+                return True
         if _visible(page.get_by_role("button", name="Switch here", exact=False)) is not None:
             other_ways = _visible(page.get_by_role("button", name="Other ways to join", exact=False))
             if other_ways is not None:
@@ -589,12 +694,25 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
                     while True:
                         join_here = _visible_join_here_too(page)
                         if join_here is not None and _quiet(lambda: (join_here.click(timeout=3_000), True)):
-                            return
+                            return True
+                        if stop_flag is not None and stop_flag.get("stop"):
+                            return False
                         if time.time() >= menu_deadline:
                             break
                         time.sleep(0.25)
         if time.time() >= deadline:
-            return
+            if _in_lobby(page):
+                state.set(lobby_waiting=True)
+                return True
+            if _probe(page, _DENIED_PROBE_JS):
+                state.set(error="Meet refused the join before a supported join action appeared",
+                          leave_reason="denied")
+                return False
+            if _probe(page, _ADMISSION_PROBE_JS):
+                return True
+            state.set(error=f"No supported join action appeared within {timeout:g} seconds; admission was not confirmed",
+                      leave_reason="join_controls_unavailable")
+            return False
         time.sleep(0.5)
 
 
@@ -634,6 +752,26 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if deadline and now > deadline:
             state.set(leave_reason="duration_expired")
             return
+        if not state.in_call:
+            if _probe(page, _DENIED_PROBE_JS):
+                state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
+                          leave_reason="denied", prejoin_prompt=None)
+                return
+            prompt = _prejoin_prompt(page)
+            if prompt is not None and "dialog" in getattr(cfg, "allow", ()):
+                if getattr(state, "prejoin_prompt", None) != prompt:
+                    state.set(prejoin_prompt=prompt)
+                if now < lobby_deadline:
+                    control.poll(rt["controls"], page, cfg, state)
+                    time.sleep(0.15)
+                    continue
+            if prompt is not None:
+                state.set(prejoin_prompt=prompt,
+                          error="Meet is waiting for a dialog decision; no dialog action was taken",
+                          leave_reason="prejoin_prompt")
+                return
+            if getattr(state, "prejoin_prompt", None):
+                state.set(prejoin_prompt=None)
         if state.in_call and (now - last_presence_check) > 3.0:
             last_presence_check = now
             out = _out_of_call(page)
@@ -658,10 +796,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
                           leave_reason="lobby_timeout")
                 return
-            elif _probe(page, _DENIED_PROBE_JS):
-                state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
-                          leave_reason="denied")
-                return
+        if rt.get("controls") is not None:
+            control.poll(rt["controls"], page, cfg, state)
         if state.in_call and notice and now >= next_notice:
             notice_attempts, next_notice = notice_attempts + 1, now + 10.0
             posted = _quiet(_post_join_notice, page, notice)
@@ -729,8 +865,6 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
 
 _CONTEXT_ARGS = {
     "viewport": {"width": 1280, "height": 800},
-    "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
 
 
@@ -780,7 +914,8 @@ def run_bot() -> int:
         context_args["storage_state"] = cfg.auth_state
     exit_details = {}
     try:
-        with sync_playwright() as pw:
+        with sync_playwright() as pw, control.listen(cfg) as server:
+            rt["controls"] = state.control_server = server
             browser = pw.chromium.launch(
                 channel="chromium", executable_path=chromium_executable(),
                 headless=not cfg.headed, args=chrome_args,
@@ -792,7 +927,12 @@ def run_bot() -> int:
             except Exception as e:
                 exit_details["error"] = f"navigate failed: {e}"
                 return 4
-            _join(page, cfg, state, keep_mic=rt["enabled"])
+            join_ready = _join(page, cfg, state, keep_mic=rt["enabled"], stop_flag=stop_flag)
+            if not join_ready:
+                _quiet(context.close)
+                _quiet(browser.close)
+                _teardown_realtime(rt)
+                return 0 if stop_flag["stop"] else 5
             if not cfg.caption_language:
                 _install_caption_observer(page, state)
             # in_call stays False until admission is confirmed by the drain loop.

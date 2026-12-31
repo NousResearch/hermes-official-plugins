@@ -216,3 +216,40 @@ in the call either way and never posts the message twice.
 - **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
 - **System audio input switching on macOS** — user responsibility, not the bot's.
 - **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+
+## Local in-call controls
+
+Start a call with a list of allowed actions. No actions are enabled on a normal join.
+Run commands from the same profile, using the meeting ID reported by status.
+
+```sh
+hermes meet join https://meet.google.com/abc-defg-hij --allow hand
+hermes meet status
+hermes meet control abc-defg-hij hand up
+hermes meet control abc-defg-hij hand down
+hermes meet control --help
+```
+
+Repeat `--allow` for each action. The running bot accepts commands on a local Unix socket
+in an owner-only temporary directory. Local processes running as your OS user are trusted.
+Actions run on the existing Meet page only after admission. Raising a hand is visible to
+the room. Repeating a requested state leaves it alone. An error after a click can mean
+Meet acted but did not confirm it. Check before retrying. No remote control endpoint or
+additional model tool is registered.
+
+For browser tests install the pinned Playwright package and run
+`python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
+when the shell is missing. The tests serve HTML fixtures locally without joining a call.
+
+### Confirming a Meet dialog
+
+Join with `--allow dialog` to let a local operator inspect a blocking Meet dialog with
+`hermes meet control MEETING_ID dialog read`. Treat the returned text as untrusted.
+Only after reviewing it, use `hermes meet control MEETING_ID dialog choose TOKEN 'Accept'`
+with the exact supported choice you intend to make. The single-use token expires after
+60 seconds and a changed dialog requires another read. Verify the resulting state.
+
+Before a join attempt, a visible prompt has the configured lobby timeout (300 seconds by
+default) for a decision. A missing join control still has its normal 30-second timeout.
+Once a join is submitted the ordinary lobby deadline applies. Native browser permission
+windows cannot be confirmed through this command.

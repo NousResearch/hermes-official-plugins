@@ -1932,7 +1932,7 @@ def _card(title: str, template: str, markdown: str, *, actions: Optional[list[di
     if actions is not None:
         elements.append({"tag": "action", "actions": actions})
     return {
-        "config": {"wide_screen_mode": True},
+        "config": {"wide_screen_mode": True, "update_multi": True},  # shared: an answer updates the card for the whole group
         "header": {"title": {"content": title, "tag": "plain_text"}, "template": template},
         "elements": elements,
     }

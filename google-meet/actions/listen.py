@@ -5,6 +5,38 @@ import os
 
 from ..control import Refused
 
+_REMOTE_AUDIO_INIT = """(() => {
+    if (window !== window.top || location.origin !== 'https://meet.google.com') return;
+    const proto = window.RTCPeerConnection?.prototype;
+    if (!proto || proto.__hermesListenTrackObserver) return;
+    const original = proto.setRemoteDescription;
+    if (typeof original !== 'function') return;
+    const tracks = window.__hermesMeetListenAudioTracks = new Map();
+    const observed = new WeakSet();
+    proto.setRemoteDescription = function(...args) {
+        if (!observed.has(this)) {
+            observed.add(this);
+            this.addEventListener('track', event => {
+                const track = event.track;
+                if (track?.kind === 'audio') {
+                    tracks.set(track.id, track);
+                    track.addEventListener('ended', () => {
+                        if (tracks.get(track.id) === track) tracks.delete(track.id);
+                    }, {once: true});
+                }
+            });
+        }
+        return original.apply(this, args);
+    };
+    Object.defineProperty(proto, '__hermesListenTrackObserver', {value: true});
+})();"""
+
+
+def install(context):
+    """Observe remote receiver tracks at document init without starting capture or recording."""
+    context.add_init_script(_REMOTE_AUDIO_INIT)
+
+
 _RECORD = """async seconds => {
     const tracks = new Map();
     for (const el of document.querySelectorAll('audio,video')) {
@@ -12,6 +44,10 @@ _RECORD = """async seconds => {
         for (const t of el.srcObject.getAudioTracks()) {
             if (t.readyState === 'live' && !t.muted && t.enabled) tracks.set(t.id, t);
         }
+    }
+    for (const t of window.__hermesMeetListenAudioTracks?.values() || []) {
+        if (t.kind === 'audio' && t.readyState === 'live' && !t.muted && t.enabled)
+            tracks.set(t.id, t);
     }
     if (!tracks.size || !MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) return null;
     const ctx = new AudioContext();

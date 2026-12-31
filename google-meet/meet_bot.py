@@ -746,6 +746,15 @@ def _install_caption_observer(page, state: _BotState) -> None:
         state.set(error=f"caption observer install failed: {e}")
 
 
+def _install_listen_observer(context, cfg) -> bool:
+    """Install remote-track observation only when the user explicitly enabled listen control."""
+    if "listen" not in getattr(cfg, "allow", ()):
+        return False
+    from .actions.listen import install
+    install(context)
+    return True
+
+
 def run_bot() -> int:
     cfg = _config_from_env()
     if not _is_safe_meet_url(cfg.url):
@@ -791,6 +800,7 @@ def run_bot() -> int:
                 headless=not cfg.headed, args=chrome_args,
             )
             context = browser.new_context(**context_args)
+            _install_listen_observer(context, cfg)
             page = context.new_page()
             try:
                 page.goto(_force_english_ui(cfg.url), wait_until="domcontentloaded", timeout=30_000)

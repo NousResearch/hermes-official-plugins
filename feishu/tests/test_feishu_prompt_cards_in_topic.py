@@ -1,4 +1,4 @@
-"""With ``reply_in_thread`` on, a turn's button prompts open in the topic its reply opens, not in the main chat.
+"""With ``reply_in_thread`` on, a turn's prompts open in the topic its reply opens, not in the main chat.
 
 The gateway gives a prompt only the topic of the message that started the turn, and a top-level group
 message has none yet. Messages go through the real ``handle_message`` so the anchor is the one a live
@@ -22,6 +22,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from feishu_plugin import adapter as feishu
 
 GROUP = "oc_group"
+TOPIC = "omt_new"
 
 
 def _adapter(*, raw_mode="group", **extra):
@@ -32,7 +33,8 @@ def _adapter(*, raw_mode="group", **extra):
     def _record(target, request):
         body = request.request_body
         sent.append((target, bool(getattr(body, "reply_in_thread", False)), body.msg_type))
-        return SimpleNamespace(success=lambda: True, code=0, msg="", data=SimpleNamespace(message_id=f"om_bot{len(sent)}"))
+        return SimpleNamespace(success=lambda: True, code=0, msg="", data=SimpleNamespace(
+            message_id=f"om_bot{len(sent)}", thread_id=TOPIC if sent[-1][1] else None))
 
     adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=SimpleNamespace(
         reply=lambda request: _record(request.message_id, request), create=lambda request: _record(None, request)))))
@@ -73,27 +75,82 @@ async def _run_turn(adapter, event, prompt):
 
 PROMPTS = {
     "approval": lambda a, key: a.send_exec_approval(GROUP, "rm -rf build", key),
+    "clarify": lambda a, key: a.send_clarify(GROUP, "Which?", ["a", "b"], "c1", key),
+    "open question": lambda a, key: a.send_clarify(GROUP, "Which?", None, "c2", key),
     "slash confirm": lambda a, key: a.send_slash_confirm(GROUP, "Reset", "Sure?", key, "s1"),
     "choice picker": lambda a, key: a.send_choice_picker(GROUP, "Effort", [{"value": "low"}], key, AsyncMock()),
     "model picker": lambda a, key: a.send_model_picker(
         GROUP, [{"slug": "p", "name": "P", "models": ["m"]}], "m", "p", key, AsyncMock()),
 }
 
-TYPED_PROMPTS = {
-    "clarify": lambda a, key: a.send_clarify(GROUP, "Which?", ["a", "b"], "c1", key),
-    "open question": lambda a, key: a.send_clarify(GROUP, "Which?", None, "c2", key),
-    "update": lambda a, key: a.send_update_prompt(GROUP, "Continue?", session_key=key),
-}
 
-
-@pytest.mark.parametrize("prompt", TYPED_PROMPTS.values(), ids=TYPED_PROMPTS.keys())
-async def test_prompt_answered_by_typing_stays_with_its_session(prompt):
-    """Text typed in the new topic has another session key, so the waiting turn would never get it."""
+async def test_update_prompt_stays_in_the_main_chat():
+    """It takes a typed answer, and text typed in the topic would go to another session."""
     adapter, sent = _adapter()
-    asked, typed_in_topic = _message(adapter, "om_ask"), _message(adapter, "om_answer", thread_id="omt_new")
-    assert adapter._event_session_key(asked) != adapter._event_session_key(typed_in_topic)
-    await _run_turn(adapter, asked, prompt)
+    await _run_turn(
+        adapter, _message(adapter, "om_ask"), lambda a, key: a.send_update_prompt(GROUP, "Continue?", session_key=key))
     assert [target for target, _, _ in sent] == [None]
+
+
+async def _type(adapter, message_id, text, *, thread_id=None, open_id="ou_user"):
+    """One text message as Feishu delivers it; a topic stamps its first message on everything inside."""
+    root = "om_ask" if thread_id else None
+    message = SimpleNamespace(
+        message_id=message_id, chat_type="group", chat_id=GROUP, thread_id=thread_id, root_id=root, parent_id=root,
+        upper_message_id=None, mentions=None, message_type="text", content=json.dumps({"text": text}))
+    await adapter._process_inbound_message(
+        data=None, message=message, sender_id=SimpleNamespace(open_id=open_id, user_id=None, union_id=None),
+        chat_type="group", message_id=message_id)
+
+
+async def _until(condition):
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.parametrize("choices", [["test", "prod"], None], ids=["card", "open question"])
+async def test_answer_typed_in_the_topic_reaches_the_turn_that_asked(choices):
+    from tools import clarify_gateway
+
+    adapter, sent = _adapter()
+    adapter._text_batch_delay_seconds = 0
+    adapter._fetch_message_text = AsyncMock(return_value="deploy it")
+    adapter._resolve_sender_name_from_api = AsyncMock(return_value="User")
+    answers, turns = [], []
+
+    async def handler(event):
+        key = adapter._event_session_key(event)
+        pending = clarify_gateway.get_pending_for_session(key, include_choice_prompts=True)
+        if pending is not None:  # what the gateway does with text sent to a waiting session
+            clarify_gateway.resolve_gateway_clarify(pending.clarify_id, event.text)
+            return ""
+        turns.append((event.text, event.source.thread_id))
+        if event.text == "deploy it":
+            clarify_gateway.register("c-topic", key, "Where to?", choices)
+            await adapter.send_clarify(GROUP, "Where to?", choices, "c-topic", key)
+            answers.append(await asyncio.to_thread(clarify_gateway.wait_for_response, "c-topic", 10))
+        return ""
+
+    adapter._message_handler = handler
+    await _type(adapter, "om_ask", "deploy it")
+    await _until(lambda: sent)
+    assert sent[0][:2] == ("om_ask", True)
+
+    await _type(adapter, "om_other", "what is this?", thread_id=TOPIC, open_id="ou_colleague")
+    await _until(lambda: len(turns) == 2)
+    assert answers == []  # someone else's message is not the answer
+
+    await _type(adapter, "om_answer", "staging", thread_id=TOPIC)
+    await _until(lambda: answers)
+    assert answers == ["staging"]
+
+    await _type(adapter, "om_later", "thanks", thread_id=TOPIC)
+    await _until(lambda: len(turns) == 3)
+    await _drain(adapter)
+    assert turns == [("deploy it", None), ("what is this?", TOPIC), ("thanks", TOPIC)]
 
 
 @pytest.mark.parametrize("prompt", PROMPTS.values(), ids=PROMPTS.keys())

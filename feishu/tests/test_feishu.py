@@ -2255,6 +2255,7 @@ class TestFeishuProcessInboundMessage(unittest.TestCase):
 
         adapter = FeishuAdapter.__new__(FeishuAdapter)
         adapter._quoted_topics = collections.OrderedDict()
+        adapter._topic_questions = collections.OrderedDict()
         adapter._bot_open_id = "ou_bot"
         adapter._bot_user_id = ""
         adapter._bot_name = "Hermes"

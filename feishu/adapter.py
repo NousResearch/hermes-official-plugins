@@ -1869,6 +1869,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._quoted_topics: collections.OrderedDict[tuple[str, Optional[str]], None] = collections.OrderedDict()
         # session_key → the message its latest turn answers (LRU), kept only for ``reply_in_thread``.
         self._turn_events: collections.OrderedDict[str, MessageEvent] = collections.OrderedDict()
+        # thread_id → (session_key, asker's ids) of a clarify question sent into a topic its turn opened (LRU).
+        self._topic_questions: collections.OrderedDict[str, tuple[str, frozenset]] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -2553,8 +2555,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         A top-level group message has none yet, so under ``reply_in_thread`` the prompt landed in the main
         chat while the answer went into the topic. Naming the message to reply to puts both in one topic.
 
-        Only for prompts a button settles. A topic is a session of its own, so an answer typed there never
-        reaches the turn that asked: clarify and ``/update`` prompts stay where typing works.
+        Not for ``/update`` prompts: they can be answered by typing, and text typed in the topic belongs to
+        another session. Clarify questions can too, and ``_answers_topic_question`` brings those answers back.
         """
         if not getattr(self, "_reply_in_thread", False) or (metadata or {}).get("thread_id"):
             return metadata
@@ -2562,6 +2564,33 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if not anchor or await self._is_p2p_chat(chat_id):
             return metadata
         return {**(metadata or {}), _PROMPT_ANCHOR_KEY: anchor}
+
+    def _remember_topic_question(self, session_key: str, result: SendResult) -> None:
+        """Note the topic a clarify question of *session_key* was sent into, for ``_answers_topic_question``."""
+        thread_id = self._extract_response_field(result.raw_response, "thread_id") if result.success else None
+        event = self._turn_events.get(session_key)
+        if not thread_id or event is None:
+            return
+        asker = frozenset(filter(None, (event.source.user_id, event.source.user_id_alt)))
+        self._topic_questions[thread_id] = (session_key, asker)
+        self._topic_questions.move_to_end(thread_id)
+        while len(self._topic_questions) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            self._topic_questions.popitem(last=False)
+
+    def _answers_topic_question(self, thread_id: str, sender_id: Any) -> bool:
+        """Whether text typed in this topic answers a question the main-chat session is still waiting on.
+
+        The turn started in the main chat, so it waits under that session's key, while a message in the
+        topic it opened carries the topic's own. Only the person who was asked, only until it is answered.
+        """
+        session_key, asker = self._topic_questions.get(thread_id) or (None, frozenset())
+        if session_key is None:
+            return False
+        from tools.clarify_gateway import get_pending_for_session
+        if get_pending_for_session(session_key, include_choice_prompts=True) is None:
+            self._topic_questions.pop(thread_id, None)
+            return False
+        return bool(asker & _sender_identity(SimpleNamespace(sender_id=sender_id)))
 
     async def _send_interactive_card(
         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
@@ -3449,6 +3478,13 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             getattr(message, "parent_id", None) or getattr(message, "upper_message_id", None)
             or getattr(message, "root_id", None) or None
         )
+        if (
+            thread_id and (text or media_urls) and inbound_type != MessageType.COMMAND
+            and self._answers_topic_question(thread_id, sender_id)
+        ):
+            thread_id = None  # the asking session's key; its reply still lands in the topic, under this message
+            if reply_to_message_id == getattr(message, "root_id", None):
+                reply_to_message_id = None
         # Feishu stamps every message in a topic with the topic root as parent/root; that is
         # thread membership, not the user quoting the root. Quote it on this sender's first turn
         # (the root may predate the bot joining the topic, so nothing else carries it), then stop:

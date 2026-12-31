@@ -47,6 +47,17 @@ class FeishuChoiceCardsMixin:
         self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
         session_key: str, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
+        """Ask in the topic the turn's reply opens, and remember it so an answer typed there comes back."""
+        sent_with = await self._prompt_metadata(chat_id, session_key, metadata)
+        result = await self._send_clarify_prompt(chat_id, question, choices, clarify_id, session_key, sent_with)
+        if sent_with is not metadata:
+            self._remember_topic_question(session_key, result)
+        return result
+
+    async def _send_clarify_prompt(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
+        session_key: str, metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
         """Multiple choice: a card with one numbered button per option plus "Other" (flips the entry
         to text capture). Open-ended: the base text prompt, answered by the next message."""
         if not choices:

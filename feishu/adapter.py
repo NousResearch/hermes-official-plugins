@@ -2210,7 +2210,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     task.cancel()
                 ws_thread_loop.call_later(0.1, ws_thread_loop.stop)
 
-            ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            try:
+                ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            except RuntimeError:  # the answer to our CLOSE frame already ended the thread and closed its loop
+                logger.debug("[Feishu] Websocket thread loop already closed")
 
         ws_future = self._ws_future
         if ws_future is not None and link_stuck:

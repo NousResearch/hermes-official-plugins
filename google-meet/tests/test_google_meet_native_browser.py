@@ -105,3 +105,23 @@ def test_continue_as_guest_is_not_clicked_with_saved_auth_or_inside_dialog(
     assert page.locator("#clicks li").all_text_contents() == []
     assert state.lobby_waiting is False
     page.close()
+
+
+def test_in_call_feature_notice_does_not_block_admission_or_accept_a_prompt(chromium_browser):
+    from google_meet_plugin.meet_bot import _prejoin_prompt
+
+    page = chromium_browser.new_page()
+    page.set_content("""
+        <div role="dialog" aria-label="Gemini is available">
+          <h2>Gemini is available</h2>
+          <button aria-label="Close" onclick="this.parentNode.remove()"></button>
+        </div>""")
+    assert _prejoin_prompt(page)["category"] == "unknown"
+    page.locator("body").evaluate("""body => body.insertAdjacentHTML('beforeend',
+        '<button aria-label="Leave call"></button><button aria-label="Chat with everyone"></button>')""")
+    assert _prejoin_prompt(page) is None
+    assert page.get_by_role("dialog").is_visible()
+    page.get_by_role("dialog").evaluate("""el => el.insertAdjacentHTML('beforeend',
+        '<button>Accept recording</button>')""")
+    assert _prejoin_prompt(page)["category"] == "consent"
+    page.close()

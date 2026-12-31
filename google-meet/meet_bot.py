@@ -493,6 +493,15 @@ def _prejoin_prompt(page) -> Optional[dict[str, str]]:
         if has_join_action:
             continue
         text = " ".join((_quiet(dialog.inner_text) or "").split())[:1_200]
+        # An admitted participant may see an availability notice over the toolbar.
+        # Leave it untouched. A real decision, a lobby or a different dialog still blocks.
+        if (role == "dialog" and text.startswith("Gemini is available")
+                and _quiet(lambda: dialog.get_by_role("button").count()) == 1
+                and _visible(dialog.get_by_role("button", name="Close", exact=True)) is not None
+                and _visible(page.get_by_role("button", name="Leave call", exact=True)) is not None
+                and _visible(page.get_by_role("button", name="Chat with everyone", exact=True)) is not None
+                and not _in_lobby(page)):
+            continue
         category = "consent" if _CONSENT_PROMPT_RE.search(text) else "unknown"
         return {"category": category, "text": text}
     return None

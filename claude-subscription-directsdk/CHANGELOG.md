@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A chat that crosses midnight keeps its cached history and signed thinking. Claude Code's new date goes after the newest user message when the day changes, so the date at the front of the chat stays the same.
+
 ## [0.5.14] - 2026-12-29
 
 ### Changed

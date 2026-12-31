@@ -1,12 +1,14 @@
 """One upstream admission and first-response authority over native recovery."""
 import json
 import os
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'evals'))
 import directsdk
 from directsdk_admission import upstream_closed
+from test_admission_turn_start import plain
 
 NATIVE = r'''
 import json, os, sys, urllib.request, urllib.error
@@ -843,3 +846,214 @@ def test_abort_wakes_a_real_getresponse_blocked_on_a_silent_upstream(monkeypatch
         listener.close()
         if reader is not None:
             reader.join(5)
+
+
+# Each stand-in reads the replayed frames and learns only the date at its own launch.
+DATED_NATIVE = NATIVE_AUTH_RETRY.replace(
+    'for line in sys.stdin:',
+    'from pathlib import Path\nmessages = []\nfor line in sys.stdin:',
+).replace(
+    "    if frame.get('shouldQuery') is False:",
+    "    messages.append(frame['message'])\n    if frame.get('shouldQuery') is False:",
+).replace(
+    '        continue\n    break\nurl=',
+    'url=',
+).replace(
+    "url=os.environ['ANTHROPIC_BASE_URL']+'/v1/messages'",
+    """day = Path(os.environ['FAKE_CLOCK']).read_text()
+mark = {'type': 'ephemeral'}
+date = "Today's date is %s." % day
+env = 'Synthetic environment'
+if len(messages) == 1:
+    env += '\\n\\n' + date
+    messages[0]['content'][-1]['cache_control'] = mark
+else:
+    messages.append({'role': 'system', 'content': [{'type': 'text', 'text': date, 'cache_control': mark}]})
+messages.insert(1, {'role': 'system', 'content': env})
+body = {'messages': messages}
+if os.environ.get('FAKE_DATE_FOUR_MARKS'):
+    body['system'] = [{'type': 'text', 'text': 'fixture prompt', 'cache_control': mark}]
+    body['tools'] = [{'name': 'probe', 'input_schema': {'type': 'object'}, 'cache_control': mark}]
+    for row in reversed(messages):
+        if row['role'] == 'assistant':
+            row['content'][-1]['cache_control'] = mark
+            break
+url=os.environ['ANTHROPIC_BASE_URL']+'/v1/messages'""",
+).replace("data=b'{}'", "data=json.dumps(body).encode()")
+
+DAY_ONE, DAY_TWO, DAY_THREE = '2031-02-01', '2031-02-02', '2031-02-03'
+
+
+@pytest.fixture
+def dated_rig(tmp_path, monkeypatch):
+    monkeypatch.setattr(directsdk, '_DATE_MEMORIES', OrderedDict(), raising=False)
+    clock = tmp_path / 'clock'
+    clock.write_text(DAY_ONE)
+    native = tmp_path / 'native.py'
+    native.write_text(DATED_NATIVE, encoding='ascii')
+    captures, answers = [], []
+
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            captures.append(self.rfile.read(int(self.headers['Content-Length'])))
+            status, body = answers.pop(0) if answers else _sse_answer()
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/event-stream' if status == 200 else 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
+    thread = threading.Thread(target=peer.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+    thread.start()
+    client = directsdk.Client(command=[sys.executable, str(native)], env={
+        'PATH': os.defpath, 'HOME': str(tmp_path), 'FAKE_CLOCK': str(clock), 'AUTH_ATTEMPTS': '2',
+        'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{peer.server_port}',
+    })
+    try:
+        yield SimpleNamespace(client=client, clock=clock, captures=captures, answers=answers)
+    finally:
+        client.close()
+        peer.shutdown()
+        thread.join()
+        peer.server_close()
+
+
+def date_rows(body):
+    return [row for row in body['messages'] if row['role'] == 'system' and 'date is' in str(row['content'])]
+
+
+def round_step(rig, history, **kwargs):
+    response = rig.client.create(model='sonnet', messages=history, **kwargs)
+    assert response.choices[0].message.content == 'FIRST'
+    history.extend([{'role': 'assistant', 'content': 'FIRST'}, {'role': 'user', 'content': 'Continue.'}])
+    return json.loads(rig.captures[-1])
+
+
+def test_dates_are_remembered_by_the_model_native_is_asked_for(dated_rig, monkeypatch):
+    """A short name goes where the installed Claude Code resolves it, which two spellings of one model share."""
+    seen, resolve = [], directsdk.native_model
+    monkeypatch.setattr(directsdk, 'native_model', lambda model, facts=None: seen.append(facts) or resolve(model, facts))
+    monkeypatch.setattr(directsdk, 'installed_facts', lambda *a, **k: {'fixture': 'facts'}, raising=False)
+    for model in ('sonnet-5.5', 'claude-sonnet-5-5'):
+        dated_rig.client.create(model=model, messages=[{'role': 'user', 'content': 'one model'}])
+    assert len(directsdk._DATE_MEMORIES) == 1 and len(seen) >= 4
+    assert all(facts == seen[0] for facts in seen) and seen[0] is not None
+
+
+def test_midnight_replacements_keep_every_sent_row(dated_rig):
+    history = [{'role': 'user', 'content': 'opening for midnight'}]
+    previous = []
+    for n in range(10):
+        if n == 4:
+            dated_rig.clock.write_text(DAY_TWO)
+        body = round_step(dated_rig, history)
+        sent = body['messages']
+        assert plain(sent[:len(previous)]) == plain(previous)
+        dates = date_rows(body)
+        assert dates[0] == {'role': 'system', 'content': f"Synthetic environment\n\nToday's date is {DAY_ONE}."}
+        assert len(dates) == (1 if n < 4 else 2)
+        if n == 4:
+            assert dates[-1] == sent[-1]
+        if n >= 4:
+            assert DAY_TWO in str(dates[-1])
+        previous = sent
+    assert len(dated_rig.captures) == 10
+
+
+def test_two_midnights_keep_both_date_rows(dated_rig):
+    history = [{'role': 'user', 'content': 'opening for two midnights'}]
+    previous = round_step(dated_rig, history)['messages']
+    for day in (DAY_TWO, DAY_THREE):
+        dated_rig.clock.write_text(day)
+        body = round_step(dated_rig, history)
+        sent = body['messages']
+        assert plain(sent[:len(previous)]) == plain(previous)
+        assert day in str(sent[-1])
+        previous = sent
+    dates = date_rows(body)
+    assert len(dates) == 3
+    assert all(day in str(row) for row, day in zip(dates, (DAY_ONE, DAY_TWO, DAY_THREE)))
+
+
+def test_edited_anchor_moves_its_date_to_the_latest_user(dated_rig):
+    history = [{'role': 'user', 'content': 'opening for edited anchor'}]
+    round_step(dated_rig, history)
+    dated_rig.clock.write_text(DAY_TWO)
+    round_step(dated_rig, history)
+    history[2]['content'] = 'edited follow-up'
+    body = round_step(dated_rig, history)
+    dates = date_rows(body)
+    assert len(dates) == 2 and DAY_ONE in str(dates[0])
+    assert dates[-1] == body['messages'][-1] and DAY_TWO in str(dates[-1])
+    assert dates[-1] == date_rows(round_step(dated_rig, history))[-1]
+
+
+def test_compaction_starts_fresh_date_memory(dated_rig):
+    history = [{'role': 'user', 'content': 'opening before compaction'}]
+    round_step(dated_rig, history)
+    dated_rig.clock.write_text(DAY_TWO)
+    assert len(date_rows(round_step(dated_rig, history))) == 2
+    compacted = [{'role': 'user', 'content': 'compacted summary'}] + history[1:]
+    dates = date_rows(round_step(dated_rig, compacted))
+    assert len(dates) == 1 and DAY_TWO in str(dates[0])
+
+
+def test_date_cache_marks_move_off_the_date(dated_rig):
+    from admission import _breakpoints
+
+    dated_rig.client.env['FAKE_DATE_FOUR_MARKS'] = '1'
+    history = [{'role': 'user', 'content': 'opening for marks'}]
+    round_step(dated_rig, history)
+    dated_rig.clock.write_text(DAY_TWO)
+    for _ in range(2):
+        body = round_step(dated_rig, history)
+        dates = date_rows(body)
+        assert len(dates) == 2 and _breakpoints(dates[-1]) == 0
+        assert _breakpoints(body) == 4
+        newest_user = next(row for row in reversed(body['messages']) if row['role'] == 'user')
+        assert _breakpoints(newest_user) == 1
+
+
+def test_a_job_that_opens_alike_every_day_only_ever_sees_today(dated_rig):
+    for day in (DAY_ONE, DAY_TWO, DAY_THREE):
+        dated_rig.clock.write_text(day)
+        job = [{'role': 'user', 'content': 'daily report'}]
+        for _ in range(2):
+            rows = date_rows(round_step(dated_rig, job))
+            assert len(rows) == 1 and day in str(rows[0])
+
+
+def test_auth_retry_sends_the_same_date_row_once(dated_rig):
+    history = [{'role': 'user', 'content': 'opening for auth refresh'}]
+    before = round_step(dated_rig, history)['messages']
+    dated_rig.clock.write_text(DAY_TWO)
+    dated_rig.answers.append(_auth_answer(401))
+    accepted = round_step(dated_rig, history)
+    assert len(dated_rig.captures) == 3
+    assert dated_rig.captures[-2] == dated_rig.captures[-1]
+    dates = date_rows(accepted)
+    assert len(dates) == 2 and DAY_TWO in str(dates[-1])
+    assert plain(accepted['messages'][:len(before)]) == plain(before)
+
+
+@pytest.mark.parametrize('hook', ['_replay_dates', 'remember_dates'])
+def test_date_memory_errors_do_not_fail_a_turn(dated_rig, monkeypatch, hook):
+    import admission
+
+    def broken(*_):
+        raise RuntimeError('fixture date-memory failure')
+
+    monkeypatch.setattr(admission, hook, broken)
+    history = [{'role': 'user', 'content': 'opening for date-memory failure'}]
+    assert len(date_rows(round_step(dated_rig, history))) == 1
+    assert len(dated_rig.captures) == 1
+
+
+def test_auxiliary_one_shot_does_not_create_date_memory(dated_rig):
+    history = [{'role': 'user', 'content': 'one-shot title'}]
+    assert len(date_rows(round_step(dated_rig, history, hermes_auxiliary=True))) == 1
+    assert not directsdk._DATE_MEMORIES

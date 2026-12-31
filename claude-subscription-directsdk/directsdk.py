@@ -6,6 +6,7 @@ import atexit
 import base64
 import binascii
 import copy
+import functools
 from collections import OrderedDict, deque
 from contextlib import suppress
 import hashlib
@@ -30,6 +31,7 @@ from types import SimpleNamespace
 
 try:
     from . import concurrency
+    from .admission import DateMemory
     from .cli_facts import npm_modules
     from .cli_update import update_hint
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
@@ -42,6 +44,7 @@ try:
         wait_out_refresh)
 except ImportError:
     import concurrency
+    from admission import DateMemory
     from cli_facts import npm_modules
     from cli_update import update_hint
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
@@ -728,6 +731,21 @@ def _fast_eligible(result, admission, stopped, native_error):
 # arguments (no eager_input_streaming), as core's Anthropic transport does on the same failure. Bounded; compaction
 # starts a new conversation id, and with it streaming again.
 _BUFFER_TOOL_INPUT = OrderedDict()
+
+
+_DATE_MEMORIES = OrderedDict()
+_DATE_MEMORIES_LOCK = threading.Lock()
+
+
+def _date_memory(*key):
+    """The dates a conversation has sent (by native session id, model and cache tier), for this process's lifetime."""
+    with _DATE_MEMORIES_LOCK:
+        if key not in _DATE_MEMORIES:
+            _DATE_MEMORIES[key] = DateMemory()
+        _DATE_MEMORIES.move_to_end(key)
+        if len(_DATE_MEMORIES) > 256:
+            _DATE_MEMORIES.popitem(last=False)
+        return _DATE_MEMORIES[key]
 
 
 def _buffer_tool_input(session_id):
@@ -1528,6 +1546,9 @@ class Client:
                 # environment message near the top of every request, so a new session id per spawn moved the cache
                 # prefix on every call while feature flags are on.
                 session_id = conversation_session_id(system, frames)
+                if not request.admission.one_shot:
+                    request.admission.date_memory = functools.partial(
+                        _date_memory, session_id, native_model(kwargs['model'], facts), env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'))
                 request.admission.eager = session_id not in _BUFFER_TOOL_INPUT
                 command += ['--session-id', session_id]
                 p = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', cwd=self._workdir(), env=env)

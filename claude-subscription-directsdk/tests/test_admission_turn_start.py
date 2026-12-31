@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from admission import Admission, pin_message_breakpoint
+from admission import Admission, pin_message_breakpoint, stable_request_context
 
 MARKER = {'type': 'ephemeral', 'ttl': '1h'}
 OPENING = {'type': 'text', 'text': 'Run the echo steps one at a time.' + ' source pack' * 200}
@@ -298,3 +298,44 @@ def test_relay_forwards_the_turn_mark_with_the_steer_frame_restored():
     assert plain(sent['messages'][-1]['content']) == messages[end - 1]['content']
     assert message_marks(sent) == [(0, 0), (len(sent['messages']) - 1, 1)]
     assert mark_count(sent) == 4
+
+
+@pytest.mark.parametrize('layout', LAYOUTS)
+@pytest.mark.parametrize('rounds', range(1, 15))
+@pytest.mark.parametrize('note', [False, True], ids=['', 'with-a-note'])
+def test_midnight_in_a_tool_loop_costs_the_next_turn_nothing(layout, rounds, note):
+    """The row of a day change is one of the 20 positions the API looks back, so the turn mark has to count it."""
+    from admission import DateMemory, remember_dates
+
+    messages = turn(OPENING, rounds, lambda n: n == 0) + [{'role': 'user', 'content': [FOLLOW_UP]}]
+    if note:  # one block more: the loop's length passes the 20 positions at an odd and at an even count
+        messages[1]['content'].insert(1, {'type': 'text', 'text': 'First the echo.'})
+
+    def last_read(midnight):  # the number of messages with which the new day arrives
+        cache, memory, read, before = Cache(), DateMemory(), None, []
+        gate = type('Gate', (), {'date_memory': staticmethod(lambda: memory)})()
+        for n in range(1, len(messages) + 1, 2):
+            request = native(messages[:n], layout)
+            if n == 1:  # Native opens with the date in its environment message and the mark on the user.
+                date = request['messages'].pop()['content'][0]['text']
+                request['messages'][1]['content'] += '\n\n' + date
+                request['messages'][0]['content'][-1]['cache_control'] = MARKER
+            raw = json.dumps(request).encode()
+            if n >= midnight:
+                raw = raw.replace(b'2026-10-10', b'2026-10-11')
+            queried = messages[n - 1]['content']
+            normalized = stable_request_context(raw, queried)
+            pinned = pin_message_breakpoint(normalized, queried, gate=gate)
+            if n < midnight:
+                assert pinned == pin_message_breakpoint(normalized, queried)
+            body = json.loads(pinned)
+            remember_dates(gate)
+            assert mark_count(body) <= 4
+            assert str(body['messages']).count("Today's date is") == (2 if n >= midnight else 1)
+            rows = plain(body['messages'])
+            assert rows[:len(before)] == before  # every row sent before, the new day's included, stays in its place
+            read, before = cache.send(body), rows
+        return read
+    usual = last_read(1000)
+    assert usual != 'system'
+    assert {last_read(n) for n in range(3, len(messages) + 1, 2)} == {usual}

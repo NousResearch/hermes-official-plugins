@@ -1425,9 +1425,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         is_approval_reply = (
             _is_plaintext_approval_reply(item_list, text) and self._approval_pending(sender_id, chat_type, effective_chat_id))
-        # Identical approval answers can answer different prompts. When creation time is
-        # unavailable, the delivery-ID check above is the only dedup for them.
-        created_at = message.get("create_time_ms") if is_approval_command or is_approval_reply else None
+        # The creation time tells a text sent again (a new time) from a copy iLink delivers again under a new ID.
+        # Without it the same text within the TTL counts as a copy, except for approval answers: identical ones
+        # can answer different prompts, so the delivery-ID check above is the only dedup for them.
+        created_at = message.get("create_time_ms")
         has_creation_time = type(created_at) is int and created_at > 0
         if chat_type == "group":
             if not self._is_group_allowed(effective_chat_id):
@@ -1462,7 +1463,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._dedup.is_duplicate(_fingerprint(None))
             is_answer = is_approval_command or is_approval_reply
             if (not is_answer or has_creation_time) and self._dedup.is_duplicate(_fingerprint(created_at if has_creation_time else None)):
-                logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
+                logger.info("[%s] skipped a second copy of a message from=%s", self.name, _safe_id(sender_id))
                 return
         if chat_type == "dm" and self._dm_policy == "pairing":
             can_index = dm_approved and self._authorization_check is not None

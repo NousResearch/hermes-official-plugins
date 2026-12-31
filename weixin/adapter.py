@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid, wave
+import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, signal, tempfile, textwrap, threading, time, uuid, wave
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -946,6 +946,25 @@ def _print_qr(qrcode_value: str, qrcode_url: str, *, report_render_error: bool) 
             print(f"（终端二维码渲染失败: {_qr_exc}，请直接打开上面的二维码链接）")
 
 
+def _read_verify_code(prompt: str) -> str:
+    """Ask in the terminal for the number WeChat shows after the scan; ``""`` when there is no input to read.
+
+    Blocks the event loop on purpose: only the login runs on it. ``asyncio.run`` turns the first Ctrl-C into a
+    task cancel, which a blocking read never notices, so Python's own handler is active while we wait."""
+    on_main = threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler) if on_main else None
+    try:
+        while True:
+            code = "".join(input(prompt).split())
+            if code.isascii() and code.isdigit():
+                return code
+    except EOFError:
+        return ""
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGINT, previous)
+
+
 async def qr_login(hermes_home: str, *, bot_type: str = "3", timeout_seconds: int = 480) -> Optional[dict[str, str]]:
     if not AIOHTTP_AVAILABLE:
         raise RuntimeError("aiohttp is required for Weixin QR login")
@@ -961,28 +980,45 @@ async def qr_login(hermes_home: str, *, bot_type: str = "3", timeout_seconds: in
         print("\n请使用微信扫描以下二维码：")
         _print_qr(qrcode_value, qrcode_url, report_render_error=True)
         deadline = time.monotonic() + timeout_seconds
-        current_base_url, refresh_count = ILINK_BASE_URL, 0
+        current_base_url, refresh_count, verify_code = ILINK_BASE_URL, 0, ""
         while time.monotonic() < deadline:
             try:
-                status_resp = await _api_get(session, base_url=current_base_url, endpoint=f"{EP_GET_QR_STATUS}?qrcode={qrcode_value}", timeout_ms=QR_TIMEOUT_MS)
+                endpoint = f"{EP_GET_QR_STATUS}?qrcode={qrcode_value}" + (f"&verify_code={verify_code}" if verify_code else "")
+                status_resp = await _api_get(session, base_url=current_base_url, endpoint=endpoint, timeout_ms=QR_TIMEOUT_MS)
             except Exception as exc:
                 if not isinstance(exc, asyncio.TimeoutError):
                     logger.warning("weixin: QR poll error: %s", exc)
                 await asyncio.sleep(1)
                 continue
             status = str(status_resp.get("status") or "wait")
+            # Also "confirmed_but_need_verifycode": credentials count only after the number was accepted.
+            if "need_verifycode" in status:
+                asked_at = time.monotonic()
+                verify_code = _read_verify_code(
+                    "\n数字不匹配，请重新输入手机微信显示的数字: " if verify_code else "\n请输入手机微信显示的数字以继续连接: ")
+                if not verify_code:
+                    print("\n未能读取数字，微信登录已停止。请在可以输入的终端中重新执行。")
+                    return None
+                deadline += time.monotonic() - asked_at
+                continue
             if status == "wait":
                 print(".", end="", flush=True)
             elif status == "scaned":
+                verify_code = ""  # accepted
                 print("\n已扫码，请在微信里确认...")
             elif status == "scaned_but_redirect" and status_resp.get("redirect_host"):
                 current_base_url = f"https://{status_resp['redirect_host']}"
-            elif status == "expired":
+            elif status == "binded_redirect":
+                print("\n此微信已连接过 Hermes，现有登录仍然有效，无需重复连接。")
+                return None
+            elif status in {"expired", "verify_code_blocked"}:
+                verify_code = ""
                 refresh_count += 1
+                reason = "二维码已过期" if status == "expired" else "数字多次输入错误"
                 if refresh_count > 3:
-                    print("\n二维码多次过期，请重新执行登录。")
+                    print(f"\n{reason}，请稍后重新执行登录。")
                     return None
-                print(f"\n二维码已过期，正在刷新... ({refresh_count}/3)")
+                print(f"\n{reason}，正在刷新二维码... ({refresh_count}/3)")
                 try:
                     qrcode_value, qrcode_url = await _fetch_qr(session, bot_type)
                     _print_qr(qrcode_value, qrcode_url, report_render_error=False)
@@ -2138,7 +2174,7 @@ def interactive_setup() -> None:
     print()
     _print_info_lines(
         "  1. Hermes will open Tencent iLink QR login in this terminal.",
-        "  2. Use WeChat to scan and confirm the QR code.",
+        "  2. Use WeChat to scan and confirm the QR code. If WeChat shows a number, type it here.",
         "  3. Hermes will store the returned account_id/token in ~/.hermes/.env.",
         "  4. This adapter supports native text, image, video, and document delivery.",
     )

@@ -30,3 +30,21 @@ def test_ocr_reads_real_canvas_stream(meet_page):
     result = screen_text.finish(screen_text.run(meet_page, ["eng"], None), ["eng"])
     assert "427" in result["untrustedText"]
     assert "png" not in result
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="optional local OCR")
+def test_labels_inside_chart_border_are_not_lost(meet_page):
+    png = meet_page.evaluate("""() => {
+        const c = document.createElement('canvas');
+        c.width = 850; c.height = 460;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle='white'; ctx.fillRect(0,0,850,460);
+        ctx.lineWidth=4; ctx.strokeRect(20,20,810,385);
+        ctx.font='bold 38px Arial'; ctx.fillStyle='black';
+        ctx.fillText('268',160,90); ctx.fillText('735',590,90);
+        ctx.fillStyle='#fab720'; ctx.fillRect(110,210,170,120);
+        ctx.fillStyle='#2778a9'; ctx.fillRect(540,120,170,210);
+        return c.toDataURL().split(',')[1];
+    }""")
+    text = screen_text.finish({"png": png}, ["eng"])["untrustedText"]
+    assert "268" in text and "735" in text

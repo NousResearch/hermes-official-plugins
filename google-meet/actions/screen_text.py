@@ -21,7 +21,8 @@ def finish(result, words):
         raise Refused("Install Tesseract and the requested language data first")
     language = words[0] if words else "eng"
     try:
-        proc = subprocess.run([executable, "stdin", "stdout", "-l", language],
+        # Slide values are often isolated above bars or inside separated panels.
+        proc = subprocess.run([executable, "stdin", "stdout", "-l", language, "--psm", "11"],
                               input=base64.b64decode(result["png"], validate=True),
                               capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:

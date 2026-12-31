@@ -18,9 +18,13 @@ _AUTH_ENV = ("GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS")
 class _Ctx:
     def __init__(self):
         self.kwargs = None
+        self.cli_commands = []
 
     def register_platform(self, **kwargs):
         self.kwargs = kwargs
+
+    def register_cli_command(self, **kwargs):
+        self.cli_commands.append(kwargs)
 
 
 def _register_mod():
@@ -47,6 +51,10 @@ def test_register_shape(monkeypatch):
     assert kw["env_enable_credentials"] == ("QQ_APP_ID", "QQ_CLIENT_SECRET")
     assert kw["standalone_send"].label == "QQ Bot" and kw["standalone_send"].media is True
     assert "env_overrides" not in kw  # the import-time EnvCred row needed a Platform.QQBOT member
+    assert len(ctx.cli_commands) == 1
+    cli_cmd = ctx.cli_commands[0]
+    assert cli_cmd["name"] == "qqbot"
+    assert callable(cli_cmd["setup_fn"]) and callable(cli_cmd["handler_fn"])
 
 
 def test_platform_hint_keeps_core_bytes():
@@ -214,6 +222,7 @@ def test_inert_when_core_still_ships_qqbot(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG, logger=register_mod.logger.name):
         register_mod.register(ctx)
     assert ctx.kwargs is None
+    assert ctx.cli_commands == []
     assert {r.levelno for r in caplog.records if "stays inactive" in r.getMessage()} == {logging.DEBUG}
     assert [r.getMessage() for r in caplog.records if "stays inactive" in r.getMessage()] == [
         "qqbot: this Hermes core still ships QQ Bot built in; the plugin stays inactive until core drops it"]

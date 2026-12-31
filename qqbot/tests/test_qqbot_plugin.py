@@ -31,6 +31,10 @@ def test_register_shape(monkeypatch):
         def register_platform(self, **kwargs):
             captured.update(kwargs)
 
+        def register_cli_command(self, **kwargs):
+            assert kwargs["name"] == "qqbot"
+            assert callable(kwargs["setup_fn"]) and callable(kwargs["handler_fn"])
+
     register(_Ctx())
     entry = PlatformEntry(**captured)
     assert entry.name == "qqbot" and entry.label == "QQ Bot" and entry.emoji == "🐧"
@@ -41,6 +45,52 @@ def test_register_shape(monkeypatch):
     assert entry.setup_fn is setup_qqbot and entry.standalone_sender_fn is standalone_send
     # send_message never chunked QQ text before the move; the REST sender truncates itself.
     assert entry.max_message_length == 0
+
+
+@pytest.mark.plugin_registry
+def test_management_cli_discovery_previews_without_credentials(tmp_path):
+    """Installing this plugin directory under HERMES_HOME registers ``hermes qqbot`` and previews writes offline."""
+    import json
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+
+    plugin_src = Path(__file__).resolve().parents[1]
+    home = tmp_path / "home"
+    plugin_dst = home / "plugins" / "qqbot"
+    plugin_dst.mkdir(parents=True)
+    for item in plugin_src.iterdir():
+        if item.is_file():
+            shutil.copy2(item, plugin_dst / item.name)
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - qqbot\n", encoding="utf-8")
+    body = tmp_path / "menu.json"
+    body.write_text('{"buttons": []}', encoding="utf-8")
+
+    driver = (
+        "import sys\n"
+        "from hermes_cli.main import _build_cli_parser\n"
+        "argv = ['qqbot', 'menu-put', '--file', sys.argv[1]]\n"
+        "sys.argv = ['hermes', *argv]\n"
+        "parser, _ = _build_cli_parser()\n"
+        "manage = sys.modules['hermes_plugins.qqbot.manage']\n"
+        "def forbidden():\n"
+        "    raise AssertionError('offline preview must not open an authenticated client')\n"
+        "manage.open_management_client = forbidden\n"
+        "args = parser.parse_args(argv)\n"
+        "raise SystemExit(args.func(args))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("QQ_", "QQBOT_"))}
+    env["HERMES_HOME"] = str(home)
+    env.pop("HERMES_DISABLE_PLUGIN_DISCOVERY", None)
+    result = subprocess.run(
+        [sys.executable, "-c", driver, str(body)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)
+    assert plan == {"dry_run": True, "method": "PUT", "path": "/v2/menu", "payload": {"buttons": []}}
 
 
 def test_is_connected_needs_both_credentials(monkeypatch):

@@ -214,3 +214,11 @@ def register(ctx) -> None:
                     "the plugin stays inactive until core drops it")
         return
     ctx.register_platform(**platform_kwargs())
+    from .manage import run_args, setup_parser
+
+    ctx.register_cli_command(
+        name="qqbot",
+        help="Manage QQ menus and panels (writes preview by default)",
+        setup_fn=setup_parser,
+        handler_fn=run_args,
+    )

@@ -242,3 +242,15 @@ in the call either way and never posts the message twice.
 - **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
 - **System audio input switching on macOS** — user responsibility, not the bot's.
 - **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+
+### Read the Google Docs transcript locally
+
+With permission to read the completed Google Meet transcript, download its Google Doc as
+plain text (UTF-8). Run `hermes meet transcript --google-doc-text meeting.txt` or add
+`--last 5` to print the last five nonempty conversation lines. The reader recognizes the
+English Attendees, Transcript and Meeting ended after markers and leaves the roster and
+footer out of its output. It rejects incomplete or ambiguous templates and files larger
+than 16 MiB. A manually edited document may contain inaccurate or untrusted text.
+
+This option reads only the selected file. It needs no OAuth token and makes no API calls.
+Use `transcript-api` with a scoped token to list entries directly from Google Meet.

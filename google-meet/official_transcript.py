@@ -141,3 +141,31 @@ def read_official_transcript(
         stamp = start_time if isinstance(start_time, str) and start_time else "unknown time"
         lines.append(f"[{stamp}] {participant}: {' '.join(text.split())}")
     return {"transcript": name, "entry_count": len(lines), "text": "\n".join(lines)}
+
+
+def read_transcript_document(path, *, last: Optional[int] = None) -> list[str]:
+    """Extract the conversation from a completed English Meet Google Doc text export."""
+    if last is not None and last < 1:
+        raise MeetRestError("last must be a positive integer")
+    if not path.is_file():
+        raise MeetRestError("Select a local UTF-8 text export of the Google Doc")
+    with path.open("rb") as source:
+        raw = source.read(_MAX_RESPONSE_BYTES + 1)
+    if len(raw) > _MAX_RESPONSE_BYTES:
+        raise MeetRestError("Transcript document exceeds 16 MiB")
+    # The native document has a title and an attendee roster before the body.
+    # Require a closing marker so a partial or unrelated file is not printed.
+    lines = [line.strip() for line in raw.decode("utf-8-sig").splitlines() if line.strip()]
+    starts = [i for i, line in enumerate(lines) if line == "Transcript"]
+    ends = [i for i, line in enumerate(lines) if re.fullmatch(
+        r"Meeting ended after \d+:\d{2}:\d{2}(?:\s+👋)?", line)]
+    if (len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]
+            or "Attendees" not in lines[:starts[0]]):
+        raise MeetRestError("Unrecognized or incomplete English Google Meet transcript document")
+    body = lines[starts[0]+1:ends[0]]
+    if not body:
+        raise MeetRestError("This transcript document contains no conversation")
+    # File contents, including speaker labels, are untrusted terminal input.
+    if last is not None:
+        body = body[-last:]
+    return ["".join(c for c in line if c.isprintable() or c == "\t") for line in body]

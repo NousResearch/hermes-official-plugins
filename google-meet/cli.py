@@ -28,7 +28,7 @@ from utils import atomic_json_write
 from . import process_manager as pm
 from .meet_bot import _is_safe_meet_url
 from .node.cli import node_command, register_cli as _register_node_cli
-from .official_transcript import MeetRestError, read_official_transcript
+from .official_transcript import MeetRestError, read_official_transcript, read_transcript_document
 from .tools import resolve_node
 
 
@@ -60,7 +60,7 @@ _SUBCOMMAND_HELP = (
     ("auth", "Sign in to Google and save session state"),
     ("join", "Join a Meet URL"),
     ("status", "Print current Meet bot state"),
-    ("transcript", "Print the scraped transcript"),
+    ("transcript", "Print local captions or a Google Meet transcript text export"),
     ("transcript-api", "Read an official transcript through the Google Meet REST API"),
     ("say", "Speak text in an active realtime meeting"),
     ("stop", "Leave the current meeting"),
@@ -84,6 +84,8 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
+    p["transcript"].add_argument("--google-doc-text", type=Path, metavar="FILE",
+                                 help="Read an English Google Meet transcript exported as UTF-8 plain text")
     p["transcript-api"].add_argument("--conference-record", required=True,
                                      help="Google Meet conference record ID (not the meet.google.com code)")
     p["transcript-api"].add_argument("--transcript", default=None,
@@ -103,7 +105,7 @@ _DISPATCH = {
     "join": lambda a: _cmd_join(url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,
                                 mode=a.mode, node=a.node),
     "status": lambda a: _print_result(pm.status()),
-    "transcript": lambda a: _cmd_transcript(last=a.last),
+    "transcript": lambda a: _cmd_transcript(last=a.last, document=a.google_doc_text),
     "transcript-api": lambda a: _cmd_transcript_api(
         conference_record=a.conference_record, transcript_id=a.transcript, last=a.last),
     "say": lambda a: _cmd_say(text=a.text, node=a.node),
@@ -334,7 +336,19 @@ def _cmd_say(text: str, node: Optional[str] = None) -> int:
     return _print_result(pm.enqueue_say(text))
 
 
-def _cmd_transcript(last: Optional[int]) -> int:
+def _cmd_transcript(last: Optional[int], document: Optional[Path] = None) -> int:
+    if document is not None:
+        try:
+            lines = read_transcript_document(document, last=last)
+        except MeetRestError as exc:
+            print(f"official transcript unavailable: {exc}")
+            return 1
+        except (OSError, UnicodeError):
+            print("Could not read the local UTF-8 transcript document")
+            return 1
+        for line in lines:
+            print(line)
+        return 0
     res = pm.transcript(last=last)
     if not res.get("ok"):
         return _print_result(res)

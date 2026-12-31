@@ -9,6 +9,7 @@ import pytest
 from aiohttp import web
 
 from gateway.config import PlatformConfig
+from gateway.platforms.helpers import cancel_task
 
 import qqbot_plugin.adapter as qa
 
@@ -93,6 +94,7 @@ async def test_reconnect_gives_up_on_a_login_reply_that_never_ends(qq, monkeypat
     """hermes-agent#50733: each read is quick, so only a limit on the whole attempt can end it."""
     monkeypatch.setattr(qa, "OPEN_GATEWAY_TIMEOUT_SECONDS", 0.3, raising=False)
     async with _connected(qq) as adapter:
+        await cancel_task(adapter._listen_task)  # it would reconnect as well, at the same time
         qq.trickle_token = True
         adapter._token_expires_at = 0.0
         assert await asyncio.wait_for(adapter._reconnect(0), 5) is False
@@ -127,9 +129,11 @@ async def test_broken_http_client_is_replaced_for_the_next_reconnect(qq, monkeyp
     async with _connected(qq) as adapter:
         broken = adapter._http_client
         monkeypatch.setattr(broken, "get", _refuse)
-        assert await adapter._reconnect(0) is False
-        assert await adapter._reconnect(0) is True
-        assert not broken.is_closed
+        await adapter._ws.close()  # the adapter's own loop reconnects
+        async with asyncio.timeout(5):
+            while not qq.resume:
+                await asyncio.sleep(0.01)
+        assert adapter._http_client is not broken and not broken.is_closed
     assert broken.is_closed
 
 

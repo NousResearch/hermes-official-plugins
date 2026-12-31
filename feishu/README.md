@@ -639,6 +639,16 @@ A group can keep its main chat mention-gated while letting its **topic threads**
           thread_require_mention: false  # every topic in it, including ones created later
 ```
 
+| `thread_require_mention` | In a topic |
+|--------|-------------|
+| `true` | Every message needs an `@` |
+| `false` | No message needs an `@`, in any topic |
+| `first` | One `@` brings the bot in; after that, no `@` is needed in that topic |
+
+With `first`, the bot is also in a topic when it has posted there, or when the topic was opened on its own message or on a message that `@`-mentioned it. A message that `@`-mentions only other people is still left alone, and other bots always need the `@`. The topics are remembered across restarts in `~/.hermes/feishu_threads.json`.
+
+Both `false` and `first` need the `im:message.group_msg` scope (read all group messages) in a published version of the app. Without it, Feishu delivers only the group messages that `@`-mention the bot.
+
 `thread_require_mention` is independent of `require_mention`, and it also exists at platform level (`platforms.feishu.extra.thread_require_mention` in config.yaml; when unset, topics follow the global `require_mention`). For one inbound message the gate is resolved in this order: a `group_rules` entry keyed by the topic's own `omt_` id → the group's `thread_require_mention` → the group's `require_mention` → the platform `thread_require_mention` → the global `require_mention`. Only the mention gate is thread-scoped; `policy`, `allowlist` and `blacklist` stay keyed by the group `oc_` id.
 
 Groups not listed in `group_rules` fall back to `default_group_policy` (defaults to the value of `FEISHU_GROUP_POLICY`).

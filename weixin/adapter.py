@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
 
+try:
+    from gateway.delivery_ledger import PEER_WAIT_ERROR  # Hermes keeps such a text until the person writes again
+except ImportError:  # newer than our minimum core
+    PEER_WAIT_ERROR = ""
+
 logger = logging.getLogger(__name__)
 WEIXIN_COPY_LINE_WIDTH = 120
 
@@ -63,6 +68,7 @@ LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000,
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+HELD_REPLIES_WAIT_SECONDS = 15.0  # how long a new message waits for the replies held for its sender
 MEDIA_DOWNLOAD_RETRY_COUNT = 2
 MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
 MEDIA_UPLOAD_RETRY_COUNT = 2
@@ -110,13 +116,17 @@ def _session_not_ready_error(ret: Any, errcode: Any, errmsg: Any) -> RuntimeErro
     fed to the rate-limit breaker (#80125). The text must not contain "rate limit" — ``classify_send_error`` would
     route it back into the rate-limited redelivery lane, hence the hyphen."""
     errmsg = re.sub(r"(?i)rate limit", "rate-limit", str(errmsg or "no text"))
-    return _ILinkRejected(
+    return _SessionNotReadyError(
         f"iLink sendmessage {_SESSION_NOT_READY} ret={ret} errcode={errcode} errmsg={errmsg}"
         " — the user must send the bot a message first (or re-pair)")
 
 
 class _ILinkRejected(RuntimeError):
     """iLink answered ``sendmessage`` with a non-zero ``ret``/``errcode``: the request was refused, not delivered."""
+
+
+class _SessionNotReadyError(_ILinkRejected):
+    """iLink takes nothing more for this peer until they write to the bot again (:func:`_session_not_ready_error`)."""
 
 
 class _RateLimitedError(RuntimeError):
@@ -1491,6 +1501,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._pending_context_tokens.pop(sender_id, None)
             if context_token:
                 await self._token_store.set(self._account_id, sender_id, context_token)
+            await self._release_held_replies(effective_chat_id, body_text)
             if self._poll_session and self._token and not self._typing_cache.get(sender_id):
                 self._track_task(asyncio.create_task(
                     self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed")))
@@ -1529,6 +1540,20 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
+
+    async def _release_held_replies(self, chat_id: str, text: str) -> None:
+        """Have Hermes send what iLink refused until this peer wrote again (``PEER_WAIT_ERROR``). It goes first:
+        handling the new message can start a new conversation, and that drops the replies held for the old one."""
+        redeliver = getattr(self, "redeliver_after_peer_wrote", None)  # newer than our minimum core
+        if redeliver is None:
+            return
+
+        async def _redeliver() -> None:
+            try:
+                await redeliver(chat_id, text)
+            except Exception as exc:
+                logger.warning("[%s] sending held replies to %s failed: %s", self.name, _safe_id(chat_id), exc)
+        await asyncio.wait({self._track_task(asyncio.create_task(_redeliver()))}, timeout=HELD_REPLIES_WAIT_SECONDS)
 
     def _approval_pending(self, sender_id: str, chat_type: str, chat_id: str) -> bool:
         """True while the agent run of this chat is blocked on an approval prompt."""
@@ -1701,9 +1726,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         raw = result.raw_response
         return (isinstance(raw, dict) and bool(raw.get("delivery_uncertain"))) or _SESSION_NOT_READY in (result.error or "")
 
-    def _send_failure(self, label: str, chat_id: str, exc: Exception, *, retryable: bool = False) -> SendResult:
-        """Log and wrap a failed send; the shown text may echo the proxy URL, so it is redacted the same way."""
+    def _send_failure(self, label: str, chat_id: str, exc: Exception, *, retryable: bool = False, hold: bool = False) -> SendResult:
+        """Log and wrap a failed send; the shown text may echo the proxy URL, so it is redacted the same way.
+        ``hold``: a text of which nothing arrived, so Hermes may keep it and send all of it once the peer writes."""
         shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc)
+        if hold and PEER_WAIT_ERROR and isinstance(exc, _SessionNotReadyError):
+            shown = f"{PEER_WAIT_ERROR}: {shown}"
         logger.error("[%s] %s failed to=%s: %s", self.name, label, _safe_id(chat_id), shown)
         uncertain = isinstance(exc, _DeliveryUnknownError)
         # Core's own 2 s and 4 s retries would both fall into our pause: say how long it lasts.
@@ -1767,12 +1795,14 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             local_files, final_content = self._extract_local_files_preserving_image_tags(cleaned_content)
             deliveries = [(p, v, "media") for p, v in self.filter_media_delivery_paths(media_files)]
             deliveries += [(p, False, "local file") for p in self.filter_local_delivery_paths(local_files)]
+        landed = False  # a file that is (or may be) in the chat already: the whole reply must not be sent again
         try:
             for path, is_voice, label in deliveries:
                 ext = Path(path).suffix.lower()
                 sender, key = next(((m, k) for exts, m, k in _OUTBOUND_BY_EXT if is_voice or ext in exts), ("send_document", "file_path"))
                 try:
-                    await getattr(self, sender)(chat_id=chat_id, metadata=metadata, **{key: path})
+                    sent = await getattr(self, sender)(chat_id=chat_id, metadata=metadata, **{key: path})
+                    landed = landed or sent.success or bool((sent.raw_response or {}).get("delivery_uncertain"))
                 except Exception as exc:
                     logger.warning("[%s] %s delivery failed for %s: %s", self.name, label, path, exc)
             # Image tags reach send() only from send_message/cron (core's reply paths deliver them first):
@@ -1786,6 +1816,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 except Exception as exc:
                     logger.warning("[%s] image delivery failed for %s: %s", self.name, url, exc)
                     continue
+                landed = landed or result.success or bool((result.raw_response or {}).get("delivery_uncertain"))
                 if result.success:
                     delivered_count += 1 + len(result.continuation_message_ids)
                     delivered.extend(result.continuation_message_ids)
@@ -1799,11 +1830,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return self._send_failure("send", chat_id, exc)
         # One client_id per chunk, fixed up front: a resumed tail re-sends its chunks under the same ids.
         pending = [(chunk, f"hermes-weixin-{uuid.uuid4().hex}") for chunk in chunks]
-        return await self._send_text_chunks(chat_id, context_token, pending, delivered, delivered_count, delivered_count + len(pending))
+        return await self._send_text_chunks(chat_id, context_token, pending, delivered, delivered_count, delivered_count + len(pending), hold=not landed)
 
     async def _send_text_chunks(
         self, chat_id: str, context_token: Optional[str], pending: list[tuple[str, str]], delivered: list[str],
-        delivered_count: int, total_chunks: int,
+        delivered_count: int, total_chunks: int, hold: bool = False,
     ) -> SendResult:
         """Send ``(chunk, client_id)`` pairs in order, appending each landed id to ``delivered`` (pre-seeded with the
         head's ids on resume). The first failure stops the loop and returns :meth:`_with_partial_send`'s result."""
@@ -1813,7 +1844,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 context_token, server_id = await self._send_text_chunk(chat_id=chat_id, chunk=chunk, context_token=context_token, client_id=client_id)
             except Exception as exc:
                 retryable = aiohttp is not None and isinstance(exc, aiohttp.ClientConnectorError)
-                failure = self._send_failure("send", chat_id, exc, retryable=retryable)
+                failure = self._send_failure("send", chat_id, exc, retryable=retryable, hold=hold and idx == 0)
                 return self._with_partial_send(failure, pending[idx:], delivered, delivered_count + idx, total_chunks)
             last_id = server_id
             if server_id:

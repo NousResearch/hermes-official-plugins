@@ -216,3 +216,45 @@ in the call either way and never posts the message twice.
 - **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
 - **System audio input switching on macOS** — user responsibility, not the bot's.
 - **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+
+## Local in-call controls
+
+Start a call with a list of allowed actions. No actions are enabled on a normal join.
+Run commands from the same profile, using the meeting ID reported by status.
+
+```sh
+hermes meet join https://meet.google.com/abc-defg-hij --allow hand --allow expressions
+hermes meet status
+hermes meet control abc-defg-hij hand up
+hermes meet control abc-defg-hij hand down
+hermes meet control abc-defg-hij expressions PARTICIPANT_ID --consent --samples 3
+hermes meet control --help
+```
+
+Repeat `--allow` for each action. The running bot accepts commands on a local Unix socket
+in an owner-only temporary directory. Local processes running as your OS user are trusted.
+Actions run on the existing Meet page only after admission. Raising a hand is visible to
+the room. Repeating a requested state leaves it alone. An error after a click can mean
+Meet acted but did not confirm it. Check before retrying. No remote control endpoint or
+additional model tool is registered.
+
+The `expressions` action requires macOS and the chosen participant's explicit consent.
+It captures at most three frames from that participant's visible camera tile with a 0.35-second pause between samples, pipes each PNG directly to the bundled Swift script, and uses Apple's
+Vision face landmarks locally. Images are kept in memory and are not written or sent
+to a remote service. The output contains only geometric measurements (eye landmark
+height-to-width ratios, inner-mouth height relative to outer-mouth width, and vertical
+lip-corner displacement), plus detector confidence. It does not label emotions or
+identify the person. Exactly one visible face must be detected in each sampled frame;
+no-face or multiple-face frames stop the action. The action is opt-in at join time and
+requires `--consent` on every command.
+
+With multiple samples, the result also gives approximate first-to-last labels for eye
+aperture (`increasing`, `decreasing`, or stable), mouth opening (`opening`, `closing`,
+or stable), and lip-corner vertical movement (`moving upward`, `moving downward`, or
+stable). A change of at most 0.02 ratio is reported as stable. A single sample reports
+that change was not assessed. These labels describe measured landmark movement only;
+they do not infer an emotion or a person's intent.
+
+For browser tests install the pinned Playwright package and run
+`python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
+when the shell is missing. The tests serve HTML fixtures locally without joining a call.

@@ -136,7 +136,7 @@ Read off the code at this commit (paths are in this directory):
 | Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. `hermes meet join` on the CLI uses them automatically; the agent's `meet_join` tool joins as a guest by default and passes the local auth file path only when opted in with `use_saved_auth=true` (rejected for remote nodes; file contents are never sent to the model) | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (`use_saved_auth`) |
 | Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
 | Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
-| Meeting audio | Never sent to OpenAI or anywhere else by the plugin: no audio is read from the call. Barge-in sends only `response.cancel`, triggered by a caption | `realtime/openai_client.py` `cancel_response` |
+| Meeting audio by default | Normal caption joins and the speak-only realtime mode do not transmit room audio to a model. In realtime mode, barge-in uses caption events to trigger cancellation | `realtime/openai_client.py` `cancel_response` |
 | Remote node mode: requests (Meet URL, guest name, duration, `meet_say` text) and replies (status, transcript lines) | The node you approved, over a plain WebSocket (`ws://`, no TLS built in) with the shared token in every request. The node then does all of the above from its own machine | `node/client.py`, `node/protocol.py`, `node/server.py` |
 | Installation | `hermes meet install` downloads Chromium through Hermes and, with `--realtime`, asks before running `apt-get` or `brew` for audio tools | `cli.py` `_cmd_install` |
 
@@ -216,3 +216,44 @@ in the call either way and never posts the message twice.
 - **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
 - **System audio input switching on macOS** — user responsibility, not the bot's.
 - **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+
+## Short audio samples
+
+Join with `--allow listen` only after everyone has consented. Run
+`hermes meet control MEETING_ID listen --consent 3 sample.webm` to save a local
+one-to-five second WebM/Opus recording. The action mixes unmuted, playing
+MediaStream audio tracks attached to audio or video elements, plus rendered
+remote audio from Meet's worklet speaker graph when that graph is available.
+The receiver and speaker-graph observers are installed before navigation only
+when `--allow listen` is explicitly supplied. They retain track and graph
+references without recording. On consent, the action taps eligible rendered
+outputs when live remote receivers exist, even if receiver tracks report muted.
+Otherwise it falls back to supported playing media elements and unmuted receiver
+tracks. A short all-silent interval is refused. The new file is private to the
+requesting OS user and can contain participant voices. Protect the recording and
+delete it when no longer needed. This action does not send data to a provider or
+acquire a microphone. Some Meet renderers may not expose a supported output route.
+
+## Local in-call controls
+
+Start a call with a list of allowed actions. No actions are enabled on a normal join.
+Run commands from the same profile, using the meeting ID reported by status.
+
+```sh
+hermes meet join https://meet.google.com/abc-defg-hij --allow hand
+hermes meet status
+hermes meet control abc-defg-hij hand up
+hermes meet control abc-defg-hij hand down
+hermes meet control --help
+```
+
+Repeat `--allow` for each action. The running bot accepts commands on a local Unix socket
+in an owner-only temporary directory. Local processes running as your OS user are trusted.
+Actions run on the existing Meet page only after admission. Raising a hand is visible to
+the room. Repeating a requested state leaves it alone. An error after a click can mean
+Meet acted but did not confirm it. Check before retrying. No remote control endpoint or
+additional model tool is registered.
+
+For browser tests install the pinned Playwright package and run
+`python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
+when the shell is missing. The tests serve HTML fixtures locally without joining a call.

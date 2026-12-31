@@ -498,6 +498,15 @@ def _prejoin_prompt(page) -> Optional[dict[str, str]]:
         if has_join_action:
             continue
         text = " ".join((_quiet(dialog.inner_text) or "").split())[:1_200]
+        # Meet may expose an optional, nonmodal notes panel over an admitted call.
+        # Leave its recording and transcription settings entirely untouched.
+        if (role == "dialog" and text.startswith("Let Gemini take notes for this meeting")
+                and dialog.get_attribute("aria-modal") != "true"
+                and _visible(dialog.get_by_role("button", name=re.compile(r"^Start taking notes(?: \(.*\))?$")))
+                and all(_visible(page.get_by_role("button", name=label, exact=True)) is not None
+                        for label in ("Leave call", "People", "Take notes with Gemini"))
+                and not _in_lobby(page)):
+            continue
         # An admitted participant may see an availability notice over the toolbar.
         # Leave it untouched. A real decision, a lobby or a different dialog still blocks.
         if (role == "dialog" and text.startswith("Gemini is available")

@@ -237,6 +237,15 @@ the room. Repeating a requested state leaves it alone. An error after a click ca
 Meet acted but did not confirm it. Check before retrying. No remote control endpoint or
 additional model tool is registered.
 
+### Participant list
+
+Opt in with `hermes meet join URL --allow participants`, then run
+`hermes meet control MEETING_ID participants`. The action reports only rendered rows,
+deduplicates repeated tiles by Meet's per-call participant ID, and keeps different people
+with the same display name separate. Presentation tiles are excluded when their own visible
+controls identify them as a presentation. The People panel is closed again if the action
+opened it.
+
 For browser tests install the pinned Playwright package and run
 `python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
 when the shell is missing. The tests serve HTML fixtures locally without joining a call.

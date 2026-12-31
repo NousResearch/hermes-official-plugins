@@ -159,6 +159,33 @@ Retry the next day rather than repeatedly resending the file.
 Uploads remain subject to QQ's media restrictions. If QQ rejects a file because of its size, send a smaller file
 or share a hosted link instead.
 
+## Menu and panel management
+
+The QQ Bot plugin registers a REST-only CLI; no running gateway is required. It uses the active profile's
+configured QQ credentials (and respects `QQ_SANDBOX=true`). QQ-side menu/panel permissions are still required.
+
+```bash
+hermes -p PROFILE qqbot --help
+hermes -p PROFILE qqbot menu-get
+hermes -p PROFILE qqbot panel-list --scope c2c
+hermes -p PROFILE qqbot panel-get PANEL_ID
+hermes -p PROFILE qqbot menu-put --file menu.json          # offline preview
+hermes -p PROFILE qqbot menu-put --file menu.json --apply  # replaces the entire global menu
+hermes -p PROFILE qqbot panel-create --file panel.json --apply
+hermes -p PROFILE qqbot panel-update PANEL_ID --file panel.json --apply
+hermes -p PROFILE qqbot panel-targets PANEL_ID --file targets.json --apply
+hermes -p PROFILE qqbot panel-delete PANEL_ID --apply
+```
+
+Mutations default to an **offline JSON request preview**, without loading credentials or opening a network
+client. Only `--apply` performs a write. Read commands make real authenticated requests. JSON files must
+contain a complete request object using the
+[QQ menu/panel API](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) schema; Hermes does not
+invent defaults or merge a partial menu. Panel lists return one page, preserving the provider's cursor and
+fields; pass `--cursor` / `--limit` explicitly for another page. No automatic retries or pagination are
+performed. Authentication and remote request failures return nonzero status without dumping remote bodies or
+credentials.
+
 ## Troubleshooting
 
 - **Bot disconnects immediately:** wrong App ID / Secret, missing intents, or a sandbox-only bot.
@@ -174,7 +201,7 @@ or share a hosted link instead.
 ## Disclosure
 
 - The adapter talks to Tencent's QQ Bot endpoints: the access-token API (`https://bots.qq.com/app/getAppAccessToken`,
-  App ID + App Secret), the REST API (`https://api.sgroup.qq.com`: messages, media uploads, `/gateway`), and the
+  App ID + App Secret), the REST API (`https://api.sgroup.qq.com`: messages, media uploads, menus/panels, `/gateway`), and the
   bot WebSocket URL that `/gateway` returns. Local files upload in parts to the pre-signed Tencent COS URLs
   the upload-prepare call hands back.
 - Scan-to-configure setup (only when you choose it) posts to the QQ portal (`https://q.qq.com`, or

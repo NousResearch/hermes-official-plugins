@@ -31,14 +31,30 @@
             for (const {track} of peer.getReceivers()) {
                 if (track?.kind !== "audio" || track.readyState !== "live") continue;
                 active.add(track);
-                if (sources.has(track)) continue;
-                const node = audio.createMediaStreamSource(new MediaStream([track]));
-                node.connect(input);
-                sources.set(track, node);
             }
         }
-        for (const [track, node] of sources) {
-            if (!active.has(track)) { node.disconnect(); sources.delete(track); }
+
+        // Meet may render inbound speech through a worklet instead of decoding
+        // receiver tracks. Select only one route to avoid double mixing.
+        const outputs = active.size ? window.__hermesMeetPlayout() : [];
+        const selected = outputs.length ? new Set(outputs) : active;
+        for (const [source, {node, tap}] of sources) {
+            if (selected.has(source)) continue;
+            node.disconnect();
+            if (tap) {
+                try { source.disconnect(tap); } catch { /* Meet already detached it */ }
+                tap.stream.getTracks().forEach(track => track.stop());
+            }
+            sources.delete(source);
+        }
+        for (const source of selected) {
+            if (sources.has(source)) continue;
+            // Bridge the original context into the provider's 24 kHz context.
+            const tap = outputs.length ? source.context.createMediaStreamDestination() : null;
+            if (tap) source.connect(tap);
+            const node = audio.createMediaStreamSource(tap?.stream || new MediaStream([source]));
+            node.connect(input);
+            sources.set(source, {node, tap});
         }
     }
 

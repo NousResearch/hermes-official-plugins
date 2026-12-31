@@ -1,4 +1,4 @@
-"""participants   List rendered Meet participant rows. Never use display names for authorization."""
+"""participants   List rendered people by Meet ID, excluding presentations. Never authorize by name."""
 
 import re
 
@@ -19,16 +19,26 @@ def run(page, words, ctx):
             pane.wait_for(state="visible", timeout=2000)
         participants = rows.evaluate_all("""rows => {
             const names = new Map();
+            const presentations = new Set();
+            const presentationControl = /^(?:unpin|pin|mute|unmute)\\b.*(?:'s|’s)\\s+presentation(?:\\b|$)/i;
             for (const row of rows) {
                 const id = row.dataset.participantId;
-                if (!id || id.length > 512 || row.dataset.isPresentation === 'true') continue;
+                if (!id || id.length > 512) continue;
+                const hasPresentationControl = [...row.querySelectorAll('button, [role="button"]')]
+                    .some(button => (
+                        button.checkVisibility({visibilityProperty: true}) &&
+                        button.getClientRects().length > 0 &&
+                        presentationControl.test((button.getAttribute('aria-label') || button.innerText || '').trim())
+                    ));
+                if (hasPresentationControl) presentations.add(id);
                 const label = (row.getAttribute("role") === "listitem" && row.getAttribute("aria-label"))
                     || row.dataset.selfName || row.querySelector('[data-self-name]')?.dataset.selfName
                     || row.querySelector('[data-participant-name]')?.dataset.participantName
                     || row.dataset.participantName || row.querySelector('img[alt]')?.alt;
                 if (!names.has(id) || !names.get(id)) names.set(id, label?.slice(0, 200) || null);
             }
-            return Array.from(names, ([id, name]) => ({id, name}));
+            return Array.from(names, ([id, name]) => ({id, name}))
+                .filter(participant => !presentations.has(participant.id));
         }""")
         return {"ok": True, "scope": "rendered only", "participants": participants}
     finally:

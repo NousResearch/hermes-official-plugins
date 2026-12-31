@@ -64,6 +64,7 @@ from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, OPEN_GATEWAY_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
+    MAX_DEAD_RESUMES, DEAD_RESUME_WINDOW_SECONDS,
     TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
@@ -423,6 +424,25 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             proxy=_ws_proxy(), heartbeat=TRANSPORT_HEARTBEAT_SECONDS)
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
 
+    _resume_unproven = False  # resumed on this connection, nothing delivered since
+    _dead_resumes = 0
+    _last_dead_resume_at = 0.0  # monotonic
+
+    def _drop_dead_session(self) -> None:
+        """After a dropped connection: forget a session that only ever resumes and drops again (#22179).
+        A session with missed messages delivers them on Resume, so nothing waiting is lost here."""
+        if not self._resume_unproven:
+            return
+        self._resume_unproven = False
+        now = time.monotonic()
+        recent = now - self._last_dead_resume_at < DEAD_RESUME_WINDOW_SECONDS
+        self._dead_resumes = self._dead_resumes + 1 if recent else 1
+        self._last_dead_resume_at = now
+        if self._dead_resumes >= MAX_DEAD_RESUMES:
+            logger.warning("[%s] Session dropped after each of %d resumes, logging in afresh", self._log_tag, self._dead_resumes)
+            self._session_id = self._last_seq = None
+            self._dead_resumes = 0
+
     async def _listen_loop(self) -> None:
         """Read WebSocket events and reconnect on errors. Close codes: 4004 → refresh
         token; 4006/4007/49xx → clear session and re-identify; 4008 → rate limited,
@@ -520,6 +540,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._session_id = None
                     self._last_seq = None
 
+                self._drop_dead_session()
                 await reconnect()
 
             except Exception as exc:
@@ -531,6 +552,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")
 
+                self._drop_dead_session()
                 await reconnect()
 
     async def _reconnect(self, backoff_idx: int) -> bool:
@@ -687,7 +709,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug(
                 "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
                 self._log_tag, interval_ms, self._heartbeat_interval)
-            resume = self._session_id and self._last_seq is not None
+            resume = self._resume_unproven = bool(self._session_id and self._last_seq is not None)
             self._create_task(self._send_resume() if resume else self._send_identify())
         elif op == 0 and t:  # Dispatch
             if t == "READY":
@@ -697,6 +719,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
             elif t in self._INBOUND_HANDLERS:
+                self._resume_unproven, self._dead_resumes = False, 0
                 asyncio.create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
                 self._create_task(self._on_interaction(d))

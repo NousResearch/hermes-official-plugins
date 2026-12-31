@@ -30,7 +30,7 @@ def run(page, words, ctx):
                         button.getClientRects().length > 0 &&
                         presentationControl.test((button.getAttribute('aria-label') || button.innerText || '').trim())
                     ));
-                if (hasPresentationControl) presentations.add(id);
+                if (row.dataset.isPresentation === 'true' || hasPresentationControl) presentations.add(id);
                 const label = (row.getAttribute("role") === "listitem" && row.getAttribute("aria-label"))
                     || row.dataset.selfName || row.querySelector('[data-self-name]')?.dataset.selfName
                     || row.querySelector('[data-participant-name]')?.dataset.participantName

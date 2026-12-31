@@ -97,16 +97,21 @@ In the Feishu developer console, go to **Permission Management** and add the fol
 
 | Scope | Purpose |
 |-------|---------|
-| `im:message` | Receive and read messages |
+| `im:message` | Read and send messages through the API |
+| `im:message.p2p_msg:readonly` | Receive direct messages sent to the bot |
+| `im:message.group_at_msg:readonly` | Receive group messages that @mention the bot |
 | `im:message:send_as_bot` | Send messages as the bot |
 | `im:resource` | Access images, files, and audio sent by users |
 | `im:chat` | Access chat/group metadata |
 | `im:chat:readonly` | Read chat list and membership |
 
+Feishu delivers a message to the bot only when the app holds the matching receive permission; `im:message` alone does not do it. An app without `im:message.group_at_msg:readonly` answers direct messages and stays silent on every group @mention, with nothing in the log.
+
 **Recommended permissions (for full functionality):**
 
 | Scope | Purpose |
 |-------|---------|
+| `im:message.group_msg` | Receive group messages that do not @mention the bot; needed with `FEISHU_REQUIRE_MENTION=false` or `require_mention: false` |
 | `im:message.reactions:readonly` | Receive emoji reaction events |
 | `admin:app.info:readonly` | Auto-detect bot identity for @mention gating |
 | `contact:user.id:readonly` | Resolve user IDs for allowlist matching |
@@ -693,6 +698,7 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 | `aiohttp not installed; webhook mode unavailable` | Install aiohttp: `python -c "import pm; pm.sync_venv(['messaging'], explicit=True)"` |
 | `FEISHU_APP_ID or FEISHU_APP_SECRET not set` | Set both env vars or configure via `hermes gateway setup` |
 | `Another local Hermes gateway is already using this Feishu app_id` | Only one Hermes instance can use the same app_id at a time. Stop the other gateway first. |
+| Bot answers direct messages but not group @mentions, and nothing is logged | Add the `im:message.group_at_msg:readonly` permission, then publish a new app version |
 | Bot doesn't respond in groups | Ensure the bot is @mentioned, check `FEISHU_GROUP_POLICY`, and verify the sender is in `FEISHU_ALLOWED_USERS` if policy is `allowlist` |
 | `Webhook rejected: invalid verification token` | Ensure `FEISHU_VERIFICATION_TOKEN` matches the token in your Feishu app's Event Subscriptions config |
 | `Webhook rejected: invalid signature` | Ensure `FEISHU_ENCRYPT_KEY` matches the encrypt key in your Feishu app config, and that the gateway host's clock is in sync (a timestamp more than 5 minutes off is refused as a replay) |

@@ -102,23 +102,31 @@ class GeminiClient(GeminiNativeClient):
         max_hops = long_decode_hops(request["generation_config"]["max_output_tokens"]) + 1
         if stream:
             return self._interactions_stream(model, url, request, timeout, max_hops)
+        stateful = request.get("store") is not False
         hops = [self._generate(url, request, timeout)]
-        while self._continues(hops[-1]) and len(hops) < max_hops:
-            hops.append(self._generate(url, wire.continuation_request(request, hops[-1]["id"], hops[-1]["continuation_token"]), timeout))
+        last_token: Optional[str] = None
+        while self._continues(hops[-1], stateful=stateful) and len(hops) < max_hops:
+            token = hops[-1]["continuation_token"]
+            if token == last_token:
+                break
+            last_token = token
+            hops.append(self._generate(url, wire.continuation_request(request, hops[-1].get("id"), token), timeout))
         return wire.translate_interaction(hops, model)
 
     @staticmethod
-    def _continues(interaction: dict[str, Any]) -> bool:
-        return (interaction.get("status") == "requires_continuation" and bool(interaction.get("id"))
-                and isinstance(interaction.get("continuation_token"), str) and bool(interaction["continuation_token"]))
+    def _continues(interaction: dict[str, Any], *, stateful: bool = False) -> bool:
+        has_token = isinstance(interaction.get("continuation_token"), str) and bool(interaction["continuation_token"])
+        has_id = bool(interaction.get("id")) or not stateful
+        return interaction.get("status") == "requires_continuation" and has_id and has_token
 
     def _interactions_stream(self, model: str, url: str, request: dict[str, Any], timeout: Any, max_hops: int) -> Iterator[Any]:
+        stateful = request.get("store") is not False
         state = wire.StreamState()
         body = {**request, "stream": True}
-        # ``resume``: ``(interaction id, token)`` of the latest token (a hop's end or a mid-stream checkpoint)
-        # with nothing yielded after it. The next hop, or a dropped stream, continues the request from it;
-        # a later chunk voids it, since resuming would repeat that chunk. ``sends`` bounds a stuck token.
-        resume: Optional[tuple[str, str]] = None
+        # ``resume``: ``(interaction id or None, token)`` of the latest token (a hop's end or a mid-stream
+        # checkpoint) with nothing yielded after it. The next hop, or a dropped stream, continues the request
+        # from it; a later chunk voids it, since resuming would repeat that chunk. ``sends`` bounds a stuck token.
+        resume: Optional[tuple[Optional[str], str]] = None
         sends = 0
         while True:
             dropped: Optional[httpx.HTTPError] = None
@@ -132,8 +140,11 @@ class GeminiClient(GeminiNativeClient):
                         chunks = wire.translate_stream_event(event, model, state)
                         if chunks:
                             resume = None
-                        elif (token := wire.event_token(event)) and state.interaction_id:
-                            resume, sends = (state.interaction_id, token), 0
+                        elif (token := wire.event_token(event)) and (not stateful or state.interaction_id):
+                            prev_token = resume[1] if resume is not None else None
+                            resume = (state.interaction_id if stateful else None, token)
+                            if token != prev_token:
+                                sends = 0
                         yield from chunks
             except httpx.HTTPError as exc:
                 dropped = exc

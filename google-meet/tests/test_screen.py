@@ -47,3 +47,34 @@ def test_only_a_playing_presentation_is_exported(meet_page, tmp_path):
 }""", "screen")
     with pytest.raises(Refused):
         screen.run(meet_page, args, None)
+
+
+def test_current_meet_tile_requires_presentation_controls_in_the_same_tile(meet_page):
+    from google_meet_plugin.actions._video import frame
+
+    meet_page.set_content("""
+        <div data-tile-media-id="left" data-participant-id="p1">
+          <video muted></video>
+          <button aria-label="Mute Demo's presentation"></button>
+        </div>
+        <div data-tile-media-id="right" data-participant-id="p2">
+          <button aria-label="Zoom in"></button>
+        </div>""")
+    meet_page.locator("video").evaluate("""async video => {
+        const canvas = document.createElement('canvas');
+        video.srcObject = canvas.captureStream();
+        canvas.getContext('2d').fillRect(0,0,10,10);
+        await video.play();
+    }""")
+    with pytest.raises(Refused):
+        frame(meet_page)
+    # Uncertain presentation markers must not leak into a camera request either.
+    with pytest.raises(Refused):
+        frame(meet_page, "p1")
+    meet_page.locator("video").evaluate("""v => v.after(document.querySelector('[aria-label="Zoom in"]'))""")
+    assert frame(meet_page)["width"] == 300
+    with pytest.raises(Refused):
+        frame(meet_page, "p1")
+    meet_page.locator("button").first.evaluate("b => b.setAttribute('aria-label','Mute Demo')")
+    with pytest.raises(Refused):
+        frame(meet_page)

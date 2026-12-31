@@ -141,3 +141,18 @@ def test_hidden_toolbar_and_participant_preview_are_not_admission(chromium_brows
     page.locator("main").evaluate("el => el.hidden = false")
     assert _probe(page, _ADMISSION_PROBE_JS)
     page.close()
+
+
+@pytest.mark.parametrize("dialog", [False, True])
+def test_refusal_after_ask_takes_priority_over_modal_and_timeout(chromium_browser, tmp_path, dialog):
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _drain_loop
+
+    page = chromium_browser.new_page()
+    page.set_content(f"""<div role="{'dialog' if dialog else 'status'}">You can’t join this video call</div>""")
+    state = _BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    state.set(lobby_waiting=True)
+    cfg = _BotConfig(duration_s=0, lobby_timeout=0, guest_name="Guest")
+    _drain_loop(page, cfg, state, {"session": None, "enabled": False}, {"stop": False})
+    assert state.leave_reason == "denied"
+    assert not state.in_call and state.prejoin_prompt is None
+    page.close()

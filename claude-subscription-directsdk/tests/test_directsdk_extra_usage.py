@@ -246,7 +246,9 @@ def test_a_usage_check_that_times_out_once_is_asked_again_before_stop_refuses(na
             raise answer
         return SimpleNamespace(stdout=answer, returncode=0)
     monkeypatch.setattr(directsdk_setup.subprocess, "Popen", popen_from_run(fake_run, turns=directsdk_setup.subprocess.Popen))
-    monkeypatch.setattr(extra_usage.time, "sleep", sleeps.append)
+    # Only extra_usage's own sleeps: the step itself waits on its Claude Code process with a timeout, and
+    # subprocess polls time.sleep for that.
+    monkeypatch.setattr(extra_usage, "time", SimpleNamespace(**{**vars(time), "sleep": sleeps.append}))
     native()
     assert native.spawns() == 1 and len(probes) == 2 and sleeps == [extra_usage._RETRY_S]
 

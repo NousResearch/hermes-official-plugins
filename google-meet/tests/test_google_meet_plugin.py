@@ -1135,6 +1135,12 @@ def test_primary_join_dismisses_known_hint_first(tmp_path, join_label, hint_labe
             self.hint_visible = True
             self.clicked = []
 
+        def get_by_text(self, text):
+            return _Toggle(self, lambda: False, text)
+
+        def evaluate(self, _js):
+            return False
+
         def get_by_role(self, role, name=None, exact=False):
             page = self
             label = name.pattern if isinstance(name, re.Pattern) else name

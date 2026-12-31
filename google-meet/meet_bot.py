@@ -458,11 +458,14 @@ def _enable_captions(page) -> bool | None:
     return None
 
 
+def _has_open_dialog(page) -> bool:
+    return any(_visible(page.get_by_role(role)) is not None for role in ("alertdialog", "dialog"))
+
+
 def _dismiss_popups(page) -> None:
     """Close exact known hints outside dialogs; never click a consent or other modal action."""
-    for role in ("alertdialog", "dialog"):
-        if _visible(page.get_by_role(role)) is not None:
-            return
+    if _has_open_dialog(page):
+        return
     for label in ("Got it", "Dismiss"):
         for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
             if _quiet(el.is_visible):
@@ -584,14 +587,18 @@ def _post_join_notice(page, text: str) -> bool | None:
 
 def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False,
           stop_flag: Optional[dict] = None) -> bool:
-    """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
-    'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
+    """Continue the unauthenticated guest path, fill its name field, then submit the join action.
+
+    Click the exact 'Continue as guest' button only without saved Google auth and outside dialogs.
+    Mute before that click, then keep polling for the guest name and 'Join now' / 'Ask to join'.
+    Also expand 'Other ways to join' →
     'Join here too' when Meet shows 'Switch here' because the same account is already in the call
     (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
     *timeout* seconds instead of checking once. True means there is evidence a join action was taken,
     the bot is already waiting, or admission is visible. False means the attempt stopped or was blocked."""
     deadline = time.time() + timeout
+    guest_continue_clicked = False
     while True:
         if stop_flag is not None and stop_flag.get("stop"):
             return False
@@ -615,11 +622,22 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         for label in ("Join now", "Ask to join"):
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
+                # Meet can place its non-blocking "Got it" / "Dismiss" hints over either
+                # primary join button. Dismiss only those known hints before the trusted click.
+                _dismiss_popups(page)
                 _mute_local_av(page, keep_mic=keep_mic)
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
                 return True
+        if (not getattr(cfg, "auth_state", "") and not guest_continue_clicked
+                and not _has_open_dialog(page)):
+            continue_guest = _visible(page.get_by_role("button", name="Continue as guest", exact=True))
+            if continue_guest is not None:
+                _mute_local_av(page, keep_mic=keep_mic)
+                if _quiet(lambda: (continue_guest.click(timeout=3_000), True)):
+                    guest_continue_clicked = True
+                    continue
         join_here = _visible_join_here_too(page)
         if join_here is not None:
             _mute_local_av(page, keep_mic=keep_mic)
@@ -797,8 +815,6 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
 
 _CONTEXT_ARGS = {
     "viewport": {"width": 1280, "height": 800},
-    "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
     "permissions": ["microphone", "camera"]}
 
 

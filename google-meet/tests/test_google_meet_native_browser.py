@@ -125,3 +125,19 @@ def test_in_call_feature_notice_does_not_block_admission_or_accept_a_prompt(chro
         '<button>Accept recording</button>')""")
     assert _prejoin_prompt(page)["category"] == "consent"
     page.close()
+
+
+def test_hidden_toolbar_and_participant_preview_are_not_admission(chromium_browser):
+    from google_meet_plugin.meet_bot import _ADMISSION_PROBE_JS, _probe
+
+    page = chromium_browser.new_page()
+    page.set_content("""
+        <button aria-label="Preview participants">People in this meeting</button>
+        <main hidden>
+          <button aria-label="Leave call">Leave</button>
+          <div role="list" aria-label="Participants">Test</div>
+        </main>""")
+    assert not _probe(page, _ADMISSION_PROBE_JS)
+    page.locator("main").evaluate("el => el.hidden = false")
+    assert _probe(page, _ADMISSION_PROBE_JS)
+    page.close()

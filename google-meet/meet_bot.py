@@ -197,10 +197,12 @@ _LEAVE_CALL_JS = (
 # or participant list visible.
 _ADMISSION_PROBE_JS = r"""
     (() => {
-      if (document.querySelector('button[aria-label*="eave call" i]')) return true;
-      if (window.__hermesMeetInstalled && document.querySelector(
+      const visible = selector => [...document.querySelectorAll(selector)].some(el =>
+        el.checkVisibility({visibilityProperty: true}) && el.getClientRects().length > 0);
+      if (visible('button[aria-label*="Leave call" i]')) return true;
+      if (window.__hermesMeetInstalled && visible(
           '[role="region"][aria-label*="aption" i], div[jsname="YSxPC"], div[jsname="tgaKEf"]')) return true;
-      return !!document.querySelector('[aria-label*="articipants" i]');
+      return visible('[role="list"][aria-label="Participants" i]');
     })();
     """
 

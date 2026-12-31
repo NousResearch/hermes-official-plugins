@@ -168,3 +168,22 @@ def test_an_old_token_reported_as_a_rate_limit_is_retried_without_it(send_messag
     send_message_mock.side_effect = [{"ret": -2, "errmsg": "freq limit"}]
     limited = asyncio.run(adapter.send(CHAT, "later"))
     assert "rate limited" in (limited.error or "") and 25 < (limited.retry_after or 0) <= 30
+
+
+@pytest.mark.parametrize("token_works", [True, False])
+@patch.object(weixin, "_send_items", new=AsyncMock(return_value=OK))
+@patch.object(weixin, "_upload_ciphertext", new=AsyncMock(return_value="param"))
+def test_an_upload_is_asked_for_with_the_conversation_token_first(tmp_path, token_works):
+    """hermes-agent#80166: without it some accounts get "session timeout" and no address to upload to."""
+    asked = []
+
+    async def get_upload_url(*_args, context_token=None, **_kwargs):
+        asked.append(context_token)
+        return {"upload_full_url": "https://cdn.example.com/upload"} if bool(context_token) is token_works else EXPIRED
+
+    picture = tmp_path / "a.png"
+    picture.write_bytes(b"x")
+    adapter = _adapter_with_token(tmp_path)
+    with patch.object(weixin, "_get_upload_url", new=get_upload_url):
+        assert asyncio.run(adapter.send_document(CHAT, str(picture))).success is True
+    assert asked == (["ctx-token"] if token_works else ["ctx-token", None])

@@ -501,11 +501,13 @@ async def _get_config(session: aiohttp.ClientSession, *, base_url: str, token: s
 
 async def _get_upload_url(
     session: aiohttp.ClientSession, *, base_url: str, token: str, to_user_id: str, media_type: int, filekey: str, rawsize: int,
-    rawfilemd5: str, filesize: int, aeskey_hex: str,
+    rawfilemd5: str, filesize: int, aeskey_hex: str, context_token: Optional[str] = None,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "filekey": filekey, "media_type": media_type, "to_user_id": to_user_id, "rawsize": rawsize, "rawfilemd5": rawfilemd5,
         "filesize": filesize, "no_need_thumb": True, "aeskey": aeskey_hex}
+    if context_token:
+        payload["context_token"] = context_token
     return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPLOAD_URL, payload=payload, token=token, timeout_ms=API_TIMEOUT_MS)
 
 
@@ -2000,16 +2002,19 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             with open(ciphertext_path, "wb") as cipher_out:  # off the event loop: a large file takes seconds
                 rawsize, rawfilemd5, ciphertext_size = await asyncio.to_thread(_encrypt_file_to_fd, path, cipher_out, aes_key)
             async def _grant_upload_url() -> str:
-                upload_response = await _get_upload_url(
-                    self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
-                    rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=ciphertext_size, aeskey_hex=aes_key.hex())
-                upload_param = str(upload_response.get("upload_param") or "")
-                # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
-                url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
-                    f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
-                if not url:
-                    raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
-                return url
+                # Some accounts get no usable upload without the conversation token (#80166); an old token must not
+                # cost an upload that works without one.
+                for grant_token in dict.fromkeys((self._token_store.get(self._account_id, chat_id), None)):
+                    upload_response = await _get_upload_url(
+                        self._send_session, base_url=self._base_url, token=self._token, to_user_id=chat_id, media_type=media_type, filekey=filekey,
+                        rawsize=rawsize, rawfilemd5=rawfilemd5, filesize=ciphertext_size, aeskey_hex=aes_key.hex(), context_token=grant_token)
+                    upload_param = str(upload_response.get("upload_param") or "")
+                    # Prefer upload_full_url (direct CDN), else construct from upload_param. Both use POST — PUT 404s on the CDN.
+                    url = str(upload_response.get("upload_full_url") or "") or (upload_param and (
+                        f"{self._cdn_base_url.rstrip('/')}/upload?encrypted_query_param={quote(upload_param, safe='')}&filekey={quote(filekey, safe='')}"))
+                    if url:
+                        return url
+                raise RuntimeError(f"getUploadUrl returned neither upload_param nor upload_full_url: {upload_response}")
             encrypted_query_param = await _upload_ciphertext(
                 self._send_session, ciphertext_path=ciphertext_path, upload_url=await _grant_upload_url(), refresh_upload_url=_grant_upload_url)
         finally:

@@ -61,7 +61,7 @@ except ImportError:  # newer than our minimum core, whose check has nothing to w
     async def authorization_ready(adapter: Any) -> bool:
         return True
 from .constants import (
-    API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
+    API_BASE, SANDBOX_API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, OPEN_GATEWAY_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     MAX_DEAD_RESUMES, DEAD_RESUME_WINDOW_SECONDS,
@@ -69,7 +69,7 @@ from .constants import (
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
     SLEEP_RESUME_THRESHOLD_SECONDS)
-from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
+from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error, use_sandbox
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_activation import (
@@ -236,6 +236,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         extra = config.extra or {}
         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
+        self._api_base = SANDBOX_API_BASE if use_sandbox() else API_BASE
         self._markdown_support = bool(extra.get("markdown_support", True))
         self._at_sender = str(extra.get("at_sender", False)).strip().lower() in {"true", "1", "yes", "on"}
         self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
@@ -413,7 +414,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _get_gateway_url(self) -> str:
         token = await self._ensure_token()
         data = await self._fetch_json("gateway URL", lambda: self._http_client.get(
-            f"{API_BASE}{GATEWAY_URL_PATH}",
+            f"{self._api_base}{GATEWAY_URL_PATH}",
             headers={"Authorization": f"QQBot {token}", "User-Agent": build_user_agent()},
             timeout=DEFAULT_API_TIMEOUT))
         url = data.get("url")
@@ -905,7 +906,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _acknowledge_interaction(self, interaction_id: str, code: int = 0) -> None:
         """ACK a button interaction via ``PUT /interactions/{id}`` (code 0 = success)."""
         resp = await self._require_http_client().put(
-            f"{API_BASE}/interactions/{interaction_id}",
+            f"{self._api_base}/interactions/{interaction_id}",
             headers=await self._auth_headers(), json={"code": code}, timeout=DEFAULT_API_TIMEOUT)
         if resp.status_code >= 400:
             raise RuntimeError(f"Interaction ACK failed [{resp.status_code}]: {resp.text[:200]}")
@@ -1794,7 +1795,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         client = self._require_http_client()
         headers = await self._auth_headers()
         try:
-            resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
+            resp = await client.request(method, f"{self._api_base}{path}", headers=headers, json=body, timeout=timeout)
             data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
             if resp.status_code >= 400:
                 payload = data if isinstance(data, dict) else {}

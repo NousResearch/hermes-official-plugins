@@ -32,6 +32,12 @@ def _success(platform: str, chat_id, warnings=None, **fields) -> dict:
             **({"warnings": warnings} if warnings else {})}
 
 
+def _api_base() -> str:
+    from .constants import API_BASE, SANDBOX_API_BASE
+    from .utils import use_sandbox
+    return SANDBOX_API_BASE if use_sandbox() else API_BASE
+
+
 def _qqbot_media_file_type(media_path: str, is_voice: bool) -> int:
     """Map a local path / voice flag to QQ Bot ``file_type`` constants."""
     from .constants import (
@@ -52,9 +58,7 @@ def _qqbot_media_file_type(media_path: str, is_voice: bool) -> int:
 async def _qqbot_api_json(client, headers: dict, method: str, path: str,
                           body: dict | None = None, *, timeout: float = 30.0) -> dict:
     """POST/GET JSON against ``api.sgroup.qq.com``; raise RuntimeError on failure."""
-    from .constants import API_BASE
-
-    resp = await client.request(method, f"{API_BASE}{path}", json=body, headers=headers, timeout=timeout)
+    resp = await client.request(method, f"{_api_base()}{path}", json=body, headers=headers, timeout=timeout)
     try:
         data = resp.json() if resp.content else {}
     except Exception:
@@ -126,18 +130,19 @@ async def _qqbot_send_text_message(
     format. ``outcome`` (a ``DeliveryOutcome``) records the receipt, and every 5xx: the server may
     have committed the message before failing, so the next endpoint's failure cannot prove nothing
     was sent."""
-    from .constants import API_BASE, MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
+    from .constants import MSG_TYPE_MARKDOWN, MSG_TYPE_TEXT
 
+    base = _api_base()
     content = (message or "")[:4000]
     channel_payload = {"content": content}
     if markdown_support:
         fallback_payload = {"markdown": {"content": content}, "msg_type": MSG_TYPE_MARKDOWN}
     else:
         fallback_payload = {"content": content, "msg_type": MSG_TYPE_TEXT}
-    endpoints = (("channel", f"{API_BASE}/channels/{chat_id}/messages"),
-                 ("dm", f"{API_BASE}/dms/{chat_id}/messages"),
-                 ("c2c", f"{API_BASE}/v2/users/{chat_id}/messages"),
-                 ("group", f"{API_BASE}/v2/groups/{chat_id}/messages"))
+    endpoints = (("channel", f"{base}/channels/{chat_id}/messages"),
+                 ("dm", f"{base}/dms/{chat_id}/messages"),
+                 ("c2c", f"{base}/v2/users/{chat_id}/messages"),
+                 ("group", f"{base}/v2/groups/{chat_id}/messages"))
     statuses = []
     for kind, url in endpoints:
         payload = channel_payload if kind in ("channel", "dm") else fallback_payload

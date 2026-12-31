@@ -9,6 +9,7 @@ QQBOT_VERSION = "1.2.0"  # bump on functional changes to the adapter package
 PORTAL_HOST = os.getenv("QQ_PORTAL_HOST", "q.qq.com")
 
 API_BASE = "https://api.sgroup.qq.com"
+SANDBOX_API_BASE = "https://sandbox.api.sgroup.qq.com"  # QQ_SANDBOX=true; the token server is the same
 TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 GATEWAY_URL_PATH = "/gateway"
 # The one media origin Tencent documents for received attachments (GROUP_AT_MESSAGE_CREATE event page).

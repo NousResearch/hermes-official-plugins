@@ -1433,6 +1433,7 @@ def test_dialog_after_join_click_stops_the_lobby_wait(tmp_path):
 
     class _Page:
         def __init__(self): self.dialog = _Dialog()
+        def evaluate(self, _js): return False
         def get_by_role(self, role, name=None, exact=False):
             return self.dialog if role == "dialog" else _Toggle(self, lambda: False, name)
 

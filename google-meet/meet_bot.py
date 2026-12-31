@@ -725,6 +725,10 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
             state.set(leave_reason="duration_expired")
             return
         if not state.in_call:
+            if _probe(page, _DENIED_PROBE_JS):
+                state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
+                          leave_reason="denied", prejoin_prompt=None)
+                return
             prompt = _prejoin_prompt(page)
             if prompt is not None:
                 state.set(prejoin_prompt=prompt,
@@ -754,10 +758,6 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 waited = int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
                           leave_reason="lobby_timeout")
-                return
-            elif _probe(page, _DENIED_PROBE_JS):
-                state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
-                          leave_reason="denied")
                 return
         if state.in_call and notice and now >= next_notice:
             notice_attempts, next_notice = notice_attempts + 1, now + 10.0

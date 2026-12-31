@@ -53,9 +53,15 @@ def test_synthetic_metrics_are_bounded_and_only_geometric(monkeypatch, meet_page
     monkeypatch.setattr(expressions.time, "sleep", lambda _delay: None)
     metrics = {"face_confidence": 0.93, "left_eye_height_ratio": 0.21,
                "right_eye_height_ratio": 0.19, "mouth_open_ratio": 0.08, "lip_corner_lift": 0.04}
-    monkeypatch.setattr(expressions.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
-        returncode=0, stdout=json.dumps({"ok": True, "metrics": metrics}).encode()))
+    limits = []
+
+    def invoke(*args, **kwargs):
+        limits.append(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "metrics": metrics}).encode())
+
+    monkeypatch.setattr(expressions.subprocess, "run", invoke)
     result = expressions.run(meet_page, ["chosen-id", "--consent"], None)
+    assert limits[0] > limits[1] and sum(limits) <= 12
     assert result["participant_id"] == "chosen-id"
     assert result["sample_count"] == 3
     assert result["metrics_mean"] == metrics

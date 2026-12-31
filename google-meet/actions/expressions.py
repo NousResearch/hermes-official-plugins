@@ -38,10 +38,10 @@ def _validate_metrics(data):
     return {k: round(float(metrics[k]), 4) for k in _METRIC_KEYS}
 
 
-def _measure(png, script):
+def _measure(png, script, *, timeout):
     try:
         proc = subprocess.run(["swift", str(script)], input=png, capture_output=True,
-                              timeout=3, check=False)
+                              timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         raise Refused("macOS Vision did not finish within the local analysis limit") from None
     if proc.returncode != 0 or len(proc.stdout) > _MAX_RESULT_BYTES:
@@ -83,7 +83,9 @@ def run(page, words, ctx):
             raise Refused("Could not decode the selected participant's visible frame") from None
         if not png or len(png) > _MAX_FRAME_BYTES:
             raise Refused("Selected frame is empty or exceeds the 5 MiB limit")
-        observations.append(_measure(png, script))
+        # Cold Swift/Vision startup can exceed three seconds. Keep the three
+        # subprocesses within a combined 12 s of the control client's 15 s.
+        observations.append(_measure(png, script, timeout=6 if index == 0 else 3))
         if index + 1 < sample_count:
             time.sleep(0.35)
     averages = {key: round(sum(row[key] for row in observations) / len(observations), 4)

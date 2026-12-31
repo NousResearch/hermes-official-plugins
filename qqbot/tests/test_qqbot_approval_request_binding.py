@@ -89,3 +89,70 @@ def test_legacy_card_whose_session_ends_in_hex_keeps_its_whole_session():
     hex_session = "agent:main:qqbot:dm:" + "ab" * 16
     assert parse_approval_button_data(f"approve:{hex_session}:deny") == (hex_session, "deny")
     assert approval_button_request_id(f"approve:{hex_session}:deny") is None
+
+
+@pytest.mark.asyncio
+async def test_shared_group_session_approval_click_respects_group_allowlist_and_actor(monkeypatch):
+    """#1343: 5-segment shared group sessions have no :user_id segment; members allowed to use the bot reach
+    resolve_gateway_approval_card with actor_id while other members and other groups are rejected."""
+    from qqbot_plugin.adapter import QQAdapter
+
+    shared_session = "agent:main:qqbot:group:GRP_1"
+    adapter = QQAdapter(
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "app_id": "a",
+                "client_secret": "b",
+                "group_policy": "allowlist",
+                "group_allow_from": ["GRP_1"],
+            },
+        )
+    )
+    adapter.set_authorization_check(lambda user, chat_type, chat: (user, chat_type, chat) == ("MEMBER_1", "group", "GRP_1"))
+    calls = []
+
+    def fake_resolve(session_key, choice, request_id=None, *, actor_id=None, extra=None):
+        calls.append((session_key, choice, request_id, actor_id, extra))
+        return 1
+
+    monkeypatch.setattr("tools.approval.resolve_gateway_approval_card", fake_resolve)
+    button_data = build_approval_keyboard(shared_session, request_id="a" * 32).content.rows[0].buttons[0].action.data
+
+    # Allowed group member passes adapter boundary and forwards actor_id + extra.
+    allowed_event = parse_interaction_event({
+        "id": "i-ok",
+        "chat_type": 1,
+        "group_openid": "GRP_1",
+        "group_member_openid": "MEMBER_1",
+        "data": {"resolved": {"button_data": button_data}},
+    })
+    await adapter._default_interaction_dispatch(allowed_event)
+    assert calls == [(shared_session, "once", "a" * 32, "MEMBER_1", adapter.config.extra)]
+
+    # A member of the same group who may not use the bot is rejected, and so is everyone when nothing can tell.
+    stranger_event = parse_interaction_event({
+        "id": "i-stranger",
+        "chat_type": 1,
+        "group_openid": "GRP_1",
+        "group_member_openid": "MEMBER_2",
+        "data": {"resolved": {"button_data": button_data}},
+    })
+    await adapter._default_interaction_dispatch(stranger_event)
+    unwired = QQAdapter(adapter.config)
+    await unwired._default_interaction_dispatch(allowed_event)
+    assert len(calls) == 1
+
+    # Mismatched group is rejected before resolve_gateway_approval_card.
+    other_group_event = parse_interaction_event({
+        "id": "i-other-grp",
+        "chat_type": 1,
+        "group_openid": "GRP_OTHER",
+        "group_member_openid": "MEMBER_1",
+        "data": {"resolved": {"button_data": button_data}},
+    })
+    await adapter._default_interaction_dispatch(other_group_event)
+    assert len(calls) == 1
+
+    # Shared group update-prompt clicks must still require pending update authority (not allow_shared_group).
+    assert not adapter._is_authorized_interaction_for_session(allowed_event, shared_session)

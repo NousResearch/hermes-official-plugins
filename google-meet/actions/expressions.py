@@ -17,6 +17,7 @@ _MAX_RESULT_BYTES = 16 * 1024
 _MAX_SAMPLES = 3
 _METRIC_KEYS = ("face_confidence", "left_eye_height_ratio", "right_eye_height_ratio",
                 "mouth_open_ratio", "lip_corner_lift")
+_CHANGE_TOLERANCE = 0.02
 
 
 def _validate_metrics(data):
@@ -52,6 +53,12 @@ def _measure(png, script):
     return _validate_metrics(data)
 
 
+def _change_label(delta, increasing, decreasing):
+    if abs(delta) <= _CHANGE_TOLERANCE:
+        return "stable (within ±0.02 ratio)"
+    return increasing if delta > 0 else decreasing
+
+
 def run(page, words, ctx):
     if platform.system() != "Darwin":
         raise Refused("expressions requires macOS Vision")
@@ -81,6 +88,23 @@ def run(page, words, ctx):
             time.sleep(0.35)
     averages = {key: round(sum(row[key] for row in observations) / len(observations), 4)
                 for key in _METRIC_KEYS}
+    if len(observations) > 1:
+        first, last = observations[0], observations[-1]
+        eye_delta = ((last["left_eye_height_ratio"] + last["right_eye_height_ratio"]) / 2
+                     - (first["left_eye_height_ratio"] + first["right_eye_height_ratio"]) / 2)
+        observed_change = {
+            "eye_aperture": _change_label(eye_delta, "increasing", "decreasing"),
+            "mouth": _change_label(last["mouth_open_ratio"] - first["mouth_open_ratio"],
+                                   "opening", "closing"),
+            "lip_corners": _change_label(last["lip_corner_lift"] - first["lip_corner_lift"],
+                                          "moving upward", "moving downward"),
+        }
+    else:
+        observed_change = {"eye_aperture": "not assessed (one sample)",
+                           "mouth": "not assessed (one sample)",
+                           "lip_corners": "not assessed (one sample)"}
     return {"ok": True, "participant_id": participant_id, "sample_count": sample_count,
             "metrics_mean": averages, "observations": observations,
+            "observed_change": observed_change,
+            "change_comparison": "approximate first-to-last geometric change; no emotion or identity inference",
             "interpretation": "visible geometry only; no emotion or identity inference"}

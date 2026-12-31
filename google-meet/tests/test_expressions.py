@@ -60,7 +60,44 @@ def test_synthetic_metrics_are_bounded_and_only_geometric(monkeypatch, meet_page
     assert result["sample_count"] == 3
     assert result["metrics_mean"] == metrics
     assert result["observations"] == [metrics] * 3
+    assert result["observed_change"] == {
+        "eye_aperture": "stable (within ±0.02 ratio)",
+        "mouth": "stable (within ±0.02 ratio)",
+        "lip_corners": "stable (within ±0.02 ratio)",
+    }
     assert "no emotion or identity inference" in result["interpretation"]
+
+
+def test_approximate_change_labels_compare_first_and_last_samples(monkeypatch, meet_page):
+    monkeypatch.setattr(expressions.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(expressions.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(expressions, "frame", lambda *_args, **_kwargs: {"png": base64.b64encode(b"synthetic").decode()})
+    rows = [
+        {"face_confidence": 0.9, "left_eye_height_ratio": 0.12, "right_eye_height_ratio": 0.14,
+         "mouth_open_ratio": 0.05, "lip_corner_lift": 0.02},
+        {"face_confidence": 0.9, "left_eye_height_ratio": 0.20, "right_eye_height_ratio": 0.22,
+         "mouth_open_ratio": 0.05, "lip_corner_lift": 0.02},
+        {"face_confidence": 0.9, "left_eye_height_ratio": 0.28, "right_eye_height_ratio": 0.30,
+         "mouth_open_ratio": 0.13, "lip_corner_lift": 0.10},
+    ]
+    iterator = iter(rows)
+    monkeypatch.setattr(expressions.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=json.dumps({"ok": True, "metrics": next(iterator)}).encode()))
+    result = expressions.run(meet_page, ["chosen-id", "--consent"], None)
+    assert result["observed_change"] == {
+        "eye_aperture": "increasing", "mouth": "opening", "lip_corners": "moving upward"}
+    assert "approximate" in result["change_comparison"]
+
+
+def test_single_sample_does_not_claim_a_change(monkeypatch, meet_page):
+    monkeypatch.setattr(expressions.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(expressions, "frame", lambda *_args, **_kwargs: {"png": base64.b64encode(b"synthetic").decode()})
+    metrics = {"face_confidence": 0.9, "left_eye_height_ratio": 0.2, "right_eye_height_ratio": 0.2,
+               "mouth_open_ratio": 0.1, "lip_corner_lift": 0.0}
+    monkeypatch.setattr(expressions.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=json.dumps({"ok": True, "metrics": metrics}).encode()))
+    result = expressions.run(meet_page, ["chosen-id", "--consent", "--samples", "1"], None)
+    assert set(result["observed_change"].values()) == {"not assessed (one sample)"}
 
 
 def test_synthetic_no_face_result_is_refused(monkeypatch, meet_page):

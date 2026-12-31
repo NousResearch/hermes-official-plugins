@@ -166,4 +166,8 @@ geometric landmark ratios and detector confidence. It does not classify emotions
 identify people. PNG data stays in memory and is piped to the bundled Swift/Vision
 script locally. No participant names, pixels, or measurements are sent to a model or
 remote node by this action. If Vision detects zero or multiple faces in a sampled
-frame, it returns no measurement for that run.
+frame, it returns no measurement for that run. For multiple samples, the output also
+describes approximate first-to-last geometry changes: eye aperture increasing or
+decreasing, mouth opening or closing, and lip corners moving up or down. Changes of at
+most 0.02 ratio are called stable; with one sample, change is not assessed. These are
+landmark movements only and do not imply emotion or intent.

@@ -248,6 +248,13 @@ identify the person. Exactly one visible face must be detected in each sampled f
 no-face or multiple-face frames stop the action. The action is opt-in at join time and
 requires `--consent` on every command.
 
+With multiple samples, the result also gives approximate first-to-last labels for eye
+aperture (`increasing`, `decreasing`, or stable), mouth opening (`opening`, `closing`,
+or stable), and lip-corner vertical movement (`moving upward`, `moving downward`, or
+stable). A change of at most 0.02 ratio is reported as stable. A single sample reports
+that change was not assessed. These labels describe measured landmark movement only;
+they do not infer an emotion or a person's intent.
+
 For browser tests install the pinned Playwright package and run
 `python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
 when the shell is missing. The tests serve HTML fixtures locally without joining a call.

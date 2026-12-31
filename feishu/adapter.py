@@ -2552,6 +2552,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         The gateway passes a prompt no reply target, only the topic of the message that started the turn.
         A top-level group message has none yet, so under ``reply_in_thread`` the prompt landed in the main
         chat while the answer went into the topic. Naming the message to reply to puts both in one topic.
+
+        Only for prompts a button settles. A topic is a session of its own, so an answer typed there never
+        reaches the turn that asked: clarify and ``/update`` prompts stay where typing works.
         """
         if not getattr(self, "_reply_in_thread", False) or (metadata or {}).get("thread_id"):
             return metadata
@@ -2609,7 +2612,6 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         try:
             prompt_id = next(self._update_prompt_counter)
             card = self._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)
-            metadata = await self._prompt_metadata(chat_id, session_key, metadata)
             return await self._send_interactive_card(
                 chat_id, card, metadata, "send_update_prompt failed",
                 state_map=self._update_prompt_state, state_id=prompt_id, session_key=session_key,

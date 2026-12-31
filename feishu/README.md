@@ -282,7 +282,7 @@ FEISHU_REQUIRE_MENTION=false
 
 For per-chat control, set `require_mention` on a `group_rules` entry — see [Per-Group Access Control](#per-group-access-control) below.
 
-To keep the main group flow clean, set `reply_in_thread: true` and every group reply opens (or stays in) a topic under the message it answers. Approval, clarify and picker cards go into that same topic. Direct messages stay flat, and replies to messages already inside a topic stay there either way:
+To keep the main group flow clean, set `reply_in_thread: true` and every group reply opens (or stays in) a topic under the message it answers. Approval, confirmation and picker cards go into that same topic; questions you can answer by typing stay in the main chat. Direct messages stay flat, and replies to messages already inside a topic stay there either way:
 
 ```yaml
 platforms:

@@ -1,4 +1,4 @@
-"""With ``reply_in_thread`` on, a turn's prompts open in the topic its reply opens, not in the main chat.
+"""With ``reply_in_thread`` on, a turn's button prompts open in the topic its reply opens, not in the main chat.
 
 The gateway gives a prompt only the topic of the message that started the turn, and a top-level group
 message has none yet. Messages go through the real ``handle_message`` so the anchor is the one a live
@@ -73,14 +73,27 @@ async def _run_turn(adapter, event, prompt):
 
 PROMPTS = {
     "approval": lambda a, key: a.send_exec_approval(GROUP, "rm -rf build", key),
-    "clarify": lambda a, key: a.send_clarify(GROUP, "Which?", ["a", "b"], "c1", key),
-    "open question": lambda a, key: a.send_clarify(GROUP, "Which?", None, "c2", key),
     "slash confirm": lambda a, key: a.send_slash_confirm(GROUP, "Reset", "Sure?", key, "s1"),
-    "update": lambda a, key: a.send_update_prompt(GROUP, "Continue?", session_key=key),
     "choice picker": lambda a, key: a.send_choice_picker(GROUP, "Effort", [{"value": "low"}], key, AsyncMock()),
     "model picker": lambda a, key: a.send_model_picker(
         GROUP, [{"slug": "p", "name": "P", "models": ["m"]}], "m", "p", key, AsyncMock()),
 }
+
+TYPED_PROMPTS = {
+    "clarify": lambda a, key: a.send_clarify(GROUP, "Which?", ["a", "b"], "c1", key),
+    "open question": lambda a, key: a.send_clarify(GROUP, "Which?", None, "c2", key),
+    "update": lambda a, key: a.send_update_prompt(GROUP, "Continue?", session_key=key),
+}
+
+
+@pytest.mark.parametrize("prompt", TYPED_PROMPTS.values(), ids=TYPED_PROMPTS.keys())
+async def test_prompt_answered_by_typing_stays_with_its_session(prompt):
+    """Text typed in the new topic has another session key, so the waiting turn would never get it."""
+    adapter, sent = _adapter()
+    asked, typed_in_topic = _message(adapter, "om_ask"), _message(adapter, "om_answer", thread_id="omt_new")
+    assert adapter._event_session_key(asked) != adapter._event_session_key(typed_in_topic)
+    await _run_turn(adapter, asked, prompt)
+    assert [target for target, _, _ in sent] == [None]
 
 
 @pytest.mark.parametrize("prompt", PROMPTS.values(), ids=PROMPTS.keys())

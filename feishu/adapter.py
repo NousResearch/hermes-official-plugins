@@ -313,6 +313,7 @@ def _is_feishu_message_id(value: Any) -> bool:
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
 # already lives in the thread.
 _FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+_LARK_CONNECTION_SECRET_RE = re.compile(r"((?:access_key|ticket)=)[^&\s\"']+")
 # message_resource.get: "Downloaded file size exceeds limit", Feishu's own cap for bots.
 _FEISHU_RESOURCE_TOO_LARGE_CODE = 234037
 # thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
@@ -1703,6 +1704,27 @@ def _forget_lark_import(done: concurrent.futures.Future[bool]) -> None:
             _lark_pending = None
 
 
+class _LarkConnectionSecretFilter(logging.Filter):
+    """Masks the key and ticket in the WebSocket address the SDK logs.
+
+    The SDK's "Lark" logger prints straight to standard output, past the gateway's log masking.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        masked = _LARK_CONNECTION_SECRET_RE.sub(r"\1***", message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        return True
+
+
+def _mask_lark_connection_secrets() -> None:
+    lark_logger = logging.getLogger("Lark")
+    # By name: a plugin reload replaces the class, while the SDK and its logger stay.
+    if all(type(f).__name__ != _LarkConnectionSecretFilter.__name__ for f in lark_logger.filters):
+        lark_logger.addFilter(_LarkConnectionSecretFilter())
+
+
 def _load_lark_oapi() -> bool:
     """Import and bind the Feishu SDK after an explicit connection request."""
     if FEISHU_AVAILABLE:
@@ -1719,6 +1741,7 @@ def _load_lark_oapi() -> bool:
             bound["FeishuWSClient"] = importlib.import_module("lark_oapi.ws").Client
         except (ImportError, AttributeError):
             return False
+        _mask_lark_connection_secrets()
         bound["FEISHU_AVAILABLE"] = True
         globals().update(bound)
         return True

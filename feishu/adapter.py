@@ -73,7 +73,9 @@ _LARK_SDK_IMPORTS = (
     ("lark_oapi.core", ("AccessTokenType", "HttpMethod")),
     ("lark_oapi.core.const", ("FEISHU_DOMAIN", "LARK_DOMAIN")),
     ("lark_oapi.core.model", ("BaseRequest",)),
-    ("lark_oapi.event.callback.model.p2_card_action_trigger", ("CallBackCard", "CallBackToast", "P2CardActionTriggerResponse")),
+    ("lark_oapi.event.callback.model.p2_card_action_trigger", (
+        "CallBackAction", "CallBackCard", "CallBackToast", "P2CardActionTriggerResponse",
+    )),
     ("lark_oapi.event.dispatcher_handler", ("EventDispatcherHandler",)),
 )
 lark = FeishuWSClient = None  # type: ignore[assignment]
@@ -1851,6 +1853,8 @@ def _load_lark_oapi() -> bool:
             bound["FeishuWSClient"] = importlib.import_module("lark_oapi.ws").Client
         except (ImportError, AttributeError):
             return False
+        # A button value may be plain text; the SDK declares a dict and raises on the click otherwise.
+        bound["CallBackAction"]._types["value"] = Any
         _mask_lark_connection_secrets()
         bound["FEISHU_AVAILABLE"] = True
         globals().update(bound)

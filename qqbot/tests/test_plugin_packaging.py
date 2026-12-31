@@ -74,6 +74,33 @@ def test_env_enablement_seeds_core_extras(monkeypatch):
     assert seed["home_channel"] == {"chat_id": "c2c:owner", "name": "Home", "thread_id": "t9"}
 
 
+async def test_sandbox_setting_selects_the_sandbox_server(monkeypatch):
+    """hermes-agent#42774: the setting was offered, but every request still went to production."""
+    import httpx
+    from gateway.config import PlatformConfig
+    from qqbot_plugin.adapter import QQAdapter
+    from qqbot_plugin.send import _qqbot_api_json, _qqbot_send_text_message
+
+    hosts = []
+
+    def serve(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={"access_token": "t", "url": "wss://example/ws", "id": "1"})
+
+    for value, host in (("", "api.sgroup.qq.com"), ("true", "sandbox.api.sgroup.qq.com")):
+        monkeypatch.setenv("QQ_SANDBOX", value)
+        hosts.clear()
+        adapter = QQAdapter(PlatformConfig(enabled=True, extra={"app_id": "a", "client_secret": "b"}))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            adapter._http_client = client
+            await adapter._get_gateway_url()
+            await adapter._api_request("POST", "/v2/users/u/messages", {})
+            await adapter._acknowledge_interaction("i")
+            await _qqbot_api_json(client, {}, "POST", "/v2/users/u/files")
+            await _qqbot_send_text_message(client, {}, "u", "hi", markdown_support=True)
+        assert hosts == ["bots.qq.com", host, host, host, host, host]  # one token server for both
+
+
 def test_legacy_home_channel_env_still_works_and_warns(monkeypatch, caplog):
     from qqbot_plugin.gateway_env import env_enablement
 

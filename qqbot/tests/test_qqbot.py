@@ -512,6 +512,18 @@ class TestDispatchPayload:
         adapter._dispatch_payload({"op": 0, "t": "SOME_EVENT", "s": 10, "d": {}})
         assert adapter._last_seq == 10
 
+    @pytest.mark.asyncio
+    async def test_message_being_handled_is_kept_referenced(self):
+        """hermes-agent#41298: the event loop alone keeps only a weak reference to a running task."""
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        adapter._on_message = mock.AsyncMock()
+        adapter._dispatch_payload({"op": 0, "t": "C2C_MESSAGE_CREATE", "s": 7, "d": {"id": "m1"}})
+        (task,) = adapter._background_tasks
+        await task
+        await asyncio.sleep(0)
+        assert not adapter._background_tasks
+        adapter._on_message.assert_awaited_once_with("C2C_MESSAGE_CREATE", {"id": "m1"})
+
 
 # ---------------------------------------------------------------------------
 # READY / RESUMED handling

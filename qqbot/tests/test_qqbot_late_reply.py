@@ -50,18 +50,18 @@ async def test_refused_reply_is_sent_once_as_a_normal_message(monkeypatch, kind,
     assert [body.get("msg_id") for body in bodies] == ["old", None]
 
 
-@pytest.mark.parametrize("replies, tried", [
+@pytest.mark.parametrize("replies, tried, permanent", [
     # The normal message may have arrived although no answer came back: not sent again.
-    ([EXPIRED, httpx.ReadTimeout("slow")], ["old", None]),
-    ([EXPIRED, (500, {})], ["old", None]),
+    ([EXPIRED, httpx.ReadTimeout("slow")], ["old", None], False),
+    ([EXPIRED, (500, {})], ["old", None], False),
     # The first try may have arrived, so "too many replies" does not prove that the answer is missing.
-    ([httpx.ReadTimeout("slow"), (400, {"code": 40034128})], ["old", "old"]),
-    # Neither error goes away by trying again.
-    ([(400, {"code": 40034122})], ["old"]),
-    ([EXPIRED, (400, {"code": 40034105})], ["old", None]),
+    ([httpx.ReadTimeout("slow"), (400, {"code": 40034128})], ["old", "old"], False),
+    # Neither error goes away by trying again, so Hermes' own later retries (``permanent``) stop as well.
+    ([(400, {"code": 40034122})], ["old"], True),
+    ([EXPIRED, (400, {"code": 40034105})], ["old", None], True),
 ])
-async def test_no_second_copy_and_no_pointless_retry(monkeypatch, replies, tried):
+async def test_no_second_copy_and_no_pointless_retry(monkeypatch, replies, tried, permanent):
     adapter, bodies = _adapter(monkeypatch, *replies)
     result = await adapter._send_with_retry("u", "answer", reply_to="old")
-    assert not result.success
+    assert not result.success and bool((result.raw_response or {}).get("permanent")) is permanent
     assert [body.get("msg_id") for body in bodies] == tried

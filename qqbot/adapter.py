@@ -2055,9 +2055,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         logger.error("[%s] Send failed: %s", self._log_tag, error_msg)
         if isinstance(last_exc, QQBotAPIError):
             retryable = not self._is_permanent_qq_api_error(last_exc)
-            return SendResult(
-                success=False, error=error_msg, retryable=retryable, raw_response=self._qq_api_error_raw(last_exc)
-            )
+            raw: dict[str, Any] = self._qq_api_error_raw(last_exc)
+            if self._is_final_qq_error_code(last_exc.error_codes) and not uncertain:
+                raw["permanent"] = True  # else Hermes sends it again after 30 seconds and 2 minutes
+            return SendResult(success=False, error=error_msg, retryable=retryable, raw_response=raw)
         retryable = not any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
         return SendResult(success=False, error=error_msg, retryable=retryable)
 

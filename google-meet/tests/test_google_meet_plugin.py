@@ -815,15 +815,13 @@ def test_caption_language_waits_for_admission_and_precedes_observer(tmp_path, mo
         assert status["captionLanguageError"] == "Could not select 'French'; using Meet's current language"
 
 
-def test_pcm_pump_receives_audio_appended_after_start(tmp_path, monkeypatch):
-    """The pump used to read the empty speaker.pcm to EOF and exit before Realtime spoke (#80875)."""
+def test_pcm_pump_streams_audio_into_the_virtual_microphone(tmp_path, monkeypatch):
     import subprocess
     import time
 
     from google_meet_plugin import meet_bot
 
-    pcm, sink = tmp_path / "speaker.pcm", tmp_path / "device.bin"
-    pcm.write_bytes(b"")
+    sink = tmp_path / "device.bin"
     real_popen = subprocess.Popen
 
     def cat_popen(cmd, **kw):  # `cat` stands in for paplay: same stdin / file-EOF semantics
@@ -832,40 +830,58 @@ def test_pcm_pump_receives_audio_appended_after_start(tmp_path, monkeypatch):
         return real_popen(["cat"], **kw)
 
     monkeypatch.setattr(meet_bot.subprocess, "Popen", cat_popen)
-    rt, stop = {}, {"stop": False}
+    rt = {}
     state = meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
-    meet_bot._start_pcm_pump(rt, {"platform": "linux", "write_target": "sink"}, pcm, state, stop)
-    time.sleep(0.2)
-    with open(pcm, "ab") as f:
-        f.write(b"\x01\x02" * 2000)
-    deadline = time.time() + 5
-    while time.time() < deadline and sink.stat().st_size < 4000:
-        time.sleep(0.05)
-    assert rt["pcm_pump"].poll() is None
+    meet_bot._start_pcm_pump(rt, {"platform": "linux", "write_target": "sink"}, state)
+    rt["pcm_output"].write(b"\x01\x02" * 2000)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (not sink.exists() or sink.stat().st_size < 4000):
+        time.sleep(0.01)
     assert sink.stat().st_size == 4000
-    stop["stop"] = True
     meet_bot._teardown_realtime({**rt, "speaker_thread": None, "session": None, "bridge": None})
-    assert not rt["pcm_tail_thread"].is_alive()
     assert state.mic_state is None and "micState" in state.status_path.read_text(encoding="utf-8")
 
 
-def test_pcm_tail_loop_swallows_only_pipe_errors(tmp_path):
-    """A closed pump pipe is expected and quiet; any other tail-thread bug must not be silenced."""
-    from types import SimpleNamespace
+def test_pcm_pump_interrupt_discards_player_and_restarts_cleanly(tmp_path, monkeypatch):
+    import subprocess
+    import time
 
-    from google_meet_plugin.meet_bot import _pcm_tail_loop
+    from google_meet_plugin import meet_bot
 
-    pcm = tmp_path / "speaker.pcm"
-    pcm.write_bytes(b"\x00" * 16)
+    sinks = [tmp_path / "first.bin", tmp_path / "second.bin"]
+    launches = []
+    real_popen = subprocess.Popen
 
-    def proc(exc):
-        def write(_chunk): raise exc
-        return SimpleNamespace(poll=lambda: None, stdin=SimpleNamespace(write=write, flush=lambda: None,
-                                                                        close=lambda: None))
+    def cat_popen(cmd, **kw):
+        assert cmd[0] == "paplay" and cmd[-1] == "-"
+        target = sinks[len(launches)]
+        launches.append(target)
+        handle = open(target, "wb")
+        kw["stdout"] = handle
+        proc = real_popen(["cat"], **kw)
+        handle.close()
+        return proc
 
-    _pcm_tail_loop(proc(BrokenPipeError()), pcm, {"stop": False})  # quiet
-    with pytest.raises(RuntimeError):
-        _pcm_tail_loop(proc(RuntimeError("bug")), pcm, {"stop": False})
+    monkeypatch.setattr(meet_bot.subprocess, "Popen", cat_popen)
+    rt, state = {}, meet_bot._BotState(tmp_path, "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    meet_bot._start_pcm_pump(rt, {"platform": "linux", "write_target": "sink"}, state)
+    output = rt["pcm_output"]
+    output.write(b"old pending audio")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (not sinks[0].exists() or sinks[0].stat().st_size < 17):
+        time.sleep(0.01)
+    assert sinks[0].stat().st_size == 17
+    output.interrupt()
+    output.write(b"new audio")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (not sinks[1].exists() or sinks[1].stat().st_size < 9):
+        time.sleep(0.01)
+    assert sinks[1].stat().st_size == 9
+    output.close()
+
+    assert [path.read_bytes() for path in launches] == [b"old pending audio", b"new audio"]
+    assert output.interruptions == 1
+    assert state.mic_state is None
 
 
 # ---------------------------------------------------------------------------

@@ -245,30 +245,8 @@ def _visible(locator):
     return _quiet(lambda: locator.first if locator.first.count() and locator.first.is_visible() else None)
 
 
-def _pcm_tail_loop(proc, pcm_path: Path, stop_flag: dict, poll_interval: float = 0.05) -> None:
-    """Follow ``speaker.pcm`` as it grows and forward every appended chunk to the pump's stdin.
-    The pump itself would hit EOF on the (empty) file at start-up and exit; this thread keeps
-    feeding it until the stop flag is set or the pump dies."""
-    try:
-        with open(pcm_path, "rb") as f:
-            while not stop_flag.get("stop") and proc.poll() is None:
-                chunk = f.read(65536)
-                if not chunk:
-                    time.sleep(poll_interval)
-                    continue
-                proc.stdin.write(chunk)
-                proc.stdin.flush()
-    except (OSError, ValueError):
-        pass  # pump exited / pipe closed (BrokenPipeError, write on closed stdin): nothing left to stream to
-    finally:
-        _quiet(proc.stdin.close)
-
-
-def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotState,
-                    stop_flag: dict) -> None:
-    """Stream the growing ``speaker.pcm`` (24kHz s16le mono) into the device Chrome's fake mic reads.
-    The pump reads raw PCM from stdin (``-``) so audio appended after start-up is still played —
-    pointed at the file it would read the empty sink to EOF and exit before Realtime spoke."""
+def _start_pcm_pump(rt: dict, bridge_info: dict, state: _BotState) -> None:
+    """Start an interruptible raw-PCM pipe into the device Chrome's fake mic reads."""
     bridge_info = bridge_info or {}
     platform_tag = bridge_info.get("platform")
     target = bridge_info.get("write_target")
@@ -288,8 +266,10 @@ def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotStat
     else:
         return
     try:
-        rt["pcm_pump"] = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        from .realtime.audio_playback import PcmPlayback
+        playback = PcmPlayback(cmd)
+        playback.start()
+        rt["pcm_output"] = playback
     except FileNotFoundError:
         state.set(error=missing)
         return
@@ -298,11 +278,6 @@ def _start_pcm_pump(rt: dict, bridge_info: dict, pcm_path: Path, state: _BotStat
             raise
         state.set(error=f"macOS pcm pump failed to start: {e}")
         return
-    rt["pcm_tail_thread"] = threading.Thread(
-        target=_pcm_tail_loop, args=(rt["pcm_pump"], pcm_path, stop_flag), name="meet-pcm-tail", daemon=True)
-    rt["pcm_tail_thread"].start()
-
-
 def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _BotState) -> None:
     """Wire up the OpenAI Realtime session, the say-queue speaker thread and the PCM pump."""
     pcm_path, queue_path = cfg.out_dir / "speaker.pcm", cfg.out_dir / "say_queue.jsonl"
@@ -314,7 +289,8 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
         phase = "connect"
         session = RealtimeSession(
             api_key=cfg.realtime_api_key, model=cfg.realtime_model, voice=cfg.realtime_voice,
-            instructions=cfg.realtime_instructions, audio_sink_path=pcm_path, sample_rate=24000)
+            instructions=cfg.realtime_instructions, audio_sink_path=pcm_path, sample_rate=24000,
+            audio_output=rt.get("pcm_output"))
         session.connect()
     except Exception as e:
         state.set(error=f"realtime {phase} failed: {e}")
@@ -331,7 +307,8 @@ def _start_realtime_speaker(rt: dict, cfg: _BotConfig, stop_flag: dict, state: _
 
     rt["speaker_thread"] = threading.Thread(target=_speaker_loop, name="meet-speaker", daemon=True)
     rt["speaker_thread"].start()
-    _start_pcm_pump(rt, rt["bridge_info"], pcm_path, state, stop_flag)
+    _start_pcm_pump(rt, rt["bridge_info"], state)
+    session.audio_output = rt.get("pcm_output")
     state.set(realtime_ready=True)
 
 
@@ -365,11 +342,8 @@ def _setup_realtime(rt: dict, api_key: str, state: _BotState) -> None:
 
 
 def _teardown_realtime(rt: dict) -> None:
-    if rt.get("pcm_pump"):
-        _quiet(rt["pcm_pump"].terminate)
-        _quiet(rt["pcm_pump"].wait, timeout=3)
-    for key, method, kw in (("pcm_tail_thread", "join", {"timeout": 1.0}),
-                            ("speaker_thread", "join", {"timeout": 5.0}), ("session", "close", {}),
+    for key, method, kw in (("pcm_output", "close", {}), ("speaker_thread", "join", {"timeout": 5.0}),
+                            ("session", "close", {}),
                             ("bridge", "teardown", {})):
         if rt.get(key) is not None:
             _quiet(getattr(rt[key], method), **kw)

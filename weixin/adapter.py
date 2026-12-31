@@ -93,6 +93,14 @@ def _is_session_expired(resp: dict[str, Any], ret: Any, errcode: Any) -> bool:
     return SESSION_EXPIRED_ERRCODE in (ret, errcode) or _is_stale_session_ret(ret, errcode, resp.get("errmsg") or resp.get("msg"))
 
 
+def _is_unready_send(ret: Any, errcode: Any, errmsg: Any) -> bool:
+    """A refused *send* that asks for a newer message from the peer. iLink answers an old ``context_token`` (and a
+    used-up reply allowance) with ``-2`` and "rate limited" or no text at all (hermes-agent#35713, #18100); a real
+    frequency limit says "freq limit". Never applied to ``getupdates``: a bare ``-2`` there is no expired login."""
+    return _is_stale_session_ret(ret, errcode, errmsg) or (
+        RATE_LIMIT_ERRCODE in (ret, errcode) and str(errmsg or "").strip().lower() in {"", "rate limited"})
+
+
 _SESSION_NOT_READY = "session not ready:"
 
 
@@ -100,14 +108,19 @@ def _session_not_ready_error(ret: Any, errcode: Any, errmsg: Any) -> RuntimeErro
     """The stale-session ``-2`` after the tokenless re-send is exhausted (or with no token to drop): iLink will not
     prepare a bot-initiated send until this peer messages the bot again. Deterministic, so it is neither retried nor
     fed to the rate-limit breaker (#80125). The text must not contain "rate limit" — ``classify_send_error`` would
-    route it back into the rate-limited redelivery lane."""
+    route it back into the rate-limited redelivery lane, hence the hyphen."""
+    errmsg = re.sub(r"(?i)rate limit", "rate-limit", str(errmsg or "no text"))
     return _ILinkRejected(
-        f"iLink sendmessage {_SESSION_NOT_READY} ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}"
+        f"iLink sendmessage {_SESSION_NOT_READY} ret={ret} errcode={errcode} errmsg={errmsg}"
         " — the user must send the bot a message first (or re-pair)")
 
 
 class _ILinkRejected(RuntimeError):
     """iLink answered ``sendmessage`` with a non-zero ``ret``/``errcode``: the request was refused, not delivered."""
+
+
+class _RateLimitedError(RuntimeError):
+    """iLink's real frequency limit, or a send not tried because the pause after one still runs."""
 
 
 class _DeliveryUnknownError(RuntimeError):
@@ -1603,7 +1616,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     async def _send_text_chunk(self, *, chat_id: str, chunk: str, context_token: Optional[str], client_id: str) -> tuple[Optional[str], Optional[str]]:
         """Send one text chunk with retry/backoff under the adapter-wide text gate. A stale-session response (``-14``,
-        or ``-2`` with ``prepare failed``/``unknown error``) is re-sent once *without* ``context_token`` — iLink accepts
+        or a ``-2`` that :func:`_is_unready_send` knows) is re-sent once *without* ``context_token`` — iLink accepts
         tokenless sends as a degraded fallback, which keeps cron pushes working when no user message refreshed the
         session. A ``-2`` that survives that fails fast via ``_session_not_ready_error``.
 
@@ -1618,7 +1631,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             attempt = 0  # counts real failures only — the tokenless re-send must not eat the retry budget
             while True:
                 if self._rate_limit_cooldown_remaining() > 0:
-                    last_error = RuntimeError(f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+                    last_error = _RateLimitedError(f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
                     break
                 try:
                     resp = await _send_message(
@@ -1627,20 +1640,21 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     ret, errcode = (resp.get("ret"), resp.get("errcode")) if resp and isinstance(resp, dict) else (None, None)
                     if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
                         errmsg = resp.get("errmsg") or resp.get("msg")
-                        if _is_session_expired(resp, ret, errcode) and stale_token is None and context_token:
+                        unready = _is_unready_send(ret, errcode, errmsg)
+                        if (unready or SESSION_EXPIRED_ERRCODE in (ret, errcode)) and stale_token is None and context_token:
                             stale_token, context_token = context_token, None
                             logger.warning("[%s] session expired for %s; retrying without context_token", self.name, _safe_id(chat_id))
                             continue
-                        if _is_stale_session_ret(ret, errcode, errmsg):
+                        if unready:
                             # break, not raise: a raise here is caught below and re-enters the retry ladder.
                             last_error = _session_not_ready_error(ret, errcode, errmsg)
                             break
                         if ret != RATE_LIMIT_ERRCODE and errcode != RATE_LIMIT_ERRCODE:
                             raise _ILinkRejected(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
                         # Keep a descriptive error for when the loop exhausts while still limited.
-                        last_error = RuntimeError(f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}")
+                        last_error = _RateLimitedError(f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}")
                         if self._record_rate_limit_event():
-                            last_error = RuntimeError(
+                            last_error = _RateLimitedError(
                                 f"iLink sendmessage rate limited (ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}); "
                                 f"cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
                             break
@@ -1684,9 +1698,11 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         shown = describe_proxy_error(exc, env_proxy_for_redaction(self._base_url, self._cdn_base_url, trust_env=gateway_trust_env())) or str(exc)
         logger.error("[%s] %s failed to=%s: %s", self.name, label, _safe_id(chat_id), shown)
         uncertain = isinstance(exc, _DeliveryUnknownError)
+        # Core's own 2 s and 4 s retries would both fall into our pause: say how long it lasts.
+        pause = self._rate_limit_cooldown_remaining() if isinstance(exc, _RateLimitedError) else 0.0
         return SendResult(
             success=False, error=shown, raw_response={"delivery_uncertain": True} if uncertain else None,
-            retryable=retryable and not uncertain)
+            retryable=retryable and not uncertain, retry_after=pause or None)
 
     async def _discard_refused_token(self, chat_id: str, token: str) -> None:
         """iLink refused ``token`` and then accepted the same payload without it: forget it (persistently)."""
@@ -1981,12 +1997,13 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 # Same stale-session fallback as _send_text_chunk: re-send once without context_token. Dropping the
                 # token for this send also covers the remaining item lists (caption, then media) and bounds this loop;
                 # the stored token is discarded only once a tokenless send is accepted.
-                if _is_session_expired(resp, ret, errcode) and context_token:
+                errmsg = resp.get("errmsg") or resp.get("msg")
+                unready = _is_unready_send(ret, errcode, errmsg)
+                if (unready or SESSION_EXPIRED_ERRCODE in (ret, errcode)) and context_token:
                     stale_token, context_token = context_token, None
                     logger.warning("[%s] session expired for %s; re-sending media without context_token", self.name, _safe_id(chat_id))
                     continue
-                errmsg = resp.get("errmsg") or resp.get("msg")
-                if _is_stale_session_ret(ret, errcode, errmsg):
+                if unready:
                     raise _session_not_ready_error(ret, errcode, errmsg)
                 raise RuntimeError(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
             if stale_token is not None:

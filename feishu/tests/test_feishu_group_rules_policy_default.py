@@ -74,3 +74,11 @@ def test_unlisted_sender_is_rejected_by_allowlist_without_policy():
     outsider = make_sender(open_id="ou_outsider").sender_id
     assert adapter._allow_group_message(allowed, "oc_chat") is True
     assert adapter._allow_group_message(outsider, "oc_chat") is False
+
+
+def test_group_policy_is_read_from_config_and_the_env_value_wins(monkeypatch):
+    monkeypatch.delenv("FEISHU_GROUP_POLICY", raising=False)
+    assert FeishuAdapter._load_settings({}).group_policy == "allowlist"
+    assert FeishuAdapter._load_settings({"group_policy": "Open"}).group_policy == "open"
+    monkeypatch.setenv("FEISHU_GROUP_POLICY", "disabled")
+    assert FeishuAdapter._load_settings({"group_policy": "open"}).group_policy == "disabled"

@@ -266,6 +266,8 @@ The `FEISHU_GROUP_POLICY` environment variable controls whether and how Hermes r
 FEISHU_GROUP_POLICY=allowlist   # default
 ```
 
+The same setting can live in config.yaml as `platforms.feishu.extra.group_policy`; a `FEISHU_GROUP_POLICY` value wins over it.
+
 | Value | Behavior |
 |-------|----------|
 | `open` | Hermes responds to @mentions from any user in any group. |

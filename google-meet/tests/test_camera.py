@@ -30,3 +30,20 @@ def test_camera_for_opted_in_live_voice_uses_the_ready_worker(meet_page):
     ctx.state.realtime_ready = False
     with pytest.raises(Refused):
         camera.run(meet_page, ["on"], ctx)
+
+
+@pytest.mark.parametrize("mode", ["gpt-live", "gemini-live"])
+def test_real_camera_preview_needs_explicit_control_headed_mode_and_browser_permission(mode):
+    from google_meet_plugin.meet_bot import _camera_context
+
+    flags = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+             "--autoplay-policy=no-user-gesture-required"]
+    for headed, allow, live in [(True, (), mode), (False, ("camera",), mode), (True, ("camera",), "")]:
+        argv = flags.copy()
+        cfg = SimpleNamespace(live_mode=live, headed=headed, allow=allow)
+        assert "permissions" in _camera_context(cfg, argv)
+        assert argv == flags
+    cfg = SimpleNamespace(live_mode=mode, headed=True, allow=("camera",))
+    argv = flags.copy()
+    assert "permissions" not in _camera_context(cfg, argv)
+    assert argv == ["--autoplay-policy=no-user-gesture-required"]

@@ -739,6 +739,19 @@ _CONTEXT_ARGS = {
     "permissions": ["microphone", "camera"]}
 
 
+def _camera_context(cfg, chrome_args):
+    """Require browser approval before a headed Live call can access real devices."""
+    context_args = dict(_CONTEXT_ARGS)
+    if (getattr(cfg, "live_mode", "") in {"gpt-live", "gemini-live"} and cfg.headed
+            and "camera" in getattr(cfg, "allow", ())):
+        # The Live bridge supplies Web Audio for the mic. Never silently grant
+        # hardware access if a caller asks Chromium for a camera preview.
+        context_args.pop("permissions", None)
+        chrome_args[:] = [arg for arg in chrome_args if arg not in {
+            "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"}]
+    return context_args
+
+
 def _install_caption_observer(page, state: _BotState) -> None:
     try:
         page.evaluate(_CAPTION_OBSERVER_JS)
@@ -780,7 +793,7 @@ def run_bot() -> int:
     elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         # Playwright's launch() takes no env: set PULSE_SOURCE on ourselves so Chrome inherits it.
         os.environ["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
-    context_args = dict(_CONTEXT_ARGS)
+    context_args = _camera_context(cfg, chrome_args)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state
     exit_details = {}

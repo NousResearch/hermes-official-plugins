@@ -240,3 +240,16 @@ additional model tool is registered.
 For browser tests install the pinned Playwright package and run
 `python -m playwright install --only-shell chromium`. Set `MEET_REQUIRE_BROWSER=1` to fail
 when the shell is missing. The tests serve HTML fixtures locally without joining a call.
+
+### Camera permission in a headed call
+
+Enable `--allow camera` only when it is appropriate to send video. Use
+`hermes meet control MEETING_ID camera on` or `camera off`. Turning on video
+requires a ready voice session and a visible browser. In combination with the
+Live voice modes, this explicit opt-in removes Chromium's synthetic camera
+and automatic device permission grants. Meet may ask for camera access for
+its pre-join preview. Review the selected camera before granting access.
+The Live bridge supplies the virtual microphone. No physical microphone grant
+is needed for Live. Decline unexpected device requests. The control never
+answers native permission prompts. A successful toggle reports Meet's UI
+state only. Check actual video with a second participant.

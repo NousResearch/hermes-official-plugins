@@ -458,7 +458,10 @@ def _enable_captions(page) -> bool | None:
 
 
 def _dismiss_popups(page) -> None:
-    """Close Meet's hint bubbles ("Got it" / "Dismiss") that can sit on top of the join buttons."""
+    """Close exact known hints outside dialogs; never click a consent or other modal action."""
+    for role in ("alertdialog", "dialog"):
+        if _visible(page.get_by_role(role)) is not None:
+            return
     for label in ("Got it", "Dismiss"):
         for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
             if _quiet(el.is_visible):
@@ -567,6 +570,9 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
         for label in ("Join now", "Ask to join"):
             btn = _visible(page.get_by_role("button", name=label, exact=False))
             if btn is not None:
+                # Meet can place its non-blocking "Got it" / "Dismiss" hints over either
+                # primary join button. Dismiss only those known hints before the trusted click.
+                _dismiss_popups(page)
                 _mute_local_av(page, keep_mic=keep_mic)
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
                 if label == "Ask to join":

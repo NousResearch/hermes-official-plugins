@@ -1261,7 +1261,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
             channel_context=context or None,
-            message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
+            message_type=self._detect_message_type(image_urls, image_media_types, has_voice=bool(voice_transcripts)),
+            raw_message=d,
             message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
             timestamp=self._parse_qq_timestamp(timestamp),
         )
@@ -1313,9 +1314,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # ── Attachment processing ──
 
     @staticmethod
-    def _detect_message_type(media_urls: list, media_types: list):
+    def _detect_message_type(media_urls: list, media_types: list, has_voice: bool = False):
+        """``has_voice``: a voice note arrives here as its transcript in the text, not as media."""
         if not media_urls:
-            return MessageType.TEXT
+            return MessageType.VOICE if has_voice else MessageType.TEXT
         if not media_types:
             return MessageType.PHOTO
         first_type = media_types[0].lower()

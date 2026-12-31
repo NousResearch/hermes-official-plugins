@@ -1443,6 +1443,20 @@ class TestProcessAttachmentsPathExposure:
         assert "my_video.mp4" in info
         assert "/tmp/cache/video_abc123.mp4" in info
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event, expected", [
+        ({"attachments": [{"content_type": "voice", "url": "https://q/v", "asr_refer_text": "hello"}]}, "voice"),
+        ({"content": "and this?", "message_type": 103, "msg_elements": [
+            {"attachments": [{"content_type": "voice", "url": "https://q/v", "asr_refer_text": "hello"}]}]}, "text"),
+    ])
+    async def test_transcribed_voice_note_is_a_voice_message(self, event, expected):
+        """hermes-agent#79759: as text it never got a spoken answer. Quoting a voice note is still text."""
+        adapter = self._make_adapter()
+        adapter.handle_message = mock.AsyncMock()
+        await adapter._ingest(event, "m1", event.get("content", ""), event.get("attachments"), "",
+                              chat_id="u", qq_chat_type="c2c", user_id="u", chat_type="dm")
+        assert adapter.handle_message.await_args.args[0].message_type.value == expected
+
 
 
 

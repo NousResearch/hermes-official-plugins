@@ -1444,6 +1444,27 @@ class TestProcessAttachmentsPathExposure:
         assert "/tmp/cache/video_abc123.mp4" in info
 
     @pytest.mark.asyncio
+    async def test_picture_sent_as_a_file_is_seen_as_a_picture(self, tmp_path):
+        """hermes-agent#14330: QQ labels it "file". A file that only claims to be a picture stays a file."""
+        adapter = self._make_adapter()
+        cached = tmp_path / "cached"
+        cached.write_bytes(b"x")
+
+        async def download(url, content_type, original_name=""):
+            if content_type.startswith("image/") and "fake" in url:
+                raise ValueError("Refusing to cache non-image data")
+            return str(cached)
+
+        adapter._download_and_cache = download
+        result = await adapter._process_attachments([
+            {"content_type": "file", "url": f"https://q/{name}", "filename": name}
+            for name in ("Pic.PNG", "fake.png", "song.mp3", "notes.pdf")])
+        assert (result["image_urls"], result["image_media_types"]) == ([str(cached)], ["image/png"])
+        assert result["voice_transcripts"] == []
+        assert [name in result["attachment_info"] for name in ("Pic.PNG", "fake.png", "song.mp3", "notes.pdf")] == [
+            False, True, True, True]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("event, expected", [
         ({"attachments": [{"content_type": "voice", "url": "https://q/v", "asr_refer_text": "hello"}]}, "voice"),
         ({"content": "and this?", "message_type": 103, "msg_elements": [

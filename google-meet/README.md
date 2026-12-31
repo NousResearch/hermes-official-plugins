@@ -143,8 +143,9 @@ Read off the code at this commit (paths are in this directory):
 ## Caption language
 
 Meet picks a caption language for each participant. Set the exact name shown in Meet's English
-caption settings (for example, `French`) in the profile that runs Chromium. For a remote node,
-set it in the node's Hermes profile.
+caption settings (for example, French) in the profile that runs Chromium. Turkish is also accepted
+as Turkish, Türkçe, tr, or tr-TR and matched to Meet's English Turkish (Turkey) menu option. For a remote
+node, set it in the node's Hermes profile.
 
 ```yaml
 plugins:

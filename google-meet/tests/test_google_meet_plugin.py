@@ -786,6 +786,44 @@ def test_admitted_bot_turns_captions_on_once_and_stays_muted(tmp_path):
     assert json.loads(state.status_path.read_text(encoding="utf-8"))["captionsOn"] is True
 
 
+@pytest.mark.parametrize("alias", ["tr", "tr-TR", "Turkish", "Türkçe", "turkce"])
+def test_caption_language_aliases_select_meet_english_turkish_option(alias):
+    """Turkish locale names resolve to the English-labelled Meet option without changing other languages."""
+    from google_meet_plugin.meet_bot import _set_caption_language
+
+    selected = []
+
+    class _Locator:
+        first = property(lambda self: self)
+        def __init__(self, visible, label): self.visible, self.label = visible, label
+        def is_visible(self): return self.visible
+        def click(self, **_kwargs): selected.append(self.label)
+
+    class _Page:
+        keyboard = SimpleNamespace(press=lambda _key: None)
+        def get_by_role(self, role, name=None, exact=False):
+            if role == "option":
+                return _Locator(True, name)
+            return _Locator(False, name)
+        def wait_for_timeout(self, _milliseconds): pass
+
+    assert _set_caption_language(_Page(), alias) is True
+    assert selected == ["Turkish (Turkey)"]
+
+
+def test_live_caption_toggle_recognizes_meet_live_label_variants():
+    from google_meet_plugin.meet_bot import _CAPTIONS_OFF_RE, _CAPTIONS_ON_RE
+    assert _CAPTIONS_ON_RE.fullmatch("Turn on captions")
+    assert _CAPTIONS_ON_RE.fullmatch("Turn on live captions")
+    assert _CAPTIONS_OFF_RE.fullmatch("Turn off captions")
+    assert _CAPTIONS_OFF_RE.fullmatch("Turn off live captions")
+
+
+def test_caption_language_keeps_other_meet_labels_exact():
+    from google_meet_plugin.meet_bot import _normalize_caption_language
+    assert _normalize_caption_language("French") == "French"
+
+
 @pytest.mark.parametrize("select_succeeds", [True, False])
 def test_caption_language_waits_for_admission_and_precedes_observer(tmp_path, monkeypatch, select_succeeds):
     from google_meet_plugin import meet_bot

@@ -180,8 +180,8 @@ _CAPTION_OBSERVER_JS = r"""
 # Captions are turned on after admission by a real (trusted) Playwright click on the toolbar toggle while it
 # offers the positive action. A synthetic ``KeyboardEvent`` is ``isTrusted: false`` and Meet ignores it, and in
 # the lobby there is no toggle yet. Its label flips to "Turn off captions" once they are on. English only.
-_CAPTIONS_ON_RE = re.compile(r"Turn on captions", re.IGNORECASE)
-_CAPTIONS_OFF_RE = re.compile(r"Turn off captions", re.IGNORECASE)
+_CAPTIONS_ON_RE = re.compile(r"Turn on (?:live )?captions", re.IGNORECASE)
+_CAPTIONS_OFF_RE = re.compile(r"Turn off (?:live )?captions", re.IGNORECASE)
 
 # The waiting room also has a "Leave call" button, so the admission probe alone reported ``inCall`` while the
 # bot still waited for the host. English only, like ``_DENIED_PROBE_JS``.
@@ -476,8 +476,17 @@ def _visible_join_here_too(page):
     return None
 
 
+def _normalize_caption_language(language: str) -> str:
+    """Translate common Turkish names and BCP 47 tags to Meet's English UI label."""
+    requested = " ".join(str(language or "").split())
+    if requested.casefold() in {"tr", "tr-tr", "turkish", "türkçe", "turkce"}:
+        return "Turkish (Turkey)"
+    return requested
+
+
 def _set_caption_language(page, language: str) -> bool:
     """Select Meet's per-participant caption language from its English settings panel."""
+    language = _normalize_caption_language(language)
     combo = page.get_by_role("combobox", name=re.compile(r"Meeting language", re.IGNORECASE)).first
     option = page.get_by_role("option", name=language, exact=True).first
     if not option.is_visible():
@@ -485,7 +494,8 @@ def _set_caption_language(page, language: str) -> bool:
             region = _visible(page.locator('[role="region"][aria-label*="aption" i]'))
             if region is not None:
                 _quiet(region.hover, timeout=1_000)
-            settings = _visible(page.get_by_role("button", name=re.compile(r"Open caption settings", re.IGNORECASE)))
+            settings = _visible(page.get_by_role(
+                "button", name=re.compile(r"Open caption settings|Captions and translation", re.IGNORECASE)))
             if settings is not None:
                 settings.click(timeout=2_000)
             else:

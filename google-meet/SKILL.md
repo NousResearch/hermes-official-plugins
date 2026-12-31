@@ -128,7 +128,7 @@ Run `hermes meet setup` to preflight local prereqs.
 | `audioBytesOut` / `lastAudioOutAt` | How much PCM the OpenAI session has produced. |
 | `lastBargeInAt` | Timestamp of the most recent `response.cancel` sent. |
 | `joinNoticeAt` / `joinNoticeError` | The configured join notice showed in the meeting chat / why it did not. Both null when none is set. |
-| `leaveReason` | `duration_expired`, `lobby_timeout`, `denied` (the host refused, or Google turned the guest away right after "Ask to join"), `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
+| `leaveReason` | `duration_expired`, `lobby_timeout`, `denied` (the host refused, or Google turned the guest away before or after "Ask to join"), `join_controls_unavailable` (no supported join action appeared and admission was not confirmed), `prejoin_prompt` (a dialog needs a human decision), `call_ended` (the call is over), `removed` (a participant removed the bot), `alone` (everyone else left 2 minutes ago), `page_closed`, or null. |
 | `error` | Last error (soft — bot may still be running). |
 
 ## Transcript location

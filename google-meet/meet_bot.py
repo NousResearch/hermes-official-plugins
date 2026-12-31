@@ -71,7 +71,8 @@ _STATUS_FIELDS = (
     ("lobbyWaiting", "lobby_waiting", False), ("joinAttemptedAt", "join_attempted_at", None),
     ("joinedAt", "joined_at", None), ("lastCaptionAt", "last_caption_at", None),
     ("transcriptLines", "transcript_lines", 0), ("transcriptPath", "transcript_path", None),
-    ("error", "error", None), ("exited", "exited", False), ("pid", None, None),
+    ("error", "error", None), ("preJoinPrompt", "prejoin_prompt", None),
+    ("exited", "exited", False), ("pid", None, None),
     # realtime telemetry
     ("realtime", "realtime", False), ("realtimeReady", "realtime_ready", False),
     ("realtimeDevice", "realtime_device", None), ("audioBytesOut", "audio_bytes_out", 0),
@@ -458,11 +459,41 @@ def _enable_captions(page) -> bool | None:
 
 
 def _dismiss_popups(page) -> None:
-    """Close Meet's hint bubbles ("Got it" / "Dismiss") that can sit on top of the join buttons."""
+    """Close exact known hints outside dialogs; never click a consent or other modal action."""
+    for role in ("alertdialog", "dialog"):
+        if _visible(page.get_by_role(role)) is not None:
+            return
     for label in ("Got it", "Dismiss"):
         for el in (_quiet(lambda: page.get_by_role("button", name=label, exact=True).all()) or []):
             if _quiet(el.is_visible):
                 _quiet(el.click, timeout=1_500)
+
+
+_CONSENT_PROMPT_RE = re.compile(r"\b(consent|record(?:ing)?|transcrib(?:e|ing)|capture|privacy|terms of use)\b", re.I)
+
+
+def _prejoin_prompt(page) -> Optional[dict[str, str]]:
+    """Describe an unresolved accessible dialog without clicking it or treating page text as trusted."""
+    for role in ("alertdialog", "dialog"):
+        locator = page.get_by_role(role)
+        dialog = _visible(locator) or _quiet(lambda: next((el for el in locator.all() if el.is_visible()), None))
+        if dialog is None:
+            continue
+        # Meet can expose the actual pre-join controls inside a dialog. Let the existing
+        # explicit Join now / Ask to join / Join here too path handle those controls.
+        has_join_action = False
+        for label in ("Join now", "Ask to join", "Join here too"):
+            scoped = _quiet(lambda: dialog.get_by_role("button", name=label, exact=False))
+            if scoped is not None and _visible(scoped) is not None:
+                has_join_action = True
+                break
+        if has_join_action:
+            continue
+        text = " ".join((_quiet(dialog.inner_text) or "").split())[:1_200]
+        if text:
+            category = "consent" if _CONSENT_PROMPT_RE.search(text) else "unknown"
+            return {"category": category, "text": text}
+    return None
 
 
 def _visible_join_here_too(page):
@@ -561,6 +592,11 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
     *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
     deadline = time.time() + timeout
     while True:
+        prompt = _prejoin_prompt(page)
+        if prompt is not None:
+            state.set(prejoin_prompt=prompt, error="Meet is waiting for a dialog decision; no dialog action was taken",
+                      leave_reason="prejoin_prompt")
+            return
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
@@ -634,6 +670,13 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if deadline and now > deadline:
             state.set(leave_reason="duration_expired")
             return
+        if not state.in_call:
+            prompt = _prejoin_prompt(page)
+            if prompt is not None:
+                state.set(prejoin_prompt=prompt,
+                          error="Meet is waiting for a dialog decision; no dialog action was taken",
+                          leave_reason="prejoin_prompt")
+                return
         if state.in_call and (now - last_presence_check) > 3.0:
             last_presence_check = now
             out = _out_of_call(page)
@@ -793,6 +836,11 @@ def run_bot() -> int:
                 exit_details["error"] = f"navigate failed: {e}"
                 return 4
             _join(page, cfg, state, keep_mic=rt["enabled"])
+            if state.leave_reason == "prejoin_prompt":
+                _quiet(context.close)
+                _quiet(browser.close)
+                _teardown_realtime(rt)
+                return 5
             if not cfg.caption_language:
                 _install_caption_observer(page, state)
             # in_call stays False until admission is confirmed by the drain loop.

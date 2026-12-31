@@ -1159,6 +1159,110 @@ def test_join_here_too_is_clicked_after_the_hint_covering_it_is_closed(tmp_path)
     assert page.joined
 
 
+@pytest.mark.parametrize(("prompt_text", "category"), [
+    ("This meeting will be recorded. Click Continue to give consent.", "consent"),
+    ("Please ask the organizer to change a setting.", "unknown"),
+])
+def test_blocking_prejoin_dialog_is_reported_without_accepting(tmp_path, prompt_text, category):
+    """Accessible Meet dialogs are reported; the join bot never clicks through an unknown decision."""
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _Dialog:
+        first = property(lambda self: self)
+        def __init__(self): self.clicked = False
+        def count(self): return 1
+        def all(self): return [self]
+        def is_visible(self): return True
+        def inner_text(self): return prompt_text
+        def click(self, **_kwargs): self.clicked = True
+
+    class _Page:
+        def __init__(self): self.dialog = _Dialog()
+        def get_by_role(self, role, name=None, exact=False):
+            return self.dialog if role == "dialog" else _Toggle(self, lambda: False, name)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+
+    page = _Page()
+    state = _BotState(tmp_path / f"prompt-{category}", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
+    assert state.leave_reason == "prejoin_prompt"
+    assert state.prejoin_prompt == {"category": category, "text": prompt_text}
+    assert "no dialog action was taken" in state.error
+    assert page.dialog.clicked is False
+
+
+def test_join_action_inside_dialog_is_not_classified_as_a_blocker(tmp_path):
+    """A Meet dialog containing the supported Join now action goes through the regular join path."""
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join, _prejoin_prompt
+
+    class _Element:
+        first = property(lambda self: self)
+        def __init__(self, page, label, visible=True): self.page, self.label, self.visible = page, label, visible
+        def count(self): return int(self.visible)
+        def is_visible(self): return self.visible
+        def all(self): return [self] if self.visible else []
+        def click(self, **_kwargs): self.page.clicked.append(self.label)
+        def inner_text(self): return "Join this call"
+
+    class _Dialog(_Element):
+        def get_by_role(self, role, name=None, exact=False):
+            return _Element(self.page, name, role == "button" and name == "Join now")
+
+    class _Page:
+        def __init__(self): self.clicked = []
+        def get_by_role(self, role, name=None, exact=False):
+            if role == "dialog": return _Dialog(self, "dialog")
+            return _Element(self, name, role == "button" and name == "Join now")
+        def locator(self, selector): return _Element(self, selector, False)
+
+    page = _Page()
+    assert _prejoin_prompt(page) is None
+    state = _BotState(tmp_path / "join-dialog", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
+    assert page.clicked == ["Join now"]
+    assert state.leave_reason is None
+
+
+def test_dialog_after_join_click_stops_the_lobby_wait(tmp_path):
+    """A consent dialog that arrives after Join now is surfaced instead of a generic lobby timeout."""
+    from google_meet_plugin.meet_bot import _BotState, _drain_loop
+
+    class _Dialog:
+        first = property(lambda self: self)
+        def count(self): return 1
+        def all(self): return [self]
+        def is_visible(self): return True
+        def inner_text(self): return "Recording is on. The host requires participant consent."
+
+    class _Page:
+        def __init__(self): self.dialog = _Dialog()
+        def get_by_role(self, role, name=None, exact=False):
+            return self.dialog if role == "dialog" else _Toggle(self, lambda: False, name)
+
+    state = _BotState(tmp_path / "after-click", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    _drain_loop(_Page(), SimpleNamespace(duration_s=0, lobby_timeout=300, caption_language="", guest_name="Bot",
+                                         join_notice=""), state, {"session": None, "enabled": False}, {"stop": False})
+    assert state.leave_reason == "prejoin_prompt"
+    assert state.prejoin_prompt["category"] == "consent"
+
+
+def test_known_hint_label_inside_dialog_is_not_dismissed_automatically():
+    from google_meet_plugin.meet_bot import _dismiss_popups
+
+    class _Dialog:
+        first = property(lambda self: self)
+        def count(self): return 1
+        def is_visible(self): return True
+    class _Page:
+        def __init__(self): self.clicked = []
+        def get_by_role(self, role, name=None, exact=False):
+            if role == "dialog": return _Dialog()
+            return _Toggle(self, lambda: role == "button" and name == "Got it", name)
+    page = _Page()
+    _dismiss_popups(page)
+    assert page.clicked == []
+
+
 def test_join_ignores_other_ways_to_join_without_switch_here(tmp_path):
     """Normal pre-join screens also offer 'Other ways to join'; only expand it when 'Switch here' is present."""
     import time

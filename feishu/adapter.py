@@ -1537,6 +1537,37 @@ class _RequestsWithEndpointTimeout:
         return getattr(self._real, name)
 
 
+class _CardFrameClient:
+    """The SDK client while it handles one ``card`` frame: the answer goes out with its ``card`` type back."""
+
+    def __init__(self, client: Any, frame: Any, type_header: Any) -> None:
+        self._client, self._frame, self._type_header = client, frame, type_header
+
+    async def _write_message(self, _data: bytes) -> None:
+        self._type_header.value = "card"
+        await self._client._write_message(self._frame.SerializeToString())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+def _dispatch_card_frames(handle_data_frame: Any) -> Any:
+    """Card clicks can arrive in a ``card`` frame, which the SDK drops without an answer.
+
+    Its payload is the one an ``event`` frame carries and the SDK routes on the payload, so the stock
+    handler gets it as an ``event``.
+    """
+    async def _handle_data_frame(self: Any, frame: Any) -> None:
+        type_header = next((h for h in frame.headers if h.key == "type"), None)
+        if type_header is None or type_header.value != "card":
+            await handle_data_frame(self, frame)
+            return
+        type_header.value = "event"
+        await handle_data_frame(_CardFrameClient(self, frame, type_header), frame)
+
+    return _handle_data_frame
+
+
 def _install_lark_ws_isolation(ws_client_module: Any) -> None:
     """Install the SDK-local, thread-dispatching shims once per process."""
     global _WS_ISOLATION_INSTALLED
@@ -1613,6 +1644,9 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
                 asyncio.get_running_loop().stop()
 
         ws_client_module.Client._receive_message_loop = _receive_message_loop_exit_notify
+        original_handle_data_frame = getattr(ws_client_module.Client, "_handle_data_frame", None)
+        if original_handle_data_frame is not None:
+            ws_client_module.Client._handle_data_frame = _dispatch_card_frames(original_handle_data_frame)
         _WS_ISOLATION_INSTALLED = True
 
 

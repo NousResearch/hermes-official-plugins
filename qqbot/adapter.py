@@ -246,6 +246,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Mention mode replies only when @-ed. Always mode needs the QQ console
         # permission that actually delivers GROUP_MESSAGE_CREATE.
         self._group_require_mention = config_flag(extra.get("group_require_mention"), True)
+        self._blocked_groups_logged: set[str] = set()
         self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
         self._group_mode_runtime_overrides: dict[str, bool] = {}
         self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
@@ -1101,7 +1102,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
-        if not group_openid or not self._is_group_allowed(group_openid, member):
+        if not group_openid:
+            return
+        if not self._is_group_allowed(group_openid, member):
+            if group_openid not in self._blocked_groups_logged and len(self._blocked_groups_logged) < 500:
+                self._blocked_groups_logged.add(group_openid)
+                logger.warning(
+                    "[%s] Ignoring all messages in group %s: group_policy is %r and does not admit it. Allow it with "
+                    "group_policy: allowlist and group_allow_from", self._log_tag, group_openid, self._group_policy)
             return
         # Full-push mode delivers other bots' messages, and this bot's own replies, as
         # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.

@@ -257,3 +257,15 @@ async def test_at_without_mentions_is_matched_against_the_bots_own_openid(bot_st
         adapter._api_request.assert_awaited_once_with("GET", "/v2/groups/g1/bot_state")
         await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("what?", msg_id="3"))
     assert [call.args[0].text for call in adapter.handle_message.await_args_list] == answered
+
+
+@pytest.mark.asyncio
+async def test_a_group_the_policy_blocks_is_named_in_the_log_once(caplog):
+    """hermes-agent#43610: the default policy admits no group, and said nothing about it."""
+    adapter = _adapter(group_policy="pairing")
+    with caplog.at_level("WARNING"):
+        for msg_id in ("1", "2"):
+            await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("hi", msg_id=msg_id))
+    adapter.handle_message.assert_not_awaited()
+    (line,) = [r.getMessage() for r in caplog.records if "g1" in r.getMessage()]
+    assert "group_policy" in line

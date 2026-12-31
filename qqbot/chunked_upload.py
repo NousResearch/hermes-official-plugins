@@ -130,7 +130,7 @@ class ChunkedUploader:
     """Run the prepare → PUT parts → complete sequence. ``api_request`` is the adapter's
     bound ``_api_request(method, path, body=..., timeout=...)`` (injected to avoid a
     circular import; must raise RuntimeError with the biz_code in the message);
-    ``http_put`` is ``(url, data, headers) -> httpx-like response`` for COS PUTs."""
+    ``http_put`` is ``(url, data, headers, timeout) -> httpx-like response`` for COS PUTs."""
 
     def __init__(self, api_request: Callable[..., Awaitable[dict[str, Any]]],
                  http_put: Callable[..., Awaitable[Any]], log_tag: str = "QQBot") -> None:
@@ -226,7 +226,8 @@ class ChunkedUploader:
         """PUT part data to a pre-signed COS URL with retry."""
 
         async def _attempt() -> None:
-            resp = await asyncio.wait_for(self._http_put(url, data=data, headers={"Content-Length": str(len(data))}),
+            resp = await asyncio.wait_for(self._http_put(url, data=data, headers={"Content-Length": str(len(data))},
+                                                         timeout=_PART_UPLOAD_TIMEOUT),
                                           timeout=_PART_UPLOAD_TIMEOUT)
             status = getattr(resp, "status_code", 0)
             if 200 <= status < 300:

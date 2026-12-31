@@ -760,7 +760,7 @@ class TestChunkedUploaderFlow:
             status_code = 200
             text = ""
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             put_calls.append((url, len(data), headers))
             return _FakeResp()
 
@@ -792,6 +792,32 @@ class TestChunkedUploaderFlow:
         assert api_calls[3][2] == {"upload_id": "uid-xyz"}
 
     @pytest.mark.asyncio
+    async def test_slow_part_outlasts_the_http_clients_own_timeout(self, tmp_path):
+        """hermes-agent#157706: the shared client's limit, not the one for a part, ended slow uploads."""
+        import httpx
+        from aiohttp import web
+        from qqbot_plugin.chunked_upload import ChunkedUploader
+
+        async def slow_storage(request):
+            await request.read()
+            await asyncio.sleep(0.3)
+            return web.Response()
+
+        app = web.Application()
+        app.router.add_put("/part", slow_storage)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            async with httpx.AsyncClient(timeout=0.05) as client:
+                uploader = ChunkedUploader(api_request=mock.AsyncMock(), http_put=client.put)
+                url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/part"
+                await uploader._put_to_presigned_url(url, b"x", 1, 1)
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
     async def test_group_paths(self, tmp_path):
         """Group uploads hit /v2/groups/... instead of /v2/users/..."""
         from qqbot_plugin.chunked_upload import ChunkedUploader
@@ -817,7 +843,7 @@ class TestChunkedUploaderFlow:
             status_code = 200
             text = ""
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             return _R()
 
         u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
@@ -847,7 +873,7 @@ class TestChunkedUploaderFlow:
                 raise RuntimeError("QQ Bot API error [400] biz_code=850031 file exceeds size limit")
             return {}
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             raise AssertionError("no PUT should happen after prepare rejects")
 
         u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")

@@ -65,7 +65,7 @@ from .constants import (
     CONNECT_TIMEOUT_SECONDS, OPEN_GATEWAY_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     MAX_DEAD_RESUMES, DEAD_RESUME_WINDOW_SECONDS,
-    TRANSPORT_HEARTBEAT_SECONDS,
+    TRANSPORT_HEARTBEAT_SECONDS, RETIRED_HTTP_CLIENT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
     SLEEP_RESUME_THRESHOLD_SECONDS)
@@ -253,6 +253,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._http_client: Optional[httpx.AsyncClient] = None
+        self._retired_http_clients: list[tuple[float, httpx.AsyncClient]] = []  # (replaced at, client)
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
@@ -360,7 +361,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._http_client:
             await self._http_client.aclose()
             self._http_client = None
+        await self._close_retired_http_clients(0)
         self._fail_pending("Disconnected")
+
+    def _replace_http_client(self) -> None:
+        """Start the next reconnect with a new client: one with a broken connection pool fails every request."""
+        if self._http_client:
+            self._retired_http_clients.append((time.monotonic(), self._http_client))
+            self._http_client = platform_http_client()
+
+    async def _close_retired_http_clients(self, older_than: float) -> None:
+        cutoff = time.monotonic() - older_than
+        while self._retired_http_clients and self._retired_http_clients[0][0] <= cutoff:
+            with contextlib.suppress(Exception):
+                await self._retired_http_clients.pop(0)[1].aclose()
 
     # ── Token management ──
 
@@ -568,6 +582,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         self._heartbeat_interval = 30.0  # reset until Hello
         self._last_ack_at = None
+        await self._close_retired_http_clients(RETIRED_HTTP_CLIENT_SECONDS)
         try:
             await asyncio.wait_for(self._open_gateway_ws(), OPEN_GATEWAY_TIMEOUT_SECONDS)
             self._mark_connected()
@@ -575,10 +590,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return True
         except TimeoutError:
             logger.warning("[%s] Reconnect failed: timed out (limit %.0fs)", self._log_tag, OPEN_GATEWAY_TIMEOUT_SECONDS)
-            return False
         except Exception as exc:
             logger.warning("[%s] Reconnect failed: %s", self._log_tag, describe_connect_proxy_error(exc, _ws_proxy()) or exc)
-            return False
+        self._replace_http_client()
+        return False
 
     async def _read_events(self) -> None:
         if not self._ws:

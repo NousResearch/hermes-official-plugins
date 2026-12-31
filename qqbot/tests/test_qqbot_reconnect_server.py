@@ -120,3 +120,18 @@ async def test_session_that_delivers_missed_messages_is_kept(qq, monkeypatch):
             while qq.resume < 6:
                 await asyncio.sleep(0.01)
         assert qq.identify == 1
+
+
+async def test_broken_http_client_is_replaced_for_the_next_reconnect(qq, monkeypatch):
+    """hermes-agent#148731. The old client is not closed: a send or an upload may still be using it."""
+    async with _connected(qq) as adapter:
+        broken = adapter._http_client
+        monkeypatch.setattr(broken, "get", _refuse)
+        assert await adapter._reconnect(0) is False
+        assert await adapter._reconnect(0) is True
+        assert not broken.is_closed
+    assert broken.is_closed
+
+
+async def _refuse(*_args, **_kwargs):
+    raise httpx.ConnectError("All connection attempts failed")

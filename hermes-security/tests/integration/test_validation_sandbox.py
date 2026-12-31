@@ -195,3 +195,58 @@ def test_kill_ignores_a_group_that_is_already_gone(monkeypatch):
             raise exc
         monkeypatch.setattr(runner.os, 'killpg', killpg)
         runner._kill(type('P', (), {'pid': 12345})())
+
+
+def test_unindexed_failed_command_makes_receipt_inconclusive(tmp_path):
+    target = tmp_path / 'source'; target.mkdir()
+    p = local_plan([[sys.executable, '-c', 'print("VULN-MARKER")'],
+                    [sys.executable, '-c', 'print("SAFE")'],
+                    [sys.executable, '-c', 'import sys; sys.exit(17)']])
+    r = run_local(p, target=target, workdir_parent=tmp_path)
+    assert r['positive']['matched'] is True and r['negative']['matched'] is False
+    assert r['status'] == 'inconclusive'
+    assert any('operation index 2' in note and 'status 17' in note and 'unaccounted' in note
+               for note in r['notes']), r['notes']
+
+
+def test_unindexed_successful_setup_keeps_passed_control_receipt(tmp_path):
+    target = tmp_path / 'source'; target.mkdir()
+    p = local_plan([[sys.executable, '-c', 'print("VULN-MARKER")'],
+                    [sys.executable, '-c', 'print("SAFE")'],
+                    [sys.executable, '-c', 'print("setup")']])
+    r = run_local(p, target=target, workdir_parent=tmp_path)
+    assert r['status'] == 'passed' and not any('unaccounted' in note for note in r['notes'])
+
+
+def test_unindexed_timeout_or_truncation_is_inconclusive():
+    from hermes_security.validation.runner import _observations
+    good = {'output': 'VULN-MARKER', 'complete': True, 'exitCode': 0, 'timeout': False, 'truncated': False}
+    safe = {'output': 'SAFE', 'complete': True, 'exitCode': 0, 'timeout': False, 'truncated': False}
+    bad_cases = [
+        {'output': '', 'complete': False, 'exitCode': None, 'timeout': True, 'truncated': False},
+        {'output': '', 'complete': False, 'exitCode': 0, 'timeout': False, 'truncated': True},
+    ]
+    for bad in bad_cases:
+        notes = []
+        _, _, status = _observations([good, safe, bad], 0, 1, 'VULN-MARKER', notes)
+        assert status == 'inconclusive'
+        assert notes and 'operation index 2' in notes[0]
+        assert ('timeout' if bad['timeout'] else 'truncated') in notes[0]
+
+
+def test_http_unindexed_failure_prevents_passed_receipt(servers):
+    main, other, hits = servers
+    origin = f'http://127.0.0.1:{main.server_port}'
+    store = Store()
+    grant = mint_grant(store, 'scan', origins=[origin], actions=['http-probe'],
+                       expires_in_s=60, max_requests=3)
+    plan = {'scanId': 'scan', 'candidateId': 'c', 'level': 'active-authorized', 'kind': 'http-probe',
+            'requests': [{'url': origin + '/positive'}, {'url': origin + '/negative'},
+                         {'url': origin + '/redirect'}],
+            'positiveControl': {'requestIndex': 0, 'expectedMarker': 'VULN-MARKER'},
+            'negativeControl': {'requestIndex': 1}, 'cleanup': {'strategy': 'none-needed'}}
+    receipt = run_http(plan, grant=grant, store=store)
+    assert receipt['positive']['matched'] is True and receipt['negative']['matched'] is False
+    assert receipt['status'] == 'inconclusive'
+    assert any('operation index 2' in note and 'status 302' in note for note in receipt['notes'])
+    assert not any(port == other.server_port for port, _path in hits)

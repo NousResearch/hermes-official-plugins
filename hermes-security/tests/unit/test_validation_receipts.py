@@ -10,8 +10,9 @@ from hermes_security.errors import ValidationError, PolicyDenied
 def test_static_and_transitions():
     r=static_receipt({'candidateId':'c'},checks={k:{'checked':True,'notes':'reviewed'} for k in ['source','control','sink','boundary','counterevidence']})
     assert r['status']=='NOT_RUN' and next_evidence_state('candidate',r)=='source_supported'
-    for state in ['candidate','source_supported','runtime_confirmed','rejected','inconclusive']:
+    for state in ['candidate','source_supported','rejected','inconclusive']:
         assert next_evidence_state(state,r)!='runtime_confirmed'
+    assert next_evidence_state('runtime_confirmed',r)=='runtime_confirmed'
     with pytest.raises(ValidationError): static_receipt({},checks={})
     r['status']='passed'
     with pytest.raises(ValidationError): validate_receipt(r)
@@ -19,6 +20,11 @@ def test_static_and_transitions():
 def test_runtime_receipt():
     r=build_receipt({'candidateId':'c','level':'local-safe','kind':'local-command'},status='passed',positive={'ran':True,'complete':True,'matched':True},negative={'ran':True,'complete':True,'matched':False},output='token=top-secret')
     assert 'top-secret' not in str(r) and next_evidence_state('candidate',r)=='runtime_confirmed'
+    assert next_evidence_state('runtime_confirmed',r)=='runtime_confirmed'
+    inconclusive = build_receipt({'candidateId':'c','level':'local-safe','kind':'local-command'}, status='inconclusive',
+                                 positive={'ran':True,'complete':True,'matched':False},
+                                 negative={'ran':True,'complete':True,'matched':False})
+    assert next_evidence_state('runtime_confirmed',inconclusive)=='inconclusive'
     r['negative']['ran']=False
     with pytest.raises(ValidationError): validate_receipt(r)
     assert 'value' not in redact_output('password=value')

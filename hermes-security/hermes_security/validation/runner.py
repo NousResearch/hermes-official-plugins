@@ -21,8 +21,9 @@ import time
 import urllib.error
 import urllib.request
 from ..canonical import utcnow
-from ..errors import PolicyDenied, NotFound
+from ..errors import PolicyDenied, NotFound, TargetError
 from ..fsutil import is_link
+from ..target import build_inventory, snapshot_digest
 from .policy import check_plan, normalize_origin
 from .plans import execution_limits, control_spec
 from .receipts import build_receipt
@@ -159,14 +160,28 @@ def _command_nt(argv,cwd,timeout,cap):
     return {'output':bytes(data[:cap]).decode('utf-8','replace'),'exitCode':proc.returncode,
             'timeout':timed,'truncated':truncated,'complete':not timed and not truncated and proc.returncode==0}
 
-def _observations(results,pi,ni,marker):
+def _observations(results,pi,ni,marker,notes=None):
     controls=[]
     for i in (pi,ni):
         r=results[i]
         controls.append({'ran':True,'matched':marker in r['output'],'complete':r['complete'],
                          **{k:v for k,v in r.items() if k not in {'output','complete'}}})
     p,n=controls
-    status='inconclusive' if not p['complete'] or not n['complete'] else ('passed' if p['matched'] and not n['matched'] else 'failed')
+    unaccounted=[]
+    for index,result in enumerate(results):
+        if index in (pi,ni) or result.get('complete') is True:
+            continue
+        reasons=[]
+        if result.get('timeout'): reasons.append('timeout')
+        if result.get('truncated'): reasons.append('truncated')
+        if not reasons: reasons.append('failed')
+        status=result.get('exitCode') if 'exitCode' in result else result.get('statusCode')
+        detail=f'operation index {index}: ' + '/'.join(reasons)
+        if status is not None: detail+=f', status {status}'
+        unaccounted.append(detail)
+    if unaccounted and notes is not None:
+        notes.append('unaccounted operations incomplete (' + '; '.join(unaccounted) + '); validation inconclusive')
+    status='inconclusive' if unaccounted or not p['complete'] or not n['complete'] else ('passed' if p['matched'] and not n['matched'] else 'failed')
     return p,n,status
 
 def _copy_target(root,copy):
@@ -217,7 +232,30 @@ def _walk_links(top):
         for name in files:
             if is_link(Path(directory)/name): yield Path(directory)/name
 
-def run_local(plan, *, target, workdir_parent, grant=None):
+def _verify_snapshot_copy(target, copy, expected, expected_files=None):
+    """Refuse a disposable copy whose reviewed files differ from the accepted scan snapshot.
+
+    Only files recorded in the scan snapshot are compared: a new file added after
+    the scan started is out of scope (the same rule as target.changed_files).
+    """
+    if not isinstance(target,dict) or not isinstance(expected,str) or not expected.startswith('sha256:'):
+        raise PolicyDenied('local validation requires an accepted snapshot identity')
+    copied_target={**target,'root':str(copy)}
+    try:
+        copied=build_inventory(copied_target,with_signals=False)
+        if expected_files is not None:
+            expected_map={f['path']: f['sha256'] for f in expected_files}
+            actual_map={f['path']: f['sha256'] for f in copied['files'] if f['path'] in expected_map}
+            if actual_map != expected_map:
+                raise PolicyDenied('validation copy does not match the accepted snapshot')
+            return
+        actual=snapshot_digest(copied,copied_target)
+    except (TargetError,OSError,ValueError) as exc:
+        raise PolicyDenied('validation copy could not be verified against the accepted snapshot') from exc
+    if actual != expected:
+        raise PolicyDenied('validation copy does not match the accepted snapshot')
+
+def run_local(plan, *, target, workdir_parent, grant=None, expected_snapshot_digest=None, expected_snapshot_files=None):
     """Run argv in a fresh copy. Caller must establish explicit user opt-in."""
     check_plan(plan,grant=grant,safety_level=plan.get('level','static'),now=utcnow())
     if plan.get('kind')!='local-command': raise PolicyDenied('run_local requires local-command')
@@ -234,6 +272,11 @@ def run_local(plan, *, target, workdir_parent, grant=None):
             try: resolved=list(_link_destinations(path))
             except (OSError,RuntimeError) as exc: raise PolicyDenied('invalid copied symlink') from exc
             if not all(r.is_relative_to(copy) for r in resolved): raise PolicyDenied('copied symlink points outside disposable copy')
+        # Production passes the scan target metadata and its accepted digest. Direct
+        # trusted library callers using a plain path retain the historical contract.
+        if expected_snapshot_digest is not None or isinstance(target,dict):
+            _verify_snapshot_copy(target,copy,expected_snapshot_digest,expected_snapshot_files)
+            notes.append('snapshot verified: disposable copy matches the accepted digest')
         isolated=network_isolation_available()
         notes.append('network isolation: unshare -rn' if isolated else 'network isolation: best-effort')
         notes.append('Disposable copy is not filesystem isolation; only explicitly requested trusted harnesses may run.')
@@ -245,7 +288,7 @@ def run_local(plan, *, target, workdir_parent, grant=None):
         try: shutil.rmtree(scratch)
         except OSError: pass
         cleanup={'done':not scratch.exists(),'detail':'disposable copy removed' if not scratch.exists() else 'disposable copy cleanup failed'}
-    positive,negative,status=_observations(results,pi,ni,marker)
+    positive,negative,status=_observations(results,pi,ni,marker,notes)
     if not cleanup['done']: status='inconclusive'
     return build_receipt(plan,status=status,positive=positive,negative=negative,started_at=started,cleanup=cleanup,
                          output='\n'.join(r['output'] for r in results),notes=notes)
@@ -307,7 +350,7 @@ def run_http(plan, *, grant, store=None):
                 results.append({'output':data[:cap].decode('utf-8','replace'),'complete':not truncated and not 300<=code<400,'statusCode':code,'truncated':truncated})
             except (OSError,urllib.error.URLError,ValueError):
                 results.append({'output':'HTTP request failed','complete':False,'statusCode':None,'truncated':False})
-        positive,negative,status=_observations(results,pi,ni,marker)
+        positive,negative,status=_observations(results,pi,ni,marker,notes)
         return build_receipt(plan,status=status,positive=positive,negative=negative,started_at=started,
                              cleanup={'done':True,'detail':'response handles closed; only declared synthetic non-destructive probes'},
                              output='\n'.join(r['output'] for r in results),notes=notes)

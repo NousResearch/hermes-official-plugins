@@ -15,7 +15,7 @@ HELP = """/security status
 /security authorize-validation <scanId> <origin>   let the scan test your running app (1 hour, 200 requests)
 /security revoke <grantId>                          stop app testing
 /security help
-To scan, just ask: "scan this repo for security issues" (add "and run tests to confirm" to allow tests)."""
+To scan, just ask: "scan this repo for security issues". To run tests to confirm findings, enable "Run tests to confirm findings" in Desktop or use the CLI option when starting the scan."""
 
 
 class UsageError(ValidationError):

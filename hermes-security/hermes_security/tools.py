@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Callable
 
-from .errors import SecurityError, ValidationError
+from .errors import SecurityError, ValidationError, PolicyDenied
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +14,9 @@ MAX_INPUT_BYTES = 2 * 1024 * 1024
 
 
 _METHODS = {"start": "start_scan", "get": "get_scan"}
+_AGENT_FORBIDDEN_START_OPTIONS = frozenset({
+    "allow_tests", "allowLocalValidation", "safety_level", "user_authorized", "authorization_source",
+})
 
 
 def export_document(result):
@@ -82,6 +85,11 @@ def run_tool(suffix: str, args: dict, get_service: Callable, session_id: str = "
         if len(encoded) > MAX_INPUT_BYTES:
             raise ValidationError("Arguments exceed the 2 MiB limit")
         opts = dict(args)
+        if suffix == "start":
+            # Defense in depth: even if a schema ever exposes these options again, an
+            # agent tool can never turn on runtime execution or assert authority provenance.
+            if _AGENT_FORBIDDEN_START_OPTIONS & opts.keys():
+                raise PolicyDenied("runtime testing requires user authorization outside agent tools")
         if suffix == "record_validations":
             opts["user_authorized"] = False
         service = get_service()

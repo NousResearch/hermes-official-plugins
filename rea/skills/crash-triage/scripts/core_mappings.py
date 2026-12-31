@@ -188,9 +188,21 @@ def nt_file_mappings(core, core_path):
             continue
         for ntype, _name, desc, descsz in notes(data, ph["offset"], ph["offset"] + ph["filesz"]):
             if ntype == NT_FILE:
-                count, page_size = struct.unpack_from("<QQ", data, desc)
-                entries = [struct.unpack_from("<QQQ", data, desc + 16 + 24 * i) for i in range(count)]
+                if descsz < 16:
+                    sys.exit(f"{core_path}: invalid NT_FILE header")
+                try:
+                    count, page_size = struct.unpack_from("<QQ", data, desc)
+                except struct.error:
+                    sys.exit(f"{core_path}: invalid NT_FILE header")
+                if count > (descsz - 16) // 24:
+                    sys.exit(f"{core_path}: invalid NT_FILE entry count for descriptor size")
                 names = bytes(data[desc + 16 + 24 * count: desc + descsz]).split(b"\0")
+                if len(names) < count or any(not names[i] for i in range(count)):
+                    sys.exit(f"{core_path}: invalid NT_FILE name table")
+                try:
+                    entries = [struct.unpack_from("<QQQ", data, desc + 16 + 24 * i) for i in range(count)]
+                except struct.error:
+                    sys.exit(f"{core_path}: truncated NT_FILE entry table")
                 return [{"start": s, "end": e, "file_offset": o * page_size,
                          "path": names[i].decode("utf-8", "replace")}
                         for i, (s, e, o) in enumerate(entries)]

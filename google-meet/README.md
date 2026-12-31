@@ -57,7 +57,7 @@ Without v2: the "realtime" path is skipped; transcribe runs alone.
 | `meet_bot.py` | Playwright bot subprocess (standalone; `process_manager` spawns it with the plugin directory mounted as a package) |
 | `process_manager.py` | local bot lifecycle + `enqueue_say` |
 | `tools.py` | agent-facing tools + node-routing helper |
-| `cli.py` | `hermes meet setup / auth / join / status / transcript / say / stop / node ...` |
+| `cli.py` | `hermes meet setup / auth / join / status / transcript / transcript-api / say / stop / node ...` |
 | `audio_bridge.py` | v2: PulseAudio null-sink (Linux) + BlackHole probe (macOS) |
 | `realtime/openai_client.py` | v2: `RealtimeSession` + `RealtimeSpeaker` (file-queue → OpenAI Realtime WS → PCM) |
 | `node/protocol.py` | v3: message envelope + validation |
@@ -134,11 +134,37 @@ Read off the code at this commit (paths are in this directory):
 |---|---|---|
 | The Meet URL, the guest name, the join notice if you set one, and the bot's camera and microphone | Google Meet (meet.google.com), through Playwright's Chromium. The bot turns Chromium's fake camera off before joining and again once admitted, and in transcribe mode the fake microphone too, so the call sees no video and hears nothing; in realtime mode the microphone is the virtual device carrying the agent's speech | `meet_bot.py` `run_bot` (launch, `page.goto`, fake-device flags), `_join`, `_mute_local_av`, `_ensure_mic_on` |
 | Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. `hermes meet join` on the CLI uses them automatically; the agent's `meet_join` tool joins as a guest by default and passes the local auth file path only when opted in with `use_saved_auth=true` (rejected for remote nodes; file contents are never sent to the model) | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (`use_saved_auth`) |
+| Official Meet transcript | The selected Google Meet conference record is queried over HTTPS using a short-lived OAuth bearer token held in `HERMES_MEET_REST_ACCESS_TOKEN`. The returned transcript text goes to the configured model provider only when the agent calls `meet_transcript` with `source='official'`; the CLI prints it to the local terminal. This path does not write transcript content or the token to disk | `official_transcript.py`, `tools.py` `handle_meet_transcript`, `cli.py` `_cmd_transcript_api` |
 | Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
 | Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
 | Meeting audio | Never sent to OpenAI or anywhere else by the plugin: no audio is read from the call. Barge-in sends only `response.cancel`, triggered by a caption | `realtime/openai_client.py` `cancel_response` |
 | Remote node mode: requests (Meet URL, guest name, duration, `meet_say` text) and replies (status, transcript lines) | The node you approved, over a plain WebSocket (`ws://`, no TLS built in) with the shared token in every request. The node then does all of the above from its own machine | `node/client.py`, `node/protocol.py`, `node/server.py` |
 | Installation | `hermes meet install` downloads Chromium through Hermes and, with `--realtime`, asks before running `apt-get` or `brew` for audio tools | `cli.py` `_cmd_install` |
+
+## Official Meet transcript
+
+The official transcript reader uses the Google Meet REST API for a meeting record
+that you explicitly identify. It does not search your calendar or infer a meeting
+from its join URL. Google only exposes transcript artifacts when transcription was
+configured for that conference; transcript entries are retained for a limited
+period (30 days after the conference ends, according to the Meet API documentation).
+
+Provide an OAuth access token in the process environment with the
+`https://www.googleapis.com/auth/meetings.space.readonly` scope. The plugin does not
+perform OAuth consent or save this token:
+
+```bash
+export HERMES_MEET_REST_ACCESS_TOKEN='<short-lived OAuth access token>'
+hermes meet transcript-api --conference-record '<conference-record-id>'
+hermes meet transcript-api --conference-record '<conference-record-id>' --transcript '<transcript-id>' --last 20
+```
+
+An agent can request the same data by calling `meet_transcript` with
+`source='official'`, `conference_record='<conference-record-id>'`, and optionally
+`transcript_id` or `last`. The exact conference record ID is required; the usual
+`meet.google.com` meeting code is not a substitute. Official transcript access is
+local only and cannot be routed through a remote Meet node. Returned text is sent
+to the configured model provider when read as tool output.
 
 ## Caption language
 
@@ -216,3 +242,15 @@ in the call either way and never posts the message twice.
 - **Windows** — audio bridging isn't tested; `register()` no-ops on Windows.
 - **System audio input switching on macOS** — user responsibility, not the bot's.
 - **Meeting-audio ingestion into Realtime** — input is caption-derived; true bidirectional audio is a separate feature.
+
+### Read the Google Docs transcript locally
+
+With permission to read the completed Google Meet transcript, download its Google Doc as
+plain text (UTF-8). Run `hermes meet transcript --google-doc-text meeting.txt` or add
+`--last 5` to print the last five nonempty conversation lines. The reader recognizes the
+English Attendees, Transcript and Meeting ended after markers and leaves the roster and
+footer out of its output. It rejects incomplete or ambiguous templates and files larger
+than 16 MiB. A manually edited document may contain inaccurate or untrusted text.
+
+This option reads only the selected file. It needs no OAuth token and makes no API calls.
+Use `transcript-api` with a scoped token to list entries directly from Google Meet.

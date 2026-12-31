@@ -1448,3 +1448,116 @@ def test_caption_error_not_reported_on_the_first_click_of_a_late_toggle(tmp_path
 
     assert seen[3] is None  # after the first click (poll 3), no "never confirmed" error yet
     assert state.captions_on is True and state.caption_error is None
+
+
+def test_official_transcript_reads_paginated_meet_api_entries(monkeypatch):
+    import urllib.parse
+    from unittest.mock import patch
+    from google_meet_plugin.official_transcript import read_official_transcript
+
+    calls = []
+    pages = [
+        {"transcripts": [{"name": "conferenceRecords/rec-1/transcripts/t-1", "startTime": "2026-01-01T10:00:00Z"}],
+         "nextPageToken": "next transcript page"},
+        {"transcripts": [{"name": "conferenceRecords/rec-1/transcripts/t-2", "startTime": "2026-01-01T11:00:00Z"}]},
+        {"transcriptEntries": [{"participant": "conferenceRecords/rec-1/participants/p-1",
+                                 "startTime": "2026-01-01T11:00:01Z", "text": "Older words."}],
+         "nextPageToken": "next entry page"},
+        {"transcriptEntries": [{"participant": "conferenceRecords/rec-1/participants/p-2",
+                                 "startTime": "2026-01-01T11:00:02Z", "text": "  Last   words.  "}]},
+    ]
+
+    class _Response:
+        def __init__(self, data): self.data = data
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+        def read(self, _limit): return json.dumps(self.data).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        assert timeout == 20
+        assert request.get_header("Authorization") == "Bearer secret-test-token"
+        return _Response(pages[len(calls) - 1])
+
+    monkeypatch.setenv("HERMES_MEET_REST_ACCESS_TOKEN", "secret-test-token")
+    with patch("google_meet_plugin.official_transcript.urllib.request.urlopen", fake_urlopen):
+        result = read_official_transcript("rec-1")
+
+    assert result["transcript"] == "conferenceRecords/rec-1/transcripts/t-2"
+    assert result["entry_count"] == 2
+    assert "p-1: Older words." in result["text"]
+    assert "p-2: Last words." in result["text"]
+    urls = [urllib.parse.urlparse(call.full_url) for call in calls]
+    assert len(urls) == 4
+    assert urllib.parse.parse_qs(urls[1].query)["pageToken"] == ["next transcript page"]
+    assert urllib.parse.parse_qs(urls[3].query)["pageToken"] == ["next entry page"]
+    assert "secret-test-token" not in result["text"]
+
+
+def test_official_transcript_last_and_explicit_selection(monkeypatch):
+    from unittest.mock import patch
+    from google_meet_plugin.official_transcript import read_official_transcript
+
+    payloads = [
+        {"transcripts": [{"name": "conferenceRecords/rec-2/transcripts/wanted", "startTime": "2026-01-01T10:00:00Z"},
+                          {"name": "conferenceRecords/rec-2/transcripts/newest", "startTime": "2026-01-01T11:00:00Z"}]},
+        {"transcriptEntries": [
+            {"participant": "participants/p-1", "startTime": "t1", "text": "first"},
+            {"participant": "participants/p-2", "startTime": "t2", "text": "last"},
+        ]},
+    ]
+
+    class _Response:
+        def __init__(self, data): self.data = data
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+        def read(self, _limit): return json.dumps(self.data).encode("utf-8")
+
+    monkeypatch.setenv("HERMES_MEET_REST_ACCESS_TOKEN", "test-token")
+    with patch("google_meet_plugin.official_transcript.urllib.request.urlopen",
+               side_effect=lambda *_args, **_kwargs: _Response(payloads.pop(0))):
+        result = read_official_transcript("rec-2", transcript_id="wanted", last=1)
+    assert result["transcript"].endswith("/wanted")
+    assert result["entry_count"] == 1
+    assert "last" in result["text"] and "first" not in result["text"]
+
+
+def test_official_transcript_requires_explicit_scoped_token_and_rejects_bad_ids(monkeypatch):
+    from google_meet_plugin.official_transcript import MeetRestError, read_official_transcript
+
+    monkeypatch.delenv("HERMES_MEET_REST_ACCESS_TOKEN", raising=False)
+    with pytest.raises(MeetRestError, match="HERMES_MEET_REST_ACCESS_TOKEN"):
+        read_official_transcript("rec-3")
+    with pytest.raises(MeetRestError, match="single Google Meet resource ID"):
+        read_official_transcript("rec-3/transcripts/other", access_token="test-token")
+    with pytest.raises(MeetRestError, match="positive integer"):
+        read_official_transcript("rec-3", last=0, access_token="test-token")
+
+
+def test_meet_transcript_tool_can_read_official_transcript_without_remote_routing(monkeypatch):
+    from unittest.mock import patch
+    from google_meet_plugin.official_transcript import read_official_transcript
+    from google_meet_plugin.tools import handle_meet_transcript
+
+    monkeypatch.setenv("HERMES_MEET_REST_ACCESS_TOKEN", "test-token")
+    with patch("google_meet_plugin.official_transcript.read_official_transcript", return_value={
+        "transcript": "conferenceRecords/rec-4/transcripts/t-4", "entry_count": 1, "text": "[time] p-1: Hello"
+    }) as read:
+        result = json.loads(handle_meet_transcript({"source": "official", "conference_record": "rec-4", "last": 1}))
+    assert result == {"ok": True, "transcript": "conferenceRecords/rec-4/transcripts/t-4",
+                      "entry_count": 1, "text": "[time] p-1: Hello"}
+    read.assert_called_once_with("rec-4", transcript_id=None, last=1)
+    assert json.loads(handle_meet_transcript({"source": "official", "conference_record": "rec-4", "node": "my-mac"}))[
+        "error"].startswith("source='official'")
+
+
+def test_transcript_api_cli_requires_record_and_reports_missing_token(monkeypatch, capsys):
+    import argparse
+    from google_meet_plugin import cli
+
+    monkeypatch.delenv("HERMES_MEET_REST_ACCESS_TOKEN", raising=False)
+    parser = argparse.ArgumentParser()
+    cli.register_cli(parser)
+    args = parser.parse_args(["transcript-api", "--conference-record", "rec-5"])
+    assert cli.meet_command(args) == 1
+    assert "HERMES_MEET_REST_ACCESS_TOKEN" in capsys.readouterr().out

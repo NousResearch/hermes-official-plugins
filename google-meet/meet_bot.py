@@ -490,9 +490,8 @@ def _prejoin_prompt(page) -> Optional[dict[str, str]]:
         if has_join_action:
             continue
         text = " ".join((_quiet(dialog.inner_text) or "").split())[:1_200]
-        if text:
-            category = "consent" if _CONSENT_PROMPT_RE.search(text) else "unknown"
-            return {"category": category, "text": text}
+        category = "consent" if _CONSENT_PROMPT_RE.search(text) else "unknown"
+        return {"category": category, "text": text}
     return None
 
 
@@ -583,20 +582,33 @@ def _post_join_notice(page, text: str) -> bool | None:
     return shown
 
 
-def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False) -> None:
+def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, keep_mic: bool = False,
+          stop_flag: Optional[dict] = None) -> bool:
     """Fill the guest-name field, turn the camera (and, unless *keep_mic*, the mic) off, and click
     'Join now' / 'Ask to join' (the latter → lobby_waiting), or expand 'Other ways to join' →
     'Join here too' when Meet shows 'Switch here' because the same account is already in the call
     (never clicking 'Switch here', which transfers the call away from the other session).
     Meet renders the pre-join buttons asynchronously after ``domcontentloaded``, so poll for up to
-    *timeout* seconds instead of checking once — a single miss leaves the bot silently in the lobby."""
+    *timeout* seconds instead of checking once. True means there is evidence a join action was taken,
+    the bot is already waiting, or admission is visible. False means the attempt stopped or was blocked."""
     deadline = time.time() + timeout
     while True:
+        if stop_flag is not None and stop_flag.get("stop"):
+            return False
+        if _in_lobby(page):
+            state.set(lobby_waiting=True)
+            return True
+        if _probe(page, _DENIED_PROBE_JS):
+            state.set(error="Meet refused the join before a supported join action appeared",
+                      leave_reason="denied")
+            return False
+        if _probe(page, _ADMISSION_PROBE_JS):
+            return True
         prompt = _prejoin_prompt(page)
         if prompt is not None:
             state.set(prejoin_prompt=prompt, error="Meet is waiting for a dialog decision; no dialog action was taken",
                       leave_reason="prejoin_prompt")
-            return
+            return False
         name_box = _visible(page.locator('input[aria-label*="name" i]'))
         if name_box is not None:
             _quiet(name_box.fill, cfg.guest_name, timeout=2_000)
@@ -607,14 +619,14 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
             if btn is not None and _quiet(lambda: (btn.click(timeout=3_000), True)):
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
-                return
+                return True
         join_here = _visible_join_here_too(page)
         if join_here is not None:
             _mute_local_av(page, keep_mic=keep_mic)
             _dismiss_popups(page)
             if (_quiet(lambda: (join_here.click(timeout=3_000), True))
                     or _quiet(lambda: (join_here.click(timeout=3_000, force=True), True))):
-                return
+                return True
         if _visible(page.get_by_role("button", name="Switch here", exact=False)) is not None:
             other_ways = _visible(page.get_by_role("button", name="Other ways to join", exact=False))
             if other_ways is not None:
@@ -625,12 +637,25 @@ def _join(page, cfg: _BotConfig, state: _BotState, timeout: float = 30.0, *, kee
                     while True:
                         join_here = _visible_join_here_too(page)
                         if join_here is not None and _quiet(lambda: (join_here.click(timeout=3_000), True)):
-                            return
+                            return True
+                        if stop_flag is not None and stop_flag.get("stop"):
+                            return False
                         if time.time() >= menu_deadline:
                             break
                         time.sleep(0.25)
         if time.time() >= deadline:
-            return
+            if _in_lobby(page):
+                state.set(lobby_waiting=True)
+                return True
+            if _probe(page, _DENIED_PROBE_JS):
+                state.set(error="Meet refused the join before a supported join action appeared",
+                          leave_reason="denied")
+                return False
+            if _probe(page, _ADMISSION_PROBE_JS):
+                return True
+            state.set(error=f"No supported join action appeared within {timeout:g} seconds; admission was not confirmed",
+                      leave_reason="join_controls_unavailable")
+            return False
         time.sleep(0.5)
 
 
@@ -835,12 +860,12 @@ def run_bot() -> int:
             except Exception as e:
                 exit_details["error"] = f"navigate failed: {e}"
                 return 4
-            _join(page, cfg, state, keep_mic=rt["enabled"])
-            if state.leave_reason == "prejoin_prompt":
+            join_ready = _join(page, cfg, state, keep_mic=rt["enabled"], stop_flag=stop_flag)
+            if not join_ready:
                 _quiet(context.close)
                 _quiet(browser.close)
                 _teardown_realtime(rt)
-                return 5
+                return 0 if stop_flag["stop"] else 5
             if not cfg.caption_language:
                 _install_caption_observer(page, state)
             # in_call stays False until admission is confirmed by the drain loop.

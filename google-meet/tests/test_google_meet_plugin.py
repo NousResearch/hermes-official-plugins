@@ -593,7 +593,7 @@ def test_join_polls_for_late_button_and_admission_unmutes_mic(tmp_path):
 
         def evaluate(self, js):  # admitted immediately; the caption drain ends the loop after one pass
             if js is _ADMISSION_PROBE_JS:
-                return True
+                return bool(self.clicked)
             self.stop["stop"] = True
             return []
 
@@ -602,6 +602,7 @@ def test_join_polls_for_late_button_and_admission_unmutes_mic(tmp_path):
     def admitted(mic_muted):
         stop = {"stop": False}
         page = _Page(ready_at=0, mic_muted=mic_muted, stop=stop)
+        page.clicked.append("Join now")
         state = _BotState(tmp_path / str(mic_muted), "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
         with patch("google_meet_plugin.meet_bot.time.sleep"):
             _drain_loop(page, _BotConfig(guest_name="Bot", duration_s=0, lobby_timeout=30), state,
@@ -621,7 +622,7 @@ def test_join_polls_for_late_button_and_admission_unmutes_mic(tmp_path):
     assert json.loads(state.status_path.read_text(encoding="utf-8"))["micState"] == "unmuted_clicked"
     # Control: an already-live mic is reported, never toggled off.
     live, state = admitted(mic_muted=False)
-    assert state.mic_state == "unmuted" and live.clicked == []
+    assert state.mic_state == "unmuted" and live.clicked == ["Join now"]
 
 
 # ---------------------------------------------------------------------------
@@ -1153,6 +1154,11 @@ def test_join_here_too_is_clicked_after_the_hint_covering_it_is_closed(tmp_path)
         def locator(self, sel):
             return _Toggle(self, lambda: False, sel)
 
+        def get_by_text(self, text):
+            return _Toggle(self, lambda: False, text)
+
+        def evaluate(self, _js): return False
+
     page = _HintPage()
     state = _BotState(tmp_path / "out", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
     _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
@@ -1181,6 +1187,8 @@ def test_blocking_prejoin_dialog_is_reported_without_accepting(tmp_path, prompt_
         def get_by_role(self, role, name=None, exact=False):
             return self.dialog if role == "dialog" else _Toggle(self, lambda: False, name)
         def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def evaluate(self, _js): return False
 
     page = _Page()
     state = _BotState(tmp_path / f"prompt-{category}", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
@@ -1189,6 +1197,125 @@ def test_blocking_prejoin_dialog_is_reported_without_accepting(tmp_path, prompt_
     assert state.prejoin_prompt == {"category": category, "text": prompt_text}
     assert "no dialog action was taken" in state.error
     assert page.dialog.clicked is False
+
+
+def test_empty_visible_prejoin_dialog_is_reported_as_unknown(tmp_path):
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _Dialog:
+        first = property(lambda self: self)
+        def count(self): return 1
+        def all(self): return [self]
+        def is_visible(self): return True
+        def inner_text(self): return "  "
+
+    class _Page:
+        def get_by_role(self, role, name=None, exact=False):
+            return self.dialog if role == "dialog" else _Toggle(self, lambda: False, name)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def evaluate(self, _js): return False
+
+        def __init__(self): self.dialog = _Dialog()
+
+    page = _Page()
+    state = _BotState(tmp_path / "empty-prompt", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    assert _join(page, _BotConfig(guest_name="Bot"), state, timeout=5.0) is False
+    assert state.leave_reason == "prejoin_prompt"
+    assert state.prejoin_prompt == {"category": "unknown", "text": ""}
+
+
+def test_join_without_action_reports_unavailable_controls(tmp_path):
+    from types import SimpleNamespace
+
+    from google_meet_plugin import meet_bot
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _Page:
+        def __init__(self): self.clock = 0.0
+        def get_by_role(self, role, name=None, exact=False): return _Toggle(self, lambda: False, name)
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def evaluate(self, _js): return False
+        def sleep(self, seconds): self.clock += seconds
+
+    page = _Page()
+    clock = SimpleNamespace(time=lambda: page.clock, sleep=page.sleep)
+    state = _BotState(tmp_path / "no-join-control", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    with patch.object(meet_bot, "time", clock):
+        assert _join(page, _BotConfig(guest_name="Bot"), state, timeout=1.0) is False
+    status = json.loads(state.status_path.read_text(encoding="utf-8"))
+    assert state.leave_reason == "join_controls_unavailable"
+    assert "admission was not confirmed" in state.error
+    assert status["joinAttemptedAt"] is None
+    assert status["inCall"] is False
+
+
+def test_join_reports_google_refusal_before_join_action(tmp_path):
+    from google_meet_plugin.meet_bot import _DENIED_PROBE_JS, _BotConfig, _BotState, _join
+
+    class _Page:
+        def __init__(self): self.clicked = []
+        def get_by_role(self, role, name=None, exact=False): return _Toggle(self, lambda: False, name)
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def evaluate(self, js): return js is _DENIED_PROBE_JS
+
+    page = _Page()
+    state = _BotState(tmp_path / "refused-before-ask", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    assert _join(page, _BotConfig(guest_name="Bot"), state, timeout=30.0) is False
+    assert page.clicked == []
+    assert state.leave_reason == "denied"
+    assert "refused the join" in state.error
+
+
+def test_join_stops_promptly_when_stop_is_requested_during_wait(tmp_path):
+    from types import SimpleNamespace
+
+    from google_meet_plugin import meet_bot
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    stop = {"stop": False}
+
+    class _Page:
+        def __init__(self): self.clock = 0.0
+        def get_by_role(self, role, name=None, exact=False): return _Toggle(self, lambda: False, name)
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def evaluate(self, _js): return False
+        def sleep(self, seconds):
+            self.clock += seconds
+            stop["stop"] = True
+
+    page = _Page()
+    clock = SimpleNamespace(time=lambda: page.clock, sleep=page.sleep)
+    state = _BotState(tmp_path / "stopped-join", "abc-defg-hij", "https://meet.google.com/abc-defg-hij")
+    with patch.object(meet_bot, "time", clock):
+        assert _join(page, _BotConfig(guest_name="Bot"), state, timeout=30.0, stop_flag=stop) is False
+    assert stop["stop"] is True
+    assert state.leave_reason is None and state.error is None
+
+
+def test_join_accepts_direct_admission_and_existing_waiting_room(tmp_path):
+    from google_meet_plugin.meet_bot import _ADMISSION_PROBE_JS, _BotConfig, _BotState, _join
+
+    class _Page:
+        def __init__(self, admitted=False, waiting=False):
+            self.admitted, self.waiting = admitted, waiting
+        def get_by_role(self, role, name=None, exact=False): return _Toggle(self, lambda: False, name)
+        def get_by_text(self, text): return _Toggle(self, lambda: self.waiting, text)
+        def locator(self, selector): return _Toggle(self, lambda: False, selector)
+        def evaluate(self, js): return self.admitted if js is _ADMISSION_PROBE_JS else False
+
+    admitted = _Page(admitted=True)
+    meeting_url = "https://meet.google.com/abc-defg-hij"
+    state = _BotState(tmp_path / "direct-admission", "abc-defg-hij", meeting_url)
+    assert _join(admitted, _BotConfig(guest_name="Bot"), state, timeout=0.0) is True
+    assert state.leave_reason is None
+    waiting = _Page(waiting=True)
+    state = _BotState(tmp_path / "existing-wait", "abc-defg-hij", meeting_url)
+    assert _join(waiting, _BotConfig(guest_name="Bot"), state, timeout=0.0) is True
+    assert state.lobby_waiting is True
 
 
 def test_join_action_inside_dialog_is_not_classified_as_a_blocker(tmp_path):
@@ -1214,6 +1341,8 @@ def test_join_action_inside_dialog_is_not_classified_as_a_blocker(tmp_path):
             if role == "dialog": return _Dialog(self, "dialog")
             return _Element(self, name, role == "button" and name == "Join now")
         def locator(self, selector): return _Element(self, selector, False)
+        def get_by_text(self, text): return _Element(self, text, False)
+        def evaluate(self, _js): return False
 
     page = _Page()
     assert _prejoin_prompt(page) is None
@@ -1287,6 +1416,9 @@ def test_join_ignores_other_ways_to_join_without_switch_here(tmp_path):
 
         def get_by_role(self, role, name=None, exact=False):
             return _Toggle(self, lambda: self._visible_label(role, name), name)
+
+        def get_by_text(self, text): return _Toggle(self, lambda: False, text)
+        def evaluate(self, _js): return False
 
         def locator(self, sel):
             return _Toggle(self, lambda: False, sel)

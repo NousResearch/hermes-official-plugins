@@ -697,14 +697,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._session_id = None
             self._last_seq = None
 
-    @staticmethod
-    def _create_task(coro):
-        """Schedule a coroutine; returns None (no error) when no loop is running
+    def _create_task(self, coro):
+        """Schedule a coroutine and hold it until it is done: the loop keeps only a weak reference, so an
+        unreferenced one can vanish halfway. Returns None (no error) when no loop is running
         (tests call _dispatch_payload synchronously)."""
         try:
-            return asyncio.get_running_loop().create_task(coro)
+            task = asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
             return None
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _close_ws_soon(self) -> None:
         """Close the WS so _read_events raises and _listen_loop reconnects (with Resume)."""
@@ -735,7 +738,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 logger.info("[%s] Session resumed", self._log_tag)
             elif t in self._INBOUND_HANDLERS:
                 self._resume_unproven, self._dead_resumes = False, 0
-                asyncio.create_task(self._on_message(t, d))
+                self._create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
                 self._create_task(self._on_interaction(d))
             else:

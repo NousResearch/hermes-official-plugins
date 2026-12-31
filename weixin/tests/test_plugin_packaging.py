@@ -154,3 +154,29 @@ def test_send_only_homes_keep_delivering_on_a_core_with_the_seam(monkeypatch):
     policy = adapter.platform_kwargs()["standalone_send"]
     has_seam = "sends_while_disabled" in {f.name for f in dataclasses.fields(StandaloneSendPolicy)}
     assert getattr(policy, "sends_while_disabled", False) is has_seam
+
+
+@pytest.mark.parametrize("asks", ["need_verifycode", "confirmed_but_need_verifycode"])
+def test_qr_login_asks_for_the_number_wechat_shows(monkeypatch, tmp_path, asks):
+    """hermes-agent#17706: a wrong number is asked for again, too many wrong ones bring a new QR code, and
+    credentials sent along with the question do not count yet."""
+    confirmed = {"status": "confirmed", "ilink_bot_id": "acc@im.bot", "bot_token": "tok"}
+    answers = iter([{**confirmed, "status": asks}, {**confirmed, "status": asks}, {"status": "verify_code_blocked"},
+                    {**confirmed, "status": asks}, {"status": "scaned"}, confirmed])
+    typed, polls = iter(["000000", "letters", "1 11 111", "654321"]), []
+
+    async def api_get(_session, *, endpoint, **_):
+        if endpoint.startswith(adapter.EP_GET_BOT_QR):
+            return {"qrcode": f"QR{len(polls)}"}
+        polls.append(endpoint.split("?qrcode=")[1])
+        return next(answers)
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(adapter, "_api_get", api_get)
+    monkeypatch.setattr(adapter.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    credentials = adapter.asyncio.run(adapter.qr_login(str(tmp_path)))
+    assert credentials and credentials["account_id"] == "acc@im.bot"
+    assert polls == ["QR0", "QR0&verify_code=000000", "QR0&verify_code=111111", "QR3", "QR3&verify_code=654321", "QR3"]

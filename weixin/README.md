@@ -32,7 +32,8 @@ Python dependencies: `aiohttp` and `cryptography` (resolved under Hermes's own p
 hermes gateway setup   # pick Weixin / WeChat
 ```
 
-The wizard opens Tencent's iLink QR login in the terminal; scan and confirm with WeChat. Hermes saves
+The wizard opens Tencent's iLink QR login in the terminal; scan and confirm with WeChat. If WeChat
+shows a number after the scan, type it in the terminal. Hermes saves
 `WEIXIN_ACCOUNT_ID`, `WEIXIN_TOKEN` and `WEIXIN_BASE_URL` to the profile's `.env`, then asks how DMs and
 groups are authorized.
 

@@ -64,6 +64,8 @@ ILINK_APP_ID, CHANNEL_VERSION, ILINK_APP_CLIENT_VERSION = "bot", "2.2.0", (2 << 
 EP_GET_UPDATES, EP_SEND_MESSAGE, EP_SEND_TYPING = "ilink/bot/getupdates", "ilink/bot/sendmessage", "ilink/bot/sendtyping"
 EP_GET_CONFIG, EP_GET_UPLOAD_URL = "ilink/bot/getconfig", "ilink/bot/getuploadurl"
 EP_GET_BOT_QR, EP_GET_QR_STATUS = "ilink/bot/get_bot_qrcode", "ilink/bot/get_qrcode_status"
+# Our own timeout sits above the server's, so a quiet chat gets iLink's empty answer and a timeout means silence.
+LONG_POLL_GRACE_MS, MAX_SILENT_POLLS = 10_000, 3
 LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000, 15_000, 10_000, 35_000
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
@@ -442,7 +444,7 @@ async def _get_updates(session: aiohttp.ClientSession, *, base_url: str, token: 
     try:
         return await _api_post(session, base_url=base_url, endpoint=EP_GET_UPDATES, payload={"get_updates_buf": sync_buf}, token=token, timeout_ms=timeout_ms)
     except TimeoutError:
-        return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf}
+        return {"ret": 0, "msgs": [], "get_updates_buf": sync_buf, "timed_out": True}
 
 
 async def _send_items(
@@ -1292,7 +1294,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         assert self._poll_session is not None
         sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
         timeout_ms = LONG_POLL_TIMEOUT_MS
-        consecutive_failures = 0
+        consecutive_failures = silent_polls = 0
 
         async def backoff() -> int:
             """Sleep for the failure streak; returns the new streak count (0 after a full streak)."""
@@ -1302,7 +1304,18 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         while self._running:
             try:
-                response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms)
+                response = await _get_updates(self._poll_session, base_url=self._base_url, token=self._token, sync_buf=sync_buf, timeout_ms=timeout_ms + LONG_POLL_GRACE_MS)
+                if response.get("timed_out"):
+                    silent_polls += 1
+                    if silent_polls % MAX_SILENT_POLLS == 0:  # warned about once, then about every 20 minutes
+                        level = logging.WARNING if silent_polls % (MAX_SILENT_POLLS * 10) == MAX_SILENT_POLLS else logging.DEBUG
+                        logger.log(level, "[%s] WeChat did not answer the last %d checks for new messages; "
+                                   "opening a new connection", self.name, silent_polls)
+                        await self._recycle_poll_session()
+                    continue
+                if silent_polls >= MAX_SILENT_POLLS:
+                    logger.info("[%s] WeChat answers again after %d checks without an answer", self.name, silent_polls)
+                silent_polls = 0
                 suggested_timeout = response.get("longpolling_timeout_ms")
                 if isinstance(suggested_timeout, int) and suggested_timeout > 0:
                     timeout_ms = suggested_timeout

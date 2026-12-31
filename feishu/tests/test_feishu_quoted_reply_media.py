@@ -240,3 +240,10 @@ def test_quoted_image_reply_for_slash_command_skips_parent_media():
     assert event.message_type is MessageType.COMMAND
     assert event.media_urls == []
     adapter._download_feishu_image.assert_not_awaited()
+
+
+def test_quoted_sticker_has_no_text_instead_of_none():
+    from feishu_helpers import make_adapter_skeleton
+
+    adapter = make_adapter_skeleton()
+    assert adapter._extract_text_from_raw_content(msg_type="sticker", raw_content='{"file_key": "k"}') is None

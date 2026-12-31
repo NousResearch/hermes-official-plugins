@@ -4468,7 +4468,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if normalized.text_content:
             return normalized.text_content
         placeholder = normalized.metadata.get("placeholder_text") if isinstance(normalized.metadata, dict) else None
-        return str(placeholder).strip() or None
+        return str(placeholder or "").strip() or None
 
     def _extract_text_from_raw_content(
         self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,

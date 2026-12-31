@@ -156,3 +156,28 @@ def test_refusal_after_ask_takes_priority_over_modal_and_timeout(chromium_browse
     assert state.leave_reason == "denied"
     assert not state.in_call and state.prejoin_prompt is None
     page.close()
+
+
+def test_optional_notes_panel_is_not_a_join_decision(chromium_browser):
+    from google_meet_plugin.meet_bot import _prejoin_prompt
+
+    page = chromium_browser.new_page()
+    page.set_content("""
+      <button aria-label="Leave call"></button>
+      <div role="dialog" aria-label="Take notes with Gemini">
+        <h2>Let Gemini take notes for this meeting</h2>
+        <input type="checkbox">Also start transcription
+        <button onclick="this.remove()">Start taking notes (English)</button>
+      </div>""")
+    assert _prejoin_prompt(page)
+    page.locator("body").evaluate("""body => body.insertAdjacentHTML('beforeend',
+        '<button aria-label="Take notes with Gemini"></button><button aria-label="People"></button>')""")
+    assert _prejoin_prompt(page) is None
+    assert page.get_by_text("Start taking notes (English)").is_visible()
+    assert not page.locator("input").is_checked()
+    page.get_by_role("dialog").evaluate("el => el.setAttribute('aria-modal','true')")
+    assert _prejoin_prompt(page)
+    page.get_by_role("dialog").evaluate("el => el.removeAttribute('aria-modal')")
+    page.locator("body").evaluate("el => el.append('Asking to join')")
+    assert _prejoin_prompt(page)
+    page.close()

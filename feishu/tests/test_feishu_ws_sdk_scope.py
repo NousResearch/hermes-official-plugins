@@ -1,7 +1,10 @@
 """The Lark WS shims must not change the process's WebSocket API."""
 
 import asyncio
+import io
+import logging
 import socket
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -98,3 +101,47 @@ def test_lark_endpoint_timeout_does_not_change_shared_requests(lark_ws, monkeypa
     lark_ws.requests.post(url, timeout=1)
     requests.post(url)
     assert [call.kwargs for call in post.call_args_list] == [{"timeout": (10, 30)}, {"timeout": 1}, {}]
+
+
+@asynccontextmanager
+async def _connected(sdk, monkeypatch):
+    """The real SDK client connected to a loopback Feishu: (adapter, server side of the socket)."""
+    from gateway.config import PlatformConfig
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "ou_owner")
+    assert feishu_adapter._load_lark_oapi()
+    adapter = feishu_adapter.FeishuAdapter(PlatformConfig(extra={"app_id": "cli_loopback", "app_secret": "s"}))
+    adapter._loop = asyncio.get_running_loop()
+    peers = asyncio.Queue()
+
+    async def accept(peer):
+        await peers.put(peer)
+        await peer.wait_closed()
+
+    async with websockets.serve(accept, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(sdk.Client, "_get_conn_url", lambda self: (
+            f"ws://127.0.0.1:{port}/ws?device_id=d1&service_id=1&access_key=KEY-1&ticket=TICKET-1"))
+        client = sdk.Client("cli_loopback", "s", log_level=feishu_adapter.lark.LogLevel.INFO,
+                            event_handler=adapter._build_event_handler(), auto_reconnect=False)
+        adapter._ws_future = asyncio.ensure_future(
+            asyncio.to_thread(feishu_adapter._run_official_feishu_ws_client, client, adapter))
+        try:
+            yield adapter, await asyncio.wait_for(peers.get(), 10)
+        finally:
+            adapter._running = False
+            await adapter._teardown_ws_thread(client, adapter._ws_thread_loop)
+
+
+async def test_connection_key_and_ticket_do_not_reach_standard_output(lark_ws, monkeypatch):
+    printed = io.StringIO()
+    handler = next(h for h in logging.getLogger("Lark").handlers if isinstance(h, logging.StreamHandler))
+    monkeypatch.setattr(handler, "stream", printed)
+
+    async with _connected(lark_ws, monkeypatch) as (adapter, peer):
+        while "connected to" not in printed.getvalue():
+            await asyncio.sleep(0.01)
+
+    assert "device_id=d1" in printed.getvalue()
+    assert "KEY-1" not in printed.getvalue() and "TICKET-1" not in printed.getvalue()

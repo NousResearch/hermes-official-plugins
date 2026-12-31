@@ -141,7 +141,23 @@ _CAPTION_OBSERVER_JS = r"""
     });
   }
 
+  // Current captions keep earlier speakers mounted while a later row changes.
+  // Ignore unrelated mutations so a stale row cannot refresh the speaker timer.
+  const seenRows = new WeakMap();
   function scan(root) {
+    const current = root.querySelectorAll('div.nMcdL');
+    if (current.length) {
+      current.forEach(row => {
+        const text = row.querySelector('div.ygicle')?.innerText.trim();
+        if (!text) { seenRows.delete(row); return; }
+        const speaker = row.querySelector('div.KcIKyf')?.innerText.trim() || '';
+        const last = seenRows.get(row);
+        if (last && last.speaker === speaker && last.text === text) return;
+        seenRows.set(row, {speaker, text});
+        pushEntry(speaker, text);
+      });
+      return;
+    }
     // Meet captions render as rows of speaker label + text block. Selectors
     // vary across Meet rewrites; try a few shapes and fall back to raw text.
     const rows = root.querySelectorAll('div[jsname="dsyhDe"], div.CNusmb, div.TBMuR');

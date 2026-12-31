@@ -8,9 +8,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .gemini_live import GeminiLiveSession
 from .openai_live import OpenAILiveSession
 
-PROVIDERS = {"gpt-live": OpenAILiveSession}
+PROVIDERS = {"gpt-live": OpenAILiveSession, "gemini-live": GeminiLiveSession}
 
 
 class LiveAudio:

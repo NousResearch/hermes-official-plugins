@@ -77,8 +77,8 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["join"].add_argument("--guest-name", default="")
     p["join"].add_argument("--duration", default=None, help="e.g. 30m, 2h, 90s")
     p["join"].add_argument("--headed", action="store_true", help="show browser")
-    p["join"].add_argument("--mode", choices=("transcribe", "realtime", "gpt-live"), default="transcribe",
-                           help="transcribe (default), realtime (speak), gpt-live (send room audio to OpenAI for dialogue)")
+    p["join"].add_argument("--mode", choices=("transcribe", "realtime", "gpt-live", "gemini-live"), default="transcribe",
+                           help="transcribe (default), realtime (speak), gpt-live (OpenAI) or gemini-live (Google). Both live modes send room audio.")
     p["join"].add_argument("--node", default=None,
                            help="remote node name, or 'auto' to use the sole registered node")
     p["transcript"].add_argument("--last", type=int, default=None)
@@ -307,7 +307,7 @@ def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: boo
         print(f"refusing: not a meet.google.com URL: {url}")
         return 2
     guest_name = (guest_name or "").strip() or pm.plugin_setting("guest_name") or "Hermes Agent"
-    if node and mode == "gpt-live":
+    if node and mode in {"gpt-live", "gemini-live"}:
         print("Live audio requires a local meeting")
         return 2
     if node:

@@ -390,11 +390,12 @@ def _config_from_env() -> _BotConfig:
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
-        live_mode=env("HERMES_MEET_MODE", "") if env("HERMES_MEET_MODE") == "gpt-live" else "",
+        live_mode=env("HERMES_MEET_MODE", "") if env("HERMES_MEET_MODE") in {"gpt-live", "gemini-live"} else "",
         realtime=env("HERMES_MEET_MODE", "transcribe").strip().lower() == "realtime",
         # HERMES_MEET_REALTIME_KEY is resolved by process_manager.start() via the parent's
         # profile secret scope; OPENAI_API_KEY only serves standalone `python -m` runs.
-        realtime_api_key=env("HERMES_MEET_REALTIME_KEY") or env("OPENAI_API_KEY", ""),
+        realtime_api_key=(env("GEMINI_API_KEY", "") if env("HERMES_MEET_MODE") == "gemini-live"
+                          else env("HERMES_MEET_REALTIME_KEY") or env("OPENAI_API_KEY", "")),
         realtime_model=env("HERMES_MEET_REALTIME_MODEL", "gpt-realtime"),
         realtime_voice=env("HERMES_MEET_REALTIME_VOICE", "alloy"),
         realtime_instructions=env("HERMES_MEET_REALTIME_INSTRUCTIONS", ""),

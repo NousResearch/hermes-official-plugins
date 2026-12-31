@@ -12,6 +12,13 @@ metadata:
 
 # google_meet
 
+## Gemini Live
+
+Use `gemini-live` for an explicitly authorized local conversation through
+Google. Confirm billable processing and participant consent for this provider
+before the call. This mode reads `GEMINI_API_KEY` and sends meeting audio
+to Google. Follow the same disclosure, duration and exit rules as GPT-Live.
+
 ## Live voice
 
 Use local `meet_join(mode="gpt-live", ...)` only if the owner has explicitly

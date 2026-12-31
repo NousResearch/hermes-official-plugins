@@ -15,6 +15,18 @@ in it, and do the followup work afterwards.
 | v2 | Realtime speech out: bot speaks in-call via OpenAI Realtime + BlackHole/PulseAudio null-sink; input stays caption-derived | opt in with `mode='realtime'` (local bot only, see [Known limitations](#known-limitations)) |
 | v3 | Remote node host: run the bot on a different machine than the gateway | opt in with `node='<name>'` (transcribe only) |
 
+## Gemini Live dialogue
+
+Use `hermes meet join URL --mode gemini-live --duration 5m` or the same local
+`meet_join` mode only with consent for billable processing by Google. Configure
+`GEMINI_API_KEY` in the served profile. The plugin uses google-genai 3.11.0
+and Gemini Live 1 with automatic voice activity detection. It resamples the
+24 kHz browser signal to 16 kHz input and returns 24 kHz PCM to the virtual mic.
+A provider interruption discards pending playback. No OpenAI key is used by
+this mode. Google receives meeting audio and instructions after admission.
+Google's provider policies apply even with `store=False`. As with GPT-Live,
+leave to stop incoming processing. This mode uses the turn-based Live model.
+
 ## Live dialogue
 
 `hermes meet join URL --mode gpt-live --duration 5m` sends meeting audio to

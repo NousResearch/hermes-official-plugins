@@ -4,7 +4,9 @@ suppresses pairing, /update allowed) and the inert guard on cores that still bun
 
 import importlib
 import logging
+import os
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -99,6 +101,18 @@ async def test_sandbox_setting_selects_the_sandbox_server(monkeypatch):
             await _qqbot_api_json(client, {}, "POST", "/v2/users/u/files")
             await _qqbot_send_text_message(client, {}, "u", "hi", markdown_support=True)
         assert hosts == ["bots.qq.com", host, host, host, host, host]  # one token server for both
+
+
+def test_home_channel_env_works_with_credentials_in_config_yaml(monkeypatch):
+    """hermes-agent#73977: restart notices had no destination unless the credentials were in .env too."""
+    from gateway.config import Platform, load_gateway_config
+
+    monkeypatch.setenv("QQBOT_HOME_CHANNEL", "owner")
+    assert Platform("qqbot") not in load_gateway_config().platforms  # a home channel alone enables nothing
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(
+        "platforms:\n  qqbot:\n    enabled: true\n    extra: {app_id: a, client_secret: b}\n", encoding="utf-8")
+    assert load_gateway_config().platforms[Platform("qqbot")].home_channel.chat_id == "owner"
 
 
 def test_legacy_home_channel_env_still_works_and_warns(monkeypatch, caplog):

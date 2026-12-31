@@ -22,6 +22,7 @@ import re
 import stat
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -944,6 +945,36 @@ def _origin_metadata(fields, *, use_context=False):
     return origin
 
 
+_TITLE_PREFIX = re.compile(r"^[\s•\u2600-\u27bf\U0001f000-\U0001faff\ufe0f\u200d]+")
+
+
+def _title_from_content(content):
+    """Use the first readable line for the local session, not the notification."""
+    for line in str(content or "").lstrip()[:MAX_MESSAGE_LENGTH].splitlines():
+        # _build_payload already passes the name for a complete cron wrapper.
+        if line.startswith("Cronjob Response:"):
+            name = line.removeprefix("Cronjob Response:").strip()
+            if name:
+                return _redacted(name)
+            continue
+        # A leading emoji can come before or after a Markdown heading marker.
+        text = _plain_notification_text(_TITLE_PREFIX.sub("", line))
+        title = _redacted(" ".join(_TITLE_PREFIX.sub("", text).split()))
+        # Fit the session list without cutting a wide character in half.
+        columns = 0
+        for i, char in enumerate(title):
+            if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+                continue
+            columns += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+            if columns > 40:
+                title = title[:i]
+                break
+        title = title.rstrip(" .,:;!?…。，、：；！？")
+        if title:
+            return title
+    return ""
+
+
 def _store_delivery(content, metadata):
     """Give otherwise unaddressable deliveries a durable, profile-local transcript.
 
@@ -963,6 +994,7 @@ def _store_delivery(content, metadata):
         store.sessions.create(NewSession(session_id=session_id, source=source))
         store.messages.append(session_id, NewMessage(role="assistant", content=str(content)))
         title = (_first_string(metadata, ("subtitle", "job_name", "job", "name"))
+                 or _title_from_content(content)
                  or ("Scheduled delivery" if is_cron else "Push delivery"))[:80]
         try:
             from persistence.conversation.sessions import TitleConflict

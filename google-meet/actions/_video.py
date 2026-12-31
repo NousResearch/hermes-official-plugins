@@ -11,8 +11,14 @@ _FRAME = r"""(videos, participant) => {
         const presentation = v.closest('[data-is-presentation="true"], [data-presentation-id], ' +
               '[aria-label^="Presentation by " i], [aria-label$=" is presenting" i], ' +
               '[aria-label="Shared screen" i]') || tile?.querySelector('[aria-label="Presentation" i]');
-        if (participant === null) return Boolean(presentation);
-        return !presentation && tile?.dataset.participantId === participant;
+        // Current Meet places the zoom and presentation controls beside the video.
+        // A partial match must not turn a share into a camera frame or vice versa.
+        const zoom = tile?.querySelector('[aria-label="Zoom in" i], [aria-label="Zoom out" i]');
+        const controls = tile && [...tile.querySelectorAll('[aria-label]')].some(el =>
+            /^(?:Mute .+['’]s presentation|(?:Unpin|Pin) .+['’]s presentation (?:from|to) your main screen)$/i
+                .test(el.getAttribute('aria-label')));
+        if (participant === null) return Boolean(presentation || (controls && zoom));
+        return !presentation && !controls && !zoom && tile?.dataset.participantId === participant;
     });
     if (selected.length !== 1) return null;
     const v = selected[0];

@@ -147,6 +147,8 @@ _MARKDOWN_HINT_RE = re.compile(
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
+_INDENTED_LINE_RE = re.compile(r"^(?: {4}| {0,3}\t)[ \t]*\S", re.MULTILINE)
+_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
 
 # Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
@@ -789,32 +791,50 @@ def _build_markdown_post_payload(content: str) -> str:
 
 
 def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
-    """Build Feishu post rows, giving each fenced code block its own row.
+    """Build Feishu post rows, giving each code block its own row.
 
     Feishu's `md` renderer can swallow trailing content when a fence sits inside one
     large element; splitting at real fence lines keeps surrounding prose visible.
+    The phone app also cuts the message at a block indented by four spaces, so that
+    block goes out as a `text` row, which is shown as written. Indented lines inside a
+    fence or a list are not such a block and stay where they are.
     """
     if not content:
         return [[{"tag": "md", "text": ""}]]
-    if "```" not in content:
+    if "```" not in content and not _INDENTED_LINE_RE.search(content):
         return [[{"tag": "md", "text": content}]]
 
     rows: list[list[dict[str, str]]] = []
     current: list[str] = []
-    in_code_block = False
+    in_code_block = in_indented_block = in_list = False
+    other_fence = ""  # an open ~~~ or ```` fence: not split into a row, but its lines are code as well
 
     def _flush_current() -> None:
-        nonlocal current
+        nonlocal current, in_indented_block
         segment = "\n".join(current)
         if segment.strip():
-            rows.append([{"tag": "md", "text": segment}])
-        current = []
+            rows.append([{"tag": "text", "text": segment.strip("\n")} if in_indented_block else {"tag": "md", "text": segment}])
+        current, in_indented_block = [], False
 
     for raw_line in content.splitlines():
         fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
         is_fence = bool(fence_re.match(raw_line.strip()))
         if is_fence and not in_code_block:  # opening fence: prose before it becomes its own row
             _flush_current()
+        marker = None if is_fence or in_code_block else _BOLD_FENCE_RE.match(raw_line)
+        if marker and marker.group(1)[0] == "`" and "`" in raw_line[marker.end():]:
+            marker = None  # an inline ```code``` span
+        if other_fence:
+            if marker and marker.group(1).startswith(other_fence) and not raw_line[marker.end():].strip():
+                other_fence = ""
+        elif not is_fence and not in_code_block and raw_line.strip():  # a blank line belongs to whatever is open
+            other_fence = marker.group(1) if marker else ""
+            indented = not marker and bool(_INDENTED_LINE_RE.match(raw_line))
+            if not indented:
+                in_list = bool(_LIST_ITEM_RE.match(raw_line)) or (in_list and raw_line[0].isspace())
+            if (indented and not in_list) != in_indented_block:
+                _flush_current()
+                in_indented_block = indented and not in_list
         current.append(raw_line)
         if is_fence:
             in_code_block = not in_code_block

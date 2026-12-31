@@ -313,6 +313,8 @@ def _is_feishu_message_id(value: Any) -> bool:
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
 # already lives in the thread.
 _FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+# message_resource.get: "Downloaded file size exceeds limit", Feishu's own cap for bots.
+_FEISHU_RESOURCE_TOO_LARGE_CODE = 234037
 # thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
 # does not accumulate one entry per topic forever.
 _FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
@@ -1769,7 +1771,7 @@ class _ResourceTooLargeError(Exception):
     def __init__(self, exc: ValueError, declared: int, limit: int):
         super().__init__(str(exc))
         self.size = declared if declared > limit else 0  # 0 reads as "size unknown" in the notice
-        self.limit = limit
+        self.limit = limit  # 0: over Feishu's own download limit, not ours
 
 
 def _with_attachment_notice(text: str, notices: list[str]) -> str:
@@ -3849,20 +3851,25 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     async def _download_feishu_message_resources(
         self, *, message_id: str, normalized: FeishuNormalizedMessage, notices: list[str],
     ) -> tuple[list[str], list[str]]:
-        """``notices`` gets a line per attachment skipped for its size."""
+        """``notices`` gets a line per attachment the agent will not see: skipped for its size, or a failed download."""
         media_urls: list[str] = []
         media_types: list[str] = []
 
         async def _collect(label: str, download: Awaitable[tuple[str, str]]) -> None:
+            label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
             try:
                 cached_path, media_type = await download
             except _ResourceTooLargeError as exc:
-                label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
-                notices.append(skipped_attachment_notice("Feishu", label, exc.size, exc.limit))
+                notices.append(
+                    skipped_attachment_notice("Feishu", label, exc.size, exc.limit) if exc.limit
+                    else f"Feishu attachment {label} could not be downloaded: it is over Feishu's own download limit for bots."
+                )
                 return
             if cached_path:
                 media_urls.append(cached_path)
                 media_types.append(media_type)
+            else:
+                notices.append(f"Feishu attachment {label} could not be downloaded, so its content is not available.")
 
         for image_key in normalized.image_keys:
             await _collect("image", self._download_feishu_image(message_id=message_id, image_key=image_key))
@@ -3962,6 +3969,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 response = GetMessageResourceResponse(json.loads(body.getvalue()))
             except ValueError:
                 response = GetMessageResourceResponse({"msg": f"HTTP {raw.status_code}"})
+            if response.code == _FEISHU_RESOURCE_TOO_LARGE_CODE:
+                raise _ResourceTooLargeError(ValueError(response.msg), 0, 0)
         response.raw = raw
         return response
 
@@ -3998,16 +4007,17 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return "", ""
         # audio/media uploads are sometimes only retrievable as type=file.
         request_types = [resource_type] + (["file"] if resource_type in {"audio", "media"} else [])
+        refusal = "empty answer"
         for request_type in request_types:
             try:
                 response = await self._fetch_message_resource(
                     message_id=message_id, file_key=file_key, resource_type=request_type,
                 )
                 if not response or not response.success():
+                    refusal = f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'request failed')}"
                     logger.debug(
-                        "[Feishu] Resource download failed for %s/%s via type=%s: %s %s",
-                        message_id, file_key, request_type,
-                        getattr(response, "code", "unknown"), getattr(response, "msg", "request failed"),
+                        "[Feishu] Resource download failed for %s/%s via type=%s: %s",
+                        message_id, file_key, request_type, refusal,
                     )
                     continue
                 raw_bytes = self._read_binary_response(response)
@@ -4044,6 +4054,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 raise
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
+                refusal = ""
+        if refusal:
+            logger.warning("[Feishu] Failed to download message resource %s/%s: %s", message_id, file_key, refusal)
         return "", ""
 
     # --- Static helpers — extension / media-type guessing ---

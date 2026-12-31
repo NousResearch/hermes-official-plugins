@@ -88,6 +88,7 @@ The adapter never indexes text or media by client ID.
 | Problem | Fix |
 |---------|-----|
 | Scheduled/cron message, or the reply to a long-running turn, never arrived, and the log shows `iLink sendmessage session not ready` | iLink accepts a send only for a while after the peer last messaged the bot. Tencent documents no length for that window; users report anything from about 2 to 24 minutes, so a reply that takes several minutes can miss it too. The iLink peer session went stale: the peer's `context_token` only refreshes when they message the bot. The adapter retries once without the token, and this error means iLink refused that too (typically `ret=-2`, `errmsg=prepare failed`). Have the recipient send the bot any message (or re-pair) to re-establish the session. |
+| Inbound file fails to download and the log shows `decrypted file checksum does not match file_item.md5` | Tencent iLink's CDN deduplicates uploads by content and can return an older encrypted blob that does not match the `file_item.media.aes_key` delivered by `getupdates` ([Tencent/openclaw-weixin#193](https://github.com/Tencent/openclaw-weixin/issues/193)). The adapter fails closed instead of caching corrupt bytes and notifies the agent with the filename and reason. Resending the identical file hits the same cached blob and will fail again — re-export or re-save the file so its bytes change, send it as screenshots/images, or transfer it through another channel. |
 
 ## Tests
 

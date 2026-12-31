@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid, wave
+import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, unicodedata, uuid, wave
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -124,6 +124,75 @@ class _DeliveryUnknownError(RuntimeError):
 
 class _EmptyMessageError(ValueError):
     """Local validation error raised before any HTTP request is sent when text is empty."""
+
+
+class _FileChecksumMismatchError(ValueError):
+    """Decrypted ``file_item`` bytes failed the sender's ``file_item.md5`` check (CDN dedup key mismatch)."""
+
+
+class _MediaDownloadError(RuntimeError):
+    """Inbound media could not be downloaded, decrypted, verified, or cached.
+
+    ``reason`` is a safe, single-line summary for the agent notice (never secrets, tokens, CDN URLs, or
+    decrypted bytes).
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+_MAX_FAILURE_FILENAME_LEN = 80
+_CHECKSUM_MISMATCH_REASON = (
+    "checksum mismatch after decryption: WeChat iLink's CDN reused an encrypted blob with a different AES key "
+    "(Tencent/openclaw-weixin#193); resending the identical file will fail again — re-export or re-save it so "
+    "its bytes change, or send it as screenshots/another way"
+)
+
+
+def _sanitize_attachment_filename(name: str, max_len: int = _MAX_FAILURE_FILENAME_LEN) -> str:
+    """Make an uploader-supplied filename safe for an inline failure notice: neutralize ``@`` (core parses
+    ``@`` references in user text), strip control/format chars, collapse whitespace, and cap length."""
+    cleaned = "".join(
+        " " if ch.isspace() else ch
+        for ch in name
+        if ch.isspace() or unicodedata.category(ch) not in {"Cc", "Cf", "Cs"}
+    )
+    cleaned = " ".join(cleaned.split()).replace("@", "_")
+    if len(cleaned) > max_len:
+        cleaned = f"{cleaned[:max_len - 1].rstrip()}…"
+    return cleaned
+
+
+def _describe_media_download_failure(exc: Exception) -> str:
+    """Turn an inbound media exception into a safe, single-line reason for the agent notice.
+
+    Never echoes raw ``str(exc)``, which may contain CDN URLs, query parameters, proxy URLs, keys, or
+    decrypted bytes.
+    """
+    if isinstance(exc, _FileChecksumMismatchError):
+        return _CHECKSUM_MISMATCH_REASON
+    if isinstance(exc, TimeoutError):
+        return "download timed out"
+    if AIOHTTP_AVAILABLE and isinstance(exc, aiohttp.ClientResponseError):
+        return f"HTTP {exc.status}" if exc.status else "HTTP error"
+    if AIOHTTP_AVAILABLE and isinstance(exc, aiohttp.ClientPayloadError):
+        return "incomplete download"
+    if AIOHTTP_AVAILABLE and isinstance(exc, aiohttp.ClientError):
+        return f"network error ({type(exc).__name__})"
+    if isinstance(exc, ValueError) and str(exc).startswith("Inbound ") and "too large" in str(exc):
+        return "exceeds inbound size limit"
+    return type(exc).__name__
+
+
+def _format_media_failure(spec: tuple[Any, ...], item: dict[str, Any], reason: str = "") -> str:
+    """Build the descriptor inside ``[Attachment download failed: <descriptor>]``."""
+    item_key, label = spec[0], spec[4]
+    payload = item.get(item_key)
+    raw_name = payload.get("file_name") if isinstance(payload, dict) else None
+    safe_name = _sanitize_attachment_filename(raw_name) if isinstance(raw_name, str) else ""
+    subject = f"{label} '{safe_name}'" if safe_name else label
+    return f"{subject} — {reason}" if reason else subject
 
 
 # Failures that prove a text chunk never reached iLink: an explicit refusal, an empty payload rejected locally,
@@ -1488,20 +1557,24 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 or self._is_sender_authorized(sender_id, "dm", chat_id) is True)
 
     async def _collect_media(self, item: dict[str, Any], media_paths: list[str], media_types: list[str]) -> list[str]:
-        """Download one media item and return labels for failed downloads."""
+        """Download one media item and return failure descriptors for failed downloads."""
         spec = _inbound_media_spec(item)
         if not spec:
             return []
-        path, mime = await self._download_media(item, spec)
+        try:
+            path, mime = await self._download_media(item, spec)
+        except _MediaDownloadError as exc:
+            return [_format_media_failure(spec, item, exc.reason)]
         if path:
             media_paths.append(path)
             media_types.append(mime)
             return []
-        return [spec[4]]
+        return [_format_media_failure(spec, item)]
 
-    async def _download_media(self, item: dict[str, Any], spec: tuple[Any, ...]) -> tuple[Optional[str], str]:
-        """Download + decrypt one inbound media item -> (cached path or None, mime). Voice is always downloaded
-        (never trust Tencent's ``voice_item.text``) so gateway/run.py's central STT re-transcribes."""
+    async def _download_media(self, item: dict[str, Any], spec: tuple[Any, ...]) -> tuple[str, str]:
+        """Download + decrypt one inbound media item -> (cached path, mime), raising ``_MediaDownloadError``
+        on failure so ``_collect_media`` can surface a safe reason. Voice is always downloaded (never trust
+        Tencent's ``voice_item.text``) so gateway/run.py's central STT re-transcribes."""
         item_key, timeout_seconds, cache_fn, mime, label = spec
         payload = item.get(item_key) or {}
         media = payload.get("media") or {}
@@ -1529,7 +1602,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if item_key == "file_item" and payload.get("md5"):
                 expected_md5 = str(payload["md5"]).strip().lower()
                 if hashlib.md5(data, usedforsecurity=False).hexdigest() != expected_md5:
-                    raise ValueError("decrypted file checksum does not match file_item.md5")
+                    raise _FileChecksumMismatchError("decrypted file checksum does not match file_item.md5")
             if item_key == "voice_item":
                 wav_data = await asyncio.to_thread(_transcode_silk_to_wav_bytes, data)
                 if wav_data is not None:
@@ -1537,7 +1610,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return await cache_fn(data, filename), mime
         except Exception as exc:
             logger.warning("[%s] %s download failed: %s", self.name, label, exc)
-            return None, mime
+            raise _MediaDownloadError(_describe_media_download_failure(exc)) from exc
 
     async def _fetch_typing_ticket(self, session: Any, user_id: str, context_token: Optional[str], failure_label: str) -> Optional[str]:
         try:

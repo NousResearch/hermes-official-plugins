@@ -49,6 +49,7 @@ class FeishuChoiceCardsMixin:
     ) -> SendResult:
         """Multiple choice: a card with one numbered button per option plus "Other" (flips the entry
         to text capture). Open-ended: the base text prompt, answered by the next message."""
+        metadata = await self._prompt_metadata(chat_id, session_key, metadata)
         if not choices:
             return await super().send_clarify(
                 chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
@@ -168,6 +169,7 @@ class FeishuChoiceCardsMixin:
         if not choices:
             return SendResult(success=False, error="No choices")
         from .adapter import _card_button
+        metadata = await self._prompt_metadata(chat_id, session_key, metadata)
 
         picker_id = next(self._choice_picker_counter)
         actions = []

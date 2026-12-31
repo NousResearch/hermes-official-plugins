@@ -239,6 +239,11 @@ _CARD_MAX_TABLES = 4
 _NON_STREAMED_SEND: contextvars.ContextVar[Optional[tuple[Any, Any]]] = contextvars.ContextVar(
     "feishu_non_streamed_send", default=None,
 )
+# ``(task, event)`` while that task hands *event* to the gateway. A command sent while its session is busy
+# is answered in this very task, so a card it opens belongs under the command, not under the running turn.
+_DISPATCHED_EVENT: contextvars.ContextVar[Optional[tuple[Any, MessageEvent]]] = contextvars.ContextVar(
+    "feishu_dispatched_event", default=None,
+)
 # --- Media type sets and upload constants ---
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 _AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm"}
@@ -316,6 +321,9 @@ _FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
 # thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
 # does not accumulate one entry per topic forever.
 _FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
+# Send-metadata key: the user message a prompt is sent under when ``reply_in_thread`` is on and the turn
+# started outside a topic (``_prompt_metadata``).
+_PROMPT_ANCHOR_KEY = "feishu_prompt_anchor"
 
 # Feishu reactions render as prominent badges, unlike Discord/Telegram's
 # small footer emoji — a success badge on every message would add noise, so
@@ -1859,6 +1867,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
         # (thread_id, sender open_id) pairs whose session already received the topic root.
         self._quoted_topics: collections.OrderedDict[tuple[str, Optional[str]], None] = collections.OrderedDict()
+        # session_key → the message its latest turn answers (LRU), kept only for ``reply_in_thread``.
+        self._turn_events: collections.OrderedDict[str, MessageEvent] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
         self._pending_inbound_events: list[Any] = []
         self._pending_inbound_lock = threading.Lock()
@@ -2492,6 +2502,14 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 "deny": "❌ " + t("gateway.exec_approval.action_deny")}
     _EA_CARD_ACTIONS = {"once": "approve_once", "session": "approve_session", "always": "approve_always", "deny": "deny"}
 
+    async def send_exec_approval(
+        self, chat_id: str, command: str, session_key: str, description: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None, **kwargs: Any,
+    ) -> SendResult:
+        """Resolve the topic before the base method: a long command goes out as text ahead of the card."""
+        metadata = await self._prompt_metadata(chat_id, session_key, metadata)
+        return await super().send_exec_approval(chat_id, command, session_key, description, metadata, **kwargs)
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Approval-button card; ``hermes_action`` in each button value lets the click callback
         route to ``resolve_gateway_approval()`` and unblock the waiting agent thread."""
@@ -2514,6 +2532,34 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             logger.warning("[Feishu] send_exec_approval failed: %s", shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name))) or str(exc))
             return SendResult(success=False, error=shown)
 
+    def _prompt_anchor(self, session_key: str) -> Optional[str]:
+        """The user message a prompt for *session_key* belongs under: the one its normal reply quotes."""
+        dispatched = _DISPATCHED_EVENT.get()
+        if dispatched is not None and dispatched[0] is asyncio.current_task():
+            event = dispatched[1]
+        else:
+            event = self._turn_events.get(session_key)
+        if event is None or event.internal:
+            return None
+        anchor = getattr(event, "reply_anchor_override", None) or event.message_id
+        return anchor if _is_feishu_message_id(anchor) else None
+
+    async def _prompt_metadata(
+        self, chat_id: str, session_key: str, metadata: Optional[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        """Send metadata that keeps a prompt in the topic its turn's reply opens.
+
+        The gateway passes a prompt no reply target, only the topic of the message that started the turn.
+        A top-level group message has none yet, so under ``reply_in_thread`` the prompt landed in the main
+        chat while the answer went into the topic. Naming the message to reply to puts both in one topic.
+        """
+        if not getattr(self, "_reply_in_thread", False) or (metadata or {}).get("thread_id"):
+            return metadata
+        anchor = self._prompt_anchor(session_key)
+        if not anchor or await self._is_p2p_chat(chat_id):
+            return metadata
+        return {**(metadata or {}), _PROMPT_ANCHOR_KEY: anchor}
+
     async def _send_interactive_card(
         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
         state_map: dict[Any, dict[str, str]], state_id: Any, session_key: str, extra_state: Optional[dict[str, str]] = None,
@@ -2534,7 +2580,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             # Where the card went is also where follow-ups (e.g. the expired-approval notice)
             # must go: keep the topic routing so they cannot land in the parent chat.
             thread_metadata = (
-                {k: metadata[k] for k in ("thread_id", "reply_to_message_id") if metadata.get(k)}
+                {k: metadata[k] for k in ("thread_id", "reply_to_message_id", _PROMPT_ANCHOR_KEY) if metadata.get(k)}
                 if metadata else {}
             )
             if thread_metadata:
@@ -2563,6 +2609,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         try:
             prompt_id = next(self._update_prompt_counter)
             card = self._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)
+            metadata = await self._prompt_metadata(chat_id, session_key, metadata)
             return await self._send_interactive_card(
                 chat_id, card, metadata, "send_update_prompt failed",
                 state_map=self._update_prompt_state, state_id=prompt_id, session_key=session_key,
@@ -2613,6 +2660,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return SendResult(success=False, error="Not connected")
         try:
             card = self._build_slash_confirm_card(title=title, message=message, confirm_id=confirm_id)
+            metadata = await self._prompt_metadata(chat_id, session_key, metadata)
             return await self._send_interactive_card(
                 chat_id, card, metadata, "send_slash_confirm failed",
                 state_map=self._slash_confirm_state, state_id=confirm_id, session_key=session_key,
@@ -3241,7 +3289,11 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         chat_id = getattr(event.source, "chat_id", "") or "" if event.source else ""
         chat_lock = self._get_chat_lock(chat_id)
         async with chat_lock:
-            await self.handle_message(event)
+            token = _DISPATCHED_EVENT.set((asyncio.current_task(), event))
+            try:
+                await self.handle_message(event)
+            finally:
+                _DISPATCHED_EVENT.reset(token)
 
     # --- Processing status reactions ---
     def _reactions_enabled(self) -> bool:
@@ -3285,7 +3337,17 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         data = await self._reaction_call("Remove", message_id, reaction_id, _build, self._client.im.v1.message_reaction.delete)
         return data is not None
 
+    def _remember_turn_event(self, event: MessageEvent) -> None:
+        """Note the message a session's turn answers, for ``_prompt_anchor``."""
+        session_key = self._event_session_key(event)
+        self._turn_events[session_key] = event
+        self._turn_events.move_to_end(session_key)
+        while len(self._turn_events) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            self._turn_events.popitem(last=False)
+
     async def on_processing_start(self, event: MessageEvent) -> None:
+        if self._reply_in_thread:
+            self._remember_turn_event(event)
         message_id = event.message_id
         if not self._reactions_enabled() or not message_id or message_id in self._pending_processing_reactions:
             return
@@ -5009,6 +5071,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self, *, chat_id: str, msg_type: str, payload: str, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
     ) -> Any:
         last_error: Optional[Exception] = None
+        reply_to = reply_to or (metadata or {}).get(_PROMPT_ANCHOR_KEY)
         # A local-surface admission id (32 hex, not om_…) is never a reply target: drop it here so
         # a topic send re-anchors on a real message in the thread instead of spending a 99992354.
         active_reply_to = reply_to if _is_feishu_message_id(reply_to) else None

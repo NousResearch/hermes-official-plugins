@@ -62,7 +62,7 @@ except ImportError:  # newer than our minimum core, whose check has nothing to w
         return True
 from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
-    CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
+    CONNECT_TIMEOUT_SECONDS, OPEN_GATEWAY_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
     TRANSPORT_HEARTBEAT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
@@ -342,13 +342,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         logger.info("[%s] Disconnected", self._log_tag)
 
     async def _close_ws(self) -> None:
-        """Close the WebSocket + its aiohttp session (keeps _http_client alive)."""
-        if self._ws and not self._ws.closed:
-            await self._ws.close()
-        self._ws = None
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        """Close the WebSocket + its aiohttp session (keeps _http_client alive). Both are let go first, so a
+        close that is cut off by a timeout is not repeated by the next attempt."""
+        ws, session = self._ws, self._session
+        self._ws = self._session = None
+        try:
+            if ws and not ws.closed:
+                await ws.close()
+        finally:
+            if session and not session.closed:
+                await session.close()
 
     async def _cleanup(self) -> None:
         """Close WebSocket, HTTP session, and client; fail pending futures."""
@@ -544,10 +547,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._heartbeat_interval = 30.0  # reset until Hello
         self._last_ack_at = None
         try:
-            await self._open_gateway_ws()
+            await asyncio.wait_for(self._open_gateway_ws(), OPEN_GATEWAY_TIMEOUT_SECONDS)
             self._mark_connected()
             logger.info("[%s] Reconnected", self._log_tag)
             return True
+        except TimeoutError:
+            logger.warning("[%s] Reconnect failed: timed out (limit %.0fs)", self._log_tag, OPEN_GATEWAY_TIMEOUT_SECONDS)
+            return False
         except Exception as exc:
             logger.warning("[%s] Reconnect failed: %s", self._log_tag, describe_connect_proxy_error(exc, _ws_proxy()) or exc)
             return False

@@ -5,13 +5,15 @@ gateway authorization inbound messages get, tried for every operator id form), t
 operator/chat re-checks both click lanes run, and the chat_mode -> dm/group/forum mapping the
 chat-info cache and card clicks share. A chat the cache never saw stays ``group``.
 
-The adapter-taking functions read its ``_admins``, ``_allowed_group_users``, ``_chat_info_cache``,
+The adapter-taking functions read its ``_admins``, ``_allowed_group_users``, ``_group_rules``, ``_chat_info_cache``,
+``_allow_group_message``,
 ``_get_cached_sender_name`` and ``BasePlatformAdapter._is_sender_authorized``.
 """
 
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -22,12 +24,16 @@ def is_operator_authorized(
 ) -> bool:
     """Return whether this card-action operator may answer gated prompts.
 
-    Feishu admins / FEISHU_ALLOWED_USERS decide when set. With neither (setup's pairing-mode
+    A group's own rule comes first. Then Feishu admins / FEISHU_ALLOWED_USERS decide when set. With neither (setup's pairing-mode
     default) the clicker must pass the gateway authorization inbound messages get (pairing
     store, GATEWAY_ALLOWED_USERS, ...), so a chat member who may not use the bot can't answer.
     """
     normalized = str(open_id or "").strip()
     if not normalized:
+        return False
+    # A group with its own rule: whoever may not write to the bot there may not answer its cards either.
+    if chat_id in adapter._group_rules and not adapter._allow_group_message(
+            SimpleNamespace(open_id=normalized, user_id=str(user_id or "").strip() or None), chat_id):
         return False
     allowed_ids = set(adapter._admins) | set(adapter._allowed_group_users)
     if allowed_ids:

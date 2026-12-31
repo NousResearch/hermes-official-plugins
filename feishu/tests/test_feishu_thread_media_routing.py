@@ -213,6 +213,7 @@ async def test_approval_expired_notice_stays_in_the_topic():
     # cards/authz.py reads these off the adapter.
     adapter._admins = []
     adapter._allowed_group_users = []
+    adapter._group_rules = {}
     adapter._chat_info_cache = {}
     adapter._is_sender_authorized = lambda *a, **kw: True
     adapter.config = SimpleNamespace(extra={})

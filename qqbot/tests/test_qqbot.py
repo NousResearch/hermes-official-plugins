@@ -1798,7 +1798,7 @@ class TestQQBotErrorCodeClassification:
         assert attempts == ["EXPIRED_1", None]  # once as a reply, once as a normal message
         assert result.success is False
         assert result.retryable is False
-        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005, "permanent": True}
         assert adapter._send_retry_is_final(result) is True
 
     @pytest.mark.asyncio

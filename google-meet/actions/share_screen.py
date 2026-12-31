@@ -36,7 +36,12 @@ def run(page, words, ctx):
             raise Refused("Already sharing. Stop the existing presentation first.")
         if visible(start) is None:
             raise Refused("Sharing state unknown. Check the browser sharing indicator.")
+        # Chromium rejects getDisplayMedia from a background tab (e.g. after slides open).
+        page.bring_to_front()
         start.click(timeout=2200)
+        failure = page.get_by_text("Can't share your screen", exact=True)
+        if failure.is_visible():
+            raise Refused("Meet rejected the share request. Check the foreground tab and browser permissions.")
         return {"ok": True, "state": "requested", "next": "Choose and approve a source in Chrome, then check status"}
     if words == ["stop"]:
         target = visible(stop)

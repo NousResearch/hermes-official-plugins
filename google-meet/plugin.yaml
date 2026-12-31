@@ -8,7 +8,8 @@ homepage: https://github.com/NousResearch/hermes-official-plugins/tree/main/goog
 description: >
   Join a Google Meet call, transcribe live captions, optionally speak in it, and follow up afterwards.
   Transcribe-only is the default; mode='realtime' adds speech out (text to OpenAI Realtime, the returned
-  audio played into the call through BlackHole/PulseAudio; meeting audio is never sent anywhere); a
+  audio played into the call through BlackHole/PulseAudio). Local gpt-live mode shares meeting
+  audio with OpenAI for opt-in dialogue after admission. A
   remote node host runs a transcribe-only bot on a different machine than the gateway. Explicit by
   design: only joins meet.google.com URLs passed in, with no calendar scanning and no auto-dial.
   Formerly built into Hermes core as google_meet.

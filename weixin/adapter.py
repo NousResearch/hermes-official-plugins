@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, signal, tempfile, textwrap, threading, time, uuid, wave
+import asyncio, base64, contextlib, hashlib, io, json, logging, mimetypes, os, re, secrets, signal, tempfile, textwrap, threading, time, uuid, wave, weakref
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -70,6 +70,7 @@ LONG_POLL_TIMEOUT_MS, API_TIMEOUT_MS, CONFIG_TIMEOUT_MS, QR_TIMEOUT_MS = 35_000,
 MAX_CONSECUTIVE_FAILURES, RETRY_DELAY_SECONDS, BACKOFF_DELAY_SECONDS = 3, 2, 30
 SESSION_EXPIRED_ERRCODE, RATE_LIMIT_ERRCODE = -14, -2  # -2: iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+INBOUND_ORDER_WAIT_SECONDS = 60.0  # a message overtakes an earlier one whose download takes longer than this
 HELD_REPLIES_WAIT_SECONDS = 15.0  # how long a new message waits for the replies held for its sender
 MEDIA_DOWNLOAD_RETRY_COUNT = 2
 MEDIA_DOWNLOAD_RETRY_DELAY_SECONDS = 1.0
@@ -1194,6 +1195,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._inbound_tasks: set[asyncio.Task] = set()
+        self._inbound_order: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
         self._seen_message_ids: dict[str, float] = {}
         self._dedup_write_lock = asyncio.Lock()
@@ -1378,11 +1380,30 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             except Exception as exc:
                 logger.debug("[%s] old poll session close failed: %s", self.name, exc)
 
+    def _skips_inbound_order(self, message: dict[str, Any], sender_id: str, chat_type: str, chat_id: str) -> bool:
+        """A command (``/stop``) or the answer to a waiting approval never waits for a picture to download."""
+        item_list = message.get("item_list") or []
+        text = _extract_text(item_list, include_quotes=False).lstrip()
+        return text.startswith("/") or (
+            _is_plaintext_approval_reply(item_list, text) and self._approval_pending(sender_id, chat_type, chat_id))
+
     async def _process_message_safe(self, message: dict[str, Any]) -> None:
+        """Handle one message, after the earlier ones of the same person in the same chat."""
+        order: Optional[asyncio.Lock] = None
         try:
+            sender_id = str(message.get("from_user_id") or "").strip()
+            chat_type, chat_id = _guess_chat_type(message, self._account_id)
+            if not self._skips_inbound_order(message, sender_id, chat_type, chat_id):
+                lock = self._inbound_order.setdefault((chat_id, sender_id), asyncio.Lock())
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(lock.acquire(), INBOUND_ORDER_WAIT_SECONDS)
+                    order = lock
             await self._process_message(message)
         except Exception as exc:
             logger.error("[%s] unhandled inbound error from=%s: %s", self.name, _safe_id(message.get("from_user_id")), exc, exc_info=True)
+        finally:
+            if order is not None:
+                order.release()
 
     _PERSISTENT_DEDUP_TTL = 86400
     _PERSISTENT_DEDUP_MAX = 1000

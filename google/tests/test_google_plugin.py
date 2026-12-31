@@ -1728,3 +1728,158 @@ def test_google_ai_ultra_declares_models_dev_id_and_native_vision_routing(tmp_pa
     builtin_ids = [hermes_id for hermes_id, *_ in msp._iter_builtin_candidates(data, set(), set())]
     assert "google-ai-ultra" not in builtin_ids
     assert "gemini" in builtin_ids
+
+
+def test_gemini_api_key_account_card_and_credential_probe():
+    api_key = load_plugin_module("api_key")
+
+    gemini = api_key.gemini
+    assert gemini.display_name == "Google AI Studio API"
+    assert gemini.description == "Direct Gemini API via Google AI Studio (also accepts GEMINI_API_KEY)"
+    assert gemini.account_card == {
+        "name": "Google AI Studio API",
+        "flow": "api_key",
+        "env_key": "GOOGLE_API_KEY",
+        "description": "Direct Gemini API — use your Google AI Studio API key",
+        "subtitle": "Using your Google AI Studio API key",
+        "docs_url": "https://aistudio.google.com/apikey",
+        "after": "google-ai-ultra",
+    }
+    assert gemini.credential_probe("GOOGLE_API_KEY") == {
+        "url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "auth": "x-goog-api-key",
+    }
+    assert gemini.credential_probe("GEMINI_API_KEY") == {
+        "url": "https://generativelanguage.googleapis.com/v1beta/models",
+        "auth": "x-goog-api-key",
+    }
+
+
+def test_google_plugin_drives_desktop_api_key_routes(tmp_path, monkeypatch):
+    """End-to-end: loading the real ``google`` plugin populates Accounts, API keys, and validation."""
+    import hermes_cli.web_routers.oauth_pkce as oauth_pkce
+
+    if not hasattr(oauth_pkce, "valid_env_key"):
+        pytest.skip("requires Hermes core api_key account_card seam")
+
+    import asyncio
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import providers
+    import hermes_cli.auth as hauth
+    import hermes_cli.models as hmodels
+    import hermes_cli.models_catalog_static as mcs
+    import hermes_cli.web_routers.config_env as config_env_mod
+    from hermes_cli.web_models import EnvVarUpdate
+    from hermes_cli.web_server import _SESSION_TOKEN, app
+
+    base_mcs_canonical = list(mcs.CANONICAL_PROVIDERS)
+    base_models_canonical = list(hmodels.CANONICAL_PROVIDERS)
+
+    home = tmp_path / "hermes-home"
+    installed = home / "plugins" / "google"
+    shutil.copytree(PLUGIN_ROOT, installed, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    (home / "config.yaml").write_text("plugins:\n  enabled:\n    - google\n", encoding="utf-8")
+    (home / ".env").write_text("", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    def _reset_and_discover():
+        for mod_name in tuple(sys.modules):
+            if mod_name.startswith("_hermes_user_provider_"):
+                monkeypatch.delitem(sys.modules, mod_name)
+        monkeypatch.setattr(providers, "_REGISTRY", {})
+        monkeypatch.setattr(providers, "_ALIASES", {})
+        monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+        monkeypatch.setattr(providers, "_discovered", False)
+        providers._discover_providers()
+        if hasattr(mcs, "sync_plugin_provider_catalog"):
+            mcs.sync_plugin_provider_catalog()
+
+    _reset_and_discover()
+    headers = {"X-Hermes-Session-Token": _SESSION_TOKEN}
+    client = TestClient(app)
+
+    # 1. Both google-ai-ultra and gemini appear when the plugin is enabled.
+    cards = {row["id"]: row for row in client.get("/api/providers/oauth", headers=headers).json()["providers"]}
+    assert "google-ai-ultra" in cards
+    assert "gemini" in cards
+    gemini_card = cards["gemini"]
+    assert gemini_card["name"] == "Google AI Studio API"
+    assert gemini_card["flow"] == "api_key"
+    assert gemini_card["env_key"] == "GOOGLE_API_KEY"
+    assert gemini_card["after"] == "google-ai-ultra"
+    assert gemini_card["description"] == "Direct Gemini API — use your Google AI Studio API key"
+    assert gemini_card["docs_url"] == "https://aistudio.google.com/apikey"
+    assert gemini_card["disconnectable"] is False
+    assert gemini_card["status"]["logged_in"] is False
+
+    # OAuth /start and DELETE cleanly refuse api_key cards.
+    assert client.post("/api/providers/oauth/gemini/start", headers=headers).status_code == 400
+    assert client.delete("/api/providers/oauth/gemini", headers=headers).status_code == 400
+
+    # 2. GET /api/env exposes Google AI Studio API with GOOGLE_API_KEY primary and GEMINI_API_KEY alias.
+    env_vars = client.get("/api/env", headers=headers).json()
+    assert env_vars["GOOGLE_API_KEY"]["provider"] == "gemini"
+    assert env_vars["GOOGLE_API_KEY"]["provider_label"] == "Google AI Studio API"
+    assert env_vars["GOOGLE_API_KEY"]["provider_primary"] is True
+    assert env_vars["GEMINI_API_KEY"]["provider"] == "gemini"
+    assert env_vars["GEMINI_API_KEY"]["provider_label"] == "Google AI Studio API"
+    assert env_vars["GEMINI_API_KEY"]["provider_primary"] is False
+
+    # 3. Saving GOOGLE_API_KEY or GEMINI_API_KEY flips gemini status to logged_in / env_var.
+    for env_key in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.setenv(env_key, "AIza-test-key")
+        cards = {row["id"]: row for row in client.get("/api/providers/oauth", headers=headers).json()["providers"]}
+        assert cards["gemini"]["status"]["logged_in"] is True
+        assert cards["gemini"]["status"]["source"] == "env_var"
+        assert cards["gemini"]["disconnectable"] is False
+        monkeypatch.delenv(env_key)
+
+    # 4. POST /api/env/validate probes via plugin credential_probe for both env vars.
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    class _Resp:
+        status_code = 200
+        is_success = True
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **k):
+            seen.append((url, dict(k.get("headers") or {})))
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(config_env_mod, "_require_token", lambda request: None)
+    for env_key in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        out = asyncio.run(
+            config_env_mod.validate_provider_credential(EnvVarUpdate(key=env_key, value="AQ.studio-key"), request=None)  # type: ignore[arg-type]
+        )
+        assert out["ok"] is True and out["reachable"] is True
+    assert [url for url, _ in seen] == [
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "https://generativelanguage.googleapis.com/v1beta/models",
+    ]
+    assert all(hdrs.get("x-goog-api-key") == "AQ.studio-key" for _, hdrs in seen)
+
+    # 5. Disabling/removing the plugin removes both cards from /api/providers/oauth.
+    shutil.rmtree(installed)
+    monkeypatch.setattr(hauth, "PROVIDER_REGISTRY", {
+        k: v for k, v in hauth.PROVIDER_REGISTRY.items() if k not in ("gemini", "google-ai-ultra")
+    })
+    monkeypatch.setattr(mcs, "CANONICAL_PROVIDERS", [p for p in base_mcs_canonical if p.slug not in ("gemini", "google-ai-ultra")])
+    monkeypatch.setattr(hmodels, "CANONICAL_PROVIDERS", [p for p in base_models_canonical if p.slug not in ("gemini", "google-ai-ultra")])
+    _reset_and_discover()
+    cards_after = {row["id"]: row for row in client.get("/api/providers/oauth", headers=headers).json()["providers"]}
+    assert "google-ai-ultra" not in cards_after
+    assert "gemini" not in cards_after

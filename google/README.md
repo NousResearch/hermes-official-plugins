@@ -48,7 +48,7 @@ It is off by default and set per profile; in Hermes Desktop it is on the plugin'
 
 ### Option 2 — Gemini API key
 
-Set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) in `~/.hermes/.env` or via `hermes setup`, then select `gemini` in `hermes model`.
+In Hermes Desktop, open **Settings → Providers → Accounts** (or onboarding) and select **Google AI Studio API**, or set `GOOGLE_API_KEY` (or `GEMINI_API_KEY`) in `~/.hermes/.env` / via `hermes setup`, then select `gemini` in `hermes model`.
 
 ## Documentation
 

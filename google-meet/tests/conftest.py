@@ -75,3 +75,23 @@ def pytest_configure(config):
                                        "(linux/macos/windows/posix/any)")
     if not config.pluginmanager.has_plugin("google-meet-repo-root"):
         config.pluginmanager.register(_RepoRootIsNotATestPackage(), "google-meet-repo-root")
+
+
+@pytest.fixture
+def meet_page():
+    """Render only a local fixture. Install chromium with Playwright to run the DOM cases."""
+    from playwright.sync_api import Error, sync_playwright
+    with sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch()
+        except Error as exc:
+            if "Executable doesn't exist" in str(exc) and not os.getenv("MEET_REQUIRE_BROWSER"):
+                pytest.skip("Install the Playwright Chromium shell for the Meet DOM cases")
+            raise
+        try:
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<html></html>"))
+            page.goto("https://meet.google.com/abc-defg-hij")
+            yield page
+        finally:
+            browser.close()

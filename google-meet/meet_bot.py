@@ -512,12 +512,15 @@ def _set_caption_language(page, language: str) -> bool:
                 page.wait_for_timeout(800)
                 combo = [c for c in page.get_by_role("combobox").all()
                          if c.is_visible() and "Meeting language" in c.inner_text()][0]
+
     def selected() -> bool:
         # Meet exposes the current choice as text inside its combobox (for example,
         # "Meeting language\nTurkish (Turkey)"). A visible option alone is not proof
         # that the setting changed.
+        if not _quiet(combo.is_visible):
+            return False
         value = _quiet(combo.inner_text) or ""
-        return re.search(rf"(?<![\w]){re.escape(language)}(?![\w])", value, re.IGNORECASE) is not None
+        return any(line.strip().casefold() == language.casefold() for line in value.splitlines())
 
     if selected():
         return True

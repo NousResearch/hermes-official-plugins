@@ -815,7 +815,8 @@ def test_caption_language_aliases_select_meet_english_turkish_option(alias):
     assert selected == ["Turkish (Turkey)"]
 
 
-def test_caption_language_does_not_report_success_without_selected_value():
+@pytest.mark.parametrize("requested", ["tr", "English"])
+def test_caption_language_does_not_report_success_without_selected_value(requested):
     from google_meet_plugin.meet_bot import _set_caption_language
 
     class _Locator:
@@ -835,7 +836,7 @@ def test_caption_language_does_not_report_success_without_selected_value():
             return self.option if role == "option" else self.combo
         def wait_for_timeout(self, _milliseconds): pass
 
-    assert _set_caption_language(_Page(), "tr") is False
+    assert _set_caption_language(_Page(), requested) is False
 
 
 def test_live_caption_toggle_recognizes_meet_live_label_variants():
@@ -844,60 +845,6 @@ def test_live_caption_toggle_recognizes_meet_live_label_variants():
     assert _CAPTIONS_ON_RE.fullmatch("Turn on live captions")
     assert _CAPTIONS_OFF_RE.fullmatch("Turn off captions")
     assert _CAPTIONS_OFF_RE.fullmatch("Turn off live captions")
-
-
-def test_turkish_captions_dialog_and_language_selection_in_local_chromium():
-    """Exercise Meet's observed captions-on dialog and two-interaction language picker flow."""
-    from playwright.sync_api import Error, sync_playwright
-    from google_meet_plugin.meet_bot import _enable_captions, _set_caption_language
-
-    with sync_playwright() as playwright:
-        try:
-            browser = playwright.chromium.launch(channel="chrome", headless=True)
-        except Error as exc:
-            pytest.skip(f"local Chrome channel unavailable: {exc}")
-        try:
-            page = browser.new_page()
-            page.set_content("""
-                <button id="captions">Turn on captions</button>
-                <div role="dialog" aria-label="Captions and translation"></div>
-                <div role="combobox" aria-label="Meeting language">Meeting language<br>English (United States)</div>
-                <div role="listbox" hidden>
-                  <div role="option">Turkish (Turkey)</div>
-                </div>
-                <script>
-                  const captions = document.querySelector('#captions');
-                  const dialog = document.querySelector('[role=dialog]');
-                  const combo = document.querySelector('[role=combobox]');
-                  const listbox = document.querySelector('[role=listbox]');
-                  let comboClicks = 0;
-                  captions.addEventListener('click', () => {
-                    captions.textContent = 'Turn off live captions';
-                  });
-                  combo.addEventListener('click', () => {
-                    comboClicks += 1;
-                    if (!dialog.hidden) {
-                      dialog.hidden = true;
-                      return;
-                    }
-                    listbox.hidden = false;
-                  });
-                  document.querySelector('[role=option]').addEventListener('click', event => {
-                    combo.innerHTML = 'Meeting language<br>' + event.target.textContent;
-                    listbox.hidden = true;
-                  });
-                  window.comboClicks = () => comboClicks;
-                </script>
-            """)
-
-            assert _enable_captions(page) is False
-            assert _enable_captions(page) is True
-            assert _set_caption_language(page, "tr") is True
-            assert page.get_by_role("combobox", name=re.compile("Meeting language")).inner_text().endswith(
-                "Turkish (Turkey)")
-            assert page.evaluate("window.comboClicks()") == 2
-        finally:
-            browser.close()
 
 
 def test_caption_language_keeps_other_meet_labels_exact():

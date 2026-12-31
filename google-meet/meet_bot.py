@@ -512,16 +512,37 @@ def _set_caption_language(page, language: str) -> bool:
                 page.wait_for_timeout(800)
                 combo = [c for c in page.get_by_role("combobox").all()
                          if c.is_visible() and "Meeting language" in c.inner_text()][0]
-        # Meet overlays can intercept pointer events on the combobox: fall back to keyboard.
+    def selected() -> bool:
+        # Meet exposes the current choice as text inside its combobox (for example,
+        # "Meeting language\nTurkish (Turkey)"). A visible option alone is not proof
+        # that the setting changed.
+        value = _quiet(combo.inner_text) or ""
+        return re.search(rf"(?<![\w]){re.escape(language)}(?![\w])", value, re.IGNORECASE) is not None
+
+    if selected():
+        return True
+
+    # In current Meet the captions dialog may remain open after captions are enabled.
+    # The first interaction with the combobox dismisses that overlay, and only the next
+    # interaction opens the language list. Re-check the option after every interaction.
+    for _ in range(3):
+        if _quiet(option.is_visible):
+            break
+        if not _quiet(combo.is_visible):
+            return False
         if not _quiet(lambda: (combo.click(timeout=2_000), True)):
-            combo.focus(timeout=2_000)
-            page.keyboard.press("Enter")
-        page.wait_for_timeout(600)
+            if not _quiet(lambda: (combo.focus(timeout=2_000), page.keyboard.press("Enter"), True)):
+                return False
+        page.wait_for_timeout(250)
+
+    if not _quiet(option.is_visible):
+        return False
     if not _quiet(lambda: (option.click(timeout=2_000), True)):
-        option.scroll_into_view_if_needed(timeout=2_000)
-        option.click(timeout=2_000, force=True)
-    page.wait_for_timeout(500)
-    page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(250)
+    if not selected():
+        return False
+    _quiet(page.keyboard.press, "Escape")
     return True
 
 

@@ -98,3 +98,25 @@ async def test_reconnect_gives_up_on_a_login_reply_that_never_ends(qq, monkeypat
         assert await asyncio.wait_for(adapter._reconnect(0), 5) is False
         qq.trickle_token = False
         assert await asyncio.wait_for(adapter._reconnect(0), 5) is True
+
+
+async def test_session_that_dies_after_every_resume_gets_a_fresh_login(qq, monkeypatch):
+    """hermes-agent#22179: QQ says RESUMED each time, then cuts the line without a close code."""
+    monkeypatch.setattr(qa, "MAX_DEAD_RESUMES", 3, raising=False)
+    async with _connected(qq) as adapter:
+        qq.drop_resumed = True
+        await adapter._ws.close()
+        await asyncio.wait_for(qq.identified.wait(), 5)
+        assert (qq.identify, qq.resume) == (2, 3)
+
+
+async def test_session_that_delivers_missed_messages_is_kept(qq, monkeypatch):
+    monkeypatch.setattr(qa, "MAX_DEAD_RESUMES", 3, raising=False)
+    async with _connected(qq) as adapter:
+        qq.replay = [{"op": 0, "t": "C2C_MESSAGE_CREATE", "s": 2, "d": {}}]
+        qq.drop_resumed = True
+        await adapter._ws.close()
+        async with asyncio.timeout(5):
+            while qq.resume < 6:
+                await asyncio.sleep(0.01)
+        assert qq.identify == 1

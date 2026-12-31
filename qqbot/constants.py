@@ -38,6 +38,10 @@ SLEEP_RESUME_THRESHOLD_SECONDS = 300
 RATE_LIMIT_DELAY = 60  # seconds
 QUICK_DISCONNECT_THRESHOLD = 5.0  # seconds
 MAX_QUICK_DISCONNECT_COUNT = 3
+# So many connections in a row that resumed and then dropped without delivering anything, each within
+# the window of the one before, mean that QQ no longer serves the session: log in afresh.
+MAX_DEAD_RESUMES = 5
+DEAD_RESUME_WINDOW_SECONDS = 300
 ONBOARD_POLL_INTERVAL = 2.0  # seconds between poll_bind_result calls
 ONBOARD_API_TIMEOUT = 10.0
 

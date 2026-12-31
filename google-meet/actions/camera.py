@@ -9,7 +9,8 @@ def run(page, words, ctx):
     if words not in (["on"], ["off"]):
         raise Refused("Use camera on or camera off")
     enable = words == ["on"]
-    if enable and not (ctx.cfg.realtime and ctx.state.realtime_ready and ctx.cfg.headed):
+    voice = ctx.cfg.realtime or getattr(ctx.state, "live_audio", False)
+    if enable and not (voice and ctx.state.realtime_ready and ctx.cfg.headed):
         raise Refused("Enabling the camera requires a ready headed realtime call")
     target, confirmed = [
         page.get_by_role("button", name=re.compile(rf"^Turn {verb} camera(?:\s*\(.*\))?$", re.I))

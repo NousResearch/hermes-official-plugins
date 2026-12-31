@@ -1704,7 +1704,7 @@ class TestQQBotErrorCodeClassification:
         adapter._send_group_text = fake_group_text
         result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="EXPIRED_1")
 
-        assert len(attempts) == 1
+        assert attempts == ["EXPIRED_1", None]  # once as a reply, once as a normal message
         assert result.success is False
         assert result.retryable is False
         assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
@@ -1732,7 +1732,7 @@ class TestQQBotErrorCodeClassification:
         with caplog.at_level("WARNING"):
             result = await adapter._send_chunk("U1", "Hello", reply_to="MSG_1")
 
-        assert len(attempts) == 1
+        assert attempts == ["MSG_1", None]  # once as a reply, once as a normal message
         assert result.retryable is False
         assert adapter._send_retry_is_final(result) is True
         assert any("permanent send failure" in r.getMessage() and "MSG_1" in r.getMessage()

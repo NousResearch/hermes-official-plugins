@@ -81,7 +81,7 @@ from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
     parse_update_prompt_button_data)
-from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret
+from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret, request_never_left
 
 logger = logging.getLogger(__name__)
 
@@ -1890,20 +1890,29 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # Permanent HTTP status codes (explicitly excluding 400, which is classified strictly
     # by structured QQ error codes below so retryable 400 responses like 22009 still retry).
     _PERMANENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({401, 403, 404})
+    # QQ refuses the message being replied to (too old, answered too often, not of this chat). The
+    # answer itself is fine and goes out as a normal message (hermes-agent#43467, #99144).
+    _REPLY_REFUSED_CODES: frozenset[int] = frozenset({
+        304026, 304027,  # guild: reply msg_id wrong / expired
+        304046,    # seen for an expired reply in groups
+        304103, 40034005, 40034036,  # reply msg_id expired
+        40034024,  # msg_id invalid or not of this chat (#821)
+        40034031,  # msg_id may not be replied to
+        40034128,  # reply window or reply count exceeded
+    })
     # Structured QQ Bot OpenAPI v2 error codes (``err_code`` / ``code``) whose failure is
     # permanent for this request (unlike generic HTTP 400 or rate-limit code 22009).
-    _FINAL_QQ_ERROR_CODES: frozenset[int] = frozenset({
-        40034005,  # passive reply msg_id expired
+    _FINAL_QQ_ERROR_CODES: frozenset[int] = _REPLY_REFUSED_CODES | frozenset({
         40054005,  # duplicate (msg_id, msg_seq) deduplicated
         40034102,  # proactive message permission denied
         11251,     # missing API permission
         11253,     # missing proactive/send permission
         # From QQ's send-message error table (v2_users_user_openid_messages.post): a retry or the
         # plain-text fallback resends the same msg_id / target, so these cannot succeed either.
-        304103,    # passive reply msg_id expired
-        40034024,  # msg_id invalid or not this bot's (#821)
+        40034035,  # proactive message: the user has not allowed them
         40034105,  # proactive message: no permission
-        40034128,  # passive reply window or reply count exceeded
+        40034122,  # recall message quota used up
+        40034145, 40034146,  # proactive messages: daily limit of the user / group
         40054004,  # no friend relationship
         40054013,  # user refuses the bot's messages
     })
@@ -1915,6 +1924,19 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     @classmethod
     def _is_permanent_qq_api_error(cls, exc: QQBotAPIError) -> bool:
         return exc.status_code in cls._PERMANENT_HTTP_STATUS_CODES or cls._is_final_qq_error_code(exc.error_codes)
+
+    def _reply_refused(self, exc: Exception, chat_id: str, reply_to: Optional[str]) -> bool:
+        """True when QQ refused only the message being replied to, so nothing was delivered."""
+        if not reply_to or not isinstance(exc, QQBotAPIError) or not self._REPLY_REFUSED_CODES.intersection(exc.error_codes):
+            return False
+        logger.warning("[%s] QQ no longer accepts a reply to this message, sending a normal one: chat=%s reply_to=%s: %s",
+                       self._log_tag, chat_id, reply_to[:24], exc)
+        return True
+
+    @staticmethod
+    def _may_have_arrived(exc: Exception) -> bool:
+        """False only when QQ refused the message or the request never reached it."""
+        return exc.status_code >= 500 if isinstance(exc, QQBotAPIError) else not request_never_left(exc)
 
     @staticmethod
     def _qq_api_error_raw(exc: QQBotAPIError) -> dict[str, Optional[int]]:
@@ -1929,6 +1951,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         raw = getattr(result, "raw_response", None)
         if not isinstance(raw, dict):
             return False
+        if raw.get("may_have_arrived"):
+            return True
         status_code = _parse_int_code(raw.get("status_code"))
         if status_code in self._PERMANENT_HTTP_STATUS_CODES:
             return True
@@ -1947,11 +1971,23 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         sender = self._text_sender(self._guess_chat_type(chat_id))
         if sender is None:
             return SendResult(success=False, error=f"Unknown chat type for {chat_id}")
+        reply_refused = uncertain = False
         for attempt in range(3):
             try:
-                return await sender(chat_id, content, reply_to)
+                try:
+                    return await sender(chat_id, content, None if reply_refused else reply_to)
+                except QQBotAPIError as exc:
+                    # After an attempt that may have arrived, "too many replies" can mean just that.
+                    if reply_refused or uncertain or not self._reply_refused(exc, chat_id, reply_to):
+                        raise
+                    reply_refused = True
+                    return await sender(chat_id, content, None)
             except Exception as exc:
                 last_exc = exc
+                uncertain = self._may_have_arrived(exc) or uncertain
+                if reply_refused and uncertain:  # QQ drops a repeated reply, but not a repeated normal message
+                    return SendResult(success=False, error=str(exc) or type(exc).__name__, retryable=False,
+                                      raw_response={"may_have_arrived": True})
                 if isinstance(exc, QQBotAPIError):
                     if self._is_permanent_qq_api_error(exc):
                         # Which chat / msg_id failed for good, so a permanent rejection is diagnosable (#821).
@@ -2077,7 +2113,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 success=False, error=f"Inline keyboards not supported for chat_type {chat_type!r}", retryable=False)
         truncated = self.format_message(content)[: self.MAX_MESSAGE_LENGTH]
         try:
-            return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
+            try:
+                return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
+            except QQBotAPIError as exc:
+                if not self._reply_refused(exc, chat_id, reply_to):
+                    raise
+                return await sender(chat_id, truncated, None, keyboard=keyboard)
         except Exception as exc:
             logger.error("[%s] send_with_keyboard failed: %s", self._log_tag, exc)
             return SendResult(success=False, error=str(exc) or type(exc).__name__)
@@ -2212,7 +2253,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 body["content"] = caption[: self.MAX_MESSAGE_LENGTH]
             if reply_to:
                 body["msg_id"] = reply_to
-            return await self._post_message(self._messages_path(chat_type, chat_id), body)
+            path = self._messages_path(chat_type, chat_id)
+            try:
+                return await self._post_message(path, body)
+            except QQBotAPIError as exc:
+                if not self._reply_refused(exc, chat_id, body.pop("msg_id", None)):
+                    raise
+                return await self._post_message(path, body)
         except UploadDailyLimitExceededError as exc:
             # Non-retryable quota hit; give the model actionable text.
             logger.warning("[%s] Daily upload limit exceeded for %s (%s)", self._log_tag, exc.file_name, exc.file_size_human)

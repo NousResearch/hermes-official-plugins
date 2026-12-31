@@ -222,14 +222,17 @@ in the call either way and never posts the message twice.
 Join with `--allow listen` only after everyone has consented. Run
 `hermes meet control MEETING_ID listen --consent 3 sample.webm` to save a local
 one-to-five second WebM/Opus recording. The action mixes unmuted, playing
-MediaStream audio tracks attached to audio or video elements, plus live remote
-WebRTC receiver tracks observed on this Meet tab. The receiver observer is
-installed before navigation only when `--allow listen` is explicitly supplied.
-It retains track references without recording. A recording starts only when the
-user runs the consent-gated control. The new file is private to the requesting
-OS user and can contain participant voices. Protect the recording and delete it
-when no longer needed. This action does not send data to a provider or acquire a
-microphone. Some Meet renderers may not expose supported receiver or media tracks.
+MediaStream audio tracks attached to audio or video elements, plus rendered
+remote audio from Meet's worklet speaker graph when that graph is available.
+The receiver and speaker-graph observers are installed before navigation only
+when `--allow listen` is explicitly supplied. They retain track and graph
+references without recording. On consent, the action taps eligible rendered
+outputs when live remote receivers exist, even if receiver tracks report muted.
+Otherwise it falls back to supported playing media elements and unmuted receiver
+tracks. A short all-silent interval is refused. The new file is private to the
+requesting OS user and can contain participant voices. Protect the recording and
+delete it when no longer needed. This action does not send data to a provider or
+acquire a microphone. Some Meet renderers may not expose a supported output route.
 
 ## Local in-call controls
 

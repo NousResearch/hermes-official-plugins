@@ -1176,6 +1176,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._poll_session: Optional[aiohttp.ClientSession] = None
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._inbound_tasks: set[asyncio.Task] = set()
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
         self._seen_message_ids: dict[str, float] = {}
         self._dedup_write_lock = asyncio.Lock()
@@ -1271,6 +1272,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._mark_disconnected()
         logger.info("[%s] Disconnected", self.name)
 
+    def _track_task(self, task: asyncio.Task) -> asyncio.Task:
+        """Hold a reference until the task ends: asyncio keeps only a weak one, so a pending message could vanish."""
+        self._inbound_tasks.add(task)
+        task.add_done_callback(self._inbound_tasks.discard)
+        return task
+
     async def _poll_loop(self) -> None:
         assert self._poll_session is not None
         sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
@@ -1309,7 +1316,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 # Dispatch before persisting: the off-loop write is an await, and a disconnect that
                 # cancels it must not leave the advanced cursor on disk with this batch undelivered.
                 for message in response.get("msgs") or []:
-                    asyncio.create_task(self._process_message_safe(message))
+                    self._track_task(asyncio.create_task(self._process_message_safe(message)))
                 # atomic_json_write fsyncs + renames: persist off the loop, and only when the cursor
                 # moved (an empty long-poll echoes the same buffer back every cycle).
                 if response.get("get_updates_buf") and str(response["get_updates_buf"]) != sync_buf:
@@ -1485,7 +1492,8 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if context_token:
                 await self._token_store.set(self._account_id, sender_id, context_token)
             if self._poll_session and self._token and not self._typing_cache.get(sender_id):
-                asyncio.create_task(self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed"))
+                self._track_task(asyncio.create_task(
+                    self._fetch_typing_ticket(self._poll_session, sender_id, context_token or None, "getConfig failed")))
         media_paths: list[str] = []
         media_types: list[str] = []
         failed_downloads: list[str] = []

@@ -14,7 +14,7 @@ import sys
 import threading
 import types
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import requests
 
@@ -511,3 +511,15 @@ def test_stuck_link_teardown_does_not_wait_on_the_wedged_thread():
     asyncio.run(scenario())
     wedged_thread_loop.close()
     close_link.assert_not_called()  # the SDK already dropped the socket; there is nothing to CLOSE
+
+
+def test_disconnect_finishes_when_the_thread_loop_closes_first():
+    """Feishu's answer to the CLOSE frame can end the WS thread before its tasks are cancelled."""
+    adapter = _real_adapter()
+    adapter._release_app_lock = AsyncMock()
+    adapter._ws_thread_loop = SimpleNamespace(
+        is_closed=lambda: False, call_soon_threadsafe=Mock(side_effect=RuntimeError("Event loop is closed")))
+
+    asyncio.run(adapter.disconnect())
+
+    adapter._release_app_lock.assert_awaited_once()

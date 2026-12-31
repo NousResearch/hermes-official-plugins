@@ -246,6 +246,8 @@ def enqueue_say(text: str) -> dict[str, Any]:
     active = _read_active()
     if not active:
         return dict(_NO_ACTIVE)
+    if active.get("mode") == "gpt-live":
+        return {"ok": False, "reason": "Live dialogue does not use the queued meet_say channel"}
     if active.get("mode") != "realtime":
         return {"ok": False, "reason": ("active meeting is in transcribe mode — pass mode='realtime' "
                                         "to meet_join to enable agent speech")}

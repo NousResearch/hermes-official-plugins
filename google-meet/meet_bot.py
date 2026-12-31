@@ -390,6 +390,7 @@ def _config_from_env() -> _BotConfig:
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
+        live_mode=env("HERMES_MEET_MODE", "") if env("HERMES_MEET_MODE") == "gpt-live" else "",
         realtime=env("HERMES_MEET_MODE", "transcribe").strip().lower() == "realtime",
         # HERMES_MEET_REALTIME_KEY is resolved by process_manager.start() via the parent's
         # profile secret scope; OPENAI_API_KEY only serves standalone `python -m` runs.
@@ -622,7 +623,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
     lobby_deadline = time.time() + cfg.lobby_timeout
     last_admission_check = last_captions_check = last_presence_check = 0.0
     others_seen, alone_since = False, None
-    realtime = bool(rt.get("enabled"))
+    live = rt.get("live")
+    realtime = bool(rt.get("enabled") or live)
     language = getattr(cfg, "caption_language", "")
     language_attempts = 0
     notice = " ".join(getattr(cfg, "join_notice", "").split())[:_CHAT_MAX_CHARS]
@@ -653,6 +655,15 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 mic_state = _mute_local_av(page, keep_mic=realtime)  # again in the call: pre-join may have missed
                 state.set(in_call=True, lobby_waiting=False, joined_at=now,
                           mic_state=_ensure_mic_on(page) if realtime else mic_state)
+                if live:
+                    try:
+                        live.start(page)
+                        state.live_audio = True
+                        state.set(realtime=True, realtime_ready=True, realtime_device="Chromium Web Audio")
+                    except Exception:
+                        state.set(error="Could not start live audio. Check Meet media and provider access.",
+                                  leave_reason="live_start_failed")
+                        return
             elif now > lobby_deadline:
                 waited = int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0
                 state.set(error=f"lobby timeout — host never admitted the bot within {waited}s",
@@ -724,7 +735,17 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
         if rt["session"] is not None:
             state.set(audio_bytes_out=rt["session"].audio_bytes_out,
                       last_audio_out_at=rt["session"].last_audio_out_at)
-        time.sleep(1.0)
+        if live and state.in_call:
+            try:
+                live.pump(page, stop_flag)
+                state.set(audio_bytes_out=live.session.output_audio_bytes,
+                          last_audio_out_at=live.session.last_audio_out_at)
+            except Exception:
+                state.set(error="Live audio interrupted. Check the call and provider.",
+                          leave_reason="live_interrupted")
+                return
+        else:
+            time.sleep(1.0)
 
 
 _CONTEXT_ARGS = {
@@ -770,6 +791,13 @@ def run_bot() -> int:
             rt["bridge"].teardown()
         return 3
     chrome_args = ["--use-fake-ui-for-media-stream", "--disable-blink-features=AutomationControlled"]
+    if getattr(cfg, "live_mode", ""):
+        if not cfg.realtime_api_key:
+            state.set(error="A live provider key is required", exited=True)
+            return 3
+        from .realtime.live_audio import LiveAudio
+        rt["live"] = LiveAudio(cfg.live_mode, cfg.realtime_api_key, cfg.realtime_instructions)
+        chrome_args.append("--autoplay-policy=no-user-gesture-required")
     if not rt["enabled"]:
         chrome_args.insert(1, "--use-fake-device-for-media-stream")  # silent fake mic
     elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
@@ -784,9 +812,13 @@ def run_bot() -> int:
             browser = pw.chromium.launch(
                 channel="chromium", executable_path=chromium_executable(),
                 headless=not cfg.headed, args=chrome_args,
+                env={k: v for k, v in os.environ.items() if k not in
+                     {"HERMES_MEET_REALTIME_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"}},
             )
             context = browser.new_context(**context_args)
             page = context.new_page()
+            if rt.get("live"):
+                rt["live"].install(page)
             try:
                 page.goto(_force_english_ui(cfg.url), wait_until="domcontentloaded", timeout=30_000)
             except Exception as e:
@@ -809,6 +841,9 @@ def run_bot() -> int:
         exit_details["error"] = f"unhandled: {e}"
         return 1
     finally:
+        if rt.get("live"):
+            _quiet(rt["live"].session.close)
+            state.set(realtime_ready=False)
         state.set(in_call=False, captioning=False, lobby_waiting=False, exited=True, **exit_details)
 
 

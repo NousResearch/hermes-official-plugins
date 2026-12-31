@@ -707,6 +707,24 @@ class TestChunkedUploadHelpers:
             _read_file_chunk(str(f), 0, 100)
 
 
+    def test_checksums_work_where_md5_is_blocked_for_security_use(self, tmp_path, monkeypatch):
+        """hermes-agent#64062: a FIPS build refuses md5 and sha1 unless the use is declared as not security."""
+        import hashlib
+        from qqbot_plugin import chunked_upload
+
+        def fips(real):
+            def make(data=b"", *, usedforsecurity=True):
+                if usedforsecurity:
+                    raise ValueError("disabled for FIPS")
+                return real(data)
+            return make
+
+        expected = hashlib.md5(b"abc").hexdigest()
+        monkeypatch.setattr(chunked_upload, "hashlib",
+                            SimpleNamespace(md5=fips(hashlib.md5), sha1=fips(hashlib.sha1)))
+        (tmp_path / "f").write_bytes(b"abc")
+        assert chunked_upload._compute_file_hashes(str(tmp_path / "f"), 3)["md5"] == expected
+
     def test_parse_prepare_response_wrapped_in_data(self):
         from qqbot_plugin.chunked_upload import _parse_prepare_response
         raw = {

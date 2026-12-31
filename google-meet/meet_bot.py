@@ -403,6 +403,17 @@ def _config_from_env() -> _BotConfig:
         lobby_timeout=float(env("HERMES_MEET_LOBBY_TIMEOUT", "300")))
 
 
+def _chrome_launch_args(cfg: _BotConfig, realtime_enabled: bool) -> list[str]:
+    """Keep fake camera/mic safety without auto-accepting an opted-in capture request."""
+    args = ["--disable-blink-features=AutomationControlled"]
+    sharing_allowed = {"share-screen", "share-tab"}.intersection(getattr(cfg, "allow", ()) or ())
+    if not sharing_allowed:
+        args.insert(0, "--use-fake-ui-for-media-stream")
+    if not realtime_enabled:
+        args.insert(1, "--use-fake-device-for-media-stream")
+    return args
+
+
 def _mute_local_av(page, *, keep_mic: bool) -> str:
     """Turn the camera off, and the microphone too unless realtime needs it. Chromium's fake capture
     device (``--use-fake-device-for-media-stream``) shows everyone a green test pattern and its
@@ -774,12 +785,10 @@ def run_bot() -> int:
         if rt["bridge"]:
             rt["bridge"].teardown()
         return 3
-    chrome_args = ["--use-fake-ui-for-media-stream", "--disable-blink-features=AutomationControlled"]
-    if not rt["enabled"]:
-        chrome_args.insert(1, "--use-fake-device-for-media-stream")  # silent fake mic
-    elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
+    if rt["enabled"] and rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         # Playwright's launch() takes no env: set PULSE_SOURCE on ourselves so Chrome inherits it.
         os.environ["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
+    chrome_args = _chrome_launch_args(cfg, rt["enabled"])
     context_args = dict(_CONTEXT_ARGS)
     if cfg.auth_state and Path(cfg.auth_state).is_file():
         context_args["storage_state"] = cfg.auth_state

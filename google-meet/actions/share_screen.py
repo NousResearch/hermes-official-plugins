@@ -10,18 +10,53 @@ def run(page, words, ctx):
         raise Refused("Use share-screen start, status or stop")
     stop = page.get_by_role("button", name=re.compile(r"^Stop (?:presenting|sharing)(?: screen)?$", re.I))
     start = page.get_by_role("button", name=re.compile(r"^(?:Share screen|Present now)$", re.I))
+    presenting = page.get_by_role("button", name=re.compile(r"^You are presenting$", re.I))
+
+    def visible(locator):
+        for item in locator.all():
+            if item.is_visible():
+                return item
+        return None
+
+    def stop_from_menu():
+        for menu in visible_items(page.get_by_role("menu")):
+            for role in ("menuitem", "button"):
+                target = visible(menu.get_by_role(role, name="Stop presenting", exact=True))
+                if target is not None:
+                    return target
+        return None
+
+    def visible_items(locator):
+        return [item for item in locator.all() if item.is_visible()]
+
     if words == ["start"]:
         if not ctx.cfg.headed:
             raise Refused("Join with --headed to approve screen capture")
-        if stop.is_visible():
+        if visible(stop) is not None or visible(presenting) is not None:
             raise Refused("Already sharing. Stop the existing presentation first.")
+        if visible(start) is None:
+            raise Refused("Sharing state unknown. Check the browser sharing indicator.")
         start.click(timeout=2200)
         return {"ok": True, "state": "requested", "next": "Choose and approve a source in Chrome, then check status"}
-    if words == ["stop"] and stop.is_visible():
-        stop.click(timeout=2200)
-        start.wait_for(state="visible", timeout=3000)
-    if stop.is_visible():
+    if words == ["stop"]:
+        target = visible(stop)
+        if target is None and visible(presenting) is not None:
+            visible(presenting).click(timeout=2200)
+            target = stop_from_menu()
+        if target is None:
+            if visible(start) is not None:
+                return {"ok": True, "state": "not presenting"}
+            raise Refused("Could not find an exact visible Stop presenting control. Presentation state is unchanged.")
+        target.click(timeout=2200)
+        try:
+            start.wait_for(state="visible", timeout=3000)
+        except Exception as exc:
+            if visible(stop) is not None or visible(presenting) is not None:
+                raise Refused("Meet still reports an active presentation") from exc
+            raise Refused("Meet did not confirm that presentation stopped") from exc
+        return {"ok": True, "state": "not presenting"}
+    if visible(stop) is not None or visible(presenting) is not None:
         return {"ok": words != ["stop"], "state": "presenting"}
-    if start.is_visible():
+    if visible(start) is not None:
         return {"ok": True, "state": "not confirmed"}
     raise Refused("Sharing state unknown. Check the browser sharing indicator.")

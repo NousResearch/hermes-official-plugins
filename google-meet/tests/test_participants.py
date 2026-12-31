@@ -5,6 +5,8 @@ def test_participant_ids_keep_namesakes_and_skip_hidden_rows(meet_page):
     meet_page.set_content("""<div data-participant-id="a">tile</div>
     <div data-participant-id="a"><span data-self-name="Alex">Alex</span></div>
     <div data-participant-id="b" data-participant-name="Alex">second Alex</div>
+    <div data-participant-id="legacy" data-is-presentation="true">screen</div>
+    <div data-participant-id="legacy">roster copy</div>
     <div data-participant-id="hidden" hidden>private</div>""")
     assert participants.run(meet_page, [], None)["participants"] == [
         {"id": "a", "name": "Alex"}, {"id": "b", "name": "Alex"}]

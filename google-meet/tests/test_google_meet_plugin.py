@@ -1124,6 +1124,68 @@ def test_join_same_account_uses_join_here_too_never_switch_here(tmp_path, join_h
     assert page.devices == {"camera": False, "microphone": False}
 
 
+@pytest.mark.parametrize("join_label", ["Join now", "Ask to join"])
+@pytest.mark.parametrize("hint_label", ["Got it", "Dismiss"])
+def test_primary_join_dismisses_known_hint_first(tmp_path, join_label, hint_label):
+    """The known Meet hint can cover either primary join action; no other dialog is clicked."""
+    from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join
+
+    class _HintPage:
+        def __init__(self):
+            self.hint_visible = True
+            self.clicked = []
+
+        def get_by_role(self, role, name=None, exact=False):
+            page = self
+            label = name.pattern if isinstance(name, re.Pattern) else name
+
+            class _Elem(_Toggle):
+                def all(self):
+                    return [self] if self.is_visible() else []
+
+                def click(self, timeout=None):
+                    page.clicked.append(label)
+                    if label == hint_label:
+                        page.hint_visible = False
+                    elif page.hint_visible:
+                        raise TimeoutError("known hint intercepts click")
+
+            is_hint = role == "button" and label == hint_label and self.hint_visible
+            is_join = role == "button" and label == join_label
+            return _Elem(page, lambda: is_hint or is_join, name)
+
+        def locator(self, selector):
+            return _Toggle(self, lambda: False, selector)
+
+    page = _HintPage()
+    state = _BotState(tmp_path / f"out-{join_label}-{hint_label}", "abc-defg-hij",
+                      "https://meet.google.com/abc-defg-hij")
+    _join(page, _BotConfig(guest_name="Bot"), state, timeout=0.0)
+    assert page.clicked == [hint_label, join_label]
+    assert state.lobby_waiting is (join_label == "Ask to join")
+
+
+def test_known_hint_label_inside_consent_dialog_is_not_clicked():
+    """A generic Got it/Dismiss button in a dialog remains a human decision."""
+    from google_meet_plugin.meet_bot import _dismiss_popups
+
+    class _Dialog:
+        first = property(lambda self: self)
+        def count(self): return 1
+        def is_visible(self): return True
+        def all(self): return [self]
+
+    class _Page:
+        def __init__(self): self.clicked = []
+        def get_by_role(self, role, name=None, exact=False):
+            if role == "dialog": return _Dialog()
+            return _Toggle(self, lambda: role == "button" and name == "Got it", name)
+
+    page = _Page()
+    _dismiss_popups(page)
+    assert page.clicked == []
+
+
 def test_join_here_too_is_clicked_after_the_hint_covering_it_is_closed(tmp_path):
     """Meet's "Got it" hint bubble takes the pointer events meant for 'Join here too', so the click never landed."""
     from google_meet_plugin.meet_bot import _BotConfig, _BotState, _join

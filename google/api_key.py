@@ -87,6 +87,13 @@ class GeminiProfile(ProviderProfile):
         print()
         return True
 
+    def credential_probe(self, env_var: str = "") -> dict[str, str] | None:
+        """Live probe spec for Hermes dashboard ``POST /api/env/validate``."""
+        return {
+            "url": "https://generativelanguage.googleapis.com/v1beta/models",
+            "auth": "x-goog-api-key",
+        }
+
 
 def _keepalive_http_client(base_url: str) -> Any:
     """The keepalive client (and the provider's ``ssl_ca_cert`` / ``ssl_verify``) the core gives a native
@@ -104,9 +111,23 @@ def _keepalive_http_client(base_url: str) -> Any:
         return None
 
 
+# Accounts-card metadata so Hermes Desktop lists Google AI Studio API as a
+# first-class provider directly below Google AI Ultra (and in Onboarding).
+API_KEY_ACCOUNT_CARD: dict[str, Any] = {
+    "name": "Google AI Studio API",
+    "flow": "api_key",
+    "env_key": "GOOGLE_API_KEY",
+    "description": "Direct Gemini API — use your Google AI Studio API key",
+    "subtitle": "Using your Google AI Studio API key",
+    "docs_url": "https://aistudio.google.com/apikey",
+    "after": "google-ai-ultra",
+}
+
+
 gemini = GeminiProfile(
     name="gemini", aliases=("google", "google-gemini", "google-ai-studio"), api_mode="chat_completions",
-    display_name="Gemini API key", description="Gemini API key (Google AI Studio)",
+    display_name="Google AI Studio API",
+    description="Direct Gemini API via Google AI Studio (also accepts GEMINI_API_KEY)",
     signup_url="https://aistudio.google.com/apikey",
     env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
     base_url="https://generativelanguage.googleapis.com/v1beta", auth_type="api_key",
@@ -122,6 +143,7 @@ gemini = GeminiProfile(
         "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-3.6-flash",
         "gemini-3.1-flash-lite-preview",
     ),
+    account_card=API_KEY_ACCOUNT_CARD,
     picker_after="google-ai-ultra",
     picker_group=("google", "Google", "Google AI Ultra plan or Gemini API key"),
     catalog_aliases=True,

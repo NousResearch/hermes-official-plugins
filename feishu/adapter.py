@@ -103,7 +103,8 @@ from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, 
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
-from .feishu_message_text import location_text_content, normalize_feishu_text as _normalize_feishu_text
+from .feishu_message_text import (
+    location_text_content, normalize_feishu_text as _normalize_feishu_text, video_chat_text_content)
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
 from hermes_cli.urllib_security import open_credentialed_url
@@ -1071,6 +1072,8 @@ def normalize_feishu_message(
         return _normalize_interactive_message(normalized_type, payload)
     if normalized_type == "location":
         return FeishuNormalizedMessage(raw_type="location", text_content=location_text_content(payload))
+    if normalized_type == "video_chat":
+        return FeishuNormalizedMessage(raw_type="video_chat", text_content=video_chat_text_content(payload))
     return FeishuNormalizedMessage(raw_type=normalized_type, text_content="")
 
 

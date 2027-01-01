@@ -353,3 +353,69 @@ def test_a_refused_write_ends_with_the_reason_and_exit_1(terminal, capsys, home,
     assert _run("config") == 1
     assert "nix" in capsys.readouterr().err.lower()
     assert not (home / "config.yaml").exists()
+
+
+
+@pytest.mark.parametrize("route", [False, True])
+def test_fallback_states_and_cancel(terminal, home, route, capsys):
+    entry = {"name": "fast", "description": "Quick.", "provider": "openrouter", "model": "main"}
+    chain = [{"provider": "anthropic", "model": "one", "api_key": "$KEY", "api_mode": "chat_completions"},
+             {"base_url": "http://localhost/v1", "model": "two"}]
+    section = {"backend": "model_map", "backends": {"model_map": {"options": [entry], "default": "fast"}}}
+    (entry if route else section)["fallback_providers"] = chain
+    _write(home, {"delegation": section})
+
+    def open_editor():
+        terminal.menu(*[DOWN] * (0 if route else 2), ENTER)
+        if route:
+            terminal.menu(ENTER)
+            terminal.menu(DOWN, DOWN, DOWN, ENTER)
+
+    def finish():
+        if route:
+            terminal.menu(QUIT)
+        _run("config")
+        saved = _config(home)["delegation"]
+        return saved["backends"]["model_map"]["options"][0] if route else saved
+
+    open_editor()
+    terminal.menu(DOWN, ENTER)
+    terminal.menu(DOWN, ENTER)  # move second up
+    terminal.menu(QUIT)
+    assert finish()["fallback_providers"] == chain
+    open_editor()
+    terminal.menu(ENTER)
+    terminal.menu(DOWN, ENTER)  # move first down
+    terminal.menu(*[DOWN] * 5, ENTER)
+    assert finish()["fallback_providers"] == chain[::-1]
+    _run("config", "--show")
+    out = capsys.readouterr().out
+    assert "Custom: http://localhost/v1 · two → anthropic · one" in out and "$KEY" not in out
+
+    open_editor()
+    terminal.menu(ENTER)
+    terminal.menu(ENTER)  # remove first
+    terminal.menu(*[DOWN] * 4, ENTER)
+    assert finish()["fallback_providers"] == chain[:1]
+    open_editor()
+    terminal.menu(DOWN, DOWN, DOWN, ENTER)  # Disabled
+    terminal.menu(DOWN, DOWN, DOWN, ENTER)
+    assert finish()["fallback_providers"] == []
+    open_editor()
+    terminal.menu(DOWN, ENTER)  # Inherited
+    terminal.menu(DOWN, DOWN, DOWN, ENTER)
+    assert "fallback_providers" not in finish()
+
+
+@needs_model_picker
+def test_add_delegation_fallback_with_model_picker(terminal, home):
+    terminal.menu(DOWN, DOWN, DOWN, ENTER)
+    terminal.menu(ENTER)
+    terminal.menu(QUIT)  # cancel provider selection
+    terminal.menu(ENTER)
+    terminal.menu(DOWN, ENTER)
+    terminal.menu(ENTER)
+    terminal.menu(*[DOWN] * 4, ENTER)
+    _run("config")
+    assert "Inherited" in terminal.shown(1) and "Custom" in terminal.shown(6)
+    assert _config(home)["delegation"] == {"fallback_providers": [{"provider": "anthropic", "model": "claude-opus-5"}]}

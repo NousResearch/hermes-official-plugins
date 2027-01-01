@@ -37,6 +37,12 @@ def delegation_section(config: Mapping[str, Any] | None = None) -> Mapping[str, 
     return section if isinstance(section, Mapping) else {}
 
 
+def user_delegation() -> Mapping[str, Any]:
+    """Keep hand-written references (including API keys) unexpanded when editing chains."""
+    from hermes_cli.config import require_readable_config_before_write
+    return delegation_section(require_readable_config_before_write())
+
+
 def current_mode(section: Mapping[str, Any]) -> str:
     raw = section.get("backend")
     return raw.strip().lower() if isinstance(raw, str) and raw.strip() else "default"
@@ -75,7 +81,7 @@ def profile_default(section: Mapping[str, Any]) -> str:
 
 # --- writes -----------------------------------------------------------------------------------
 
-def _write(mutate: Callable[[dict[str, Any]], None]) -> None:
+def _write(mutate: Callable[[dict[str, Any]], None], *, remove_key: bool = False) -> None:
     """Raises RuntimeError (with the user-facing reason) when the config must not be written: a
     package-manager-managed install, or an unreadable / would-lose-settings file."""
     from hermes_cli import config
@@ -97,7 +103,11 @@ def _write(mutate: Callable[[dict[str, Any]], None]) -> None:
     data = config.require_readable_config_before_write(path)
     edit(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    config.atomic_config_write(path, data)
+    if remove_key:
+        # The guarded writer rejects even intentional omissions.
+        config.atomic_config_replace(path, data)
+    else:
+        config.atomic_config_write(path, data)
 
 
 def _backend_block(section: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -125,6 +135,16 @@ def _save_list(mode: str, key: str, entries: list[dict[str, Any]], default: str)
             # Blank, never removed: atomic_config_write refuses a write that drops an existing key.
             block["default"] = default
     _write(mutate)
+
+
+def save_delegation_fallbacks(chain: list[dict[str, Any]] | None) -> None:
+    """None inherits, an empty list disables, and a nonempty list overrides in order."""
+    def mutate(section: dict[str, Any]) -> None:
+        if chain is None:
+            section.pop("fallback_providers", None)
+        else:
+            section["fallback_providers"] = chain
+    _write(mutate, remove_key=chain is None)
 
 
 def save_routes(options: list[dict[str, Any]], default: str = "") -> None:
@@ -469,6 +489,20 @@ def delete_preset(name: str) -> None:
 
 # --- display ----------------------------------------------------------------------------------
 
+def fallback_label(entry: Mapping[str, Any]) -> str:
+    where = _text(entry.get("provider")) or _text(entry.get("base_url"))
+    return " · ".join(filter(None, (where, _text(entry.get("model"))))) or "(unnamed)"
+
+
+def fallback_summary(section: Mapping[str, Any]) -> str:
+    chain = section.get("fallback_providers")
+    if not isinstance(chain, list):
+        return "Inherited"
+    if not chain:
+        return "Disabled"
+    return "Custom: " + " → ".join(fallback_label(e) for e in _entries(section, "fallback_providers"))
+
+
 def route_summary(route: Mapping[str, Any]) -> str:
     """``provider · model [· reasoning X] [· tier] [· daybreak] [· tools a, b] [· brief]`` for one route. A route on
     a ``model_aliases`` name shows what that name points at now."""
@@ -496,6 +530,7 @@ def describe(section: Mapping[str, Any]) -> str:
     """The ``--show`` text: the mode and what it routes."""
     mode = current_mode(section)
     lines = [f"Delegation mode: {mode_label(mode)} (delegation.backend: {mode})"]
+    lines.append(f"  Delegation fallback models: {fallback_summary(section)}")
     if mode == "model_map":
         active = active_preset(section)
         if active:
@@ -508,6 +543,7 @@ def describe(section: Mapping[str, Any]) -> str:
             mark = "  (default)" if name == default else ""
             lines.append(f"    {name.ljust(width)}  {_text(option.get('description'))}")
             lines.append(f"    {''.ljust(width)}  {route_summary(option)}{mark}")
+            lines.append(f"    {''.ljust(width)}  Fallback models: {fallback_summary(option)}")
         if not options:
             lines.append("    (none yet: run `hermes delegation config`)")
     elif mode == "profile_routes":

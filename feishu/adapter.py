@@ -98,7 +98,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes_async, cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice
+from gateway.platforms.helpers import bounded_put, caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
@@ -335,6 +335,7 @@ _FEISHU_REACTION_FAILURE = "CrossMark"
 # drain on completion; the cap is a safeguard against unbounded growth from
 # delete-failures, not a capacity plan.
 _FEISHU_PROCESSING_REACTION_CACHE_SIZE = 1024
+_FEISHU_OPEN_ID_CACHE_SIZE = 4096
 _FEISHU_MESSAGE_TEXT_CACHE_SIZE = 512       # LRU cap for reply-context message text lookups
 
 # Substituted for a quoted reply whose whole body is "@Bot": Feishu puts the quote in
@@ -1999,6 +2000,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # inbound messages cannot land their writes out of order.
         self._dedup_persist_lock = asyncio.Lock()
         self._sender_name_cache: dict[str, tuple[str, float]] = {}  # sender_id → (name, expire_at)
+        self._open_id_by_user_id: dict[str, str] = {}  # tenant user_id → open_id, for group_access_grant
         self._webhook_rate_counts: dict[str, tuple[int, float]] = {}  # rate_key → (count, window_start)
         self._webhook_anomaly_counts: OrderedDict[str, tuple[int, str, float]] = OrderedDict()  # ip → (count, last_status, first_seen)
         self._card_action_tokens: dict[str, float] = {}  # token → first_seen_time
@@ -4278,6 +4280,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         user_id = getattr(sender_id, "user_id", None) or None
         union_id = getattr(sender_id, "union_id", None) or None
         primary_id = user_id or open_id
+        if user_id and open_id:
+            bounded_put(self._open_id_by_user_id, user_id, open_id, _FEISHU_OPEN_ID_CACHE_SIZE)
         name_lookup_id = open_id if is_bot else (primary_id or union_id)  # bots/basic_batch only takes open_id
         display_name = await self._resolve_sender_name_from_api(
             name_lookup_id, is_bot=is_bot,
@@ -4610,6 +4614,21 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if policy == "blacklist":
             return bool(sender_ids and not (sender_ids & blacklist))
         return bool(sender_ids and (sender_ids & self._allowed_group_users))
+
+    def _lists_in_group(self, ids: set[str], chat_id: str) -> bool:
+        """Whether the ``group_rules`` entry of ``chat_id`` lets this person in by name: its ``allowlist``, or
+        an admin under ``allowlist`` / ``admin_only``. ``open`` and ``blacklist`` name no one."""
+        rule = self._group_rules.get(chat_id)
+        if rule is None or rule.policy not in ("allowlist", "admin_only") or ids & rule.blacklist:
+            return False
+        return bool(ids & (self._admins | (rule.allowlist if rule.policy == "allowlist" else set())))
+
+    def group_access_grant(self, source: Any) -> Optional[str]:
+        """Core's question about one group message (Hermes cores without this hook never ask)."""
+        user_id = str(source.user_id or "")
+        # The list may name the open_id while the source carries the tenant user_id.
+        ids = {user_id, self._open_id_by_user_id.get(user_id, "")} - {""}
+        return "sender" if self._lists_in_group(ids, str(source.chat_id or "")) else None
 
     def _mentions_self(self, message: Any) -> bool:
         # @_all is Feishu's @everyone placeholder.

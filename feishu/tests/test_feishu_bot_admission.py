@@ -363,6 +363,7 @@ def test_resolve_sender_profile_uses_open_id_for_bot_name_lookup():
     adapter = object.__new__(FeishuAdapter)
     adapter._client = object()
     adapter._sender_name_cache = {}
+    adapter._open_id_by_user_id = {}
     seen_ids = []
 
     async def _fake_fetch_bot_names(bot_ids):

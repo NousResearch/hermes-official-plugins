@@ -369,6 +369,42 @@ class TestVision:
         result = _j(t.browser_vision("?", task_id="t1", llm=Broken()))
         assert result["success"] is False and result["screenshot_path"].endswith(".png")
 
+    def test_waits_for_the_page_before_the_screenshot(self, camofox):
+        t.browser_navigate("https://example.com", task_id="t1")
+        camofox.evaluate_result = "complete"
+        result = _j(t.browser_vision("?", task_id="t1", llm=_FakeLlm()))
+        actions = [r["path"].rsplit("/", 1)[-1] for r in camofox.requests]
+        assert actions.index("wait") < actions.index("screenshot")
+        assert "note" not in result
+
+    @pytest.mark.parametrize("ready, state", [(False, "complete"), (True, "interactive"), (True, "loading")])
+    def test_says_when_the_page_is_still_loading(self, camofox, ready, state):
+        t.browser_navigate("https://example.com", task_id="t1")
+        camofox.overrides[("POST", "/tabs/tab-1/wait")] = (200, {"ok": True, "ready": ready})
+        camofox.evaluate_result = state
+        result = _j(t.browser_vision("?", task_id="t1", llm=_FakeLlm()))
+        assert result["success"] is True and "still loading" in result["note"]
+
+    @pytest.mark.parametrize("action", ["wait", "evaluate"])
+    def test_server_without_the_route_still_gets_a_screenshot(self, camofox, action):
+        t.browser_navigate("https://example.com", task_id="t1")
+        camofox.overrides[("POST", f"/tabs/tab-1/{action}")] = (404, {"error": "no"})
+        result = _j(t.browser_vision("?", task_id="t1", llm=_FakeLlm()))
+        assert result["success"] is True and "note" not in result
+
+    def test_wait_timeout_still_gets_a_screenshot(self, camofox, monkeypatch):
+        t.browser_navigate("https://example.com", task_id="t1")
+        real_post = t.client.post
+
+        def post(path, *args, **kwargs):
+            if path.endswith("/wait"):
+                raise t.requests.ReadTimeout("slow page")
+            return real_post(path, *args, **kwargs)
+
+        monkeypatch.setattr(t.client, "post", post)
+        result = _j(t.browser_vision("?", task_id="t1", llm=_FakeLlm()))
+        assert result["success"] is True and "still loading" in result["note"]
+
 
 class TestAuth:
     def test_bearer_token_on_every_request(self, camofox, monkeypatch):

@@ -238,6 +238,7 @@ backend.
 
 - `browser_snapshot` has no compact/full switch (the Camofox snapshot is a single view).
 - `browser_vision` always answers through the auxiliary vision model; it has no numbered-label overlay.
+  It waits up to about 9 seconds for the page to finish loading, and says so when it is still loading.
 - `browser_console` evaluates JavaScript; the Camofox REST API has no console log capture.
 
 ## Core seams this plugin asks for

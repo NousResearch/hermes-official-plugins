@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, UTC
-from os import getenv
 from typing import Any
+
+from agent.secret_scope import get_secret
 
 from .models import GraphSubscription, _parse_datetime
 from .models import _serialize_datetime as _iso_z
@@ -41,7 +42,7 @@ def sync_graph_subscription_record(
 
 def expected_client_state(raw: str | None = None) -> str | None:
     if raw is None:
-        raw = getenv("MSGRAPH_WEBHOOK_CLIENT_STATE", "")
+        raw = get_secret("MSGRAPH_WEBHOOK_CLIENT_STATE")
     return str(raw or "").strip() or None
 
 

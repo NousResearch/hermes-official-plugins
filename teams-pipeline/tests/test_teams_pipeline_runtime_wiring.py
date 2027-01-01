@@ -176,3 +176,48 @@ def test_a_served_profile_on_the_launch_profiles_store_is_logged(monkeypatch, tm
     adapter._owner_profile = owner_profile
     assert runtime_module.bind_adapter(adapter) is True
     assert ("profile 'b' shares the job store" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(("launch_store", "profile_store", "warns"), [
+    ("launch.json", "profile b.json", False),
+    (None, "profile b.json", False),
+    ("launch.json", None, False),
+    ("launch.json", "launch.json", True),
+])
+def test_webhook_settings_use_the_active_profile(monkeypatch, tmp_path, caplog, launch_store, profile_store, warns):
+    from agent import secret_scope
+    from hermes_constants import get_hermes_home
+    from teams_pipeline_plugin import runtime as runtime_module
+    from teams_pipeline_plugin.store import resolve_teams_pipeline_store_path
+    from teams_pipeline_plugin.subscriptions import expected_client_state
+
+    if launch_store:
+        monkeypatch.setenv("MSGRAPH_WEBHOOK_STORE_PATH", str(tmp_path / launch_store))
+    else:
+        monkeypatch.delenv("MSGRAPH_WEBHOOK_STORE_PATH", raising=False)
+    monkeypatch.setenv("MSGRAPH_WEBHOOK_CLIENT_STATE", "launch-state")
+    monkeypatch.setattr(runtime_module, "load_gateway_config", lambda: GatewayConfig(platforms={}))
+    monkeypatch.setattr(runtime_module, "build_graph_client", object)
+    adapter = _Adapter()
+    adapter._owner_profile = "b"
+    scope = {
+        "MSGRAPH_WEBHOOK_STORE_PATH": f" {tmp_path / profile_store} ",
+        "MSGRAPH_WEBHOOK_CLIENT_STATE": " secondary-state ",
+    } if profile_store else {}
+
+    secret_scope.set_multiplex_active(True)
+    token = secret_scope.set_secret_scope(scope)
+    try:
+        assert resolve_teams_pipeline_store_path(tmp_path / "explicit.json") == tmp_path / "explicit.json"
+        assert expected_client_state(" explicit ") == "explicit"
+        assert expected_client_state("") is None
+        assert runtime_module.bind_adapter(adapter) is True
+        path = adapter._teams_pipeline_runtime.store.path
+        state = expected_client_state()
+    finally:
+        secret_scope.reset_secret_scope(token)
+        secret_scope.set_multiplex_active(False)
+
+    expected_path = tmp_path / profile_store if profile_store else get_hermes_home() / "teams_pipeline_store.json"
+    assert (path, state) == (expected_path, "secondary-state" if profile_store else None)
+    assert ("profile 'b' shares the job store" in caplog.text) is warns

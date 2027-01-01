@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from gateway.config import Platform, load_gateway_config
@@ -168,8 +169,9 @@ def bind_adapter(adapter: Any) -> bool:
         adapter.set_notification_scheduler(_drop)
         return False
     owner = getattr(adapter, "_owner_profile", None)
-    # os.environ holds the launch profile's values, so an explicit path there is one store for every served profile.
-    if owner and os.getenv("MSGRAPH_WEBHOOK_STORE_PATH", "").strip():
+    # Only the launch profile's side of this comparison comes from the process environment.
+    launch_path = os.getenv("MSGRAPH_WEBHOOK_STORE_PATH", "").strip()
+    if owner and launch_path and runtime.store.path.resolve() == Path(launch_path).resolve():
         logger.warning("Teams pipeline: profile '%s' shares the job store %s with the gateway's launch profile "
                        "(MSGRAPH_WEBHOOK_STORE_PATH)", owner, runtime.store.path)
     _install_scheduler(adapter, runtime)

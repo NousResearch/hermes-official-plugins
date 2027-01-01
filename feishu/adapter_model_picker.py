@@ -332,6 +332,7 @@ class FeishuModelPickerMixin:
         if not providers:
             return SendResult(success=False, error="No providers")
 
+        metadata = await self._prompt_metadata(chat_id, session_key, metadata)
         picker_id = next(self._picker_id_counter)
         extra_state: dict[str, Any] = {
             "providers": list(providers),

@@ -603,6 +603,7 @@ class Capture:
         self.complete = False
         self.pending = ''
         self.decoder = codecs.getincrementaldecoder('utf-8')()
+        self.slots = {}
         self.arguments = {}
         self.unparsed = []
         self.unstreamed = False  # the answer came as one JSON body, so native sends no message_stop for it
@@ -643,25 +644,44 @@ class Capture:
 
     def _start(self, event):
         self.message = copy.deepcopy(event['message'])
+        self.slots = {}
+        self.arguments = {}
+        self.unparsed = []
+        self.unparsed_calls = []
+        self.part = None
+
+    @staticmethod
+    def _block_index(event):
+        index = event['index']
+        if type(index) is not int or index < 0:
+            raise ValueError(f'invalid content block index: {index!r}')
+        return index
 
     def _block_start(self, event):
-        self.message['content'].append(copy.deepcopy(event['content_block']))
-        self.part = event['content_block'].get('type')
+        index = self._block_index(event)
+        if index in self.slots:
+            raise ValueError(f'duplicate content block index: {index}')
+        block = copy.deepcopy(event['content_block'])
+        content = self.message['content']
+        self.slots[index] = len(content)
+        content.append(block)
+        self.part = block.get('type')
 
     def _block_delta(self, event):
+        index = self._block_index(event)
         delta = event['delta']
-        block = self.message['content'][event['index']]
+        block = self.message['content'][self.slots[index]]
         field = {'text_delta':'text', 'thinking_delta':'thinking', 'signature_delta':'signature'}.get(delta['type'])
         if field:
             block[field] = block.get(field, '') + delta[field]
         elif delta['type'] == 'input_json_delta':
-            index = event['index']
             self.arguments[index] = self.arguments.get(index, '') + delta['partial_json']
         elif delta['type'] == 'citations_delta':
             block.setdefault('citations', []).append(copy.deepcopy(delta['citation']))
 
     def _block_stop(self, event):
-        index = event['index']
+        index = self._block_index(event)
+        slot = self.slots[index]
         self.part = None
         if index in self.arguments:
             # A no-argument tool call streams one input_json_delta with an empty partial_json.
@@ -669,13 +689,13 @@ class Capture:
             try:
                 # strict=False: a model can write a raw control character (a literal tab or newline) inside an
                 # argument string, which is still a complete call; native and Hermes accept it (#538).
-                self.message['content'][index]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
+                self.message['content'][slot]['input'] = json.loads(raw, strict=False) if raw.strip() else {}
             except ValueError:
                 # Streamed tool input is not validated (``eager_input_streaming``): a reply cut at max_tokens ends
                 # mid-argument, and the API can stream invalid JSON. Dropped from native's turn at message_stop; the
                 # client hands it to Hermes with finish ``length``, so it is never run.
-                block = self.message['content'][index]
-                self.unparsed.append(index)
+                block = self.message['content'][slot]
+                self.unparsed.append(slot)
                 self.unparsed_calls.append((block.get('id'), block.get('name'), raw))
 
     def _delta(self, event):
@@ -1105,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
             gate.failure_source = stage
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             gate.failure = failure_label(exc)
-            gate.failure_source = 'request'
+            gate.failure_source = 'response' if stage == 'response' else 'request'
         finally:
             with gate.lock:
                 gate.sockets.discard(upstream_socket)

@@ -153,3 +153,42 @@ def test_an_older_openbot_database_still_imports_and_a_foreign_one_is_refused(tm
     with pytest.raises(SystemExit) as refused:
         _run(["openbot", "--source", str(other), "-y"])
     assert refused.value.code == 1 and "not an OpenBot database" in capsys.readouterr().out
+
+
+def test_multiple_bots_share_one_memory_preview(tmp_path):
+    note = "Blue notebook is on the desk"
+    from agent_importers_plugin.openbot import OpenBotImporter
+
+    source = tmp_path / "notes"
+    source.mkdir()
+    db = sqlite3.connect(source / "openbot.db")
+    try:
+        db.executescript(_SCHEMA)
+        for n, name in enumerate(("Blue", "Green")):
+            agent_id = f"agent-{n}"
+            db.execute("INSERT INTO projection_agents VALUES (?, NULL, 'm', NULL, ?, ?, 1)",
+                       (agent_id, n, json.dumps({"name": name})))
+            db.execute("INSERT INTO projection_agent_memories VALUES (?, ?, ?, ?, 'manual', "
+                       "NULL, '2026-10-01', '2026-10-01', 1)", (f"m{n}", agent_id, note, note))
+        db.commit()
+    finally:
+        db.close()
+    importer = OpenBotImporter
+    source_arg = source
+    home = tmp_path / ".hermes"
+    memory = home / "memories" / "MEMORY.md"
+    preview_importer = importer(source_arg, home)
+
+    def memory_dispositions(report):
+        return [(item["status"], item["added_entries"], item["duplicate_entries"])
+                for item in report["items"] if item["kind"] == "memories"]
+
+    preview = preview_importer.run()
+    assert not memory.exists()
+    assert memory_dispositions(preview_importer.run()) == memory_dispositions(preview)
+    assert not memory.exists()
+    applied = importer(source_arg, home, execute=True).run()
+    assert memory_dispositions(preview) == memory_dispositions(applied) == [
+        ("imported", 1, 0), ("skipped", 0, 1),
+    ]
+    assert memory.read_text(encoding="utf-8").strip() == note

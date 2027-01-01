@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import time
 import tomllib
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -455,6 +456,16 @@ class AgentImporter:
         self.items: list[dict[str, Any]] = []
         self.stripped_secrets: list[str] = []
 
+    @cached_property
+    def _preview_memory_entries(self) -> dict[Path, list[str]]:
+        return {}
+
+    def _start_preview(self) -> None:
+        if not self.execute:
+            self.items = []
+            self.stripped_secrets = []
+            self._preview_memory_entries.clear()
+
     def record(self, kind: str, source, destination, status: str,
                reason: str = "", **details) -> None:
         self.items.append({"kind": kind, "source": str(source) if source else None,
@@ -493,6 +504,7 @@ class AgentImporter:
         return report
 
     def run(self) -> dict[str, Any]:
+        self._start_preview()
         if not self.source_root.is_dir():
             self.record("source", self.source_root, None, "error",
                         "Source directory does not exist")
@@ -610,7 +622,10 @@ class AgentImporter:
                              incoming: Sequence[str]) -> None:
         """Merge ``incoming`` entries into the memory store file ``destination`` (deduplicated,
         within the char budget), backing the old file up first."""
-        existing = parse_existing_memory_entries(destination)
+        # A preview never writes the store, so carry forward the entries an earlier batch added.
+        existing = None if self.execute else self._preview_memory_entries.get(destination)
+        if existing is None:
+            existing = parse_existing_memory_entries(destination)
         limit = memory_char_limit(self.target_root, destination.name)
         merged, stats = merge_entries(existing, incoming, limit)
         details = {"existing_entries": stats["existing"], "added_entries": stats["added"],
@@ -641,6 +656,8 @@ class AgentImporter:
                 return f"Could not {step} memory file: {exc}"
             return None
 
+        if not self.execute:
+            self._preview_memory_entries[destination] = merged
         self.apply(kind, source, destination, "Would merge entries", write, details)
 
     # (settings key, item kind, config path, dry-run tracks unmapped rules)

@@ -451,3 +451,32 @@ def test_schedule_text_only_routine_needs_a_schedule_and_import_is_recorded(tmp_
 
     _run(["grok-bot", "--source", str(reply), "-y"])  # a re-run adds no second record
     assert (home / "memories" / "MEMORY.md").read_text(encoding="utf-8") == memory
+
+
+def test_multiple_bots_share_one_memory_preview(tmp_path):
+    note = "Blue notebook is on the desk"
+    from agent_importers_plugin.grok_bot import GrokBotImporter
+
+    source = tmp_path / "notes.json"
+    source.write_text(json.dumps({"format": "grok-bot-export", "version": 1, "bots": [
+        {"name": name, "memories": [note]} for name in ("Blue", "Green")
+    ]}), encoding="utf-8")
+    importer = GrokBotImporter
+    source_arg = [source]
+    home = tmp_path / ".hermes"
+    memory = home / "memories" / "MEMORY.md"
+    preview_importer = importer(source_arg, home)
+
+    def memory_dispositions(report):
+        return [(item["status"], item["added_entries"], item["duplicate_entries"])
+                for item in report["items"] if item["kind"] == "memories"]
+
+    preview = preview_importer.run()
+    assert not memory.exists()
+    assert memory_dispositions(preview_importer.run()) == memory_dispositions(preview)
+    assert not memory.exists()
+    applied = importer(source_arg, home, execute=True).run()
+    assert memory_dispositions(preview) == memory_dispositions(applied) == [
+        ("imported", 1, 0), ("skipped", 0, 1),
+    ]
+    assert memory.read_text(encoding="utf-8").strip() == note

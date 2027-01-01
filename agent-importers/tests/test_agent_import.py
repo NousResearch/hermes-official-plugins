@@ -322,6 +322,46 @@ class TestDryRun:
         ak = [(i["kind"], i["status"]) for i in applied["items"]]
         assert pk == ak
 
+    @pytest.mark.parametrize(
+        ("agent", "subdir", "filename", "secondary_kind"),
+        [
+            ("codex", "memories", "note.md", "memories"),
+            ("cursor", "rules", "note.mdc", "rules"),
+        ],
+    )
+    @pytest.mark.parametrize("duplicate", [False, True], ids=["budget", "duplicate"])
+    def test_preview_accumulates_memory_entries(
+            self, agent, subdir, filename, secondary_kind, duplicate, tmp_path, hermes_home):
+        source = tmp_path / "source"
+        (source / subdir).mkdir(parents=True)
+        first = "Blue notebook is on the desk"
+        second = first if duplicate else "Red notebook is by the door"
+        (source / "AGENTS.md").write_text(first + "\n", encoding="utf-8")
+        (source / subdir / filename).write_text(second + "\n", encoding="utf-8")
+        limit = 2200 if duplicate else 45  # Room for either note on its own, but not both.
+        (hermes_home / "config.yaml").write_text(
+            f"memory:\n  memory_char_limit: {limit}\n", encoding="utf-8")
+
+        before_preview = snapshot_tree(hermes_home)
+        preview = run_import(agent, source, hermes_home, execute=False)
+        assert snapshot_tree(hermes_home) == before_preview
+        applied = run_import(agent, source, hermes_home, execute=True)
+
+        def dispositions(report):
+            return [
+                (item["kind"], item["status"], item.get("added_entries"),
+                 item.get("duplicate_entries"), item.get("overflowed_entries"))
+                for item in report["items"]
+                if item["kind"] in {"agents-md", secondary_kind}
+            ]
+
+        assert dispositions(preview) == dispositions(applied)
+        assert (
+            secondary_kind, "skipped", 0, int(duplicate), int(not duplicate)
+        ) in dispositions(preview)
+        assert (hermes_home / "memories" / "MEMORY.md").read_text(
+            encoding="utf-8").strip() == first
+
 
 # ---------------------------------------------------------------------------
 # Claude Code real run — every item lands in the right store

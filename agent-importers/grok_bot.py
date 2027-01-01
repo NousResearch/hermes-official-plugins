@@ -374,6 +374,7 @@ class GrokBotImporter(AgentImporter):
         self.origins: dict[str, list[Path]] = {}  # bot name (lowercase) → every export file it is in
 
     def run(self) -> dict[str, Any]:
+        self._start_preview()
         bots = self.load_bots()
         if self.bot_names:
             bots = [(p, b) for p, b in bots if str(b.get("name")).strip().lower() in self.bot_names]

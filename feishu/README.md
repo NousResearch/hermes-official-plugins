@@ -229,7 +229,7 @@ FEISHU_ALLOWED_USERS=ou_xxx,ou_yyy
 
 `FEISHU_ALLOWED_USERS=*` allows everyone, in direct messages and in groups under the `allowlist` policy. Groups with their own `group_rules` entry, `disabled` and `admin_only` still apply.
 
-If you leave the allowlist empty, anyone who can reach the bot may be able to use it. In group chats, the allowlist is checked against the sender's open_id before the message is processed.
+If you leave the allowlist empty, people who write to the bot directly get a pairing code and can use it once you approve them. In group chats, the allowlist is checked against the sender's open_id before the message is processed.
 
 #### Webhook Encryption Key
 
@@ -275,9 +275,11 @@ The same setting can live in config.yaml as `platforms.feishu.extra.group_policy
 
 | Value | Behavior |
 |-------|----------|
-| `open` | Hermes responds to @mentions from any user in any group. |
+| `open` | The plugin passes on @mentions from any user in any group, and Hermes answers the people it has approved (see below). |
 | `allowlist` | Hermes only responds to @mentions from users listed in `FEISHU_ALLOWED_USERS`. |
 | `disabled` | Hermes ignores all group messages entirely. |
+
+`open` does not let everyone in a group use the bot. Hermes still refuses anyone who is not approved: listed in `FEISHU_ALLOWED_USERS` or `GATEWAY_ALLOWED_USERS`, or paired. To open the bot to everybody, set `FEISHU_ALLOWED_USERS=*`; that covers direct messages too, not only groups.
 
 In all modes, the bot must be explicitly @mentioned (or @all) in the group before the message is processed. Direct messages always bypass this gate.
 
@@ -332,15 +334,16 @@ Grant the `application:bot.basic_info:read` scope to display peer bot names; wit
 
 ### Interactive Card Actions
 
-When users click buttons or interact with interactive cards sent by the bot, the adapter routes these as synthetic `/card` command events:
+When users click buttons or interact with interactive cards sent by the bot, the adapter passes the click to the agent as an ordinary text message from the person who clicked:
 
-- Button clicks become: `/card button {"key": "value", ...}`
-- The action's `value` payload from the card definition is included as JSON.
+- Button clicks become: `card_button:button value={"key": "value", ...}` (the word after `card_button:` is the element's tag)
+- The action's `value` from the card definition is included as JSON, and a submitted form adds `form_value={...}`.
+- The person who clicked must be allowed to write to the bot in that chat; no @mention is needed.
 - Card actions are deduplicated with a 15-minute window to prevent double processing.
 
 Gateway-driven update prompts use a native Feishu `Yes` / `No` card instead of falling back to plain text replies. When `hermes update --gateway` needs confirmation, the adapter records the selected answer in Hermes's `.update_response` file and replaces the card inline with a resolved state.
 
-Card action events are dispatched with `MessageType.COMMAND`, so they flow through the normal command processing pipeline.
+A click is never read as a slash command. Hermes' own cards (approvals, questions, pickers, update prompts) handle their buttons themselves and send the agent no such message.
 
 **Clarify questions** use cards too: when the agent asks a multiple-choice question with the `clarify` tool, the card shows the options with one numbered button each plus "✏️ Other (type answer)". A tap answers at once and the card updates in place for everyone in the chat; "Other" switches to text capture, so your next message is the answer. Typing a number or the option text instead of tapping also works. Open-ended questions arrive as plain text. The same authorization as approval buttons applies: only an allowed user can answer.
 
@@ -627,9 +630,9 @@ platforms:
 
 | Policy | Description |
 |--------|-------------|
-| `open` | Anyone in the group can use the bot |
+| `open` | Anyone in the group whom Hermes has approved can use the bot (see [Group Message Policy](#group-message-policy)) |
 | `allowlist` | Only users in the group's `allowlist` can use the bot |
-| `blacklist` | Everyone except users in the group's `blacklist` can use the bot |
+| `blacklist` | As `open`, except for users in the group's `blacklist` |
 | `admin_only` | Only users in the global `admins` list can use the bot in this group |
 | `disabled` | Bot ignores all messages in this group |
 
@@ -699,7 +702,7 @@ WebSocket and per-group ACL settings are configured via `config.yaml` under `pla
 | `FEISHU_APP_ID or FEISHU_APP_SECRET not set` | Set both env vars or configure via `hermes gateway setup` |
 | `Another local Hermes gateway is already using this Feishu app_id` | Only one Hermes instance can use the same app_id at a time. Stop the other gateway first. |
 | Bot answers direct messages but not group @mentions, and nothing is logged | Add the `im:message.group_at_msg:readonly` permission, then publish a new app version |
-| Bot doesn't respond in groups | Ensure the bot is @mentioned, check `FEISHU_GROUP_POLICY`, and verify the sender is in `FEISHU_ALLOWED_USERS` if policy is `allowlist` |
+| Bot doesn't respond in groups | Ensure the bot is @mentioned, check `FEISHU_GROUP_POLICY`, and verify the sender is in `FEISHU_ALLOWED_USERS` (with policy `open`, a paired sender works too) |
 | `Webhook rejected: invalid verification token` | Ensure `FEISHU_VERIFICATION_TOKEN` matches the token in your Feishu app's Event Subscriptions config |
 | `Webhook rejected: invalid signature` | Ensure `FEISHU_ENCRYPT_KEY` matches the encrypt key in your Feishu app config, and that the gateway host's clock is in sync (a timestamp more than 5 minutes off is refused as a replay) |
 | Post messages show as plain text | The Feishu API rejected the post payload; this is normal fallback behavior. Check logs for details. |

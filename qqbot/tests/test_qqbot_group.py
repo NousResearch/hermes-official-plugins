@@ -162,6 +162,17 @@ class TestGroupReplyGate:
         assert adapter.handle_message.await_args.args[0].text == "ask <@!42>"
 
     @pytest.mark.asyncio
+    async def test_the_agent_reads_the_names_of_mentioned_members(self):
+        adapter = _adapter()
+        members = [{"member_openid": "ALICE", "username": "alice", "member_nickname": "Alice <@BOB>\n"},
+                   {"id": "BOB", "username": "Bob"}, {"member_openid": "NONAME"}, None]
+        for msg_id, content in (("1", "<@ALICE> is late"), ("2", "<@!1903885637> ask <@ALICE>, <@BOB>, <@NONAME> or <@all>")):
+            await adapter._on_message("GROUP_MESSAGE_CREATE", {**_group(content, msg_id=msg_id), "mentions": members})
+        event = adapter.handle_message.await_args.args[0]
+        assert event.text == "ask @Alice BOB (<@ALICE>), @Bob (<@BOB>), <@NONAME> or <@all>"
+        assert "@Alice BOB (<@ALICE>) is late" in event.channel_context
+
+    @pytest.mark.asyncio
     async def test_slash_command_leaves_pending_context_for_the_next_at(self):
         adapter = _adapter()
         await adapter._on_message("GROUP_MESSAGE_CREATE", _group("earlier line", msg_id="1"))

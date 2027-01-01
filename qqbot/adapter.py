@@ -74,7 +74,7 @@ from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_activation import (
     GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
-    detect_mentioned, has_mention_tag, history_limit, per_group_require_mention, resolve_require_mention,
+    detect_mentioned, has_mention_tag, history_limit, name_mentions, per_group_require_mention, resolve_require_mention,
     strip_bot_mention)
 from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
@@ -1142,7 +1142,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._requires_mention(group_openid) and not mentioned:
             if authorized:
                 self._group_context.record(
-                    group_openid, sender=member, text=content, msg_id=msg_id,
+                    group_openid, sender=member, text=name_mentions(content, d), msg_id=msg_id,
                     attachment_tag=summarize_attachments(d.get("attachments")))
             logger.debug(
                 "[%s] Group %s: non-mention message %s (event=%s)",
@@ -1151,6 +1151,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
         text = (self._strip_at_mention(content, self._app_id, d, self._own_group_openids.get(group_openid, ""))
                 if mentioned else content)
+        if not text.startswith("/"):  # a command reads its arguments itself
+            text = name_mentions(text, d)
         # A slash command is answered by core without a model turn, so buffered lines
         # would be dropped with it. Keep them for the next @ that starts a turn.
         pending = self._group_context.drain(group_openid) if authorized and not text.startswith("/") else []

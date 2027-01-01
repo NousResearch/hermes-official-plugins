@@ -355,12 +355,15 @@ def _pick_tier(route: dict[str, Any], current: str) -> None:
         if current and current != "normal":
             print(f"  This route offers no speed tier; dropped service_tier '{current}'.")
         return
+    from agent.fast_mode import parse_service_tier, service_tier_word
+    # Presets can store another accepted spelling (e.g. priority for Fast).
+    current_word = service_tier_word(parse_service_tier(current))
     rows = ["Normal (no speed tier)", *(word.capitalize() for word in offered)]
     idx = _radio("Speed tier for this route:", rows,
-                 selected=1 + offered.index(current) if current in offered else 0)
-    word = current if idx < 0 else ("" if idx == 0 else offered[idx - 1])
+                 selected=1 + offered.index(current_word) if current_word in offered else 0)
+    word = current_word if idx < 0 else ("" if idx == 0 else offered[idx - 1])
     if word in offered:
-        route["service_tier"] = word
+        route["service_tier"] = current if word == current_word else word
 
 
 def _pick_daybreak(route: dict[str, Any], current: bool) -> None:

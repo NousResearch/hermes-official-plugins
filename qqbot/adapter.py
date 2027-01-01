@@ -1,10 +1,11 @@
 """QQ Bot platform adapter (Official QQ Bot API v2): WebSocket gateway for inbound
 events, REST (``api.sgroup.qq.com``) for outbound messages and media uploads.
 
-config.yaml ``platforms.qq.extra``: app_id / client_secret (or QQ_APP_ID /
+config.yaml ``platforms.qqbot.extra``: app_id / client_secret (or QQ_APP_ID /
 QQ_CLIENT_SECRET), markdown_support, dm_policy + allow_from, group_policy +
 group_allow_from (open | allowlist | disabled | pairing),
 group_require_mention (default true; per-group ``groups.{openid}.require_mention``),
+``groups.{openid}.shared_session`` (opt in to one session for the group),
 and optional ``stt`` {provider, baseUrl, apiKey, model} (or QQ_STT_* env vars).
 Voice transcription tries QQ's free ``asr_refer_text`` first, then the configured
 STT provider. Group replies in mention mode wait for an @; other group lines are
@@ -75,7 +76,7 @@ from .chunked_upload import (
 from .group_activation import (
     GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
     detect_mentioned, has_mention_tag, history_limit, per_group_require_mention, resolve_require_mention,
-    strip_bot_mention)
+    shared_session_groups, strip_bot_mention)
 from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
@@ -248,6 +249,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_require_mention = config_flag(extra.get("group_require_mention"), True)
         self._blocked_groups_logged: set[str] = set()
         self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
+        self._shared_session_groups = shared_session_groups(extra.get("groups"))
         self._group_mode_runtime_overrides: dict[str, bool] = {}
         self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
         self._own_group_openids: dict[str, str] = {}  # group_openid -> this bot's member_openid there
@@ -1280,8 +1282,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._chat_type_map[chat_id] = qq_chat_type  # re-insert: dict order tracks recency
         if changed:
             self._save_chat_type_map()  # only write when it changed
+        source = self.build_source(chat_id=chat_id, **source_kwargs)
+        # Guild channels also use source.chat_type="group", but have no group_openid.
+        if qq_chat_type == "group" and chat_id in self._shared_session_groups:
+            source.shared_session = True
         event = MessageEvent(
-            source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
+            source=source, text=text,
             channel_context=context or None,
             message_type=self._detect_message_type(image_urls, image_media_types, has_voice=bool(voice_transcripts)),
             raw_message=d,

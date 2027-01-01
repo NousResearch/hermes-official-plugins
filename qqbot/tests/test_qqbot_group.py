@@ -187,6 +187,40 @@ class TestGroupReplyGate:
         assert "allowed note" in alice.channel_context and "injected" not in alice.channel_context
 
 
+@pytest.mark.asyncio
+async def test_only_the_opted_in_group_shares_a_session_between_senders():
+    from gateway.session import build_session_key
+
+    adapter = _adapter(groups={
+        "g1": {"shared_session": True, "require_mention": False},
+        "g2": {"shared_session": "false"},
+    })
+    await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group(member="alice", msg_id="1"))
+    await adapter._on_message("GROUP_MESSAGE_CREATE", _group(member="bob", msg_id="2"))
+    await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group(group="g2", msg_id="3"))
+    await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group(group="g3", msg_id="4"))
+
+    alice, bob, disabled, unlisted = (call.args[0].source for call in adapter.handle_message.await_args_list)
+    assert (alice.user_id, bob.user_id) == ("alice", "bob")
+    assert build_session_key(alice) == build_session_key(bob)
+    assert not disabled.shared_session and not unlisted.shared_session
+
+
+@pytest.mark.asyncio
+async def test_shared_session_keeps_the_mention_gate_and_only_matches_qq_groups():
+    adapter = _adapter(groups={"g1": {"shared_session": "true"}}, dm_policy="allowlist", allow_from=["g1"])
+    await adapter._on_message("GROUP_MESSAGE_CREATE", _group(msg_id="1"))
+    adapter.handle_message.assert_not_awaited()
+    await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group(msg_id="2"))
+    await adapter._on_message("C2C_MESSAGE_CREATE", {
+        "id": "3", "content": "hi", "author": {"user_openid": "g1"}})
+    await adapter._on_message("GUILD_MESSAGE_CREATE", {
+        "id": "4", "content": "hi", "channel_id": "g1", "author": {"id": "m1"}})
+
+    group, dm, guild = (call.args[0].source for call in adapter.handle_message.await_args_list)
+    assert group.shared_session and not dm.shared_session and not guild.shared_session
+
+
 class TestAtEventAfterGatedFullEvent:
     """Full-scope bots get one message twice (same id). The @-event must win even when the
     full event came first and its @ was not recognised (no ``is_you``, tag id != app id)."""

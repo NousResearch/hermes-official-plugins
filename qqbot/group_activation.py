@@ -40,6 +40,16 @@ def per_group_require_mention(groups: Any) -> dict[str, bool]:
     return overrides
 
 
+def shared_session_groups(groups: Any) -> set[str]:
+    """QQ group OpenIDs explicitly opted into one session for all members."""
+    if not isinstance(groups, dict):
+        return set()
+    return {
+        str(group_id) for group_id, cfg in groups.items()
+        if isinstance(cfg, dict) and config_flag(cfg.get("shared_session"), False)
+    }
+
+
 def history_limit(value: Any, default: int = 20) -> int:
     try:
         return int(value)

@@ -57,7 +57,7 @@ optional_env:
     prompt: "QQ Sandbox Mode"
     password: false
   - name: QQ_PORTAL_HOST
-    description: "QQ Open Platform portal host (default q.qq.com)"
+    description: "Override the QR setup portal for bind requests (default q.qq.com, or sandbox.q.qq.com in sandbox mode)"
     prompt: "QQ Portal Host"
     password: false
   - name: QQ_STT_API_KEY

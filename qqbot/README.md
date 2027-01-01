@@ -66,8 +66,8 @@ QQ_CLIENT_SECRET=your-app-secret
 | `QQ_ALLOWED_USERS` | Comma-separated user OpenIDs for DM access | — |
 | `QQ_GROUP_ALLOWED_USERS` | Comma-separated group OpenIDs for group access | — |
 | `QQ_ALLOW_ALL_USERS` | `true` to allow all users (required for an `open` policy) | `false` |
-| `QQ_SANDBOX` | `true` to use QQ's sandbox server, for a bot that is not published yet; a published bot then receives nothing from real chats | `false` |
-| `QQ_PORTAL_HOST` | QQ portal host used by scan-to-configure (`sandbox.q.qq.com` for sandbox) | `q.qq.com` |
+| `QQ_SANDBOX` | Set to `true` before setup to use QQ's sandbox for QR binding and the bot API. A published bot then receives nothing from real chats. | `false` |
+| `QQ_PORTAL_HOST` | Override the portal for scan-to-configure bind requests, even in sandbox mode. | `q.qq.com` or `sandbox.q.qq.com` when `QQ_SANDBOX=true` |
 | `QQ_STT_API_KEY` | API key for the fallback voice transcription provider | — |
 | `QQ_STT_BASE_URL` | Base URL of that provider | Zhipu GLM-ASR |
 | `QQ_STT_MODEL` | STT model name | `glm-asr` |
@@ -177,9 +177,10 @@ or share a hosted link instead.
   App ID + App Secret), the REST API (`https://api.sgroup.qq.com`: messages, media uploads, `/gateway`), and the
   bot WebSocket URL that `/gateway` returns. Local files upload in parts to the pre-signed Tencent COS URLs
   the upload-prepare call hands back.
-- Scan-to-configure setup (only when you choose it) posts to the QQ portal (`https://q.qq.com`, or
-  `QQ_PORTAL_HOST`) to create and poll a bind task; the bot's secret comes back encrypted with a key generated
-  on your machine. The QR code points to `https://q.qq.com/qqbot/openclaw/connect.html`.
+- Scan-to-configure setup posts to the profile's QQ portal to create and poll a bind task. The bot's secret
+  comes back encrypted with a key generated on your machine. The QR code opens `/qqbot/openclaw/connect.html`
+  on `https://q.qq.com` or `https://sandbox.q.qq.com`. A custom proxy in `QQ_PORTAL_HOST` handles the bind
+  requests only; the phone still opens the QQ portal selected by `QQ_SANDBOX`.
 - Voice transcription, when QQ's own ASR has no text and an STT key is configured, uploads the voice audio to
   the STT provider: `https://open.bigmodel.cn/api/coding/paas/v4` (Zhipu GLM-ASR, default) or
   `https://api.openai.com/v1` for provider `openai`, or the `baseUrl` / `QQ_STT_BASE_URL` you set.

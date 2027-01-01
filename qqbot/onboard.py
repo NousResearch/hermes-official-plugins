@@ -1,5 +1,5 @@
 """QQBot scan-to-configure (QR code onboard). Mirrors the Feishu pattern: synchronous HTTP + one entry-point
-``qr_register()`` (create task → display QR → poll → decrypt) against ``q.qq.com`` bind-task endpoints."""
+``qr_register()`` (create task → display QR → poll → decrypt) against the active profile's QQ portal."""
 
 from __future__ import annotations
 
@@ -10,10 +10,13 @@ from enum import IntEnum
 from typing import Optional
 from urllib.parse import quote
 
+from gateway.platforms._shared import get_scoped_secret
+
 from .constants import (
-    ONBOARD_API_TIMEOUT, ONBOARD_CREATE_PATH, ONBOARD_POLL_INTERVAL, ONBOARD_POLL_PATH, PORTAL_HOST, QR_URL_TEMPLATE)
+    ONBOARD_API_TIMEOUT, ONBOARD_CREATE_PATH, ONBOARD_POLL_INTERVAL, ONBOARD_POLL_PATH,
+    PORTAL_HOST, QR_URL_TEMPLATE, SANDBOX_PORTAL_HOST)
 from .crypto import decrypt_secret, generate_bind_key
-from .utils import get_api_headers
+from .utils import get_api_headers, use_sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +46,20 @@ def _render_qr(url: str) -> bool:
         return False
 
 
+def _portal_host(*, for_qr: bool = False) -> str:
+    """Resolve at setup time. A custom proxy handles bind requests, not the phone's QR link."""
+    override = str(get_scoped_secret("QQ_PORTAL_HOST", "") or "").strip()
+    if override and (not for_qr or override.lower() in {PORTAL_HOST, SANDBOX_PORTAL_HOST}):
+        return override
+    return SANDBOX_PORTAL_HOST if use_sandbox() else PORTAL_HOST
+
+
 def _portal_post(path: str, payload: dict, timeout: float, fail_msg: str) -> dict:
     """Synchronous POST to the portal host; raises RuntimeError on non-zero ``retcode``."""
     import httpx
 
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        resp = client.post(f"https://{PORTAL_HOST}{path}", json=payload, headers=get_api_headers())
+        resp = client.post(f"https://{_portal_host()}{path}", json=payload, headers=get_api_headers())
         resp.raise_for_status()
         data = resp.json()
     if data.get("retcode") != 0:
@@ -76,7 +87,7 @@ def _poll_bind_result(task_id: str, timeout: float = ONBOARD_API_TIMEOUT) -> tup
 
 def build_connect_url(task_id: str) -> str:
     """Build the QR-code target URL for a given *task_id*."""
-    return QR_URL_TEMPLATE.format(task_id=quote(task_id))
+    return QR_URL_TEMPLATE.format(host=_portal_host(for_qr=True), task_id=quote(task_id))
 
 
 _MAX_REFRESHES = 3

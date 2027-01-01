@@ -12,6 +12,7 @@ pinned catalog rather than failing setup.
 import atexit
 import base64
 import contextvars
+import importlib
 import ipaddress
 import json
 import logging
@@ -202,12 +203,23 @@ def _cached_cli_version(exe, env=None):
     return _cli_versions.get((os.path.realpath(exe), stat.st_mtime_ns, stat.st_size))
 
 
+# What starting the binary (or a version manager's shim for it) needs: no credential lives under these names.
+_MINIMAL_ENV = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT"))
+_MINIMAL_ENV_PREFIXES = ("LC_", "XDG_")
+
+
 def _version_env(env):
     """The env for the ``--version`` probe: PATH/HOME, proxies and the CA settings, none of Hermes' credentials.
 
     The probe only needs to start the binary, not a login or a backend override, so it gets a scrubbed copy of
-    ``env``; the caller's mapping is left as it was (#1046).
+    ``env``; the caller's mapping is left as it was (#1046). Without core's rules it fails closed: only the names a
+    program needs to start pass.
     """
+    if _core_env_policy() is None:
+        return {key: value for key, value in env.items()
+                if key.upper() in _MINIMAL_ENV or key.upper().startswith(_MINIMAL_ENV_PREFIXES)}
     return scrub_hermes_internal_env(drop_api_credentials(dict(env)))
 
 
@@ -339,6 +351,32 @@ def drop_api_credentials(env):
 _scrub_unavailable_logged = False
 
 
+_POLICY_NAMES = ("_ALWAYS_STRIP_FOLDED", "_HERMES_PROVIDER_ENV_FORCE_PREFIX", "_home_declared_key_env",
+                 "_is_hermes_internal_secret", "_is_provider_env_blocklisted", "_registry_adapter_secret_env")
+
+
+def _core_env_policy():
+    """Core's child-env policy module, or None (said once) on a core without it or without a name the scrub uses."""
+    try:
+        try:  # terminal_backends.local_env_policy since Hermes 0.23.6
+            policy = importlib.import_module("terminal_backends.local_env_policy")
+        except ModuleNotFoundError:
+            policy = importlib.import_module("tools.environments.local_env_policy")
+        missing = [name for name in _POLICY_NAMES if not hasattr(policy, name)]
+        if missing:
+            raise ImportError(f"{policy.__name__} has no {', '.join(missing)}")
+        return policy
+    except ImportError as error:
+        # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
+        global _scrub_unavailable_logged
+        if not _scrub_unavailable_logged:
+            _scrub_unavailable_logged = True
+            _logger.warning("claude-subscription-directsdk: Hermes' child-env policy could not be imported (%s). The "
+                            "`claude --version` check gets a minimal environment; any other Claude Code process started "
+                            "while the import fails gets Hermes' environment without that policy's credential filter", error)
+        return None
+
+
 def scrub_hermes_internal_env(env, keep=()):
     """Strip the credential names a Hermes subprocess never carries (#514).
 
@@ -353,33 +391,19 @@ def scrub_hermes_internal_env(env, keep=()):
     survive the scrub: the setup probe's ``_first_party`` gate reads the inherited backend
     overrides off the child, so a probe keeps those and the relay replaces the base URL.
     """
-    try:
-        try:  # terminal_backends.local_env_policy since Hermes 0.23.6
-            from terminal_backends.local_env_policy import (
-                _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
-                _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
-        except ModuleNotFoundError:
-            from tools.environments.local_env_policy import (
-                _ALWAYS_STRIP_FOLDED, _HERMES_PROVIDER_ENV_FORCE_PREFIX, _home_declared_key_env,
-                _is_hermes_internal_secret, _is_provider_env_blocklisted, _registry_adapter_secret_env)
-    except ImportError as error:
-        # These names are core internals, not the plugin API: a core rename must not turn the scrub off unseen.
-        global _scrub_unavailable_logged
-        if not _scrub_unavailable_logged:
-            _scrub_unavailable_logged = True
-            _logger.warning("claude-subscription-directsdk: Hermes' child-env policy is unavailable (%s); Claude Code "
-                            "children inherit Hermes' environment unscrubbed", error)
+    policy = _core_env_policy()
+    if policy is None:
         return env
     kept = frozenset(name.upper() for name in keep)
-    registered = _registry_adapter_secret_env() | _home_declared_key_env()
+    registered = policy._registry_adapter_secret_env() | policy._home_declared_key_env()
     for key in list(env):
         upper = key.upper()
         if upper in kept:
             continue
-        if (upper in _ALWAYS_STRIP_FOLDED
-                or key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX)
-                or _is_hermes_internal_secret(key)
-                or _is_provider_env_blocklisted(key, registered)):
+        if (upper in policy._ALWAYS_STRIP_FOLDED
+                or key.startswith(policy._HERMES_PROVIDER_ENV_FORCE_PREFIX)
+                or policy._is_hermes_internal_secret(key)
+                or policy._is_provider_env_blocklisted(key, registered)):
             del env[key]
     return env
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When Hermes' child-environment policy cannot be imported, `claude --version` gets only what a program needs to start, instead of Hermes' whole environment. The warning now says which processes that affects; it claimed every Claude Code child was unscrubbed.
+
 ## [0.5.14] - 2026-12-29
 
 ### Changed

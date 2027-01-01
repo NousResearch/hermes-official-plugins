@@ -44,7 +44,7 @@ from .native_adapter import (
     _tool_call_id,
     _tool_call_ns,
 )
-from .schema import prepare_gemini_tool_parameters
+from .schema import declare_required_fields, prepare_gemini_tool_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +232,7 @@ def _tools(tools: Any) -> list[dict[str, Any]]:
                 entry["description"] = decl["description"]
             if "parametersJsonSchema" in decl:
                 entry["parameters"] = decl["parametersJsonSchema"]
+                declare_required_fields(entry["parameters"])
             out.append(entry)
     return out
 
@@ -248,8 +249,11 @@ def _response_format(response_format: Any) -> Optional[dict[str, Any]]:
         return None
     spec = response_format.get("json_schema") if response_format.get("type") == "json_schema" else None
     schema = spec.get("schema") if isinstance(spec, dict) else None
-    out = {"type": "text", "mime_type": "application/json"}
-    return {**out, "schema": prepare_gemini_tool_parameters(schema)} if isinstance(schema, dict) else out
+    out: dict[str, Any] = {"type": "text", "mime_type": "application/json"}
+    if isinstance(schema, dict):
+        out["schema"] = prepare_gemini_tool_parameters(schema)
+        declare_required_fields(out["schema"])
+    return out
 
 
 def build_interactions_request(

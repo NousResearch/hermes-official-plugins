@@ -287,3 +287,54 @@ def prepare_gemini_tool_parameters(parameters: Any) -> dict[str, Any]:
     if schema.get("type") == "object" and "properties" not in schema:
         schema["properties"] = {}
     return schema
+
+
+_SAME_OBJECT_KEYS = {"allOf", "anyOf", "oneOf", "not", "if", "then", "else"}
+
+
+def _can_match(branch: Any, fields: dict[str, Any]) -> bool:
+    """False for a branch requiring a field that neither it nor the closed object around it declares."""
+    if not isinstance(branch, dict) or not isinstance(branch.get("required"), list):
+        return True
+    own = branch.get("properties")
+    return all(name in fields or (isinstance(own, dict) and name in own) for name in branch["required"])
+
+
+def declare_required_fields(node: Any, fields: Optional[dict[str, Any]] = None, closed: bool = False) -> None:
+    """In place: every ``required`` names only fields its own node declares, as the Interactions API
+    demands of each ``anyOf`` branch too (HTTP 400 for the whole request otherwise).
+
+    A branch repeats the field the enclosing object declares (*fields*), type only. A field declared
+    nowhere becomes ``{}``, except where the schema forbids extras (*closed*): declaring it there
+    could allow it. An either/or branch that requires one can never match, so it goes; anywhere else
+    the name leaves ``required``.
+    """
+    if isinstance(node, list):
+        for child in node:
+            declare_required_fields(child, fields, closed)
+    if not isinstance(node, dict):
+        return
+    own = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    forbids_extras = any(node.get(key, True) is not True for key in ("additionalProperties", "unevaluatedProperties"))
+    fields = dict(own) if forbids_extras else {**(fields or {}), **own}
+    closed = closed or forbids_extras
+    if isinstance(node.get("required"), list):
+        names = [name for name in node["required"] if isinstance(name, str) and (name in fields or not closed)]
+        declared = {}
+        for name in names:
+            if name not in own:
+                field = fields.get(name)
+                declared[name] = {"type": field["type"]} if isinstance(field, dict) and "type" in field else {}
+        node["required"] = names
+        if declared:
+            node["properties"] = {**own, **declared}
+    for key, value in node.items():
+        if key in ("anyOf", "oneOf") and isinstance(value, list) and closed:
+            node[key] = value = [branch for branch in value if _can_match(branch, fields)] or value
+        if key in _SAME_OBJECT_KEYS:
+            declare_required_fields(value, fields, closed and key != "not")
+        elif key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            for child in value.values():
+                declare_required_fields(child)
+        elif key not in _DATA_KEYS:
+            declare_required_fields(value)

@@ -43,15 +43,19 @@ class RealtimeSession:
     may run on different threads — a lock serializes WebSocket writes."""
 
     def __init__(self, api_key: str, model: str = "gpt-realtime", voice: str = "alloy",
-                 instructions: str = "", audio_sink_path: Optional[Path] = None, sample_rate: int = 24000) -> None:
+                 instructions: str = "", audio_sink_path: Optional[Path] = None, sample_rate: int = 24000,
+                 audio_output: Any = None) -> None:
         self.api_key = api_key
         self.model = model
         self.voice = voice
         self.instructions = instructions
         self.audio_sink_path = Path(audio_sink_path) if audio_sink_path else None
+        self.audio_output = audio_output
         self.sample_rate = sample_rate
         self._ws: Any = None
         self._send_lock = threading.Lock()
+        self._response_lock = threading.Lock()
+        self._cancelled = threading.Event()
         self.audio_bytes_out: int = 0  # public counters for status reporting
         self.last_audio_out_at: Optional[float] = None
 
@@ -87,9 +91,12 @@ class RealtimeSession:
         if self._ws is None:
             raise RuntimeError("RealtimeSession.connect() must be called first")
         start = time.monotonic()
-        self._send_json({"type": "conversation.item.create", "item": {
-            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
-        self._send_json({"type": "response.create", "response": {"output_modalities": ["audio"]}})
+        # Do not let a caption-triggered cancel land between response creation steps.
+        with self._response_lock:
+            self._cancelled.clear()
+            self._send_json({"type": "conversation.item.create", "item": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
+            self._send_json({"type": "response.create", "response": {"output_modalities": ["audio"]}})
         bytes_written = 0
         closed_errors = _connection_closed_exceptions()
         with contextlib.ExitStack() as stack:
@@ -143,24 +150,41 @@ class RealtimeSession:
                 if ftype == "error":
                     raise RuntimeError(f"realtime error: {frame.get('error') or frame}")
                 chunk = _decode_audio(frame.get("delta") or frame.get("audio") or "") if (
-                    ftype == "response.output_audio.delta" and sink_fp is not None) else b""
-                if chunk:
-                    sink_fp.write(chunk)
-                    sink_fp.flush()
+                    ftype == "response.output_audio.delta" and
+                    (sink_fp is not None or self.audio_output is not None)) else b""
+                if chunk and not self._cancelled.is_set():
+                    if sink_fp is not None:
+                        sink_fp.write(chunk)
+                        sink_fp.flush()
+                    if self.audio_output is not None:
+                        self.audio_output.write(chunk)
                     bytes_written += len(chunk)
                     self.audio_bytes_out += len(chunk)
                     self.last_audio_out_at = time.time()
         return {"ok": True, "bytes_written": bytes_written, "duration_ms": (time.monotonic() - start) * 1000.0}
 
     def cancel_response(self) -> bool:
-        """Barge-in: send ``response.cancel``. True if sent, False if nothing to cancel / socket closed."""
-        if self._ws is None:
-            return False
-        try:
-            self._send_json({"type": "response.cancel"})
-            return True
-        except Exception:
-            return False
+        """Barge-in: flush queued PCM, then send ``response.cancel``.
+
+        The player has its own buffer, so cancelling model generation alone can leave
+        several seconds of speech in flight. Playback is cut first to make the human
+        interrupt audible immediately. Audio deltas racing with this call are ignored.
+        """
+        with self._response_lock:
+            self._cancelled.set()
+            if self.audio_output is not None:
+                try:
+                    self.audio_output.interrupt()
+                except Exception:
+                    # Preserve the provider cancellation attempt even if local playback died.
+                    pass
+            if self._ws is None:
+                return False
+            try:
+                self._send_json({"type": "response.cancel"})
+                return True
+            except Exception:
+                return False
 
     def _send_json(self, payload: dict) -> None:
         assert self._ws is not None

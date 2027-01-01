@@ -38,7 +38,7 @@ in it, and do the followup work afterwards.
 │        ├─ caption scraper → transcript.txt                           │
 │        └─ (realtime, local bot only) RealtimeSpeaker thread          │
 │             ↓                                                        │
-│           OpenAI Realtime WS → speaker.pcm                           │
+│           OpenAI Realtime WS → PCM → interruptible player            │
 │             ↓                                                        │
 │           paplay → null-sink ← Chrome fake mic                       │
 │                                                                      │
@@ -60,6 +60,7 @@ Without v2: the "realtime" path is skipped; transcribe runs alone.
 | `cli.py` | `hermes meet setup / auth / join / status / transcript / say / stop / node ...` |
 | `audio_bridge.py` | v2: PulseAudio null-sink (Linux) + BlackHole probe (macOS) |
 | `realtime/openai_client.py` | v2: `RealtimeSession` + `RealtimeSpeaker` (file-queue → OpenAI Realtime WS → PCM) |
+| `realtime/audio_playback.py` | v2: restartable PCM player that discards audio already buffered at barge-in |
 | `node/protocol.py` | v3: message envelope + validation |
 | `node/registry.py` | v3: `$HERMES_HOME/workspace/meetings/nodes.json` |
 | `node/server.py` | v3: `NodeServer` (runs on host machine) |
@@ -100,8 +101,10 @@ On macOS, hermes will **not** switch your system audio input automatically — t
 user has to do it. This is deliberate: switching default input on a whim would
 be a surprising side effect.
 
-Realtime mode is **speak-only**: `speaker.pcm` is streamed into the virtual mic by a
-stdin-fed `paplay` / `ffmpeg` pump that follows the file as Realtime appends audio.
+Realtime mode is **speak-only**: OpenAI audio deltas are written to `speaker.pcm` and streamed
+into the virtual mic by a stdin-fed `paplay` / `ffmpeg` process. When a human interruption is
+detected, that player is terminated to discard already-buffered speech before OpenAI receives
+`response.cancel`. A subsequent utterance starts a fresh player.
 Incoming speech is still the caption scrape (v1) — meeting audio is never sent to the
 Realtime session, so there is no barge-in on raw audio and no STT billing. After
 admission the bot unmutes itself if Meet seated it muted; `status.json` / `hermes meet
@@ -136,7 +139,7 @@ Read off the code at this commit (paths are in this directory):
 | Your Google session cookies, if you ran `hermes meet auth` | Google, as the browser's signed-in session. `hermes meet join` on the CLI uses them automatically; the agent's `meet_join` tool joins as a guest by default and passes the local auth file path only when opted in with `use_saved_auth=true` (rejected for remote nodes; file contents are never sent to the model) | `cli.py` `_cmd_auth`, `_cmd_join`; `tools.py` `handle_meet_join` (`use_saved_auth`) |
 | Captions | Nowhere by themselves. The bot reads Meet's live captions in the page and appends them to `transcript.txt` in the profile's `workspace/meetings/<meeting-id>/`. They leave the machine only when the agent reads them with `meet_transcript`: the tool result goes to your configured model provider like any tool output | `meet_bot.py` `_CAPTION_OBSERVER_JS`, `_BotState.record_caption`; `process_manager.py` `transcript` |
 | Realtime mode: the session instructions, the voice name and each `meet_say` text | OpenAI, over `wss://api.openai.com/v1/realtime`, with `HERMES_MEET_REALTIME_KEY` (or `OPENAI_API_KEY`). OpenAI sends back synthesized speech (PCM), which is written to `speaker.pcm` and played into the virtual microphone, so it reaches the meeting through Google Meet | `realtime/openai_client.py` `RealtimeSession.connect` (`session.update`), `speak` (`conversation.item.create` with `input_text`, `response.create`); `meet_bot.py` `_start_pcm_pump` |
-| Meeting audio | Never sent to OpenAI or anywhere else by the plugin: no audio is read from the call. Barge-in sends only `response.cancel`, triggered by a caption | `realtime/openai_client.py` `cancel_response` |
+| Meeting audio by default | Normal caption joins and the speak-only realtime mode do not transmit room audio to a model. In realtime mode, barge-in uses caption events to trigger cancellation | `realtime/openai_client.py` `cancel_response` |
 | Remote node mode: requests (Meet URL, guest name, duration, `meet_say` text) and replies (status, transcript lines) | The node you approved, over a plain WebSocket (`ws://`, no TLS built in) with the shared token in every request. The node then does all of the above from its own machine | `node/client.py`, `node/protocol.py`, `node/server.py` |
 | Installation | `hermes meet install` downloads Chromium through Hermes and, with `--realtime`, asks before running `apt-get` or `brew` for audio tools | `cli.py` `_cmd_install` |
 

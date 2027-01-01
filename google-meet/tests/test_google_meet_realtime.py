@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import base64
 import json
+import queue
 import sys
+import threading
 import types
 
 import pytest
@@ -184,6 +186,58 @@ def test_close_is_idempotent_and_closes_ws(monkeypatch):
     assert ws.closed is True
     # Second close is a no-op.
     sess.close()
+
+
+def test_cancel_response_interrupts_output_and_ignores_late_audio(monkeypatch):
+    """Late deltas after a barge-in must not re-fill the freshly flushed audio player."""
+    from google_meet_plugin.realtime.openai_client import RealtimeSession
+
+    class _WaitingWS(_FakeWS):
+        def __init__(self):
+            super().__init__([])
+            self.frames = queue.Queue()
+            self.cancel_sent = threading.Event()
+
+        def send(self, payload):
+            super().send(payload)
+            if self.sent[-1]["type"] == "response.cancel":
+                self.cancel_sent.set()
+
+        def recv(self, timeout=None):
+            return json.dumps(self.frames.get(timeout=timeout))
+
+    class _Output:
+        def __init__(self):
+            self.writes = []
+            self.interrupts = 0
+
+        def write(self, chunk):
+            self.writes.append(chunk)
+
+        def interrupt(self):
+            self.interrupts += 1
+
+    ws = _WaitingWS()
+    _install_fake_websockets(monkeypatch, ws)
+    output = _Output()
+    session = RealtimeSession(api_key="sk-test", audio_output=output)
+    session.connect()
+
+    result = {}
+    speaker = threading.Thread(target=lambda: result.update(session.speak("A test")))
+    speaker.start()
+    ws.frames.put({"type": "response.output_audio.delta", "delta": base64.b64encode(b"before").decode()})
+    assert _wait_until(lambda: output.writes == [b"before"])
+
+    assert session.cancel_response()
+    assert output.interrupts == 1
+    ws.frames.put({"type": "response.output_audio.delta", "delta": base64.b64encode(b"late").decode()})
+    ws.frames.put({"type": "response.done", "response": {"status": "cancelled"}})
+    speaker.join(timeout=2)
+
+    assert not speaker.is_alive()
+    assert output.writes == [b"before"]
+    assert result["ok"] is False and result["status"] == "cancelled"
 
 
 # ---------------------------------------------------------------------------

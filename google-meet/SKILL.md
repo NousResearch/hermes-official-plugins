@@ -109,7 +109,7 @@ Run `hermes meet setup` to preflight local prereqs.
 - **Windows not supported.**
 - Realtime mode needs a virtual audio device. If the audio bridge setup fails, the bot falls back to transcribe mode and flags it in `meet_status().error`.
 - `meet_say` requires `mode='realtime'` on the originating `meet_join`. Calling it against a transcribe-mode meeting returns a clear error.
-- **Barge-in is best-effort.** When a caption arrives attributed to a real participant while the bot is generating audio, the bot sends `response.cancel` to OpenAI Realtime. Captions take ~500ms to show up, so the bot will talk over the first second or so of a human interruption.
+- **Barge-in follows captions.** When a caption arrives attributed to a real participant while the bot is generating audio, Hermes cuts off the local PCM player and sends `response.cancel` to OpenAI Realtime. Meet's caption delay still means the bot may speak over the start of a human interruption.
 
 ## Status dict reference
 

@@ -3622,6 +3622,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
 
     async def _dispatch_inbound_event(self, event: MessageEvent) -> None:
         """Apply Feishu-specific burst protection before entering the base adapter."""
+        if not self._should_batch_media_event(event):
+            await self._flush_media_before(event)
         if event.message_type == MessageType.TEXT and not event.is_command():
             await self._enqueue_text_event(event)
             return
@@ -3629,6 +3631,14 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             await self._enqueue_media_event(event)
             return
         await self._handle_message_with_guards(event)
+
+    async def _flush_media_before(self, event: MessageEvent) -> None:
+        """Hand over the photos and files still waiting for more of them: ``event`` was sent after them."""
+        prefix = f"{self._text_batch_key(event)}:media:"
+        for key in [key for key in self._pending_media_batches if key.startswith(prefix)]:
+            if (task := self._pending_media_batch_tasks.pop(key, None)) is not None:
+                task.cancel()
+            await self._flush_media_batch_now(key)
 
     # --- Media batching ---
     def _should_batch_media_event(self, event: MessageEvent) -> bool:

@@ -2006,6 +2006,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # receive_id_type='thread_id', so a send tagged with a thread_id and no reply anchor
         # is routed through the reply API using this anchor.
         self._thread_anchors: collections.OrderedDict[str, str] = collections.OrderedDict()
+        # message_id → (thread_id, text) of replies that opened a topic (LRU): the topic's own session lacks them.
+        self._topic_opening_replies: collections.OrderedDict[str, tuple[str, str]] = collections.OrderedDict()
         # (thread_id, sender open_id) pairs whose session already received the topic root.
         self._quoted_topics: collections.OrderedDict[tuple[str, Optional[str]], None] = collections.OrderedDict()
         # Inbound events that arrived before the loop was ready; one drainer thread replays them.
@@ -2417,6 +2419,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if card is not None:
             sent = await self._send_card(chat_id, card, reply_to=reply_to, metadata=metadata)
             if sent is not None:
+                self._remember_topic_opening_reply(content, metadata, sent)
                 return sent
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         # Decide markdown-vs-text once for the whole message: a chunk of a long
@@ -2452,10 +2455,35 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return self._finalize_send_result(response, "send failed")
 
         try:  # stops at the first refused chunk and marks a partial delivery: a later success never masks it
-            return await send_chunks(chunks, _send_one)
+            result = await send_chunks(chunks, _send_one)
+            self._remember_topic_opening_reply(content, metadata, result)
+            return result
         except Exception as exc:
             logger.error("[Feishu] Send error: %s", (shown := describe_proxy_error(exc, env_proxy_for_redaction(_onboard_open_base_url(self._domain_name)))) or exc, exc_info=not shown)
             return SendResult(success=False, error=shown or str(exc))
+
+    def _remember_topic_opening_reply(
+        self, content: str, metadata: Optional[dict[str, Any]], result: SendResult,
+    ) -> None:
+        """Keep a reply that answered a main-chat message inside a topic (``reply_in_thread``).
+
+        That turn belongs to the main chat's session, so a follow-up in the topic starts a session that
+        has never seen the reply it follows up on. Only the reply itself: not tool progress or notices.
+        """
+        metadata = metadata or {}
+        if not result.success or metadata.get("thread_id") or not (metadata.get("notify") or metadata.get("expect_edits")):
+            return
+        thread_id = self._extract_response_field(result.raw_response, "thread_id")
+        if not thread_id or not result.message_id:
+            return
+        self._topic_opening_replies[result.message_id] = (thread_id, content)
+        while len(self._topic_opening_replies) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            self._topic_opening_replies.popitem(last=False)
+
+    def _topic_opening_context(self, thread_id: str) -> Optional[str]:
+        """The replies that opened this topic, as context for the first turn of its session."""
+        replies = [text for topic, text in self._topic_opening_replies.values() if topic == thread_id]
+        return "\n\n".join(["[Your earlier reply in this topic]", *replies]) if replies else None
 
     def _reply_card_payload(self, content: str, formatted: str) -> Optional[str]:
         """One-card payload for a markdown reply when ``reply_as_card`` is on, else None.  Ambiguous
@@ -2552,7 +2580,13 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         return self._finalize_send_result(last_response, "plain-text fallback failed")
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
-        """Edit a previously sent Feishu text/post message."""
+        """Edit a previously sent Feishu message."""
+        result = await self._edit_sent_message(message_id, content)
+        if result.success and message_id in self._topic_opening_replies:  # a streamed reply grows by edits
+            self._topic_opening_replies[message_id] = (self._topic_opening_replies[message_id][0], content)
+        return result
+
+    async def _edit_sent_message(self, message_id: str, content: str) -> SendResult:
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
@@ -2610,6 +2644,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             request = self._build_delete_message_request(message_id)
             response = await self._run_blocking(self._client.im.v1.message.delete, request)
             if self._response_succeeded(response):
+                self._topic_opening_replies.pop(message_id, None)
                 return True
             logger.debug(
                 "[Feishu] Delete of message %s rejected: code=%s msg=%s",
@@ -3542,7 +3577,11 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         # (the root may predate the bot joining the topic, so nothing else carries it), then stop:
         # the topic history holds it. A bare "@bot" always keeps it, since the root is its subject,
         # and a command forgets the topic because /new may have emptied that history.
+        # The bot's own reply that opened the topic is missing from that history the same way.
         topic_key = (thread_id, getattr(sender_id, "open_id", None))
+        opening_context = None
+        if thread_id and inbound_type != MessageType.COMMAND and topic_key not in self._quoted_topics:
+            opening_context = self._topic_opening_context(thread_id)
         if thread_id and inbound_type == MessageType.COMMAND:
             self._quoted_topics.pop(topic_key, None)
         elif thread_id and (text or media_urls):
@@ -3616,6 +3655,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             media_text_inlined=media_text_inlined,
             reply_to_message_id=reply_to_message_id, reply_to_text=reply_to_text,
             channel_prompt=self._resolve_channel_prompt(chat_id, thread_id or None),
+            channel_context=opening_context,
             timestamp=datetime.now(),
         )
         await self._dispatch_inbound_event(normalized)

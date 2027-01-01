@@ -437,10 +437,39 @@ def _save_screenshot(content: bytes) -> str:
     return str(path)
 
 
+_PAGE_WAIT_MS = 2000
+# The server applies _PAGE_WAIT_MS to two of its steps and a fixed 5 s to network idle: about 9 s at most.
+_PAGE_WAIT_REQUEST_TIMEOUT = 15
+_STILL_LOADING_NOTE = ("The page was still loading when this screenshot was taken, so content may be missing. "
+                       "Call browser_vision again if the answer looks incomplete.")
+
+
+def _wait_for_page(session: dict[str, Any]) -> bool:
+    """Give the page a short time to finish loading; True when it is known to be still loading.
+
+    ``/wait`` also answers ``ready: true`` when its network or load wait runs out, so the document's
+    own state is checked too. Best effort: a server that cannot answer never blocks the screenshot."""
+    user_id = session["user_id"]
+    try:
+        waited = client.post(client.tab_path(session, "wait"), {"userId": user_id, "timeout": _PAGE_WAIT_MS},
+                             timeout=_PAGE_WAIT_REQUEST_TIMEOUT)
+        if waited.get("ready") is False:
+            return True
+        state = client.post(client.tab_path(session, "evaluate"),
+                            {"userId": user_id, "expression": "document.readyState"}, timeout=5).get("result")
+        return state in ("loading", "interactive")
+    except requests.Timeout:
+        return True
+    except requests.RequestException as e:
+        logger.debug("Camofox page wait failed, taking the screenshot anyway: %s", e)
+        return False
+
+
 def browser_vision(question: str, task_id: Optional[str] = None, *, llm: Any = None) -> str:
     """Screenshot the tab and answer ``question`` with the auxiliary vision model (``ctx.llm``,
     task ``camofox_vision``, which inherits ``auxiliary.vision``)."""
     def body(session):
+        still_loading = _wait_for_page(session)
         resp = client.get_raw(client.tab_path(session, "screenshot"), params=client.user_params(session))
         screenshot_path = _save_screenshot(resp.content)
         img_b64 = base64.b64encode(resp.content).decode("utf-8")
@@ -459,7 +488,10 @@ def browser_vision(question: str, task_id: Optional[str] = None, *, llm: Any = N
                                    "You can still share it via MEDIA:<path>."})
         analysis = (result.text or "").strip() or "Vision analysis returned no content."
         # Secrets the vision model read off the page never reach the conversation.
-        return _dumps({"success": True, "analysis": policy.redact_text(analysis), "screenshot_path": screenshot_path})
+        answer = {"success": True, "analysis": policy.redact_text(analysis), "screenshot_path": screenshot_path}
+        if still_loading:
+            answer["note"] = _STILL_LOADING_NOTE
+        return _dumps(answer)
     return _with_tab(task_id, body, read_only=True)
 
 

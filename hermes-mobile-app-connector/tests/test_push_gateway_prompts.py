@@ -121,6 +121,18 @@ class SessionPromptNotificationTests(GatewayPromptTestCase):
         self.assertEqual(push["hermes"], {**ORIGIN, "kind": "clarify", "question_id": "q2", "answer_mode": "text",
                                           "request_id": "srq-0123456789ab"})
 
+    def test_a_card_notifies_once_however_often_it_is_asked_again(self):
+        self.turn()
+        card = {"card_id": "card_1", "rev": 1, "card": {"type": "connect"},
+                "view": {"title": "Install linear", "detail": "the agent's own words"}}
+        [push] = self.prompt("card", "srq-1", card)
+        self.assertEqual((push["title"], push["body"], push["kind"], push["thread_id"]),
+                         ("Answer needed", "Install linear", "input", STORED))
+        self.settle("card", "srq-1")
+        self.assertEqual(self.prompt("card", "srq-2", {**card, "rev": 2}), [push])
+        self.assertEqual([on for _, _, on in self.reported], [True, False, True])
+        self.assertEqual(len(self.prompt("card", "srq-3", {**card, "card_id": "card_2"})), 2)
+
     def test_password_secret_and_vault_frames_notify_as_the_request_watch_does(self):
         self.turn()
         cases = [

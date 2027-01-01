@@ -88,6 +88,58 @@ class TestQQCredentialScope:
         assert adapter._client_secret == "explicit"
 
 
+@pytest.fixture
+def check_portal(monkeypatch):
+    from functools import partial
+
+    import httpx
+    from qqbot_plugin import onboard
+
+    urls = []
+
+    def serve(request):
+        urls.append(str(request.url))
+        return httpx.Response(200, json={"retcode": 0, "data": {"task_id": "a&b"}})
+
+    monkeypatch.setattr(httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(serve)))
+
+    def check(bind_host, qr_host):
+        urls.clear()
+        task_id, _ = onboard._create_bind_task()
+        link = onboard.build_connect_url(task_id)
+        onboard._poll_bind_result(task_id)
+        assert urls == [
+            f"https://{bind_host}/lite/create_bind_task",
+            f"https://{bind_host}/lite/poll_bind_result",
+        ]
+        assert link == f"https://{qr_host}/qqbot/openclaw/connect.html?task_id=a%26b&_wv=2&source=hermes"
+
+    return check
+
+
+def test_scan_to_configure_reads_sandbox_at_setup(monkeypatch, check_portal):
+    check_portal("q.qq.com", "q.qq.com")
+    monkeypatch.setenv("QQ_SANDBOX", "true")
+    check_portal("sandbox.q.qq.com", "sandbox.q.qq.com")
+
+
+@pytest.mark.parametrize("scope,bind_host,qr_host", [
+    ({}, "q.qq.com", "q.qq.com"),
+    ({"QQ_SANDBOX": " on "}, "sandbox.q.qq.com", "sandbox.q.qq.com"),
+    ({"QQ_PORTAL_HOST": "sandbox.q.qq.com"}, "sandbox.q.qq.com", "sandbox.q.qq.com"),
+    ({"QQ_SANDBOX": "yes", "QQ_PORTAL_HOST": "proxy.example"}, "proxy.example", "sandbox.q.qq.com"),
+])
+def test_scan_to_configure_uses_only_the_active_profile(monkeypatch, check_portal, scope, bind_host, qr_host):
+    monkeypatch.setenv("QQ_SANDBOX", "true")
+    monkeypatch.setenv("QQ_PORTAL_HOST", "primary.example")
+    ss.set_multiplex_active(True)
+    tok = ss.set_secret_scope(scope)
+    try:
+        check_portal(bind_host, qr_host)
+    finally:
+        ss.reset_secret_scope(tok)
+
+
 class TestQQSttConfigScope:
     def test_stt_api_key_reads_scope(self, monkeypatch):
         monkeypatch.setenv("QQ_STT_API_KEY", "global-stt-key")

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import os
-
 QQBOT_VERSION = "1.2.0"  # bump on functional changes to the adapter package
-# Portal domain is overridable (QQ_PORTAL_HOST) for corporate proxies / test environments.
-PORTAL_HOST = os.getenv("QQ_PORTAL_HOST", "q.qq.com")
+PORTAL_HOST = "q.qq.com"
+SANDBOX_PORTAL_HOST = "sandbox.q.qq.com"
 
 API_BASE = "https://api.sgroup.qq.com"
 SANDBOX_API_BASE = "https://sandbox.api.sgroup.qq.com"  # QQ_SANDBOX=true; the token server is the same
@@ -17,7 +15,7 @@ GATEWAY_URL_PATH = "/gateway"
 MEDIA_ORIGIN = ("https", "multimedia.nt.qq.com.cn", 443)
 ONBOARD_CREATE_PATH = "/lite/create_bind_task"
 ONBOARD_POLL_PATH = "/lite/poll_bind_result"
-QR_URL_TEMPLATE = "https://q.qq.com/qqbot/openclaw/connect.html?task_id={task_id}&_wv=2&source=hermes"
+QR_URL_TEMPLATE = "https://{host}/qqbot/openclaw/connect.html?task_id={task_id}&_wv=2&source=hermes"
 
 DEFAULT_API_TIMEOUT = 30.0
 FILE_UPLOAD_TIMEOUT = 120.0

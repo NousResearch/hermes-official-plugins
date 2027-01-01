@@ -324,15 +324,27 @@ def _translate_tool_call_to_gemini(tool_call: dict[str, Any], include_ids: bool 
     return {"functionCall": call, "thoughtSignature": _tool_call_extra_signature(tool_call) or _SKIP_SIGNATURE}
 
 
-def _requires_tool_result_text(node: Any) -> bool:
-    """Keep schema references and non-finite numbers opaque on both Gemini wires."""
+# Each nested object can cost three protobuf levels (Struct, map entry, Value).
+# Leave room for the request envelope under Gemini's recursion limit.
+_MAX_STRUCTURED_TOOL_RESULT_DEPTH = 20
+
+
+def _requires_tool_result_text(node: Any, depth: int = 0) -> bool:
+    """Keep deep trees, schema references and non-finite numbers opaque on both Gemini wires."""
     # json.loads accepts NaN and Infinity and can overflow 1e400 to inf.
     # HTTPX rejects these floats when encoding a structured request.
     if isinstance(node, float):
         return not math.isfinite(node)
+    if not isinstance(node, (dict, list)):
+        return False
+    if depth >= _MAX_STRUCTURED_TOOL_RESULT_DEPTH:
+        return True
     if isinstance(node, dict):
-        return any((k == "$ref" and isinstance(v, str) and v.startswith("#/")) or _requires_tool_result_text(v) for k, v in node.items())
-    return isinstance(node, list) and any(_requires_tool_result_text(item) for item in node)
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            return True
+        node = node.values()
+    return any(_requires_tool_result_text(child, depth + 1) for child in node)
 
 
 def _translate_tool_result_to_gemini(
@@ -346,7 +358,7 @@ def _translate_tool_result_to_gemini(
     content = _coerce_content_to_text(raw_content)
     try:
         parsed = json.loads(content) if content.strip().startswith(("{", "[")) else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         parsed = None
     # Gemini 3 resolves JSON-Schema ``$ref`` pointers inside a functionResponse.response payload and rejects
     # unknown references with HTTP 400 INVALID_ARGUMENT ("referenced name '#/$defs/...' does not match a

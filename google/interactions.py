@@ -137,7 +137,7 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
     text = _coerce_content_to_text(raw)
     try:
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         parsed = None
     media = [b for b in _content_blocks(raw) if b["type"] in ("image", "audio")] if isinstance(raw, list) else []
     if media:

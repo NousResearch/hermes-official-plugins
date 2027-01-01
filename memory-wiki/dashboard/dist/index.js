@@ -44,6 +44,10 @@
     "Subjects": "\u4E3B\u9898",
     "Daily logs": "\u6BCF\u65E5\u8BB0\u5F55",
     "Recent sessions": "\u6700\u8FD1\u4F1A\u8BDD",
+    "All profiles": "\u6240\u6709\u914D\u7F6E\u6863\u6848",
+    "Previous": "\u4E0A\u4E00\u9875",
+    "Next": "\u4E0B\u4E00\u9875",
+    "Failed to load sessions": "\u4F1A\u8BDD\u52A0\u8F7D\u5931\u8D25",
     "Persistent Memory": "\u56FA\u5B9A\u8BB0\u5FC6",
     "Related Sessions": "\u76F8\u5173\u4F1A\u8BDD",
     "Snippets": "\u539F\u6587\u7247\u6BB5",
@@ -242,7 +246,18 @@
   function SessionList({ sessions }) {
     const { t, locale, sourceLabel } = useI18n();
     if (!sessions?.length) return /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t("No sessions found."));
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, sessions.map((session) => /* @__PURE__ */ React.createElement("div", { key: session.id, title: session.id, className: "block rounded-md border border-border/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-medium" }, session.title || session.id), session.source && /* @__PURE__ */ React.createElement(Badge, { tone: "secondary" }, sourceLabel(session.source)), /* @__PURE__ */ React.createElement("span", { className: "text-xs text-muted-foreground" }, formatTime(session.last_active, locale, t("Unknown")))), session.preview && /* @__PURE__ */ React.createElement("p", { className: "mt-2 line-clamp-2 text-sm text-muted-foreground" }, session.preview))));
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, sessions.map((session) => /* @__PURE__ */ React.createElement("div", { key: JSON.stringify([session.profile, session.id]), title: session.id, className: "block rounded-md border border-border/60 p-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "font-medium" }, session.title || session.id), session.profile && /* @__PURE__ */ React.createElement(Badge, null, session.profile), session.source && /* @__PURE__ */ React.createElement(Badge, { tone: "secondary" }, sourceLabel(session.source)), /* @__PURE__ */ React.createElement("span", { className: "text-xs text-muted-foreground" }, formatTime(session.last_active, locale, t("Unknown")))), session.preview && /* @__PURE__ */ React.createElement("p", { className: "mt-2 line-clamp-2 text-sm text-muted-foreground" }, session.preview))));
+  }
+  function AllProfileSessions({ excludeSources }) {
+    const { t, count } = useI18n();
+    const [offset, setOffset] = useState(0);
+    const limit = 25;
+    const params = new URLSearchParams({ profile: "all", order: "recent", limit, offset });
+    if (excludeSources.length) params.set("exclude_sources", excludeSources.join(","));
+    const { data, loading, error, retry } = useResource(`/api/profiles/sessions?${params}`);
+    if (loading) return /* @__PURE__ */ React.createElement(LoadingState, null);
+    if (error !== null || !data) return /* @__PURE__ */ React.createElement(ErrorState, { message: "Failed to load sessions", detail: error, retry });
+    return /* @__PURE__ */ React.createElement("section", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("h2", { className: "text-xl font-semibold" }, t("Recent sessions"), " \xB7 ", count(data.total, "session")), data.errors?.length > 0 && /* @__PURE__ */ React.createElement("p", { role: "status" }, t("Partial results: some activity was not loaded.")), /* @__PURE__ */ React.createElement(SessionList, { sessions: data.sessions }), (offset > 0 || data.total > limit) && /* @__PURE__ */ React.createElement("div", { className: "flex gap-2" }, /* @__PURE__ */ React.createElement(Button, { disabled: offset === 0, onClick: () => setOffset(offset - limit) }, t("Previous")), /* @__PURE__ */ React.createElement(Button, { disabled: offset + limit >= data.total, onClick: () => setOffset(offset + limit) }, t("Next"))));
   }
   function followHashLink(event, go) {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -279,6 +294,7 @@
   function OverviewView({ go, search, setSearch }) {
     const { t } = useI18n();
     const { data: overview, loading, error, retry } = useResource(`${API}/overview`);
+    const [allProfiles, setAllProfiles] = useState(false);
     const [searchResults, setSearchResults] = useState(null);
     const [searchError, setSearchError] = useState(false);
     const [searchLoading, setSearchLoading] = useState(false);
@@ -287,8 +303,8 @@
       const trimmed = search.trim();
       setSearchError(false);
       setSearchResults(null);
-      setSearchLoading(!!trimmed);
-      if (!trimmed) return;
+      setSearchLoading(!!trimmed && !allProfiles);
+      if (!trimmed || allProfiles) return;
       let cancelled = false;
       const timer = window.setTimeout(() => {
         const qs = new URLSearchParams({ q: trimmed, limit: "100" });
@@ -304,11 +320,12 @@
         cancelled = true;
         window.clearTimeout(timer);
       };
-    }, [search, searchAttempt]);
+    }, [search, searchAttempt, allProfiles]);
     if (loading) return /* @__PURE__ */ React.createElement(LoadingState, null);
     if (error !== null || !overview) return /* @__PURE__ */ React.createElement(ErrorState, { message: "Failed to load memory wiki", detail: error, retry });
     const visibleSubjects = searchResults ?? overview.subjects ?? [];
-    return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-sm text-muted-foreground" }, t("Local session history")), /* @__PURE__ */ React.createElement("h1", { className: "text-3xl font-semibold tracking-tight" }, t("Memory Wiki")), /* @__PURE__ */ React.createElement("p", { className: "max-w-3xl text-sm text-muted-foreground" }, t("Browse deterministic subjects and daily logs from this Hermes profile's local session database. Not AI-generated and not Hindsight data."))), /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 sm:grid-cols-3" }, /* @__PURE__ */ React.createElement(StatCard, { label: "Subjects", value: overview.subjects.length }), /* @__PURE__ */ React.createElement(StatCard, { label: "Daily logs", value: overview.daily_logs.length }), /* @__PURE__ */ React.createElement(StatCard, { label: "Recent sessions", value: overview.recent_sessions.length })), /* @__PURE__ */ React.createElement("div", { className: "max-w-xl" }, /* @__PURE__ */ React.createElement(Input, { value: search, onChange: (e) => setSearch(e.target.value), placeholder: t("Search subjects\u2026"), "aria-label": t("Search subjects") })), /* @__PURE__ */ React.createElement("section", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("h2", { className: "text-xl font-semibold" }, t("Subjects")), searchLoading ? /* @__PURE__ */ React.createElement("p", { role: "status" }, t("Searching\u2026")) : searchError ? /* @__PURE__ */ React.createElement(ErrorState, { message: "Search failed", retry: () => setSearchAttempt((n) => n + 1) }) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 md:grid-cols-2 xl:grid-cols-3" }, visibleSubjects.map((subject) => /* @__PURE__ */ React.createElement(SubjectCard, { key: subject.slug, subject, go }))), visibleSubjects.length === 0 && /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t(search.trim() ? "No subjects match your search." : "No subjects yet \u2014 run a few sessions first.")))), /* @__PURE__ */ React.createElement("section", { className: "grid gap-6 xl:grid-cols-[2fr_1fr]" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("h2", { className: "text-xl font-semibold" }, t("Daily logs")), /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, overview.daily_logs.map((day) => /* @__PURE__ */ React.createElement(DayCard, { key: day.date, day, go })), overview.daily_logs.length === 0 && /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t("No daily logs yet.")))), /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("Recent sessions"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement(SessionList, { sessions: overview.recent_sessions }))), /* @__PURE__ */ React.createElement(PersistentMemoryCard, { notes: overview.notes }))));
+    if (allProfiles && overview.all_profiles) return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement(BackButton, { go: () => setAllProfiles(false) }), /* @__PURE__ */ React.createElement("h1", { className: "text-3xl font-semibold tracking-tight" }, t("All profiles")), /* @__PURE__ */ React.createElement(AllProfileSessions, { excludeSources: overview.all_profiles.exclude_sources }));
+    return /* @__PURE__ */ React.createElement(PageShell, null, /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "text-sm text-muted-foreground" }, t("Local session history")), /* @__PURE__ */ React.createElement("h1", { className: "text-3xl font-semibold tracking-tight" }, t("Memory Wiki")), /* @__PURE__ */ React.createElement("p", { className: "max-w-3xl text-sm text-muted-foreground" }, t("Browse deterministic subjects and daily logs from this Hermes profile's local session database. Not AI-generated and not Hindsight data."))), overview.all_profiles && /* @__PURE__ */ React.createElement(Button, { onClick: () => setAllProfiles(true) }, t("All profiles")), /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 sm:grid-cols-3" }, /* @__PURE__ */ React.createElement(StatCard, { label: "Subjects", value: overview.subjects.length }), /* @__PURE__ */ React.createElement(StatCard, { label: "Daily logs", value: overview.daily_logs.length }), /* @__PURE__ */ React.createElement(StatCard, { label: "Recent sessions", value: overview.recent_sessions.length })), /* @__PURE__ */ React.createElement("div", { className: "max-w-xl" }, /* @__PURE__ */ React.createElement(Input, { value: search, onChange: (e) => setSearch(e.target.value), placeholder: t("Search subjects\u2026"), "aria-label": t("Search subjects") })), /* @__PURE__ */ React.createElement("section", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("h2", { className: "text-xl font-semibold" }, t("Subjects")), searchLoading ? /* @__PURE__ */ React.createElement("p", { role: "status" }, t("Searching\u2026")) : searchError ? /* @__PURE__ */ React.createElement(ErrorState, { message: "Search failed", retry: () => setSearchAttempt((n) => n + 1) }) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "grid gap-3 md:grid-cols-2 xl:grid-cols-3" }, visibleSubjects.map((subject) => /* @__PURE__ */ React.createElement(SubjectCard, { key: subject.slug, subject, go }))), visibleSubjects.length === 0 && /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t(search.trim() ? "No subjects match your search." : "No subjects yet \u2014 run a few sessions first.")))), /* @__PURE__ */ React.createElement("section", { className: "grid gap-6 xl:grid-cols-[2fr_1fr]" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("h2", { className: "text-xl font-semibold" }, t("Daily logs")), /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, overview.daily_logs.map((day) => /* @__PURE__ */ React.createElement(DayCard, { key: day.date, day, go })), overview.daily_logs.length === 0 && /* @__PURE__ */ React.createElement("p", { className: "text-sm text-muted-foreground" }, t("No daily logs yet.")))), /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement(Card, null, /* @__PURE__ */ React.createElement(CardHeader, null, /* @__PURE__ */ React.createElement(CardTitle, { className: "text-base" }, t("Recent sessions"))), /* @__PURE__ */ React.createElement(CardContent, null, /* @__PURE__ */ React.createElement(SessionList, { sessions: overview.recent_sessions }))), /* @__PURE__ */ React.createElement(PersistentMemoryCard, { notes: overview.notes }))));
   }
   function SubjectView({ slug, go }) {
     const { t, locale, count } = useI18n();

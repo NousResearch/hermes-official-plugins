@@ -32,6 +32,8 @@ const ZH_SOURCES = {
 const ZH = {
   "Memory Wiki": "记忆百科", "Local session history": "本地会话历史",
   "Subjects": "主题", "Daily logs": "每日记录", "Recent sessions": "最近会话",
+  "All profiles": "所有配置档案", "Previous": "上一页", "Next": "下一页",
+  "Failed to load sessions": "会话加载失败",
   "Persistent Memory": "固定记忆", "Related Sessions": "相关会话", "Snippets": "原文片段",
   "Sessions": "会话", "What we did": "活动记录", "Agent notes": "助手笔记", "User profile": "用户资料",
   "Browse deterministic subjects and daily logs from this Hermes profile's local session database. Not AI-generated and not Hindsight data.":
@@ -192,12 +194,32 @@ function BackButton({ go }) {
 function SessionList({ sessions }) {
   const { t, locale, sourceLabel } = useI18n();
   if (!sessions?.length) return <p className="text-sm text-muted-foreground">{t("No sessions found.")}</p>;
-  return <div className="space-y-2">{sessions.map(session => <div key={session.id} title={session.id} className="block rounded-md border border-border/60 p-3">
+  return <div className="space-y-2">{sessions.map(session => <div key={JSON.stringify([session.profile, session.id])} title={session.id} className="block rounded-md border border-border/60 p-3">
     <div className="flex flex-wrap items-center gap-2"><span className="font-medium">{session.title || session.id}</span>
+      {session.profile && <Badge>{session.profile}</Badge>}
       {session.source && <Badge tone="secondary">{sourceLabel(session.source)}</Badge>}
       <span className="text-xs text-muted-foreground">{formatTime(session.last_active, locale, t("Unknown"))}</span></div>
     {session.preview && <p className="mt-2 line-clamp-2 text-sm text-muted-foreground">{session.preview}</p>}
   </div>)}</div>;
+}
+function AllProfileSessions({ excludeSources }) {
+  const { t, count } = useI18n();
+  const [offset, setOffset] = useState(0);
+  const limit = 25;
+  const params = new URLSearchParams({ profile: "all", order: "recent", limit, offset });
+  if (excludeSources.length) params.set("exclude_sources", excludeSources.join(","));
+  const { data, loading, error, retry } = useResource(`/api/profiles/sessions?${params}`);
+  if (loading) return <LoadingState />;
+  if (error !== null || !data) return <ErrorState message="Failed to load sessions" detail={error} retry={retry} />;
+  return <section className="space-y-3">
+    <h2 className="text-xl font-semibold">{t("Recent sessions")} · {count(data.total, "session")}</h2>
+    {data.errors?.length > 0 && <p role="status">{t("Partial results: some activity was not loaded.")}</p>}
+    <SessionList sessions={data.sessions} />
+    {(offset > 0 || data.total > limit) && <div className="flex gap-2">
+      <Button disabled={offset === 0} onClick={() => setOffset(offset - limit)}>{t("Previous")}</Button>
+      <Button disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>{t("Next")}</Button>
+    </div>}
+  </section>;
 }
 function followHashLink(event, go) {
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -243,6 +265,7 @@ function PersistentMemoryCard({ notes }) {
 function OverviewView({ go, search, setSearch }) {
   const { t } = useI18n();
   const { data: overview, loading, error, retry } = useResource(`${API}/overview`);
+  const [allProfiles, setAllProfiles] = useState(false);
   const [searchResults, setSearchResults] = useState(null);
   const [searchError, setSearchError] = useState(false);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -251,8 +274,8 @@ function OverviewView({ go, search, setSearch }) {
     const trimmed = search.trim();
     setSearchError(false);
     setSearchResults(null);
-    setSearchLoading(!!trimmed);
-    if (!trimmed) return;
+    setSearchLoading(!!trimmed && !allProfiles);
+    if (!trimmed || allProfiles) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       const qs = new URLSearchParams({ q: trimmed, limit: "100" });
@@ -263,14 +286,20 @@ function OverviewView({ go, search, setSearch }) {
       }).finally(() => { if (!cancelled) setSearchLoading(false); });
     }, 250);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [search, searchAttempt]);
+  }, [search, searchAttempt, allProfiles]);
   if (loading) return <LoadingState />;
   if (error !== null || !overview) return <ErrorState message="Failed to load memory wiki" detail={error} retry={retry} />;
   const visibleSubjects = searchResults ?? overview.subjects ?? [];
+  if (allProfiles && overview.all_profiles) return <PageShell>
+    <BackButton go={() => setAllProfiles(false)} />
+    <h1 className="text-3xl font-semibold tracking-tight">{t("All profiles")}</h1>
+    <AllProfileSessions excludeSources={overview.all_profiles.exclude_sources} />
+  </PageShell>;
   return <PageShell>
     <div className="flex flex-col gap-2"><div className="text-sm text-muted-foreground">{t("Local session history")}</div>
       <h1 className="text-3xl font-semibold tracking-tight">{t("Memory Wiki")}</h1>
       <p className="max-w-3xl text-sm text-muted-foreground">{t("Browse deterministic subjects and daily logs from this Hermes profile's local session database. Not AI-generated and not Hindsight data.")}</p></div>
+    {overview.all_profiles && <Button onClick={() => setAllProfiles(true)}>{t("All profiles")}</Button>}
     <div className="grid gap-3 sm:grid-cols-3"><StatCard label="Subjects" value={overview.subjects.length} /><StatCard label="Daily logs" value={overview.daily_logs.length} /><StatCard label="Recent sessions" value={overview.recent_sessions.length} /></div>
     <div className="max-w-xl"><Input value={search} onChange={e => setSearch(e.target.value)} placeholder={t("Search subjects…")} aria-label={t("Search subjects")} /></div>
     <section className="space-y-3"><h2 className="text-xl font-semibold">{t("Subjects")}</h2>

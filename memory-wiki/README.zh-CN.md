@@ -48,6 +48,23 @@ hermes dashboard
 
 打开 **Memory Wiki / 记忆百科** 标签。初次安装或更换后端代码后，需要重启提供该页面的服务才能载入新代码。不要在当前网关处理会话的中途直接终止它。
 
+### 会话来源与配置档案
+
+运行 `hermes plugins config memory-wiki`，或在当前配置档案的 `config.yaml` 中设置。例如，要显示定时任务和单次运行的会话：
+
+```yaml
+plugins:
+  entries:
+    memory-wiki:
+      settings:
+        exclude_sources: [subagent, tool, kanban]
+        show_all_profiles: true
+```
+
+`exclude_sources` 会替换默认排除列表 `[cron, subagent, tool, kanban, oneshot]`，影响**最近会话**和**主题**（含搜索和详情）。设为 `[]` 可包含所有来源。未设置或格式无效时使用默认值。**每日记录**始终包含所有来源。
+
+`show_all_profiles` 默认关闭。在多配置档案网关上启用后，点击网页面板中的**所有配置档案**，即可分页查看标有所属配置档案的最近会话，每页 25 条。仅此视图调用需身份验证的 `GET /api/profiles/sessions?profile=all`，要求面板支持该接口，并使用当前配置档案的排除列表。主题、每日记录和固定记忆仍只显示当前配置档案的内容。
+
 ## 数据与隐私
 
 - 通过 Hermes 的会话接口只读访问本地历史，遵循当前连接与配置档案的范围。

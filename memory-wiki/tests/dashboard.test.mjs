@@ -183,7 +183,84 @@ test('separate profile mounts fetch their own data and never persist records', a
   await withPage({ saved: 'en', data: fixture('profile-B-only') }, p => {
     assert.ok(p.text().includes('profile-B-only'));
     assert.ok(!p.text().includes('profile-A-only'));
+    assert.ok(!p.text().includes('All profiles'));
     assert.deepEqual(p.calls, ['/api/plugins/memory-wiki/overview']);
+  });
+});
+
+test('All profiles pages through labelled sessions on demand using the active exclusions', async () => {
+  const data = fixture();
+  data.all_profiles = { exclude_sources: ['tool', 'subagent'] };
+  const respond = url => {
+    if (url.endsWith('/overview')) return data;
+    const { pathname, searchParams: params } = new URL(url, 'https://dashboard.invalid');
+    assert.equal(pathname, '/api/profiles/sessions');
+    assert.equal(params.get('profile'), 'all');
+    assert.equal(params.get('order'), 'recent');
+    assert.equal(params.get('exclude_sources'), 'tool,subagent');
+    const limit = Number(params.get('limit'));
+    const offset = Number(params.get('offset'));
+    assert.ok(limit > 1);
+    // Two distinct profiles can have the same session id.
+    const sessions = offset ? [{ id: 'older', profile: 'studio', title: 'Older work' }]
+      : Array.from({ length: limit }, (_, i) => ({ id: `s-${i >> 1}`, profile: i % 2 ? 'studio' : 'default', title: `Run ${i}` }));
+    return { sessions, total: limit + 1, errors: ['offline'] };
+  };
+  await withPage({ data, respond, lang: 'en' }, async p => {
+    assert.deepEqual(p.calls, ['/api/plugins/memory-wiki/overview']);
+    assert.equal(p.query('button')?.textContent, 'All profiles');
+    await p.click('button');
+    assert.equal(p.query('h1').textContent, 'All profiles');
+    assert.match(p.text(), /studio/);
+    assert.match(p.text(), /default/);
+    assert.match(p.text(), /Partial results/);
+    assert.ok(!p.text().includes(raw));
+    const next = [...p.w.document.querySelectorAll('button')].find(b => b.textContent === 'Next');
+    await act(async () => next.click());
+    const qs = new URL(p.calls.at(-1), p.w.location.href).searchParams;
+    assert.equal(qs.get('offset'), qs.get('limit'));
+    assert.match(p.text(), /Older work/);
+    await p.locale('zh-CN');
+    assert.match(p.text(), /所有配置档案/);
+    assert.match(p.query('button').textContent, /记忆百科/);
+    await p.click('button');
+    assert.ok(p.text().includes(raw));
+    assert.ok(!p.text().includes('Older work'));
+    assert.equal(p.calls.length, 3);
+    assert.equal(p.w.localStorage.length, 1);
+  });
+});
+
+test('All profiles handles an empty filter and discards late results after returning', async () => {
+  const data = { ...fixture(), all_profiles: { exclude_sources: [] } };
+  let finish;
+  await withPage({ data, respond: url => url.endsWith('/overview') ? data
+    : new Promise(resolve => { finish = resolve; }) }, async p => {
+    assert.ok(p.query('button'));
+    await p.click('button');
+    assert.ok(!p.calls.at(-1).includes('exclude_sources'));
+    await p.click('button');
+    await act(async () => finish({ sessions: [{ id: 'late', profile: 'other-profile' }], total: 1 }));
+    assert.ok(!p.text().includes('other-profile'));
+    assert.ok(p.text().includes(raw));
+  });
+});
+
+test('All profiles can retry a failed host request without reloading the wiki', async () => {
+  const data = { ...fixture(), all_profiles: { exclude_sources: ['cron'] } };
+  await withPage({ data, lang: 'en', respond: (url, count) => {
+    if (url.endsWith('/overview')) return data;
+    if (count === 2) throw new Error('host unavailable');
+    return { sessions: [], total: 0 };
+  } }, async p => {
+    assert.ok(p.query('button'));
+    await p.click('button');
+    assert.equal(p.query('[role="alert"]').textContent, 'Failed to load sessions');
+    const retry = [...p.w.document.querySelectorAll('button')].find(b => b.textContent === 'Retry');
+    await act(async () => retry.click());
+    assert.match(p.text(), /No sessions found/);
+    assert.equal(p.calls.length, 3);
+    assert.equal(p.calls[1], p.calls[2]);
   });
 });
 

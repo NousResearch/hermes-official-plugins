@@ -1964,7 +1964,11 @@ class Migrator:
             for key in ("base_url", "api_mode", "api_key", "api", "key_env", "api_key_env"):
                 settings.pop(key, None)
             native_model = {**settings, **native_model}
-        if current_model == (native_model if native_model is not None else model_str):
+            unchanged = current_model == native_model
+        else:
+            current_default = current_model.get("default") if isinstance(current_model, dict) else current_model
+            unchanged = current_default == model_str
+        if unchanged:
             self.record("model-config", source_path, destination, "skipped", "Model already set to the same value")
             return
         if current_model and not self.overwrite:

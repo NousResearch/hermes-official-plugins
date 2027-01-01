@@ -493,6 +493,32 @@ def test_slack_settings_migrated(tmp_path: Path):
 
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_model_config_repeat_import_skips_unchanged_default(tmp_path: Path, overwrite):
+    mod = load_module()
+    source = tmp_path / "openclaw"
+    target = tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    model = "anthropic/claude-sonnet-4"
+    (source / "openclaw.json").write_text(
+        json.dumps({"agents": {"defaults": {"model": {"primary": model}}}}),
+        encoding="utf-8",
+    )
+
+    def apply(overwrite):
+        report = mod.Migrator(
+            source_root=source, target_root=target, execute=True,
+            workspace_target=None, overwrite=overwrite, migrate_secrets=False,
+            output_dir=None, selected_options={"model-config"},
+        ).migrate()
+        return next(item for item in report["items"] if item["kind"] == "model-config")
+
+    assert apply(False)["status"] == "migrated"
+    assert mod.load_yaml_file(target / "config.yaml")["model"]["default"] == model
+    assert apply(overwrite)["status"] == "skipped"
+
+
 def test_model_config_migrated(tmp_path: Path):
     """Default model setting migrates to config.yaml."""
     mod = load_module()

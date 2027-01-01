@@ -6,8 +6,7 @@ live events and send messages; ``--tools`` adds a curated slice of Hermes' own t
 ``--tools-only`` serves that slice **without** the messaging bridge. MCP clients configured with ``["mcp", "serve"]`` change their args to
 ``["mcp-serve"]``.
 
-Wiring goes only through the public plugin API (``ctx.register_cli_command``); the server module loads
-only when the command runs, so discovery stays cheap.
+The server module loads only when the command runs. Local ChatGPT tools require explicit opt-in.
 """
 
 from __future__ import annotations
@@ -23,6 +22,9 @@ def register(ctx) -> None:
                     '{"command": "hermes", "args": ["mcp-serve"]}. Add --tools to also expose Hermes\' '
                     "web, vision, image generation, skills and TTS tools.",
         setup_fn=setup_cli, handler_fn=handle_cli)
+    if ctx.get_config("chatgpt_events", False) is True:
+        from .chatgpt_events import register_local_tools
+        register_local_tools(ctx)
 
 
 __all__ = ["register"]

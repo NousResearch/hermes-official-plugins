@@ -967,8 +967,30 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None, include_tools:
     return mcp
 
 
+async def _selected_server(selected, bridge, assistant, include_tools):
+    """Build a per-connection registry before accepting any client requests."""
+    server = MCPServer("hermes")
+    if bridge is not None:
+        handlers = _ToolHandlers(bridge)
+        for name in _TOOL_NAMES:
+            if name in selected:
+                server.tool()(_wrap_mcp_error_result(getattr(handlers, name)))
+    if assistant is not None:
+        assistant.register(server)
+    if include_tools:
+        from .hermes_tools import register_hermes_tools
+        register_hermes_tools(server, reserved=_TOOL_NAMES)
+    available = {tool.name for tool in await server.list_tools()}
+    missing = selected - available
+    if missing or not selected:
+        raise SystemExit("Unknown or unavailable MCP tools: " + ", ".join(sorted(missing)))
+    for name in available - selected:
+        server.remove_tool(name)
+    return server
+
+
 def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_hooks: bool = False,
-                   tools_only: bool = False) -> None:
+                   tools_only: bool = False, assistant=None, selected=None, chatgpt_events=False) -> None:
     """Start the Hermes MCP server on stdio."""
     if not _MCP_SERVER_AVAILABLE:
         print(f"Error: MCP server requires the 'mcp' package.\n{_MCP_INSTALL_HINT}", file=sys.stderr)
@@ -978,15 +1000,27 @@ def run_mcp_server(verbose: bool = False, include_tools: bool = False, accept_ho
         from .hermes_tools import prepare_tool_process
         prepare_tool_process(accept_hooks=accept_hooks)
     # --tools-only serves no bridge tools, so it starts no event bridge (no state.db poller).
-    bridge = None if tools_only else EventBridge()
+    use_bridge = bool(selected.intersection(_TOOL_NAMES)) if selected is not None else not tools_only and assistant is None
+    bridge = EventBridge() if use_bridge else None
     if bridge is not None:
         bridge.prime()  # baseline now; the first events_poll / events_wait starts the poll thread
         bridge._auto_start = True
-    server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
     import asyncio
 
     async def _run():
         try:
+            if chatgpt_events:
+                from .chatgpt_events import REPLY_TOOLS, serve
+                other = selected - REPLY_TOOLS
+                server = await _selected_server(other, None, assistant, False) if other else MCPServer("hermes")
+                return await serve(server, _hermes_home(), selected)
+            if selected is not None:
+                server = await _selected_server(selected, bridge, assistant, include_tools)
+            elif assistant is not None:
+                server = MCPServer("hermes")
+                assistant.register(server)
+            else:
+                server = create_mcp_server(event_bridge=bridge, include_tools=include_tools, tools_only=tools_only)
             await server.run_stdio_async()
         finally:
             if bridge is not None:

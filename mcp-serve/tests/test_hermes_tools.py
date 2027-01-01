@@ -41,6 +41,25 @@ def test_default_server_exposes_only_the_bridge(real_tools):
     assert set(_listed(server)) == _BRIDGE_TOOLS
 
 
+def test_selected_registry_limits_discovery_and_dispatch(real_tools):
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp_serve_plugin.assistant import Assistant
+
+    names = {"conversations_list", "history_search", "assistant_chat", "web_search"}
+    server = asyncio.run(bridge._selected_server(names, bridge.EventBridge(), Assistant(["default"], "test"), True))
+    assert set(_listed(server)) == names
+    for name in ("permissions_respond", "messages_send", "web_extract", "preferences_query", "history_read"):
+        with pytest.raises(ToolError, match="Unknown tool"):
+            asyncio.run(server.call_tool(name, {}))
+    assert not real_tools
+
+
+@pytest.mark.parametrize("name", ["terminal", "image_generate", "unknown", "*", ""])
+def test_invalid_or_unavailable_selection_stops_startup(real_tools, name):
+    with pytest.raises(SystemExit):
+        asyncio.run(bridge._selected_server({"web_search", name}, None, None, True))
+
+
 def test_tools_mode_adds_only_allowlisted_available_tools(real_tools):
     server = bridge.create_mcp_server(event_bridge=bridge.EventBridge(), include_tools=True)
     listed = _listed(server)

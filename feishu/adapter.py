@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Awaitable, Dict, List, Literal, Optional, Sequence
+from typing import Any, Awaitable, Dict, List, Literal, Optional, Sequence, Union
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, getproxies, proxy_bypass, urlopen
@@ -98,7 +98,9 @@ from gateway.platforms.base import (
     cache_audio_from_bytes_async, cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
-from gateway.platforms.helpers import bounded_put, caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice
+from gateway.platforms.helpers import (
+    ThreadParticipationTracker, bounded_put, caption_is_command, prompt_id_counter, send_chunks, skipped_attachment_notice,
+)
 from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
@@ -430,6 +432,23 @@ class FeishuNormalizedMessage:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+# ``thread_require_mention: first``: a topic needs an @ only until the bot is part of it.
+_MENTION_FIRST: Literal["first"] = "first"
+MentionGate = Union[bool, Literal["first"]]
+
+
+class _JoinedTopics(ThreadParticipationTracker):
+    """Topics the bot takes part in, kept across restarts."""
+
+    def __init__(self, path: Path):
+        # Fixed here: a turn routed to another profile runs with that profile's home.
+        self._path = path
+        super().__init__(PLATFORM_NAME)
+
+    def _state_path(self) -> Path:
+        return self._path
+
+
 @dataclass(frozen=True)
 class FeishuAdapterSettings:
     """Every field is mirrored onto the adapter as ``self._<field>`` by ``_apply_settings``."""
@@ -463,7 +482,7 @@ class FeishuAdapterSettings:
     group_rules: dict[str, FeishuGroupRule] = field(default_factory=dict)
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
-    thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
+    thread_require_mention: Optional[MentionGate] = None  # platform-wide topic override; None = inherit require_mention
     allow_all_dm: bool = False  # resolved per-profile so multiplexed adapters honor their own .env
     reply_in_thread: bool = False  # True = always thread group replies (reply_in_thread=true on every reply)
     reaction_on_bot_message: bool = False  # True = the working badge goes on the bot's last message, not the user's
@@ -481,7 +500,7 @@ class FeishuGroupRule:
     # Applies to every topic (``omt_``) in this group, including ones created later.
     # Independent of ``require_mention``: a group can keep its main chat gated while
     # letting every topic answer without an @.
-    thread_require_mention: Optional[bool] = None
+    thread_require_mention: Optional[MentionGate] = None
 
 
 @dataclass
@@ -513,6 +532,11 @@ def _sender_identity(sender: Any) -> frozenset:
 
 def _escape_markdown_text(text: str) -> str:
     return _MARKDOWN_SPECIAL_CHARS_RE.sub(r"\\\1", text)
+
+
+def _thread_mention_gate(value: Any) -> MentionGate:
+    """``thread_require_mention``: a boolean, or ``first`` for one @ per topic."""
+    return _MENTION_FIRST if str(value).strip().lower() == _MENTION_FIRST else _to_boolean(value)
 
 
 def _to_boolean(value: Any) -> bool:
@@ -1969,6 +1993,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
     serial_receive_loop = True  # a chat's next message waits on its lock (_handle_message_with_guards)
     _reaction_on_bot_message = False  # ``extra.reaction_on_bot_message`` (_apply_settings)
+    _joined_topics: Optional[_JoinedTopics] = None  # set only when a ``thread_require_mention`` is ``first``
     MAX_MESSAGE_LENGTH = 8000
     CHAT_LOCK_MAX_SIZE: int = 1000  # distinct chat IDs kept in _chat_locks before LRU eviction
     _SPLIT_THRESHOLD = 4000  # chunk near Feishu's ~4096-char client split → continuation almost certain
@@ -1995,6 +2020,12 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         self._seen_message_ids: dict[str, float] = {}  # message_id → seen_at (time.time())
         self._seen_message_order: list[str] = []
         self._dedup_state_path = get_hermes_home() / "feishu_seen_message_ids.json"
+        if _MENTION_FIRST in (
+            self._thread_require_mention, *(rule.thread_require_mention for rule in self._group_rules.values()),
+        ):
+            self._joined_topics = _JoinedTopics(get_hermes_home() / "feishu_threads.json")
+        # Topics whose first message showed no link to the bot (LRU): looked up once, not per message.
+        self._unrelated_topics: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._dedup_lock = threading.Lock()
         # Serializes the offloaded dedup-state flushes so two concurrent
         # inbound messages cannot land their writes out of order.
@@ -2085,7 +2116,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     # Only override when explicitly set — missing vs false must not collapse.
                     require_mention=_to_boolean(rule_cfg["require_mention"]) if "require_mention" in rule_cfg else None,
                     thread_require_mention=(
-                        _to_boolean(rule_cfg["thread_require_mention"]) if "thread_require_mention" in rule_cfg else None
+                        _thread_mention_gate(rule_cfg["thread_require_mention"]) if "thread_require_mention" in rule_cfg else None
                     ),
                 )
 
@@ -2133,7 +2164,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
             thread_require_mention=(
-                _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
+                _thread_mention_gate(extra["thread_require_mention"])
+                if extra.get("thread_require_mention") not in (None, "") else None
             ),
             reply_as_card=_to_boolean(extra.get("reply_as_card", False)),
             reaction_on_bot_message=_to_boolean(extra.get("reaction_on_bot_message", False)),
@@ -3056,11 +3088,15 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             logger.debug("[Feishu] Dropping duplicate/missing message_id: %s", message_id)
             return
         reason = self._admit(sender, message)
+        if reason == "group_policy_rejected" and await self._join_topic_by_first_message(sender, message):
+            reason = self._admit(sender, message)
         if reason is not None:
             logger.debug("[Feishu] dropping inbound event: %s", reason)
             if reason == "group_policy_rejected":
                 self._warn_once_empty_allowlist_deny(getattr(message, "chat_id", "") or "")
             return
+        if self._joined_topics is not None and self._mentions_self(message):
+            await self._join_topic(getattr(message, "chat_id", ""), getattr(message, "thread_id", None))
         await self._process_inbound_message(
             data=data, message=message, sender_id=getattr(sender, "sender_id", None),
             chat_type=getattr(message, "chat_type", "p2p"), message_id=message_id, is_bot=_is_bot_sender(sender),
@@ -4516,7 +4552,12 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         chat_id = getattr(message, "chat_id", "") or ""
         thread_id = getattr(message, "thread_id", "") or ""
         if require_mention is None:
-            require_mention = self._require_mention_for(chat_id, thread_id)
+            gate = self._require_mention_for(chat_id, thread_id)
+            # ``first``: a person may drop the @ once the bot is in the topic, unless they @ someone else.
+            # Bots always need it, or two of them would answer each other forever.
+            require_mention = gate if gate != _MENTION_FIRST else (
+                is_bot or not self._has_joined_topic(thread_id) or bool(getattr(message, "mentions", None))
+            )
         require_mention = is_group and require_mention
         # Defensive only — Feishu doesn't echo our outbound back as inbound,
         # and open_id is always populated on both sides.
@@ -4546,6 +4587,59 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return "group_policy_rejected"
         return None
 
+    def _has_joined_topic(self, thread_id: str) -> bool:
+        return self._joined_topics is not None and thread_id in self._joined_topics
+
+    async def _join_topic(self, chat_id: str, thread_id: Optional[str]) -> None:
+        """Remember that the bot takes part in this topic, when its gate is ``first``."""
+        if self._joined_topics is None or not thread_id or thread_id in self._joined_topics:
+            return
+        if self._require_mention_for(chat_id, thread_id) != _MENTION_FIRST:
+            return
+        try:
+            await self._joined_topics.mark_async(thread_id)
+        except Exception:  # joined in memory either way; the message being handled must not fail over the file
+            logger.warning("[Feishu] Could not save joined topic %s", thread_id, exc_info=True)
+
+    async def _join_topic_by_first_message(self, sender: Any, message: Any) -> bool:
+        """Join a topic opened on the bot's own message, or on one that @-mentioned it.
+
+        Someone can open such a topic without the bot seeing it, so the first message without an @ is
+        what brings it up. Looked up only for a sender the group policy admits, once per topic.
+        """
+        thread_id, root_id = getattr(message, "thread_id", None), getattr(message, "root_id", None)
+        if self._joined_topics is None or not thread_id or not root_id or thread_id in self._unrelated_topics:
+            return False
+        chat_id = getattr(message, "chat_id", "") or ""
+        if (
+            self._has_joined_topic(thread_id) or _is_bot_sender(sender) or getattr(message, "mentions", None)
+            or self._require_mention_for(chat_id, thread_id) != _MENTION_FIRST
+            or not self._allow_group_message(sender.sender_id, chat_id)
+        ):
+            return False
+        try:
+            response = await self._run_blocking(
+                self._client.im.v1.message.get, self._build_get_message_request(root_id))
+        except Exception:
+            logger.debug("[Feishu] Failed to look up first message %s of topic %s", root_id, thread_id, exc_info=True)
+            return False
+        if not self._response_succeeded(response):
+            logger.debug("[Feishu] First message %s of topic %s is unavailable: [%s] %s", root_id, thread_id,
+                         getattr(response, "code", None), getattr(response, "msg", None))
+            return False
+        root = next(iter(self._extract_response_field(response, "items") or []), None)
+        # This API reports a bot sender by app_id, and a mention's id as a plain string.
+        ours = {self._app_id, self._bot_open_id} - {""}
+        linked = {getattr(getattr(root, "sender", None), "id", None)}
+        linked.update(getattr(mention, "id", None) for mention in getattr(root, "mentions", None) or [])
+        if ours & linked:
+            await self._join_topic(chat_id, thread_id)
+            return True
+        self._unrelated_topics[thread_id] = None
+        while len(self._unrelated_topics) > _FEISHU_THREAD_ANCHOR_CACHE_MAX:
+            self._unrelated_topics.popitem(last=False)
+        return False
+
     # Class default so the first drop after construction is the one that warns.
     _warned_empty_allowlist_deny = False
 
@@ -4566,7 +4660,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             self._warned_empty_allowlist_deny = True
             logger.warning(text)  # health: allow HX017 -- operator remedy text, built from config, no user content
 
-    def _require_mention_for(self, chat_id: str, thread_id: str = "") -> bool:
+    def _require_mention_for(self, chat_id: str, thread_id: str = "") -> MentionGate:
         """Resolve the mention gate for one inbound message.
 
         Precedence: topic rule (``omt_``) → group thread policy → group rule →
@@ -4994,6 +5088,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             request = self._build_reply_message_request(effective_reply_to, body)
             response = await self._run_blocking(self._client.im.v1.message.reply, request)
             self._remember_bot_message(chat_id, thread_id, response)
+            await self._join_topic(chat_id, self._extract_response_field(response, "thread_id"))
             return response
         if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
@@ -5005,6 +5100,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         request = self._build_create_message_request(receive_id_type, body)
         response = await self._run_blocking(self._client.im.v1.message.create, request)
         self._remember_bot_message(chat_id, thread_id, response)
+        await self._join_topic(chat_id, self._extract_response_field(response, "thread_id"))
         return response
 
     @staticmethod

@@ -88,6 +88,19 @@ class TestConfigEnvOverrides(unittest.TestCase):
 
 class TestFeishuMessageNormalization(unittest.TestCase):
 
+    def test_a_shared_meeting_reaches_the_agent(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        # Feishu documents topic and start_time; meet_number is in real messages. All of them can be missing.
+        for payload, text in (
+            ({"topic": "Weekly sync", "start_time": "1623124523829", "meet_number": "123456789"},
+             "Video meeting: Weekly sync\nStart time: 2021-06-08 03:55 UTC\nMeeting number: 123456789"),
+            ({"topic": "Weekly sync", "start_time": "soon"}, "Video meeting: Weekly sync"),
+            ({}, "Video meeting"),
+        ):
+            normalized = normalize_feishu_message(message_type="video_chat", raw_content=json.dumps(payload))
+            self.assertEqual(normalized.text_content, text)
+
     def test_normalize_interactive_card_preserves_title_body_and_actions(self):
         from feishu_plugin.adapter import normalize_feishu_message
 

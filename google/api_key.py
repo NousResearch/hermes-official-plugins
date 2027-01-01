@@ -27,6 +27,11 @@ _GEMINI_FREE_TIER_NOTICE = (
 class GeminiProfile(ProviderProfile):
     """Gemini — translate reasoning_config to thinking_config in extra_body."""
 
+    # Read by core's ``vertex`` provider before it hands this profile a Vertex AI OAuth token: the native
+    # client sends one as ``Authorization: Bearer`` and takes a callable ``api_key``. Plugin versions
+    # without the attribute do neither, so core keeps them on Vertex's OpenAI-compatible endpoint.
+    supports_vertex_oauth_bearer: bool = True
+
     def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
         """Native: ``thinking_config``; OpenAI-compat /openai subpath:
         ``extra_body.google.thinking_config`` (snake_case)."""

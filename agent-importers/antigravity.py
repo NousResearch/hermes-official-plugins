@@ -101,6 +101,7 @@ class AntigravityImporter(AgentImporter):
         self.fresh = fresh
 
     def run(self) -> dict[str, Any]:
+        self._start_preview()
         if not self.source_root.is_dir():
             self.record("source", self.source_root, None, "error", "Source directory does not exist")
         elif self.project:

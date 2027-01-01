@@ -68,7 +68,7 @@ from .constants import (
     TRANSPORT_HEARTBEAT_SECONDS, RETIRED_HTTP_CLIENT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
-    SLEEP_RESUME_THRESHOLD_SECONDS)
+    ROUTINE_SESSION_SECONDS, SLEEP_RESUME_THRESHOLD_SECONDS)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error, use_sandbox
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
@@ -507,7 +507,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if not self._running:
                     return
                 code = exc.code
-                logger.warning("[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
+                duration = time.monotonic() - connect_time
+                # QQ ends every session after about an hour with 4009 and expects a Resume: nothing is wrong.
+                routine = code == 4009 and duration >= ROUTINE_SESSION_SECONDS
+                logger.log(logging.INFO if routine else logging.WARNING,
+                           "[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
 
                 desc = self._FATAL_CLOSE_CODES.get(code)
                 if desc:
@@ -518,7 +522,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     return
 
                 # Quick disconnect detection (permission issues, misconfiguration)
-                duration = time.monotonic() - connect_time
                 if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
                     quick_disconnect_count += 1
                     logger.info(

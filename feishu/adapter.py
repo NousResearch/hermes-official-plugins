@@ -1078,11 +1078,40 @@ def normalize_feishu_message(
     return FeishuNormalizedMessage(raw_type=normalized_type, text_content="")
 
 
+class _InvalidMessageContent(Exception):
+    """The embedded Feishu message cannot be normalized safely."""
+
+
+_MAX_JSON_DEPTH = 64
+
+
+def _within_json_depth(value: Any) -> bool:
+    """Count nested containers, keeping only one iterator per open level."""
+    stack = [iter((value,))]
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(item, (dict, list)):
+            if len(stack) > _MAX_JSON_DEPTH:
+                return False
+            stack.append(iter(item.values() if isinstance(item, dict) else item))
+    return True
+
+
 def _load_feishu_payload(raw_content: str) -> dict[str, Any]:
     try:
+        if len(raw_content.encode("utf-8")) > _FEISHU_WEBHOOK_MAX_BODY_BYTES:
+            raise _InvalidMessageContent("message content exceeds size limit")
         parsed = json.loads(raw_content) if raw_content else {}
     except json.JSONDecodeError:
         return {"text": raw_content}
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidMessageContent("cannot decode message content") from exc
+    if not _within_json_depth(parsed):
+        raise _InvalidMessageContent("message content exceeds nesting limit")
     return parsed if isinstance(parsed, dict) else {"content": parsed}
 
 
@@ -3055,16 +3084,22 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if not message_id or await self._is_duplicate(message_id):
             logger.debug("[Feishu] Dropping duplicate/missing message_id: %s", message_id)
             return
-        reason = self._admit(sender, message)
-        if reason is not None:
-            logger.debug("[Feishu] dropping inbound event: %s", reason)
-            if reason == "group_policy_rejected":
-                self._warn_once_empty_allowlist_deny(getattr(message, "chat_id", "") or "")
-            return
-        await self._process_inbound_message(
-            data=data, message=message, sender_id=getattr(sender, "sender_id", None),
-            chat_type=getattr(message, "chat_type", "p2p"), message_id=message_id, is_bot=_is_bot_sender(sender),
-        )
+        try:
+            content = getattr(message, "content", None)
+            if content is not None and not isinstance(content, str):
+                raise _InvalidMessageContent("expected a string")
+            reason = self._admit(sender, message)
+            if reason is not None:
+                logger.debug("[Feishu] dropping inbound event: %s", reason)
+                if reason == "group_policy_rejected":
+                    self._warn_once_empty_allowlist_deny(getattr(message, "chat_id", "") or "")
+                return
+            await self._process_inbound_message(
+                data=data, message=message, sender_id=getattr(sender, "sender_id", None),
+                chat_type=getattr(message, "chat_type", "p2p"), message_id=message_id, is_bot=_is_bot_sender(sender),
+            )
+        except _InvalidMessageContent:
+            logger.warning("[Feishu] Dropping invalid message content for %s", message_id)
 
     def _on_message_read_event(self, data: P2ImMessageMessageReadV1) -> None:
         """Ignore read-receipt events that Hermes does not act on."""
@@ -3793,8 +3828,16 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
 
         try:
             payload = json.loads(body_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             return self._webhook_reject(remote_ip, "400", 400, json_msg="invalid json")
+
+        # Bound recursion before card dispatch or conversion into SDK-like namespaces.
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("header", {}), dict)
+            or not _within_json_depth(payload)
+        ):
+            return self._webhook_reject(remote_ip, "400", 400, json_msg="invalid callback")
 
         # Verification token: second defence layer beyond the signature (matches openclaw).
         if self._verification_token:

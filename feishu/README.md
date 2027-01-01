@@ -582,6 +582,7 @@ Additional webhook protections:
 - **Body size limit:** 1 MB maximum
 - **Body read timeout:** 30 seconds
 - **Content-Type enforcement:** Only `application/json` is accepted
+- **JSON nesting limit:** Webhook bodies with more than 64 nested objects or arrays receive HTTP 400 before dispatch. Hermes checks the JSON string in `message.content` separately on both webhook and WebSocket deliveries. It drops messages whose content exceeds 64 levels or 1 MiB.
 
 ### WebSocket Tuning
 

@@ -26,6 +26,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
+from . import control
+
 # Short three-segment code, a lookup URL, or /new. Anything else is rejected.
 MEET_URL_RE = re.compile(
     r"^https://meet\.google\.com/([a-z0-9]{3,}-[a-z0-9]{3,}-[a-z0-9]{3,}|lookup/[^/?#]+|new)"
@@ -387,6 +389,7 @@ def _config_from_env() -> _BotConfig:
         headed=env("HERMES_MEET_HEADED", "").lower() in {"1", "true", "yes"},
         auth_state=env("HERMES_MEET_AUTH_STATE", "").strip(),
         guest_name=env("HERMES_MEET_GUEST_NAME", "Hermes Agent"),
+        allow=tuple(filter(None, env("_HERMES_MEET_CONTROLS", "").split(","))),
         caption_language=env("_HERMES_MEET_CAPTION_LANGUAGE", ""),
         join_notice=env("_HERMES_MEET_JOIN_NOTICE", ""),
         duration_s=_parse_duration(env("HERMES_MEET_DURATION", "")),
@@ -662,6 +665,8 @@ def _drain_loop(page, cfg: _BotConfig, state: _BotState, rt: dict, stop_flag: di
                 state.set(error="Meet refused the join (host denied it, or Google turned the guest away)",
                           leave_reason="denied")
                 return
+        if rt.get("controls") is not None:
+            control.poll(rt["controls"], page, cfg, state)
         if state.in_call and notice and now >= next_notice:
             notice_attempts, next_notice = notice_attempts + 1, now + 10.0
             posted = _quiet(_post_join_notice, page, notice)
@@ -799,7 +804,8 @@ def run_bot() -> int:
             state.set(captioning=True, join_attempted_at=time.time())
             if rt["enabled"]:
                 _start_realtime_speaker(rt, cfg, stop_flag, state)
-            _drain_loop(page, cfg, state, rt, stop_flag)
+            with control.listen(cfg) as rt["controls"]:
+                _drain_loop(page, cfg, state, rt, stop_flag)
             _quiet(page.evaluate, _LEAVE_CALL_JS)
             context.close()
             browser.close()

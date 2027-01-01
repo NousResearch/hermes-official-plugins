@@ -694,6 +694,15 @@ class UnifiedRuntimeTests(AdapterTestCase):
         self.end("local-gui", "desktop")
         self.assertEqual(len(self.sent), 1)
 
+    def test_tool_integrations_stay_quiet_without_muting_the_cli(self):
+        self.end("integration", "tool")
+        self.launch("tool", "cli")
+        self.end("integration-cli", "cli")
+        self.end("integration-local", "local")
+        self.launch("cli", "cli")
+        self.end("interactive", "cli")
+        self.assertEqual([p["thread_id"] for p in self.sent], ["interactive"])
+
     def test_oneshot_runs_are_unattended_while_normal_surfaces_still_notify(self):
         # Direct platform label or unified-gateway session_source() == "oneshot".
         self.end("local-oneshot-1", "oneshot")

@@ -83,7 +83,7 @@ class CountsTests(unittest.TestCase):
         self.assertTrue(activity.counts("20261010_120000_abcdef", "desktop", natively_notifying=natively))
         for session_id, platform in [
             ("cron_job1_20261010_120000", "cron"), ("kanban_task", ""), ("subagent_x", "ios"), ("s", "subagent"),
-            ("20261010_120000_abcdef", "oneshot"),
+            ("20261010_120000_abcdef", "oneshot"), ("run", "tool"),
             ("20261010_120000_abcdef", "telegram"), ("20261010_120000_abcdef", "Slack"),
             ("20261010_120000_abcdef", "webhook"),
             ("20261010_120000_abcdef", "msgraph_webhook"), ("", "ios"),
@@ -92,8 +92,8 @@ class CountsTests(unittest.TestCase):
                 self.assertFalse(activity.counts(session_id, platform, natively_notifying=natively))
         self.assertFalse(activity.counts("s", "ios", kanban_worker=True))
 
-    def test_oneshot_and_kanban_session_sources_do_not_count(self):
-        for source in ("oneshot", "Oneshot", "kanban"):
+    def test_unattended_session_sources_do_not_count(self):
+        for source in ("oneshot", "Oneshot", "kanban", "tool"):
             ctx = types.SimpleNamespace(fork_origin=lambda: "", session_source=lambda s=source: s)
             for platform in ("local", "cli", "desktop"):
                 with self.subTest(source=source, platform=platform):

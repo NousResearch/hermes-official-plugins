@@ -92,6 +92,7 @@ platforms:
       groups:
         "group_openid_1":
           require_mention: false   # this group overrides group_require_mention
+          shared_session: false    # set true for one conversation across group members
       stt:
         provider: "zai"            # zai / glm (GLM-ASR) or openai (gpt-transcribe by default)
         baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4"
@@ -102,6 +103,11 @@ platforms:
 
 An `open` DM or group policy without `QQ_ALLOW_ALL_USERS=true` (or `GATEWAY_ALLOW_ALL_USERS=true`) makes the
 gateway refuse to start. With an allowlist set, strangers get no pairing codes.
+
+With the gateway default `group_sessions_per_user: true`, each member has a separate session. Set
+`shared_session: true` under a trusted group's OpenID to give its members one conversation, including
+session-scoped approvals. Access and mention rules still apply. Other groups follow the gateway setting;
+DMs and guild channels are unaffected.
 
 ### 4. Start the gateway
 

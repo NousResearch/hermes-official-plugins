@@ -15,7 +15,6 @@ Spec: https://aistudio.google.com/api-reference/interactions.openapi.json
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import uuid
@@ -23,26 +22,36 @@ from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 from .native_adapter import (
+    _ALL_MEDIA_PART_TYPES,
+    _AUDIO_MIME_TYPES as _AUDIO_MIME_TYPES,
+    _DOCUMENT_MIME_TYPES as _DOCUMENT_MIME_TYPES,
     _FREE_TIER_GUIDANCE,
+    _IMAGE_MIME_TYPES as _IMAGE_MIME_TYPES,
     _SKIP_SIGNATURE,
     _TRIMMED_HISTORY_PLACEHOLDER,
+    _VIDEO_MIME_TYPES as _VIDEO_MIME_TYPES,
     GeminiAPIError,
     _audio_inline_data_part,
-    _response_text,
-    gemini_http_error,
+    _clean_strict_base64 as _clean_strict_base64,
     _coerce_content_to_text,
     _effective_gemini_max_output_tokens,
     _envelope,
     _function_declaration,
-    _inline_data_part,
     _requires_tool_result_text,
     _make_stream_chunk,
+    _normalize_media_item,
     _normalize_thinking_config,
+    _parse_data_url as _parse_data_url,
+    _response_text,
     _text_of,
     _tool_call_extra_from_part,
     _tool_call_extra_signature,
     _tool_call_id,
     _tool_call_ns,
+    gemini_http_error,
+    gemini_supports_multimodal_tool_responses,
+    normalize_audio_mime as normalize_audio_mime,
+    normalize_youtube_url as normalize_youtube_url,
 )
 from .schema import prepare_gemini_tool_parameters
 
@@ -52,7 +61,6 @@ logger = logging.getLogger(__name__)
 SINGLE_REQUEST_OUTPUT_CAP = 65_536
 _THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 _TOOL_CHOICES = {"auto": "auto", "required": "any", "none": "none"}
-_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/heic", "image/heif", "image/gif", "image/bmp", "image/tiff"}
 # Interaction.status -> OpenAI finish_reason (requires_continuation is consumed by the hop loop).
 _STATUS_FINISH = {
     "completed": "stop", "requires_action": "stop", "incomplete": "length", "budget_exceeded": "length",
@@ -82,27 +90,35 @@ _HTTP_ERROR_CODES = {401: "gemini_unauthorized", 429: "gemini_rate_limited", 404
 
 
 # ── OpenAI messages -> Interactions steps ────────────────────────────────────
-def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``image`` content for an ``image_url`` item carrying a ``data:`` URL; None otherwise (remote URLs
-    are dropped, as on the generateContent path)."""
-    url = (item.get("image_url") or {}).get("url") or ""
-    if item.get("type") != "image_url" or not isinstance(url, str) or not url.startswith("data:"):
+def _media_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    normalized = _normalize_media_item(item)
+    if normalized is None:
         return None
-    try:
-        header, encoded = url.split(",", 1)
-        mime = header.split(":", 1)[1].split(";", 1)[0].strip().lower()
-        data = base64.b64encode(base64.b64decode(encoded)).decode("ascii")
-    except (ValueError, IndexError):  # malformed data URL (binascii.Error is a ValueError)
-        return None
-    return {"type": "image", "mime_type": mime, "data": data} if mime in _IMAGE_MIME_TYPES else None
+    kind, mime, clean_b64, uri = normalized
+    if uri:
+        return {"type": kind, "uri": uri}
+    return {"type": kind, "mime_type": mime, "data": clean_b64}
 
 
-def _video_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``video`` content for a ``video_url`` item carrying a ``data:`` URL (what ``video_analyze``
-    sends); None otherwise, so remote URLs are dropped as on the generateContent path."""
-    inline = _inline_data_part(item) if item.get("type") == "video_url" else None
-    mime = str(inline["inlineData"]["mimeType"]).strip().lower() if inline else ""
-    return {"type": "video", "mime_type": mime, "data": inline["inlineData"]["data"]} if mime.startswith("video/") else None
+def _media_content_of(item: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    media = _media_content(item)
+    return media if media and media["type"] == kind else None
+
+
+def _image_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "image")
+
+
+def _video_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "video")
+
+
+def _audio_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "audio")
+
+
+def _document_content(item: dict[str, Any]) -> dict[str, Any] | None:
+    return _media_content_of(item, "document")
 
 
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
@@ -117,7 +133,7 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
         elif isinstance(item, dict) and item.get("type") == "input_audio":
             inline = _audio_inline_data_part(item)["inlineData"]
             blocks.append({"type": "audio", "mime_type": inline["mimeType"], "data": inline["data"]})
-        elif isinstance(item, dict) and (media := _image_content(item) or _video_content(item)):
+        elif isinstance(item, dict) and (media := _media_content(item)):
             blocks.append(media)
     return blocks
 
@@ -131,7 +147,9 @@ def _call_arguments(tool_call: dict[str, Any]) -> dict[str, Any]:
     return args if isinstance(args, dict) else {"_value": args}
 
 
-def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+def _function_result(
+    message: dict[str, Any], names: dict[str, str], *, multimodal_tool_parts: bool = True
+) -> dict[str, Any]:
     call_id = str(message.get("tool_call_id") or "")
     raw = message.get("content")
     text = _coerce_content_to_text(raw)
@@ -139,9 +157,13 @@ def _function_result(message: dict[str, Any], names: dict[str, str]) -> dict[str
         parsed = json.loads(text) if text.strip().startswith(("{", "[")) else None
     except json.JSONDecodeError:
         parsed = None
-    media = [b for b in _content_blocks(raw) if b["type"] in ("image", "audio")] if isinstance(raw, list) else []
-    if media:
-        result: Any = [*([{"type": "text", "text": text}] if text else []), *media]
+    media_blocks = (
+        [b for b in _content_blocks(raw) if b["type"] in ("image", "video", "audio", "document")]
+        if multimodal_tool_parts and isinstance(raw, list)
+        else []
+    )
+    if media_blocks:
+        result: Any = [*([{"type": "text", "text": text}] if text else []), *media_blocks]
     elif isinstance(parsed, dict) and not _requires_tool_result_text(parsed):
         result = parsed
     else:
@@ -193,7 +215,9 @@ def _opens_with_function_call(steps: list[dict[str, Any]]) -> bool:
     return False
 
 
-def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
+def build_input_steps(
+    messages: list[dict[str, Any]], *, multimodal_tool_parts: bool = True
+) -> tuple[list[dict[str, Any]], str | None]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
     steps: list[dict[str, Any]] = []
@@ -205,14 +229,21 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
         if role in ("system", "developer"):
             system.append(_coerce_content_to_text(message.get("content")))
         elif role in ("tool", "function"):
-            steps.append(_function_result(message, names))
+            steps.append(_function_result(message, names, multimodal_tool_parts=multimodal_tool_parts))
         elif role == "assistant":
             steps.extend(_assistant_steps(message, names))
-        elif blocks := _content_blocks(message.get("content")):
-            if steps and steps[-1]["type"] == "user_input":
-                steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
-            else:
-                steps.append({"type": "user_input", "content": blocks})
+        else:
+            raw_content = message.get("content")
+            blocks = _content_blocks(raw_content)
+            if not blocks and isinstance(raw_content, list) and any(
+                isinstance(p, dict) and p.get("type") in _ALL_MEDIA_PART_TYPES for p in raw_content
+            ):
+                blocks = [{"type": "text", "text": "[media omitted: invalid payload]"}]
+            if blocks:
+                if steps and steps[-1]["type"] == "user_input":
+                    steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
+                else:
+                    steps.append({"type": "user_input", "content": blocks})
     # Interactions enforces the same turn-order rule as generateContent: a model function_call turn
     # must follow a user_input or function_result step (HTTP 400 "function call turn comes immediately
     # after a user turn or after a function response turn"). History trimming or compaction can leave
@@ -257,7 +288,9 @@ def build_interactions_request(
     temperature: Optional[float] = None, max_tokens: Optional[int] = None, top_p: Optional[float] = None,
     stop: Any = None, thinking_config: Any = None, response_format: Any = None,
 ) -> dict[str, Any]:
-    steps, system_instruction = build_input_steps(messages)
+    steps, system_instruction = build_input_steps(
+        messages, multimodal_tool_parts=gemini_supports_multimodal_tool_responses(model)
+    )
     thinking = _normalize_thinking_config(thinking_config) or {}
     generation: dict[str, Any] = {}
     for key, value in (("temperature", temperature), ("top_p", top_p)):

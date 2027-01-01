@@ -1414,7 +1414,7 @@ def test_interactions_user_input_carries_video_url_data_urls():
 
 @pytest.mark.parametrize(
     "fmt,mime",
-    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/m4a"), ("webm", "audio/webm")],
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("webm", "audio/webm"), ("aiff", "audio/aiff"), ("aif", "audio/aiff")],
 )
 def test_native_adapter_translates_input_audio_blocks(fmt, mime):
     adapter = load_plugin_module("native_adapter")
@@ -1485,7 +1485,7 @@ def test_native_adapter_rejects_invalid_input_audio(audio):
 
 @pytest.mark.parametrize(
     "fmt,mime",
-    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/m4a"), ("webm", "audio/webm")],
+    [("wav", "audio/wav"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("webm", "audio/webm"), ("aiff", "audio/aiff"), ("aif", "audio/aiff")],
 )
 def test_interactions_translates_input_audio_blocks(fmt, mime):
     wire = load_plugin_module("interactions")

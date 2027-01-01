@@ -62,6 +62,31 @@ Backend routes (mounted at `/api/plugins/memory-wiki/`, behind the dashboard's n
 Profile scoping is handled by the host (`?profile=<name>` on any REST call); the routes resolve
 `HERMES_HOME` per request.
 
+### Session sources and profiles
+
+Run `hermes plugins config memory-wiki` or set these options in the active profile's
+`config.yaml`. For example, to include scheduled and one-off runs:
+
+```yaml
+plugins:
+  entries:
+    memory-wiki:
+      settings:
+        exclude_sources: [subagent, tool, kanban]
+        show_all_profiles: true
+```
+
+`exclude_sources` replaces the default `[cron, subagent, tool, kanban, oneshot]` for
+**Recent sessions** and **Subjects**, including search and subject details. Use `[]` to
+include all sources. Missing or invalid lists keep the defaults. **Daily logs** always
+include all sources.
+
+`show_all_profiles` is off by default. On a multi-profile gateway, enable it and select
+**All profiles** in the dashboard to see recent sessions labelled by profile, 25 at a time.
+Only that view calls the host's authenticated `GET /api/profiles/sessions?profile=all`
+endpoint. It uses the active profile's exclusions and requires a dashboard that supports
+this endpoint. Subjects, daily logs and persistent notes stay local to the active profile.
+
 ## Install
 
 From the Nous plugin catalog (pinned, reviewed commit):

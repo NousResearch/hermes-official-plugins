@@ -10,3 +10,19 @@ tags: [dashboard, desktop, memory, sessions]
 # at /api/plugins/memory-wiki/. register() intentionally registers no tools or hooks.
 provides_tools: []
 provides_hooks: []
+config_schema:
+  exclude_sources:
+    type: list
+    default: [cron, subagent, tool, kanban, oneshot]
+    label: Session sources to exclude
+    description: >-
+      Hide these sources from Recent sessions and Subjects. Remove cron or oneshot
+      to include scheduled or one-off runs. Use [] to include all sources.
+      Daily logs always include every source.
+  show_all_profiles:
+    type: bool
+    default: false
+    label: Show All profiles in the dashboard
+    description: >-
+      Offer a separate list of recent sessions labelled by profile. Loads only
+      when selected and requires the dashboard's /api/profiles/sessions route.

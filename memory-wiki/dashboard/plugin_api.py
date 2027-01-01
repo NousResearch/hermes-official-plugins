@@ -15,6 +15,7 @@ Routes:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import sys
@@ -134,11 +135,30 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(int(value), high))
 
 
+def _settings() -> dict:
+    """Read settings for the profile selected by the host for this request."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        value = load_config_readonly()
+    except (ImportError, OSError, ValueError):
+        return {}
+    for key in ("plugins", "entries", "memory-wiki", "settings"):
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _source_options(settings: dict) -> dict:
+    # The dashboard's cross-profile endpoint accepts comma-separated names.
+    value = settings.get("exclude_sources")
+    if not isinstance(value, list) or not all(isinstance(s, str) and s.strip() and "," not in s for s in value):
+        return {}
+    return {"exclude_sources": tuple(s.strip() for s in value)}  # [] means include everything
+
+
 async def _with_db(label: str, fn, *, empty):
     """Run ``fn(db)`` against a read-only DB without blocking the event loop: the scan is
     CPU/GIL-bound and large histories would otherwise starve the gateway (memory-wiki #216)."""
-    import asyncio
-
     def _run():
         try:
             db = _open_db()
@@ -164,14 +184,21 @@ async def get_overview(subject_limit: int = 50, day_limit: int = 30):
     core = _core()
     subject_limit = _clamp(subject_limit, 1, 200)
     day_limit = _clamp(day_limit, 1, 120)
+    settings = await asyncio.to_thread(_settings)
+    options = _source_options(settings)
     empty = {"subjects": [], "daily_logs": [], "recent_sessions": [], "notes": core.build_memory_notes()}
-    return await _with_db(
+    overview = await _with_db(
         "overview",
         lambda db: core.build_memory_overview(
-            db, subject_limit=subject_limit, day_limit=day_limit, cache=_memory_cache()
+            db, subject_limit=subject_limit, day_limit=day_limit, cache=_memory_cache(), **options
         ),
         empty=empty,
     )
+    # Never open other profiles here. The dashboard requests the host's
+    # authenticated /api/profiles/sessions route only on an explicit click.
+    if settings.get("show_all_profiles") is True:
+        overview["all_profiles"] = {"exclude_sources": options.get("exclude_sources", core.NON_CONVERSATION_SOURCES)}
+    return overview
 
 
 @router.get("/subjects")
@@ -182,7 +209,7 @@ async def get_subjects(q: str = "", limit: int = 100):
     subjects = await _with_db(
         "subjects",
         lambda db: core.build_memory_subjects(
-            db, limit=safe_limit, query=query or None, cache=_memory_cache()
+            db, limit=safe_limit, query=query or None, cache=_memory_cache(), **_source_options(_settings())
         ),
         empty=[],
     )
@@ -193,7 +220,9 @@ async def get_subjects(q: str = "", limit: int = 100):
 async def get_subject(slug: str):
     core = _core()
     subject = await _with_db(
-        "subject", lambda db: core.get_memory_subject(db, slug, cache=_memory_cache()), empty=None
+        "subject",
+        lambda db: core.get_memory_subject(db, slug, cache=_memory_cache(), **_source_options(_settings())),
+        empty=None,
     )
     if subject is None:
         raise HTTPException(status_code=404, detail="Memory subject not found")

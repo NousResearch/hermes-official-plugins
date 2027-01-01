@@ -270,12 +270,19 @@ def _clean_candidate_name(name: str) -> str:
     return cleaned
 
 
+# Defaults for conversation views (#379, #808). Daily logs include all sources.
+# Keep the host's internal listing/search sources plus cron local for older Hermes.
+# Filter in the query so a burst of internal runs cannot consume the entire window.
+NON_CONVERSATION_SOURCES = ("cron", "subagent", "tool", "kanban", "oneshot")
+
+
 def build_memory_subjects(
     db,
     *,
     limit: int = 100,
     query: str | None = None,
     exact_slug: str | None = None,
+    exclude_sources: tuple[str, ...] = NON_CONVERSATION_SOURCES,
     cache=None,
 ) -> list[dict]:
     """Aggregate recent subjects, optionally restricting to one normalized slug.
@@ -289,8 +296,8 @@ def build_memory_subjects(
 
     if limit <= 0:
         return []
-    sessions = _recent_sessions(db, limit=max(limit * 5, limit, 100))
-    units = _session_units(db, sessions, cache)
+    sessions = _recent_sessions(db, limit=max(limit * 5, limit, 100), exclude_sources=exclude_sources)
+    units = _session_units(db, sessions, cache, for_subjects=True)
     subjects: dict[str, dict] = {}
 
     for unit in units:
@@ -353,11 +360,13 @@ def build_memory_subjects(
     return [_finalize_subject(subject) for subject in ranked[:limit]]
 
 
-def get_memory_subject(db, slug: str, *, cache=None) -> dict | None:
+def get_memory_subject(db, slug: str, *, exclude_sources=NON_CONVERSATION_SOURCES, cache=None) -> dict | None:
     """Return one aggregated memory subject by slug, or ``None``."""
 
     normalized = slugify_subject(slug)
-    for subject in build_memory_subjects(db, limit=1000, exact_slug=normalized, cache=cache):
+    for subject in build_memory_subjects(
+        db, limit=1000, exact_slug=normalized, exclude_sources=exclude_sources, cache=cache
+    ):
         if subject["slug"] == normalized:
             return subject
     return None
@@ -379,7 +388,7 @@ def build_daily_logs(db, *, limit_days: int = 60, cache=None) -> list[dict]:
     while True:
         # The daily log is an activity record: it keeps non-conversation runs (#379, #808), so a
         # profile with frequent workers can need far more than 25 sessions a day.
-        sessions = _recent_sessions(db, limit=limit, conversations_only=False)
+        sessions = _recent_sessions(db, limit=limit, exclude_sources=None)
         logs = _daily_logs_from_units(_session_units(db, sessions, cache))
         if len(sessions) < limit:
             return logs[:limit_days]
@@ -488,7 +497,7 @@ def get_daily_log(
     if bounds is None:
         return None
     day_start, day_end = bounds
-    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, conversations_only=False)
+    sessions = _recent_sessions(db, limit=_DAILY_SESSION_CAP, exclude_sources=None)
     units: list[dict] = []
     remaining = max(0, max_messages)
     # Beyond a full window, there may be older matching sessions unless even
@@ -580,6 +589,7 @@ def build_memory_overview(
     *,
     subject_limit: int = 50,
     day_limit: int = 30,
+    exclude_sources: tuple[str, ...] = NON_CONVERSATION_SOURCES,
     cache=None,
 ) -> dict:
     """Return overview payload for Memory Wiki dashboard/API consumers."""
@@ -588,25 +598,15 @@ def build_memory_overview(
         limit=10,
         include_children=False,
         order_by_last_active=True,
-        exclude_sources=list(NON_CONVERSATION_SOURCES),
+        exclude_sources=list(exclude_sources),
     )
     return {
-        "subjects": build_memory_subjects(db, limit=subject_limit, cache=cache),
+        "subjects": build_memory_subjects(db, limit=subject_limit, exclude_sources=exclude_sources, cache=cache),
         "daily_logs": build_daily_logs(db, limit_days=day_limit, cache=cache),
         "recent_sessions": [_session_info(session) for session in recent],
         "notes": build_memory_notes(),
     }
 
-
-# Automation and internal worker sessions are activity records, not conversations. Their prompt text
-# otherwise dominates the subject index and the Recent sessions list (#379, #808). This tuple is the
-# union of core's persistence.conversation.sessions.INTERNAL_LISTING_SOURCES and
-# tools.session_search_tool._HIDDEN_SESSION_SOURCES, plus cron. Keep it self-contained so the plugin
-# remains compatible with older Hermes versions that do not expose those current internal modules.
-# The daily log keeps full coverage: it is an activity record, so it still includes these sessions.
-# Filtering in the query makes the limit count conversations; filtering afterward can leave Recent
-# sessions empty whenever the newest rows are all internal runs.
-NON_CONVERSATION_SOURCES = ("cron", "subagent", "tool", "kanban", "oneshot")
 
 _CORE_CACHE_MODULE = "hermes_dashboard_plugin_memory_wiki_cache"
 _CACHE_LOAD_LOCK = threading.Lock()
@@ -637,14 +637,14 @@ def _cache_module():
         return mod
 
 
-def _recent_sessions(db, *, limit: int, conversations_only: bool = True) -> list[dict]:
+def _recent_sessions(db, *, limit: int, exclude_sources=NON_CONVERSATION_SOURCES) -> list[dict]:
     """Recent sessions (hidden ones included) in the aggregation order every wiki view relies on."""
 
     kwargs = dict(
         limit=limit,
         include_children=False,
         order_by_last_active=True,
-        exclude_sources=list(NON_CONVERSATION_SOURCES) if conversations_only else None,
+        exclude_sources=list(exclude_sources) if exclude_sources is not None else None,
     )
     try:
         return db.list_sessions_rich(include_hidden=True, **kwargs)
@@ -654,19 +654,19 @@ def _recent_sessions(db, *, limit: int, conversations_only: bool = True) -> list
         return db.list_sessions_rich(**kwargs)
 
 
-def _session_units(db, sessions: list[dict], cache) -> list[dict]:
+def _session_units(db, sessions: list[dict], cache, *, for_subjects: bool = False) -> list[dict]:
     """Per-session aggregation units in ``sessions`` order.
 
-    With ``cache`` given, only sessions whose fingerprint changed (or that are
-    unseen so far) trigger a ``get_messages`` scan; everything else comes from
-    memoized units, which makes warm dashboard requests milliseconds cheap.
+    With ``cache`` given, only new or changed sessions and compact units that
+    now need subject data trigger a ``get_messages`` scan. Other reads reuse
+    memoized units.
     The fingerprint is stamped only in this cached branch — the uncached path
     stays exactly the pre-cache aggregation with no cache-module dependency.
     """
 
     if cache is None:
         return [
-            _build_session_unit(session, db.get_messages(session["id"]))
+            _build_session_unit(session, db.get_messages(session["id"]), for_subjects=for_subjects)
             for session in sessions
         ]
 
@@ -675,35 +675,38 @@ def _session_units(db, sessions: list[dict], cache) -> list[dict]:
     stale: list[dict] = []
     for session in sessions:
         cached = cache.lookup(session)
+        # Daily logs may have populated a compact unit before a source was
+        # opted in. Older sidecars lack the marker and used the default filter.
+        if cached is not None and for_subjects:
+            was_indexed = session.get("source") not in NON_CONVERSATION_SOURCES
+            if not cached.get("subjects_indexed", was_indexed):
+                cached = None
         if cached is None:
             stale.append(session)
         else:
             units_by_id[str(session["id"])] = cached
     for session in stale:
-        unit = _build_session_unit(session, db.get_messages(session["id"]))
+        unit = _build_session_unit(session, db.get_messages(session["id"]), for_subjects=for_subjects)
         unit["fingerprint"] = session_fingerprint(session)
         cache.store(unit)
         units_by_id[str(session["id"])] = unit
     return [units_by_id[str(session["id"])] for session in sessions]
 
 
-def _build_session_unit(session: dict, messages: list[dict]) -> dict:
+def _build_session_unit(session: dict, messages: list[dict], *, for_subjects: bool = False) -> dict:
     """Everything the aggregators derive from one session and its messages.
 
-    Pure function of the session row plus its messages, so it is safe to
-    memoize under ``memory_wiki_cache.session_fingerprint(session)`` and reuse
-    across both the subject and the daily-log aggregations. ``day_key`` is
+    Memoized under ``memory_wiki_cache.session_fingerprint(session)`` with a
+    marker for whether subject data has been extracted. ``day_key`` is
     derived here in local time; cached units keep their day bucket until the
     session's next write, which is an acceptable staleness window.
 
-    Non-conversation sources are excluded from the subject index (#379, #808)
-    and read only by daily logs (via ``session`` and
-    ``days``), so their units omit top-level ``candidates`` and
-    ``snippets_by_slug`` instead of caching dead-weight subject data (#678).
+    Daily-only runs skip subject data (#678) unless requested for indexing.
+    A full unit still serves daily reads, regardless of subsequent filter changes.
     """
 
-    is_non_conversation = session.get("source") in NON_CONVERSATION_SOURCES
-    if is_non_conversation:
+    index_subjects = for_subjects or session.get("source") not in NON_CONVERSATION_SOURCES
+    if not index_subjects:
         candidates: list[SubjectCandidate] = []
         snippets_by_slug: dict[str, list[dict]] = {}
         session_candidates = None
@@ -716,6 +719,7 @@ def _build_session_unit(session: dict, messages: list[dict]) -> dict:
     first_ts = _first_timestamp(session, messages)
     return {
         "session": _session_info(session),
+        "subjects_indexed": index_subjects,
         "candidates": [
             {
                 "name": candidate.name,

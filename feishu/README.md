@@ -281,7 +281,7 @@ The same setting can live in config.yaml as `platforms.feishu.extra.group_policy
 
 `open` does not let everyone in a group use the bot. Hermes still refuses anyone who is not approved: listed in `FEISHU_ALLOWED_USERS` or `GATEWAY_ALLOWED_USERS`, or paired. To open the bot to everybody, set `FEISHU_ALLOWED_USERS=*`; that covers direct messages too, not only groups.
 
-In all modes, the bot must be explicitly @mentioned (or @all) in the group before the message is processed. Direct messages always bypass this gate.
+By default, group admission requires an @mention of the bot or an @all mention. Direct messages bypass the group mention gate.
 
 With the default `allowlist` policy and an empty `FEISHU_ALLOWED_USERS`, every human group message is rejected while DMs keep working. The first such drop is logged once at `WARNING` with the keys to set; later drops are `DEBUG`. Under a [multiplexed gateway](https://hermes-agent.nousresearch.com/docs/user-guide/multi-profile-gateways), each profile reads only its **own** `.env` — a `FEISHU_GROUP_POLICY=open` in the default profile's `.env` does not apply to a secondary profile's bot. Put `FEISHU_GROUP_POLICY` / `FEISHU_ALLOWED_USERS` in `profiles/<name>/.env`, or use `group_rules` in that profile's `config.yaml`.
 
@@ -291,7 +291,21 @@ Set `FEISHU_REQUIRE_MENTION=false` to let Hermes read all group traffic without 
 FEISHU_REQUIRE_MENTION=false
 ```
 
-For per-chat control, set `require_mention` on a `group_rules` entry — see [Per-Group Access Control](#per-group-access-control) below.
+To stop @all from satisfying the mention requirement, set `mention_all_triggers: false` in `config.yaml`. This applies to plain text and rich-text posts, including messages from peer bots using `allow_bots: mentions`. A direct @mention of the bot still counts, even in a message that also includes @all. Chats and topics that already accept messages without an @ remain eligible to process @all under their usual rules.
+
+```yaml
+platforms:
+  feishu:
+    extra:
+      mention_all_triggers: false   # default true
+      group_rules:
+        "oc_announcements":
+          mention_all_triggers: true  # allow @all to count in this group
+```
+
+A group rule containing only `mention_all_triggers` inherits the default group access policy.
+
+For per-chat control of the mention requirement itself, set `require_mention` on a `group_rules` entry — see [Per-Group Access Control](#per-group-access-control) below.
 
 To keep the main group flow clean, set `reply_in_thread: true` and every group reply opens (or stays in) a topic under the message it answers. Direct messages stay flat, and replies to messages already inside a topic stay there either way:
 

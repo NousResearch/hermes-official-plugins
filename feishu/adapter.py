@@ -36,6 +36,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -460,6 +461,7 @@ class FeishuAdapterSettings:
     admins: frozenset[str] = frozenset()
     default_group_policy: str = ""
     group_rules: dict[str, FeishuGroupRule] = field(default_factory=dict)
+    mention_all_triggers: bool = True
     allow_bots: str = "none"  # "none" | "mentions" | "all"
     require_mention: bool = True
     thread_require_mention: Optional[bool] = None  # platform-wide topic override; None = inherit require_mention
@@ -473,10 +475,11 @@ class FeishuAdapterSettings:
 class FeishuGroupRule:
     """Per-group policy rule for controlling which users may interact with the bot."""
 
-    policy: str  # "open" | "allowlist" | "blacklist" | "admin_only" | "disabled"
+    policy: Optional[str]  # "open" | "allowlist" | "blacklist" | "admin_only" | "disabled"; None = inherit
     allowlist: set[str] = field(default_factory=set)
     blacklist: set[str] = field(default_factory=set)
     require_mention: Optional[bool] = None  # None = inherit global
+    mention_all_triggers: Optional[bool] = None  # None = inherit global
     # Applies to every topic (``omt_``) in this group, including ones created later.
     # Independent of ``require_mention``: a group can keep its main chat gated while
     # letting every topic answer without an @.
@@ -2058,12 +2061,11 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         raw_group_rules = extra.get("group_rules", {})
         group_rules: dict[str, FeishuGroupRule] = {}
         if isinstance(raw_group_rules, dict):
-            def _policy_for(rule_cfg: dict[str, Any]) -> str:
+            def _policy_for(rule_cfg: dict[str, Any]) -> Optional[str]:
                 """Explicit ``policy`` wins; otherwise an allowlist key implies
-                "allowlist" and a blacklist key implies "blacklist". Only a rule
-                with neither key falls back to "open", so a configured list is
-                never silently ignored; an empty allowlist admits no one, as the
-                global allowlist default does.
+                "allowlist" and a blacklist key implies "blacklist". Without any of
+                those keys, a broadcast-only override inherits the group access
+                policy and other rules keep their historical "open" default.
                 """
                 if "policy" in rule_cfg:
                     return str(rule_cfg["policy"]).strip().lower()
@@ -2071,6 +2073,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     return "allowlist"
                 if "blacklist" in rule_cfg:
                     return "blacklist"
+                if rule_cfg.keys() == {"mention_all_triggers"}:
+                    return None
                 return "open"
 
             for chat_id, rule_cfg in raw_group_rules.items():
@@ -2082,6 +2086,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     blacklist=_id_set(rule_cfg.get("blacklist", [])),
                     # Only override when explicitly set — missing vs false must not collapse.
                     require_mention=_to_boolean(rule_cfg["require_mention"]) if "require_mention" in rule_cfg else None,
+                    mention_all_triggers=(
+                        _to_boolean(rule_cfg["mention_all_triggers"])
+                        if rule_cfg.get("mention_all_triggers") is not None else None
+                    ),
                     thread_require_mention=(
                         _to_boolean(rule_cfg["thread_require_mention"]) if "thread_require_mention" in rule_cfg else None
                     ),
@@ -2130,6 +2138,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             group_rules=group_rules, allow_bots=allow_bots, allow_all_dm=allow_all_dm,
             reply_in_thread=_to_boolean(extra.get("reply_in_thread", False)),
             require_mention=_to_boolean(extra.get("require_mention", _get_scoped_secret("FEISHU_REQUIRE_MENTION", "true"))),
+            mention_all_triggers=_to_boolean(extra.get("mention_all_triggers", True)),
             thread_require_mention=(
                 _to_boolean(extra["thread_require_mention"]) if extra.get("thread_require_mention") not in (None, "") else None
             ),
@@ -3044,11 +3053,12 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     async def _handle_message_event_data(self, data: Any) -> None:
         """Shared inbound message handling for websocket and webhook transports."""
         event = getattr(data, "event", None)
-        message = getattr(event, "message", None)
+        inbound_message = getattr(event, "message", None)
         sender = getattr(event, "sender", None)
-        if not message or not sender or not getattr(sender, "sender_id", None):
+        if not inbound_message or not sender or not getattr(sender, "sender_id", None):
             logger.debug("[Feishu] Dropping malformed inbound event: missing message/sender")
             return
+        message = self._message_for_admission(inbound_message)
         message_id = getattr(message, "message_id", None)
         if not message_id or await self._is_duplicate(message_id):
             logger.debug("[Feishu] Dropping duplicate/missing message_id: %s", message_id)
@@ -3060,7 +3070,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 self._warn_once_empty_allowlist_deny(getattr(message, "chat_id", "") or "")
             return
         await self._process_inbound_message(
-            data=data, message=message, sender_id=getattr(sender, "sender_id", None),
+            data=data, message=inbound_message, sender_id=getattr(sender, "sender_id", None),
             chat_type=getattr(message, "chat_type", "p2p"), message_id=message_id, is_bot=_is_bot_sender(sender),
         )
 
@@ -4587,12 +4597,16 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return group_rule.require_mention
         return self._require_mention
 
+    def _group_access_rule(self, chat_id: str) -> Optional[FeishuGroupRule]:
+        rule = self._group_rules.get(chat_id) if chat_id else None
+        return rule if rule and rule.policy is not None else None
+
     def _allow_group_message(self, sender_id: Any, chat_id: str = "", *, is_bot: bool = False) -> bool:
         """Per-group policy gate for non-DM traffic."""
         sender_ids = {getattr(sender_id, "open_id", None), getattr(sender_id, "user_id", None)} - {None}
         if sender_ids and self._admins and (sender_ids & self._admins):
             return True
-        rule = self._group_rules.get(chat_id) if chat_id else None
+        rule = self._group_access_rule(chat_id)
         if rule:
             policy, allowlist, blacklist = rule.policy, rule.allowlist, rule.blacklist
         else:
@@ -4614,7 +4628,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     def _mentions_self(self, message: Any) -> bool:
         # @_all is Feishu's @everyone placeholder.
         raw_content = getattr(message, "content", "") or ""
-        if "@_all" in raw_content:
+        if "@_all" in raw_content and self._mention_all_counts(message):
             return True
         mentions = getattr(message, "mentions", None) or []
         if mentions and self._message_mentions_bot(mentions):
@@ -4622,11 +4636,31 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         normalized = self._normalize(getattr(message, "message_type", "") or "", raw_content, getattr(message, "mentions", None))
         return self._post_mentions_bot(normalized.mentions)
 
+    def _mention_all_counts(self, message: Any) -> bool:
+        if getattr(message, "chat_type", "p2p") == "p2p":
+            return True
+        rule = self._group_rules.get(getattr(message, "chat_id", ""))
+        if rule and rule.mention_all_triggers is not None:
+            return rule.mention_all_triggers
+        return self._mention_all_triggers
+
+    def _message_for_admission(self, message: Any) -> Any:
+        """Exclude disabled broadcasts from mention checks while preserving the delivered event."""
+        mentions = getattr(message, "mentions", None) or []
+        direct_mentions = [mention for mention in mentions if getattr(mention, "key", None) != "@_all"]
+        if len(direct_mentions) == len(mentions) or self._mention_all_counts(message):
+            return message
+        admission_message = copy(message)
+        admission_message.mentions = direct_mentions
+        return admission_message
+
     def _message_mentions_bot(self, mentions: list[Any]) -> bool:
         # Same precedence as _FeishuBotIdentity.matches (open_id > user_id > name); a non-empty
         # bot_name here only matches an exact stripped name, while an empty bot_name never matches.
         bot = self._bot_identity()
         for mention in mentions:
+            if getattr(mention, "key", None) == "@_all":
+                continue
             mention_id = getattr(mention, "id", None)
             if bot.matches(
                 open_id=(getattr(mention_id, "open_id", None) or "").strip(),

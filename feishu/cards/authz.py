@@ -5,8 +5,8 @@ gateway authorization inbound messages get, tried for every operator id form), t
 operator/chat re-checks both click lanes run, and the chat_mode -> dm/group/forum mapping the
 chat-info cache and card clicks share. A chat the cache never saw stays ``group``.
 
-The adapter-taking functions read its ``_admins``, ``_allowed_group_users``, ``_group_rules``, ``_chat_info_cache``,
-``_allow_group_message``,
+The adapter-taking functions read its ``_admins``, ``_allowed_group_users``, ``_chat_info_cache``,
+``_group_access_rule``, ``_allow_group_message``,
 ``_get_cached_sender_name`` and ``BasePlatformAdapter._is_sender_authorized``.
 """
 
@@ -32,7 +32,7 @@ def is_operator_authorized(
     if not normalized:
         return False
     # A group with its own rule: whoever may not write to the bot there may not answer its cards either.
-    if chat_id in adapter._group_rules and not adapter._allow_group_message(
+    if adapter._group_access_rule(chat_id) is not None and not adapter._allow_group_message(
             SimpleNamespace(open_id=normalized, user_id=str(user_id or "").strip() or None), chat_id):
         return False
     allowed_ids = set(adapter._admins) | set(adapter._allowed_group_users)

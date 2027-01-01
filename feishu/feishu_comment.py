@@ -541,17 +541,26 @@ def _timeline_entry(r: dict[str, Any], self_open_id: str) -> tuple[str, str, boo
     return uid, _extract_reply_text(r), (uid == self_open_id) if self_open_id else False
 
 
-async def _whole_comment_prompt(client: Any, from_open_id: str, doc: dict) -> str:
+async def _whole_comment_prompt(client: Any, comment_id: str, reply_id: str, from_open_id: str, doc: dict) -> str:
     """Build the prompt for a whole-document comment from all whole comments on the doc. *doc* = build_*_prompt's shared kwargs (doc_title, doc_url, file_token,
     file_type, self_open_id)."""
     file_token, file_type, self_open_id = doc["file_token"], doc["file_type"], doc["self_open_id"]
     logger.info("[Feishu-Comment] Fetching whole-document comments for timeline...")
     whole_comments = await list_whole_comments(client, file_token, file_type)
-    all_raw_replies: list[dict[str, Any]] = [r for wc in whole_comments for r in _reply_list_replies(wc)]
+    all_raw_replies: list[dict[str, Any]] = []
+    target_index = -1
+    for comment in whole_comments:
+        for reply in _reply_list_replies(comment):
+            if comment.get("comment_id") == comment_id and _get_reply_user_id(reply) == from_open_id and (
+                not reply_id or reply.get("reply_id") == reply_id
+            ):
+                target_index = len(all_raw_replies)
+            all_raw_replies.append(reply)
     timeline: Timeline = [_timeline_entry(r, self_open_id) for r in all_raw_replies]
     current_text, current_index, nearest_self_index = "", -1, -1
     for idx, (r, (uid, _, is_self)) in enumerate(zip(all_raw_replies, timeline)):
-        if uid == from_open_id:
+        # Fall back to the author only when the notified entry isn't in the fetched pages.
+        if idx == target_index or (target_index == -1 and uid == from_open_id):
             current_text, current_index = _extract_reply_text(r, semantic=True, self_open_id=self_open_id), idx
         if is_self:
             nearest_self_index = idx
@@ -647,7 +656,7 @@ async def _handle_drive_comment_event(client: Any, data: Any, *, self_open_id: s
     is_whole = bool(comment_detail.get("is_whole"))
     logger.info("[Feishu-Comment] Comment context: title=%s is_whole=%s", doc["doc_title"], is_whole)
     logger.info("[Feishu-Comment] [Step 3/5] Building timeline (is_whole=%s)", is_whole)
-    prompt = await (_whole_comment_prompt(client, from_open_id, doc) if is_whole
+    prompt = await (_whole_comment_prompt(client, comment_id, reply_id, from_open_id, doc) if is_whole
                     else _local_comment_prompt(client, comment_id, reply_id, from_open_id, comment_detail.get("quote", ""), doc))
     logger.info("[Feishu-Comment] [Step 4/5] Prompt built (%d chars), running agent...", len(prompt))
     logger.debug("[Feishu-Comment] Full prompt:\n%s", prompt)

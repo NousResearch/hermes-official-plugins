@@ -40,6 +40,36 @@ def _make_event(
     })
 
 
+def test_whole_comment_uses_notified_comment_not_last_by_author():
+    from feishu_plugin import feishu_comment as fc, feishu_comment_rules as rules
+
+    def whole(cid, rid, text):
+        reply = {"reply_id": rid, "user_id": "ou_user", "content": {"elements": [
+            {"type": "text_run", "text_run": {"text": text}},
+        ]}}
+        return {"comment_id": cid, "is_whole": True, "reply_list": {"replies": [reply]}}
+
+    comments = [whole("c1", "r1", "First question"), whole("c2", "r2", "Second question")]
+    rule = rules.ResolvedCommentRule(True, "allowlist", frozenset(), "top")
+    with (
+        patch.object(rules, "load_config"),
+        patch.object(rules, "resolve_rule", return_value=rule),
+        patch.object(rules, "has_wiki_keys", return_value=False),
+        patch.object(rules, "is_user_allowed", return_value=True),
+        patch.object(fc, "update_comment_reaction", AsyncMock(return_value=True)),
+        patch.object(fc, "query_document_meta", AsyncMock(return_value={})),
+        patch.object(fc, "batch_query_comment", AsyncMock(return_value=comments[0])),
+        patch.object(fc, "list_whole_comments", AsyncMock(return_value=comments)),
+        patch.object(fc, "_run_comment_agent", return_value="NO_REPLY") as agent,
+    ):
+        event = _make_event(notice_type="add_comment")
+        asyncio.run(fc._handle_drive_comment_event(object(), event, self_open_id="ou_bot"))
+
+    prompt = agent.call_args.args[0]
+    assert 'Current user comment text: "First question"' in prompt
+    assert "Second question" in prompt
+
+
 class TestParseEvent(unittest.TestCase):
     def test_parse_valid_event(self):
         evt = _make_event()

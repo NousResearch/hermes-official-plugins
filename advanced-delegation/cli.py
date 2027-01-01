@@ -135,11 +135,17 @@ def run() -> None:
     modes = list(store.MODES)
     rows = [[(f"{store.MODES[m]:<16}", None), (store.MODE_BLURBS[m], "dim"),
              *([("  ← current", "yellow")] if m == mode else [])] for m in modes]
+    rows.append(f"Fallback models for delegation: {store.fallback_summary(section)}")
     idx = _radio("Delegation mode: how delegate_task picks each subagent's route", rows,
                  selected=modes.index(mode) if mode in modes else 0,
                  description=_mode_context(section))
     if idx < 0:
         print("No change.")
+        return
+    if idx == len(modes):
+        edited = _edit_fallbacks(store.user_delegation())
+        if edited is not None:
+            store.save_delegation_fallbacks(edited.get("fallback_providers"))
         return
     {"default": _use_default, "model_map": _model_routes, "profile_routes": _profile_routes}[modes[idx]]()
 
@@ -170,7 +176,7 @@ def _use_default() -> None:
 def _route_row(route: Mapping[str, Any], default: str, width: int, desc_width: int) -> list:
     name = _text(route.get("name"))
     return [(f"{name.ljust(width)}  ", None), (_text(route.get("description")).ljust(desc_width), None),
-            (f"  {store.route_summary(route)}", "dim"), *([("  ★ default", "yellow")] if name == default else [])]
+            (f"  {store.route_summary(route)} · Fallback models: {store.fallback_summary(route)}", "dim"), *([("  ★ default", "yellow")] if name == default else [])]
 
 
 def _model_routes() -> None:
@@ -206,7 +212,8 @@ def _route_actions(options: list[dict[str, Any]], default: str, idx: int) -> Non
     name = _text(route.get("name"))
     is_default = name == default
     choice = curses_single_select(f"Route '{name}': {_text(route.get('description'))}", [
-        "Edit", "Stop using it as the default" if is_default else "Make it the default", "Delete"],
+        "Edit", "Stop using it as the default" if is_default else "Make it the default", "Delete",
+        f"Fallback models: {store.fallback_summary(route)}"],
         cancel_label="Back")
     if choice == 0:
         edited = _edit_route(route, options[:idx] + options[idx + 1:])
@@ -219,6 +226,53 @@ def _route_actions(options: list[dict[str, Any]], default: str, idx: int) -> Non
     elif choice == 2:
         store.save_routes(options[:idx] + options[idx + 1:], "" if is_default else default)
         print(f"Deleted route '{name}'.")
+    elif choice == 3:
+        raw = store.user_delegation()
+        options = store.routes(raw)
+        if idx >= len(options) or options[idx].get("name") != name:
+            raise RuntimeError("Route changed. Reopen delegation config.")
+        edited = _edit_fallbacks(options[idx])
+        if edited is not None:
+            options[idx] = edited
+            store.save_routes(options, store.route_default(raw))
+
+
+def _edit_fallbacks(existing: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """Stage changes locally until Save. Back leaves the original chain untouched."""
+    draft = dict(existing)
+    chain = list(existing.get("fallback_providers") or [])
+    while True:
+        rows = [f"{i}. {store.fallback_label(entry)}" for i, entry in enumerate(chain, 1)]
+        rows.extend(["+ Add a fallback", "Inherited", "Disabled", "Save"])
+        idx = _radio(f"Fallback models: {store.fallback_summary(draft)}", rows)
+        if idx < 0:
+            return None
+        if idx == len(chain) + 3:
+            return draft
+        if idx == len(chain) + 1:
+            chain.clear()
+            draft.pop("fallback_providers", None)
+            continue
+        if idx == len(chain) + 2:
+            chain.clear()
+        elif idx == len(chain):
+            where = _pick_where({})
+            if where is None:
+                continue
+            chain.append(where)
+        else:
+            actions = ["Remove"]
+            if idx:
+                actions.append("Move up")
+            if idx + 1 < len(chain):
+                actions.append("Move down")
+            choice = _radio(rows[idx], actions)
+            if choice < 0:
+                continue
+            entry = chain.pop(idx)
+            if actions[choice] != "Remove":
+                chain.insert(idx - 1 if actions[choice] == "Move up" else idx + 1, entry)
+        draft["fallback_providers"] = chain
 
 
 _NO_DEFAULT_ROUTE = "No default — unrouted tasks use the main agent's model"

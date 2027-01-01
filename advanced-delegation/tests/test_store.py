@@ -185,3 +185,29 @@ def test_route_summary_shows_a_tool_cap_and_a_brief():
     scout = {"provider": "openrouter", "model": "m", "toolsets": ["file", "web"], "instructions": "Never edit files."}
     assert store.route_summary(scout) == "openrouter · m · tools file, web · brief"
     assert store.route_summary({**scout, "instructions": " ", "toolsets": []}) == "openrouter · m"
+
+
+
+def test_delegation_fallbacks_round_trip_all_states(home):
+    _write(home, "# keep\ndelegation: {model: main}\n")
+    chain = [{"provider": "anthropic", "model": "first", "api_key": "$KEY"},
+             {"base_url": "http://localhost/v1", "model": "second", "api_mode": "chat_completions"}]
+    for value, state in [(chain, "Custom"), ([], "Disabled"), (None, "Inherited")]:
+        store.save_delegation_fallbacks(value)
+        section = _read(home)["delegation"]
+        assert section == {"model": "main", **({"fallback_providers": value} if value is not None else {})}
+        assert f"Delegation fallback models: {state}" in store.describe(section)
+        assert "# keep" in (home / "config.yaml").read_text()
+
+
+def test_route_fallback_summary_shows_order_without_credentials():
+    route = {**VALID, "fallback_providers": [{"provider": "anthropic", "model": "one", "api_key": "secret"},
+                                            {"provider": "openrouter", "model": "two"}]}
+    summary = store.fallback_summary(route)
+    assert summary == "Custom: anthropic · one → openrouter · two"
+    assert "secret" not in summary
+    assert store.fallback_summary({**VALID, "fallback_providers": []}) == "Disabled"
+    assert store.fallback_summary(VALID) == "Inherited"
+    described = store.describe({"backend": "model_map", "backends": {"model_map": {"options": [route, {**VALID, "name": "plain"}]}}})
+    assert "Fallback models: Custom: anthropic · one → openrouter · two" in described
+    assert "Fallback models: Inherited" in described

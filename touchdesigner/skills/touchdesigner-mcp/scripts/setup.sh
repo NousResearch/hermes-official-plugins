@@ -128,7 +128,7 @@ elif [[ "$port_rc" -ne 7 ]]; then
     # GET /mcp reports the hub and its connected TouchDesigner instances.
     curl_rc=0
     # curl -f accepts redirects. Only trust a successful response from /mcp itself.
-    resp=$(curl -fs --max-time 3 --max-filesize 1048576 -w '\n%{http_code}' "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
+    resp=$(curl -fs --noproxy '*' --max-time 3 --max-filesize 1048576 -w '\n%{http_code}' "$MCP_ENDPOINT" 2>/dev/null) || curl_rc=$?
     if [[ "$curl_rc" -eq 0 && "${resp##*$'\n'}" != 2[0-9][0-9] ]]; then
         hub_status=3
     elif [[ "$curl_rc" -eq 0 ]]; then
@@ -149,6 +149,8 @@ sys.exit(0 if instances else 2)
 ' <<< "$resp" 2>/dev/null || hub_status=$?
     elif [[ "$curl_rc" -eq 22 || "$curl_rc" -eq 63 ]]; then
         hub_status=3
+    elif [[ "$curl_rc" -eq 127 ]]; then
+        hub_status=5
     else
         hub_status=4
     fi
@@ -181,6 +183,10 @@ sys.exit(0 if instances else 2)
                 manual_steps+=("Launch TouchDesigner")
             fi
             manual_steps+=("Verify MCP is enabled: twozero icon → Settings → mcp → 'auto start MCP' → Yes")
+            ;;
+        5)
+            echo -e " ${WARN} Port ${MCP_PORT} is open, but curl is not available to verify ${MCP_ENDPOINT}"
+            manual_steps+=("Install curl, then rerun setup.sh")
             ;;
         *)
             echo -e " ${WARN} Port ${MCP_PORT} responded at ${MCP_ENDPOINT}, but could not verify the JSON payload automatically (python3 unavailable or failed)"

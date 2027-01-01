@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from conftest import load_plugin_module
 
 
@@ -43,3 +45,39 @@ def test_ref_loop_through_required_path_is_cut_but_optional_and_items_loops_surv
     assert branches[2] == {"type": "object", "additionalProperties": {}}
     assert branches[3]["properties"]["kid"] == {}
     assert out["properties"]["value"] == {"$ref": "#/$defs/J"}
+
+
+def _sent(parameters):
+    """The schema both Interactions fields carry for *parameters*."""
+    request = load_plugin_module("interactions").build_interactions_request(
+        model="gemini-4-neon", messages=[],
+        tools=[{"type": "function", "function": {"name": "pick", "parameters": parameters}}],
+        response_format={"type": "json_schema", "json_schema": {"schema": parameters}},
+    )
+    assert request["response_format"]["schema"] == request["tools"][0]["parameters"]
+    return request["tools"][0]["parameters"]
+
+
+def test_either_or_branches_declare_the_fields_they_require():
+    """The Interactions API answers 400 for the whole request when a branch's ``required`` names a
+    field that branch does not declare (hermes-agent#161574). A nested object never borrows its
+    parent's fields, and data that only looks like a schema is left alone."""
+    fields = {"a": {"type": "string", "minLength": 1}, "b": {"type": "integer"}}
+    lookalike = {"anyOf": [{"required": ["a"]}]}
+    target = {"type": "object", "properties": {**fields, "child": {"type": "object", **lookalike}},
+              "anyOf": [{"required": ["a"]}, {"allOf": [{"required": ["b"]}]}], "examples": [lookalike]}
+    sent = _sent({"type": "object", "properties": {"targets": {"type": "array", "items": target}}})
+    item = sent["properties"]["targets"]["items"]
+    assert item["anyOf"] == [{"required": ["a"], "properties": {"a": {"type": "string"}}},
+                             {"allOf": [{"required": ["b"], "properties": {"b": {"type": "integer"}}}]}]
+    assert {name: item["properties"][name] for name in fields} == fields
+    assert item["properties"]["child"]["anyOf"] == [{"required": ["a"], "properties": {"a": {}}}]
+    assert item["examples"] == [lookalike]
+
+
+@pytest.mark.parametrize("keyword", ["additionalProperties", "unevaluatedProperties"])
+def test_a_branch_never_opens_a_field_its_parent_forbids(keyword):
+    sent = _sent({"type": "object", "properties": {"a": {"type": "string"}}, keyword: False,
+                  "anyOf": [{"required": ["a"]}, {"required": ["b"]}]})
+    assert sent[keyword] is False
+    assert sent["anyOf"] == [{"required": ["a"], "properties": {"a": {"type": "string"}}}]

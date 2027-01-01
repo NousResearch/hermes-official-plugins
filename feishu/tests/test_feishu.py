@@ -478,6 +478,23 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
         )
 
 
+class TestReceiveIdType(unittest.TestCase):
+    @_clean_env()
+    def test_each_kind_of_recipient_id_is_sent_under_its_own_type(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        adapter._client = Mock()
+        create = AsyncMock(return_value=SimpleNamespace(
+            success=lambda: True, data=SimpleNamespace(message_id="om_1")))
+        with patch.object(adapter, "_run_blocking", create), \
+                patch.object(adapter, "_build_create_message_request", side_effect=lambda kind, body: kind):
+            for chat_id in ("oc_chat", "ou_person", "on_person", "feishu_user_id:u1"):
+                self.assertTrue(asyncio.run(adapter.send(chat_id, "hi")).success)
+        self.assertEqual([call.args[1] for call in create.await_args_list], ["chat_id", "open_id", "union_id", "user_id"])
+
+
 class TestDeleteMessage(unittest.TestCase):
     @_clean_env()
     def test_delete_message_calls_im_message_delete(self):

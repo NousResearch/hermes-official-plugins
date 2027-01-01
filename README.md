@@ -146,7 +146,12 @@ Catalog entries come in two tiers:
 <code>hermes plugins install qqbot</code>
 <p>A gateway platform for QQ over the official QQ Bot API v2: private chats, group @-mentions and guild channels over the bot WebSocket, text, markdown and native media replies, voice transcription, scan-to-configure setup and cron delivery with <code>deliver=qqbot</code>. Installed by default on every Hermes home; it stays idle until you add a QQ App ID and secret.</p>
 </td>
-<td width="50%" valign="top"></td>
+<td width="50%" valign="top">
+<a href="pen-canvas/"><img src="assets/pen-canvas.jpg" alt="Pen Canvas plugin"></a>
+<h3><a href="pen-canvas/">Pen Canvas</a></h3>
+<code>hermes plugins install pen-canvas</code>
+<p>A design canvas in Hermes Desktop and the Webapp: the agent lays out pages, cards and slides on the pen.dev editor in a Canvas tab, fills images from your own image model, screenshots its work to check it, and keeps every canvas as a <code>.pen</code> file in your Hermes home.</p>
+</td>
 </tr>
 <tr>
 <td width="50%" valign="top">

@@ -69,6 +69,16 @@ def test_qqbot_platform_hint_comes_from_its_platform_entry():
 
 
 @pytest.mark.plugin_registry
+def test_an_openid_is_a_send_target_without_a_directory_entry():
+    from gateway.outbound.targets import resolve_send_target
+
+    openid = "7A3B9C1D5E2F4A6B8C0D1E3F5A7B9C2D"
+    assert resolve_send_target("qqbot", f" {openid} ") == (openid, None, None)
+    for name in ("family", openid[:-1], openid + "0"):
+        assert resolve_send_target("qqbot", name)[2]  # still looked up by name
+
+
+@pytest.mark.plugin_registry
 def test_qqbot_is_a_deliver_target_once_registered():
     """Webhook and cron accept qqbot as a delivery target through the plugin's registry entry (core no
     longer lists it in its builtin tables)."""

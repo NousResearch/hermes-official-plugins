@@ -251,6 +251,12 @@ class TestWeixinSendMessageIntegration:
         assert _parse_target_ref("weixin", "wxid_test123") == ("wxid_test123", None, True)
         assert _parse_target_ref("weixin", "filehelper") == ("filehelper", None, True)
         assert _parse_target_ref("weixin", "group@chatroom") == ("group@chatroom", None, True)
+        # The form every private chat has since the QR login.
+        assert _parse_target_ref("weixin", " oExample_012-abc@im.wechat ") == ("oExample_012-abc@im.wechat", None, True)
+
+    @pytest.mark.parametrize("target", ["@im.wechat", "user@im.wechat.evil", "user@example.com", "a b@im.wechat"])
+    def test_parse_target_ref_leaves_other_text_to_the_directory(self, target):
+        assert _parse_target_ref("weixin", target) == (None, None, False)
 
 
 class TestWeixinChunkDelivery:

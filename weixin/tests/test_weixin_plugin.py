@@ -105,6 +105,17 @@ class TestWeixinChunking:
         assert chunks == ["今天结论：\n- 留存下降 3%\n- 转化上涨 8%\n- 主要问题在首日激活"]
 
 
+    @pytest.mark.parametrize("content, messages", [
+        ("Model switched to `mimo-v2.5-pro`\nProvider: xiaomi\nContext: 200,000 tokens\nMax output: 8,192 tokens\n"
+         "Capabilities: reasoning, tools\nSaved to session", 1),
+        ("模型已切换\n提供商：小米\n上下文：200,000\n最大输出：8,192", 1),
+        ("hey are you there\njust checking\ncall me when free", 3),
+        ("meeting moved: 3pm\nok sounds good\nsee you there", 3),
+        ("你吃饭了吗\n还没呢\n一起？", 3),
+    ], ids=["model switch", "chinese labels", "chat", "chat with one label", "chinese chat"])
+    def test_split_text_keeps_a_list_of_labels_in_one_message(self, content, messages):
+        assert len(_make_adapter()._split_text(content)) == messages
+
     def test_split_text_keeps_complete_code_block_together_when_possible(self):
         adapter = _make_adapter()
         adapter.MAX_MESSAGE_LENGTH = 80

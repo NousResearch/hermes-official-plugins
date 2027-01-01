@@ -106,6 +106,7 @@ class TestFeishuExecApproval:
 
         # Verify card payload contains the command and buttons
         card = json.loads(kwargs["payload"])
+        assert card["config"]["update_multi"] is True  # the answer must reach everyone in the group
         assert "rm -rf /important" in card["elements"][0]["content"]
         assert "dangerous deletion" in card["elements"][0]["content"]
 
@@ -227,6 +228,24 @@ class TestResolveApproval:
         assert 5 in adapter._approval_state
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("everyone", ["*", "ou_alice,ou_mallory"])
+    @pytest.mark.parametrize("rule", [
+        {"policy": "allowlist", "allowlist": ["ou_alice"]}, {"policy": "blacklist", "blacklist": ["ou_mallory"]}])
+    async def test_a_group_rule_also_decides_who_may_click(self, monkeypatch, everyone, rule):
+        """Allowed in general, but shut out of this group: no writing to the bot there, so no approving either."""
+        monkeypatch.setenv("FEISHU_ALLOWED_USERS", everyone)
+        adapter = FeishuAdapter(PlatformConfig(enabled=True, extra={"group_rules": {"oc_12345": rule}}))
+        adapter._approval_state[5] = {"session_key": "agent:main:feishu:group:oc_12345", "message_id": "msg_005",
+                                      "chat_id": "oc_12345", "request_id": "req-5"}
+
+        with patch("tools.approval.resolve_gateway_approval", return_value=1) as mock_resolve:
+            await adapter._resolve_approval(5, "once", "Mallory", open_id="ou_mallory", chat_id="oc_12345")
+            mock_resolve.assert_not_called()
+            await adapter._resolve_approval(5, "once", "Alice", open_id="ou_alice", chat_id="oc_12345")
+            mock_resolve.assert_called_once()
+
+
 # ===========================================================================
 # _handle_card_action_event — non-approval card actions
 # ===========================================================================
@@ -322,6 +341,7 @@ class TestCardActionCallbackResponse:
         assert response.card is not None
         assert response.card.type == "raw"
         card = response.card.data
+        assert card["config"]["update_multi"] is True
         assert t("platform.feishu.approval.resolved_once") in card["header"]["title"]["content"]
         assert "Bob" in card["elements"][0]["content"]
 

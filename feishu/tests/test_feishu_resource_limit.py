@@ -33,7 +33,9 @@ class _Feishu:
         self.sizes = {}  # per file key, over ``size``
         self.headers = {"Content-Type": "application/octet-stream"}
         self.refuse_types, self.cut_after, self.stall = (), None, 0
+        self.refusal = {"code": 234001, "msg": "Invalid request param."}
         self.requests, self.token_calls, self.sent = [], 0, 0
+        self.uploads = []
         self.client_left, self.release = threading.Event(), threading.Event()
         feishu = self
 
@@ -50,7 +52,11 @@ class _Feishu:
                 self.wfile.write(body)
 
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/im/v1/files"):
+                    feishu.uploads.append(body)
+                    self._json(400, feishu.refusal)
+                    return
                 feishu.token_calls += 1
                 self._json(200, {"code": 0, "msg": "ok", "tenant_access_token": "t-loopback", "expire": 7200})
 
@@ -59,7 +65,7 @@ class _Feishu:
                 kind = parse_qs(url.query)["type"][0]
                 feishu.requests.append((url.path, kind, self.headers.get("Authorization")))
                 if kind in feishu.refuse_types:
-                    self._json(400, {"code": 234001, "msg": "Invalid request param."})
+                    self._json(400, feishu.refusal)
                     return
                 size = feishu.sizes.get(url.path.rsplit("/", 1)[1], feishu.size)
                 self.send_response(200)
@@ -310,6 +316,22 @@ def test_other_download_failures_are_not_reported_as_oversized(feishu, adapter, 
     assert not [r for r in caplog.records if r.name == "feishu_plugin.adapter" and r.exc_info]
 
 
+@pytest.mark.parametrize("kind, content, label", [
+    ("image", {"image_key": "k"}, "image"), ("file", {"file_key": "k", "file_name": "report.pdf"}, "report.pdf"),
+])
+@pytest.mark.parametrize("code, reason", [
+    (234001, "its content is not available"), (234037, "Feishu's own download limit"),
+], ids=["refused", "over-feishu-limit"])
+def test_failed_download_is_named_in_the_turn(feishu, adapter, kind, content, label, code, reason):
+    feishu.refuse_types, feishu.refusal = (kind,), {"code": code, "msg": "no"}
+
+    event = _receive(adapter, kind, content)
+
+    assert event.media_urls == []
+    assert f"Feishu attachment {label} could not be downloaded" in event.text
+    assert reason in event.text
+
+
 @pytest.mark.parametrize("text", ["@_user_1 summarize this", "@_user_1"], ids=["question", "bare-mention"])
 def test_skipped_attachment_of_a_quoted_message_is_named(feishu, adapter, text):
     """In a group the file itself never reaches the bot: people quote it and @ the bot."""
@@ -325,3 +347,14 @@ def test_skipped_attachment_of_a_quoted_message_is_named(feishu, adapter, text):
 
     assert event.text.startswith("summarize this" if "summarize" in text else _QUOTED_BARE_MENTION_TEXT)
     assert event.text.count("report.pdf (512.0 KB) was not downloaded") == 1
+
+
+def test_refused_upload_names_the_file_and_reports_feishus_reason(feishu, adapter, tmp_path):
+    feishu.refusal = {"code": 99991672, "msg": "Access denied"}
+    (tmp_path / "cached.bin").write_bytes(b"x")
+
+    result = asyncio.run(adapter.send_document("oc_1", str(tmp_path / "cached.bin"), file_name="report.pdf"))
+
+    assert b'name="file"; filename="report.pdf"' in feishu.uploads[0]
+    assert not result.success
+    assert "[99991672] Access denied" in result.error

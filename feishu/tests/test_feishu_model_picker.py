@@ -493,6 +493,7 @@ async def test_long_model_labels_chips_zh_hint_and_uninitialized_adapter(monkeyp
 
     a._allowed_group_users = {"ou_ok"}
     a._admins = frozenset()
+    a._group_rules = {}
     a._chat_info_cache = {}
     a._sender_name_cache = {}
     a._loop = asyncio.get_running_loop()

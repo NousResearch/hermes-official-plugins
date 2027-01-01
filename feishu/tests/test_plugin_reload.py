@@ -8,9 +8,11 @@ neither a reload nor a plugin copy elsewhere ever reaches its code. Every lane t
 
 import asyncio
 import shutil
+import socket
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -127,3 +129,35 @@ def test_reload_runs_the_edited_card_helpers_on_every_lane(plugin_copy):
     _click_clarify(package)
     assert _dispatch_synthetic(package) == "edited"
     assert calls == ["clarify", "synthetic"]
+
+
+async def test_reload_replaces_stale_lark_dispatchers_before_proxy_dial(plugin_copy, monkeypatch):
+    load, edit = plugin_copy
+    old = sys.modules[f"{load()}.adapter"]
+    uri = "wss://msg-frontier.feishu.cn/ws"
+    proxy = "http://127.0.0.1:7890"
+    # An unrelated wrapper below ours must still receive the dial.
+    transport = SimpleNamespace(_real=object(), connect=AsyncMock())
+
+    def legacy_connect(uri, **kwargs):
+        # Before proxy support, every URI took the direct IP failover path.
+        return old._connect_with_ip_failover(uri, transport.connect, kwargs)
+
+    sdk = SimpleNamespace(
+        loop=None,
+        Client=SimpleNamespace(_receive_message_loop=AsyncMock()),
+        websockets=old._LarkWebSockets(transport, legacy_connect),
+    )
+    old._install_lark_ws_isolation(sdk)  # A previous reload already stacked two dispatchers.
+    edit()
+    current = sys.modules[f"{load()}.adapter"]
+    monkeypatch.setattr(current, "_env_websocket_proxy", lambda uri: proxy)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, **kw: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ("203.0.113.1", "203.0.113.2")
+    ])
+    current._install_lark_ws_isolation(sdk)
+
+    await sdk.websockets.connect(uri, proxy=None, ping_interval=5)
+
+    transport.connect.assert_awaited_once_with(uri, proxy=proxy, ping_interval=5)
+    assert sdk.websockets.connect.__wrapped__ is transport.connect

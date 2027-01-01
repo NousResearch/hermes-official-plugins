@@ -363,6 +363,7 @@ def test_resolve_sender_profile_uses_open_id_for_bot_name_lookup():
     adapter = object.__new__(FeishuAdapter)
     adapter._client = object()
     adapter._sender_name_cache = {}
+    adapter._open_id_by_user_id = {}
     seen_ids = []
 
     async def _fake_fetch_bot_names(bot_ids):
@@ -902,3 +903,19 @@ def test_synthetic_group_drop_warns_once_for_empty_default_allowlist(event_kind,
     assert len(warnings) == 1
     assert "FEISHU_ALLOWED_USERS is empty" in warnings[0]
     assert "oc_unconfigured" in warnings[0]
+
+
+def test_star_in_allowed_users_admits_everyone_the_policy_lets_in():
+    from feishu_plugin.adapter import FeishuGroupRule
+
+    adapter = make_adapter_skeleton(group_policy="allowlist", require_mention=False)
+    adapter._allowed_group_users = {"*"}
+    sender = make_sender(open_id="ou_anyone")
+    assert adapter._admit(sender, make_message(chat_type="p2p")) is None
+    assert adapter._admit(sender, make_message(chat_type="group")) is None
+
+    adapter._group_rules = {"oc_1": FeishuGroupRule(policy="allowlist", allowlist={"ou_owner"})}
+    assert adapter._admit(sender, make_message(chat_type="group")) == "group_policy_rejected"
+    adapter._group_rules = {}
+    adapter._group_policy = adapter._default_group_policy = "disabled"
+    assert adapter._admit(sender, make_message(chat_type="group")) == "group_policy_rejected"

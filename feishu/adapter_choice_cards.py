@@ -233,12 +233,13 @@ class FeishuChoiceCardsMixin:
         return card
 
     def _on_webhook_card_action(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """A card tap over HTTP, handled as the SDK delivers it: the button value stays a dict (the
-        routes key on it) and the settled card goes back as the response body."""
+        """A card tap over HTTP, handled as the SDK delivers it: the button value and form fields stay
+        dicts (the routes key on the value) and the settled card goes back as the response body."""
         data = self._namespace_from_mapping(payload)
         action = getattr(getattr(data, "event", None), "action", None)
         if action is not None:
-            action.value = ((payload.get("event") or {}).get("action") or {}).get("value")
+            raw_action = (payload.get("event") or {}).get("action") or {}
+            action.value, action.form_value = raw_action.get("value"), raw_action.get("form_value")
         response = self._on_card_action_trigger(data)
         body: dict[str, Any] = {}
         if (card := getattr(response, "card", None)) is not None:

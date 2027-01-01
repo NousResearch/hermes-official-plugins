@@ -1,7 +1,12 @@
 """The Lark WS shims must not change the process's WebSocket API."""
 
 import asyncio
+import base64
+import io
+import json
+import logging
 import socket
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -19,6 +24,7 @@ def lark_ws(monkeypatch):
     for name in ("loop", "websockets", "requests"):
         monkeypatch.setattr(sdk, name, getattr(sdk, name))
     monkeypatch.setattr(sdk.Client, "_receive_message_loop", sdk.Client._receive_message_loop)
+    monkeypatch.setattr(sdk.Client, "_handle_data_frame", sdk.Client._handle_data_frame)
     monkeypatch.setattr(websockets, "connect", websockets.connect)
     monkeypatch.setattr(feishu_adapter, "_WS_ISOLATION_INSTALLED", False)
     return sdk
@@ -98,3 +104,77 @@ def test_lark_endpoint_timeout_does_not_change_shared_requests(lark_ws, monkeypa
     lark_ws.requests.post(url, timeout=1)
     requests.post(url)
     assert [call.kwargs for call in post.call_args_list] == [{"timeout": (10, 30)}, {"timeout": 1}, {}]
+
+
+@asynccontextmanager
+async def _connected(sdk, monkeypatch):
+    """The real SDK client connected to a loopback Feishu: (adapter, server side of the socket)."""
+    from gateway.config import PlatformConfig
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "ou_owner")
+    assert feishu_adapter._load_lark_oapi()
+    adapter = feishu_adapter.FeishuAdapter(PlatformConfig(extra={"app_id": "cli_loopback", "app_secret": "s"}))
+    adapter._loop = asyncio.get_running_loop()
+    peers = asyncio.Queue()
+
+    async def accept(peer):
+        await peers.put(peer)
+        await peer.wait_closed()
+
+    async with websockets.serve(accept, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(sdk.Client, "_get_conn_url", lambda self: (
+            f"ws://127.0.0.1:{port}/ws?device_id=d1&service_id=1&access_key=KEY-1&ticket=TICKET-1"))
+        client = sdk.Client("cli_loopback", "s", log_level=feishu_adapter.lark.LogLevel.INFO,
+                            event_handler=adapter._build_event_handler(), auto_reconnect=False)
+        adapter._ws_future = asyncio.ensure_future(
+            asyncio.to_thread(feishu_adapter._run_official_feishu_ws_client, client, adapter))
+        try:
+            yield adapter, await asyncio.wait_for(peers.get(), 10)
+        finally:
+            adapter._running = False
+            await adapter._teardown_ws_thread(client, adapter._ws_thread_loop)
+
+
+async def test_connection_key_and_ticket_do_not_reach_standard_output(lark_ws, monkeypatch):
+    printed = io.StringIO()
+    handler = next(h for h in logging.getLogger("Lark").handlers if isinstance(h, logging.StreamHandler))
+    monkeypatch.setattr(handler, "stream", printed)
+
+    async with _connected(lark_ws, monkeypatch) as (adapter, peer):
+        while "connected to" not in printed.getvalue():
+            await asyncio.sleep(0.01)
+
+    assert "device_id=d1" in printed.getvalue()
+    assert "KEY-1" not in printed.getvalue() and "TICKET-1" not in printed.getvalue()
+
+
+@pytest.mark.parametrize("operator, resolved", [("ou_owner", ["once"]), ("ou_stranger", [])])
+async def test_approval_click_in_a_card_frame_is_handled(lark_ws, monkeypatch, operator, resolved):
+    from lark_oapi.ws.pb.pbbp2_pb2 import Frame
+
+    choices = []
+    monkeypatch.setattr("tools.approval.resolve_gateway_approval_card",
+                        lambda session, choice, *args, **kwargs: choices.append(choice) or 1)
+    monkeypatch.setattr(feishu_adapter, "approval_refusal", lambda *args, **kwargs: None)
+    click = {"schema": "2.0", "header": {"event_type": "card.action.trigger", "token": ""}, "event": {
+        "operator": {"open_id": operator}, "token": "tok", "context": {"open_chat_id": "oc_1"},
+        "action": {"tag": "button", "value": {"hermes_action": "approve_once", "approval_id": 1}}}}
+    frame = Frame(SeqID=1, LogID=1, service=1, method=1, payload=json.dumps(click).encode())
+    for key, value in {"type": "card", "message_id": "m1", "trace_id": "t1", "sum": "1", "seq": "0"}.items():
+        frame.headers.add(key=key, value=value)
+
+    async with _connected(lark_ws, monkeypatch) as (adapter, peer):
+        adapter._approval_state[1] = {"session_key": "s1", "message_id": "om_1", "chat_id": "oc_1"}
+        await peer.send(frame.SerializeToString())
+        answers = {}
+        while "card" not in answers:  # the SDK also sends pings
+            answer = Frame.FromString(await asyncio.wait_for(peer.recv(), 5))
+            answers[next(h.value for h in answer.headers if h.key == "type")] = answer.payload
+        await asyncio.sleep(0.05)  # the click resolves on the adapter loop
+
+    body = json.loads(answers["card"])
+    assert body["code"] == 200
+    assert ("card" in json.loads(base64.b64decode(body["data"]))) == bool(resolved)
+    assert choices == resolved

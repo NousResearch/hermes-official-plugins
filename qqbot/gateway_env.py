@@ -41,11 +41,12 @@ def _home_channel() -> dict | None:
 
 
 def env_enablement() -> dict:
-    """``platforms.qqbot.extra`` seed from env once QQ_APP_ID and QQ_CLIENT_SECRET are set."""
+    """``platforms.qqbot.extra`` seed from env once QQ_APP_ID and QQ_CLIENT_SECRET are set. The home channel
+    also goes with credentials from config.yaml; alone it does not turn the platform on (``is_connected``)."""
     app_id = _env("QQ_APP_ID")
     client_secret = _env("QQ_CLIENT_SECRET")
     if not (app_id and client_secret):
-        return {}
+        return {"home_channel": home} if (home := _home_channel()) else {}
     seed: dict = {"app_id": app_id, "client_secret": client_secret}
     for key, env in (("allow_from", "QQ_ALLOWED_USERS"), ("group_allow_from", "QQ_GROUP_ALLOWED_USERS")):
         if value := _env(env).strip():

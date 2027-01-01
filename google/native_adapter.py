@@ -509,7 +509,7 @@ def _translate_response_format(response_format: Any, *, json_schema: bool = Fals
 def build_gemini_request(
     *, messages: list[dict[str, Any]], tools: Any = None, tool_choice: Any = None, temperature: Optional[float] = None,
     max_tokens: Optional[int] = None, top_p: Optional[float] = None, stop: Any = None, thinking_config: Any = None,
-    response_format: Any = None, model: str = "", tools_as_json_schema: bool = False,
+    response_format: Any = None, model: str = "", tools_as_json_schema: bool = False, service_tier: Optional[str] = None,
 ) -> dict[str, Any]:
     # Gemini 3+ both requires tool-call ids and accepts multimodal functionResponse parts.
     is_gemini3 = gemini_requires_tool_call_ids(model)
@@ -536,6 +536,8 @@ def build_gemini_request(
                      "tool_choice forces function calling (mode ANY)" if forced_call else "pre-Gemini-3 model with tools")
         json_output = {}
     request["generationConfig"] = {**{k: v for k, v in generation if v is not None}, **json_output}
+    if service_tier:  # top-level, a sibling of contents: inside generationConfig it is ignored (service_tiers.py)
+        request["service_tier"] = service_tier
     return request
 
 
@@ -922,8 +924,9 @@ class GeminiNativeClient:
         self, *, model: str = "gemini-3.7-flash", messages: Optional[list[dict[str, Any]]] = None, stream: bool = False,
         tools: Any = None, tool_choice: Any = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None,
         top_p: Optional[float] = None, stop: Any = None, response_format: Any = None, extra_body: Optional[dict[str, Any]] = None,
-        timeout: Any = None, **_: Any,
+        timeout: Any = None, service_tier: Optional[str] = None, **_: Any,
     ) -> Any:
+        from .service_tiers import gemini_tier
         extra = extra_body if isinstance(extra_body, dict) else {}
         max_tokens = _long_decode_cap(max_tokens, extra)
         request = build_gemini_request(
@@ -931,6 +934,8 @@ class GeminiNativeClient:
             top_p=top_p, stop=stop, thinking_config=extra.get("thinking_config") or extra.get("thinkingConfig"),
             response_format=response_format or extra.get("response_format"), model=model,
             tools_as_json_schema=gemini_accepts_parameters_json_schema(self.base_url),
+            # Re-checked here: a tier pinned on one model survives /model to another that may 400 on it.
+            service_tier=gemini_tier(model, service_tier, self.base_url),
         )
         model = bare_gemini_model_id(model)
         url = f"{self.base_url}/models/{model}:"

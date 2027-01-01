@@ -6,9 +6,12 @@ model. This profile also carries auth/endpoint metadata and the thinking_config 
 """
 
 import logging
+from dataclasses import fields
 from typing import Any
 
 from providers.base import ProviderProfile
+
+from .service_tiers import classify_api_error, service_tier_overrides
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +107,10 @@ def _keepalive_http_client(base_url: str) -> Any:
         return None
 
 
+# Cores before ``ProviderProfile.service_tier_overrides`` reject the keyword; there Gemini offers no tiers.
+_TIER_HOOK = ({"service_tier_overrides": service_tier_overrides}
+              if "service_tier_overrides" in {f.name for f in fields(ProviderProfile)} else {})
+
 gemini = GeminiProfile(
     name="gemini", aliases=("google", "google-gemini", "google-ai-studio"), api_mode="chat_completions",
     display_name="Gemini API key", description="Gemini API key (Google AI Studio)",
@@ -128,4 +135,6 @@ gemini = GeminiProfile(
     base_url_env_var="GEMINI_BASE_URL",
     registry_after="lmstudio",
     strict_client=True,
+    classify_api_error=classify_api_error,
+    **_TIER_HOOK,
 )

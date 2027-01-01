@@ -87,6 +87,7 @@ PLATFORM_NAME = "weixin"
 _LIVE_ADAPTERS: dict[str, Any] = {}
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_LABEL_LINE_RE = re.compile(r"^[^:：]{1,24}(?:: |：)\s*\S")  # "Provider: xiaomi"
 _FENCE_RE = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
 # Lines the phone has to wrap itself: a newline added inside a list item or Chinese text shows as a new paragraph,
 # inside a Markdown link or inline code it breaks them.
@@ -756,6 +757,8 @@ def _should_split_short_chat_block_for_weixin(block: str) -> bool:
     first = lines[0].strip()
     if _HEADER_RE.match(first) or (len(first) <= 24 and first.endswith((":", "："))):
         return False
+    if 2 * sum(bool(_LABEL_LINE_RE.match(line.strip())) for line in lines) > len(lines):
+        return False  # mostly "label: value" lines, such as the answer to /model: a list, not chat
     return all(_looks_like_chatty_line_for_weixin(line) for line in lines)
 
 

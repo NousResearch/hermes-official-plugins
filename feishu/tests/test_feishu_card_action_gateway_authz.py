@@ -6,6 +6,7 @@ denies or was never registered. A configured Feishu allowlist still decides on i
 """
 
 import asyncio
+import importlib
 import importlib.util
 import sys
 from types import SimpleNamespace
@@ -460,3 +461,26 @@ class TestIdFormFallback:
         assert response.card is None
         submit.assert_not_called()
         assert 1 in adapter._approval_state
+
+
+def test_group_rule_grant_names_people_only_in_their_group(monkeypatch):
+    """``group_access_grant`` tells Hermes who a group's rule lists; ``open`` and ``blacklist`` list no one.
+    The same person may then answer a card there, once Hermes agrees."""
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "ou_owner")
+    adapter = FeishuAdapter(PlatformConfig(enabled=True, extra={"admins": ["ou_admin"], "group_rules": {
+        "oc_list": {"policy": "allowlist", "allowlist": ["ou_bob"]}, "oc_admin": {"policy": "admin_only"},
+        "oc_open": {"policy": "open"}, "oc_black": {"policy": "blacklist", "blacklist": ["ou_eve"]}}}))
+    adapter._resolve_sender_name_from_api = AsyncMock(return_value="Bob")
+    asyncio.run(adapter._resolve_sender_profile(SimpleNamespace(open_id="ou_bob", user_id="u_bob", union_id=None)))
+
+    granted = {(chat, user) for chat in ("oc_list", "oc_admin", "oc_open", "oc_black", "oc_other", "")
+               for user in ("ou_bob", "u_bob", "ou_eve", "ou_admin", "ou_owner", None)
+               if adapter.group_access_grant(SimpleNamespace(chat_id=chat, user_id=user)) == "sender"}
+    assert granted == {("oc_list", "ou_bob"), ("oc_list", "u_bob"), ("oc_list", "ou_admin"), ("oc_admin", "ou_admin")}
+
+    may_click = importlib.import_module("feishu_plugin.cards.authz").is_operator_authorized
+    adapter.set_authorization_check(_gateway_check(set()))  # a Hermes that does not ask about group rules
+    assert not may_click(adapter, "ou_bob", chat_id="oc_list")
+    adapter.set_authorization_check(_gateway_check({"ou_bob"}))
+    assert may_click(adapter, "ou_bob", chat_id="oc_list")
+    assert not may_click(adapter, "ou_bob", chat_id="oc_open")

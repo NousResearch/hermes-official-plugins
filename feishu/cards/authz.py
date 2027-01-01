@@ -39,7 +39,11 @@ def is_operator_authorized(
     if allowed_ids:
         # Lists may name a user by any id intake accepts (_sender_identity).
         operator_ids = {normalized, str(user_id or "").strip(), str(union_id or "").strip()} - {""}
-        return "*" in allowed_ids or bool(operator_ids & allowed_ids)
+        if "*" in allowed_ids or operator_ids & allowed_ids:
+            return True
+        # Allowed only in this group: the gateway must agree, since a Hermes without that check refuses them there.
+        if not adapter._lists_in_group(operator_ids, chat_id):
+            return False
     # SessionSource.user_id is the tenant user_id, else open_id (_resolve_sender_profile).
     principal = str(user_id or "").strip() or normalized
     # Feishu chat ids don't say DM vs group; "group" is the check's own default. Resolve the

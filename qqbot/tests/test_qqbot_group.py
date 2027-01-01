@@ -162,6 +162,17 @@ class TestGroupReplyGate:
         assert adapter.handle_message.await_args.args[0].text == "ask <@!42>"
 
     @pytest.mark.asyncio
+    async def test_the_agent_reads_the_names_of_mentioned_members(self):
+        adapter = _adapter()
+        members = [{"member_openid": "ALICE", "username": "alice", "member_nickname": "Alice <@BOB>\n"},
+                   {"id": "BOB", "username": "Bob"}, {"member_openid": "NONAME"}, None]
+        for msg_id, content in (("1", "<@ALICE> is late"), ("2", "<@!1903885637> ask <@ALICE>, <@BOB>, <@NONAME> or <@all>")):
+            await adapter._on_message("GROUP_MESSAGE_CREATE", {**_group(content, msg_id=msg_id), "mentions": members})
+        event = adapter.handle_message.await_args.args[0]
+        assert event.text == "ask @Alice BOB (<@ALICE>), @Bob (<@BOB>), <@NONAME> or <@all>"
+        assert "@Alice BOB (<@ALICE>) is late" in event.channel_context
+
+    @pytest.mark.asyncio
     async def test_slash_command_leaves_pending_context_for_the_next_at(self):
         adapter = _adapter()
         await adapter._on_message("GROUP_MESSAGE_CREATE", _group("earlier line", msg_id="1"))
@@ -257,3 +268,15 @@ async def test_at_without_mentions_is_matched_against_the_bots_own_openid(bot_st
         adapter._api_request.assert_awaited_once_with("GET", "/v2/groups/g1/bot_state")
         await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("what?", msg_id="3"))
     assert [call.args[0].text for call in adapter.handle_message.await_args_list] == answered
+
+
+@pytest.mark.asyncio
+async def test_a_group_the_policy_blocks_is_named_in_the_log_once(caplog):
+    """hermes-agent#43610: the default policy admits no group, and said nothing about it."""
+    adapter = _adapter(group_policy="pairing")
+    with caplog.at_level("WARNING"):
+        for msg_id in ("1", "2"):
+            await adapter._on_message("GROUP_AT_MESSAGE_CREATE", _group("hi", msg_id=msg_id))
+    adapter.handle_message.assert_not_awaited()
+    (line,) = [r.getMessage() for r in caplog.records if "g1" in r.getMessage()]
+    assert "group_policy" in line

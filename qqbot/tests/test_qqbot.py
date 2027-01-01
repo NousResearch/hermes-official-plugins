@@ -512,6 +512,18 @@ class TestDispatchPayload:
         adapter._dispatch_payload({"op": 0, "t": "SOME_EVENT", "s": 10, "d": {}})
         assert adapter._last_seq == 10
 
+    @pytest.mark.asyncio
+    async def test_message_being_handled_is_kept_referenced(self):
+        """hermes-agent#41298: the event loop alone keeps only a weak reference to a running task."""
+        adapter = self._make_adapter(app_id="a", client_secret="b")
+        adapter._on_message = mock.AsyncMock()
+        adapter._dispatch_payload({"op": 0, "t": "C2C_MESSAGE_CREATE", "s": 7, "d": {"id": "m1"}})
+        (task,) = adapter._background_tasks
+        await task
+        await asyncio.sleep(0)
+        assert not adapter._background_tasks
+        adapter._on_message.assert_awaited_once_with("C2C_MESSAGE_CREATE", {"id": "m1"})
+
 
 # ---------------------------------------------------------------------------
 # READY / RESUMED handling
@@ -695,6 +707,24 @@ class TestChunkedUploadHelpers:
             _read_file_chunk(str(f), 0, 100)
 
 
+    def test_checksums_work_where_md5_is_blocked_for_security_use(self, tmp_path, monkeypatch):
+        """hermes-agent#64062: a FIPS build refuses md5 and sha1 unless the use is declared as not security."""
+        import hashlib
+        from qqbot_plugin import chunked_upload
+
+        def fips(real):
+            def make(data=b"", *, usedforsecurity=True):
+                if usedforsecurity:
+                    raise ValueError("disabled for FIPS")
+                return real(data)
+            return make
+
+        expected = hashlib.md5(b"abc").hexdigest()
+        monkeypatch.setattr(chunked_upload, "hashlib",
+                            SimpleNamespace(md5=fips(hashlib.md5), sha1=fips(hashlib.sha1)))
+        (tmp_path / "f").write_bytes(b"abc")
+        assert chunked_upload._compute_file_hashes(str(tmp_path / "f"), 3)["md5"] == expected
+
     def test_parse_prepare_response_wrapped_in_data(self):
         from qqbot_plugin.chunked_upload import _parse_prepare_response
         raw = {
@@ -760,7 +790,7 @@ class TestChunkedUploaderFlow:
             status_code = 200
             text = ""
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             put_calls.append((url, len(data), headers))
             return _FakeResp()
 
@@ -792,6 +822,32 @@ class TestChunkedUploaderFlow:
         assert api_calls[3][2] == {"upload_id": "uid-xyz"}
 
     @pytest.mark.asyncio
+    async def test_slow_part_outlasts_the_http_clients_own_timeout(self, tmp_path):
+        """hermes-agent#157706: the shared client's limit, not the one for a part, ended slow uploads."""
+        import httpx
+        from aiohttp import web
+        from qqbot_plugin.chunked_upload import ChunkedUploader
+
+        async def slow_storage(request):
+            await request.read()
+            await asyncio.sleep(0.3)
+            return web.Response()
+
+        app = web.Application()
+        app.router.add_put("/part", slow_storage)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            async with httpx.AsyncClient(timeout=0.05) as client:
+                uploader = ChunkedUploader(api_request=mock.AsyncMock(), http_put=client.put)
+                url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/part"
+                await uploader._put_to_presigned_url(url, b"x", 1, 1)
+        finally:
+            await runner.cleanup()
+
+    @pytest.mark.asyncio
     async def test_group_paths(self, tmp_path):
         """Group uploads hit /v2/groups/... instead of /v2/users/..."""
         from qqbot_plugin.chunked_upload import ChunkedUploader
@@ -817,7 +873,7 @@ class TestChunkedUploaderFlow:
             status_code = 200
             text = ""
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             return _R()
 
         u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
@@ -847,7 +903,7 @@ class TestChunkedUploaderFlow:
                 raise RuntimeError("QQ Bot API error [400] biz_code=850031 file exceeds size limit")
             return {}
 
-        async def fake_put(url, data=None, headers=None):
+        async def fake_put(url, data=None, headers=None, timeout=None):
             raise AssertionError("no PUT should happen after prepare rejects")
 
         u = ChunkedUploader(fake_api_request, fake_put, "QQBot:T")
@@ -1405,6 +1461,41 @@ class TestProcessAttachmentsPathExposure:
         assert "my_video.mp4" in info
         assert "/tmp/cache/video_abc123.mp4" in info
 
+    @pytest.mark.asyncio
+    async def test_picture_sent_as_a_file_is_seen_as_a_picture(self, tmp_path):
+        """hermes-agent#14330: QQ labels it "file". A file that only claims to be a picture stays a file."""
+        adapter = self._make_adapter()
+        cached = tmp_path / "cached"
+        cached.write_bytes(b"x")
+
+        async def download(url, content_type, original_name=""):
+            if content_type.startswith("image/") and "fake" in url:
+                raise ValueError("Refusing to cache non-image data")
+            return str(cached)
+
+        adapter._download_and_cache = download
+        result = await adapter._process_attachments([
+            {"content_type": "file", "url": f"https://q/{name}", "filename": name}
+            for name in ("Pic.PNG", "fake.png", "song.mp3", "notes.pdf")])
+        assert (result["image_urls"], result["image_media_types"]) == ([str(cached)], ["image/png"])
+        assert result["voice_transcripts"] == []
+        assert [name in result["attachment_info"] for name in ("Pic.PNG", "fake.png", "song.mp3", "notes.pdf")] == [
+            False, True, True, True]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("event, expected", [
+        ({"attachments": [{"content_type": "voice", "url": "https://q/v", "asr_refer_text": "hello"}]}, "voice"),
+        ({"content": "and this?", "message_type": 103, "msg_elements": [
+            {"attachments": [{"content_type": "voice", "url": "https://q/v", "asr_refer_text": "hello"}]}]}, "text"),
+    ])
+    async def test_transcribed_voice_note_is_a_voice_message(self, event, expected):
+        """hermes-agent#79759: as text it never got a spoken answer. Quoting a voice note is still text."""
+        adapter = self._make_adapter()
+        adapter.handle_message = mock.AsyncMock()
+        await adapter._ingest(event, "m1", event.get("content", ""), event.get("attachments"), "",
+                              chat_id="u", qq_chat_type="c2c", user_id="u", chat_type="dm")
+        assert adapter.handle_message.await_args.args[0].message_type.value == expected
+
 
 
 
@@ -1704,10 +1795,10 @@ class TestQQBotErrorCodeClassification:
         adapter._send_group_text = fake_group_text
         result = await adapter._send_chunk("GROUP_1", "Hello", reply_to="EXPIRED_1")
 
-        assert len(attempts) == 1
+        assert attempts == ["EXPIRED_1", None]  # once as a reply, once as a normal message
         assert result.success is False
         assert result.retryable is False
-        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005}
+        assert result.raw_response == {"status_code": 400, "qq_code": None, "err_code": 40034005, "permanent": True}
         assert adapter._send_retry_is_final(result) is True
 
     @pytest.mark.asyncio
@@ -1732,7 +1823,7 @@ class TestQQBotErrorCodeClassification:
         with caplog.at_level("WARNING"):
             result = await adapter._send_chunk("U1", "Hello", reply_to="MSG_1")
 
-        assert len(attempts) == 1
+        assert attempts == ["MSG_1", None]  # once as a reply, once as a normal message
         assert result.retryable is False
         assert adapter._send_retry_is_final(result) is True
         assert any("permanent send failure" in r.getMessage() and "MSG_1" in r.getMessage()

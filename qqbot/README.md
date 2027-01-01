@@ -66,6 +66,7 @@ QQ_CLIENT_SECRET=your-app-secret
 | `QQ_ALLOWED_USERS` | Comma-separated user OpenIDs for DM access | — |
 | `QQ_GROUP_ALLOWED_USERS` | Comma-separated group OpenIDs for group access | — |
 | `QQ_ALLOW_ALL_USERS` | `true` to allow all users (required for an `open` policy) | `false` |
+| `QQ_SANDBOX` | `true` to use QQ's sandbox server, for a bot that is not published yet; a published bot then receives nothing from real chats | `false` |
 | `QQ_PORTAL_HOST` | QQ portal host used by scan-to-configure (`sandbox.q.qq.com` for sandbox) | `q.qq.com` |
 | `QQ_STT_API_KEY` | API key for the fallback voice transcription provider | — |
 | `QQ_STT_BASE_URL` | Base URL of that provider | Zhipu GLM-ASR |

@@ -74,7 +74,9 @@ _LARK_SDK_IMPORTS = (
     ("lark_oapi.core", ("AccessTokenType", "HttpMethod")),
     ("lark_oapi.core.const", ("FEISHU_DOMAIN", "LARK_DOMAIN")),
     ("lark_oapi.core.model", ("BaseRequest",)),
-    ("lark_oapi.event.callback.model.p2_card_action_trigger", ("CallBackCard", "CallBackToast", "P2CardActionTriggerResponse")),
+    ("lark_oapi.event.callback.model.p2_card_action_trigger", (
+        "CallBackAction", "CallBackCard", "CallBackToast", "P2CardActionTriggerResponse",
+    )),
     ("lark_oapi.event.dispatcher_handler", ("EventDispatcherHandler",)),
 )
 lark = FeishuWSClient = None  # type: ignore[assignment]
@@ -102,7 +104,8 @@ from .cards import map_chat_type, operator_refusal, pop_validated_prompt_state, 
 from .adapter_choice_cards import FeishuChoiceCardsMixin
 from .adapter_model_picker import FeishuModelPickerMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
-from .feishu_message_text import location_text_content, normalize_feishu_text as _normalize_feishu_text
+from .feishu_message_text import (
+    location_text_content, normalize_feishu_text as _normalize_feishu_text, video_chat_text_content)
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
 from hermes_cli.urllib_security import open_credentialed_url
@@ -148,6 +151,8 @@ _MARKDOWN_HINT_RE = re.compile(
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MARKDOWN_FENCE_OPEN_RE = re.compile(r"^```([^\n`]*)\s*$")
 _MARKDOWN_FENCE_CLOSE_RE = re.compile(r"^```\s*$")
+_INDENTED_LINE_RE = re.compile(r"^(?: {4}| {0,3}\t)[ \t]*\S", re.MULTILINE)
+_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)")
 _POST_CONTENT_INVALID_RE = re.compile(r"content format of the post type is incorrect", re.IGNORECASE)
 
 # Container prefixes a line can carry before its own block starts: indentation, ``>`` and list markers.
@@ -314,6 +319,9 @@ def _is_feishu_message_id(value: Any) -> bool:
 # chat_id). A topic send therefore has to go through the reply API anchored on a message that
 # already lives in the thread.
 _FEISHU_THREAD_ROUTE_INVALID_CODE = 99992402
+_LARK_CONNECTION_SECRET_RE = re.compile(r"((?:access_key|ticket)=)[^&\s\"']+")
+# message_resource.get: "Downloaded file size exceeds limit", Feishu's own cap for bots.
+_FEISHU_RESOURCE_TOO_LARGE_CODE = 234037
 # thread_id → newest message_id seen/sent in that topic; bounded LRU so a long-lived gateway
 # does not accumulate one entry per topic forever.
 _FEISHU_THREAD_ANCHOR_CACHE_MAX = 512
@@ -362,7 +370,7 @@ _SUPPORTED_CARD_TEXT_KEYS = (
 )
 _RICH_BLOCK_TAGS = {
     "plain_text", "lark_md", "markdown", "note", "div", "column_set", "column", "action", "button", "select_static",
-    "date_picker",
+    "date_picker", "text", "a",
 }
 _SKIP_TEXT_KEYS = {
     "tag", "type", "msg_type", "message_type", "chat_id", "open_chat_id", "share_chat_id", "file_key", "image_key",
@@ -789,32 +797,50 @@ def _build_markdown_post_payload(content: str) -> str:
 
 
 def _build_markdown_post_rows(content: str) -> list[list[dict[str, str]]]:
-    """Build Feishu post rows, giving each fenced code block its own row.
+    """Build Feishu post rows, giving each code block its own row.
 
     Feishu's `md` renderer can swallow trailing content when a fence sits inside one
     large element; splitting at real fence lines keeps surrounding prose visible.
+    The phone app also cuts the message at a block indented by four spaces, so that
+    block goes out as a `text` row, which is shown as written. Indented lines inside a
+    fence or a list are not such a block and stay where they are.
     """
     if not content:
         return [[{"tag": "md", "text": ""}]]
-    if "```" not in content:
+    if "```" not in content and not _INDENTED_LINE_RE.search(content):
         return [[{"tag": "md", "text": content}]]
 
     rows: list[list[dict[str, str]]] = []
     current: list[str] = []
-    in_code_block = False
+    in_code_block = in_indented_block = in_list = False
+    other_fence = ""  # an open ~~~ or ```` fence: not split into a row, but its lines are code as well
 
     def _flush_current() -> None:
-        nonlocal current
+        nonlocal current, in_indented_block
         segment = "\n".join(current)
         if segment.strip():
-            rows.append([{"tag": "md", "text": segment}])
-        current = []
+            rows.append([{"tag": "text", "text": segment.strip("\n")} if in_indented_block else {"tag": "md", "text": segment}])
+        current, in_indented_block = [], False
 
     for raw_line in content.splitlines():
         fence_re = _MARKDOWN_FENCE_CLOSE_RE if in_code_block else _MARKDOWN_FENCE_OPEN_RE
         is_fence = bool(fence_re.match(raw_line.strip()))
         if is_fence and not in_code_block:  # opening fence: prose before it becomes its own row
             _flush_current()
+        marker = None if is_fence or in_code_block else _BOLD_FENCE_RE.match(raw_line)
+        if marker and marker.group(1)[0] == "`" and "`" in raw_line[marker.end():]:
+            marker = None  # an inline ```code``` span
+        if other_fence:
+            if marker and marker.group(1).startswith(other_fence) and not raw_line[marker.end():].strip():
+                other_fence = ""
+        elif not is_fence and not in_code_block and raw_line.strip():  # a blank line belongs to whatever is open
+            other_fence = marker.group(1) if marker else ""
+            indented = not marker and bool(_INDENTED_LINE_RE.match(raw_line))
+            if not indented:
+                in_list = bool(_LIST_ITEM_RE.match(raw_line)) or (in_list and raw_line[0].isspace())
+            if (indented and not in_list) != in_indented_block:
+                _flush_current()
+                in_indented_block = indented and not in_list
         current.append(raw_line)
         if is_fence:
             in_code_block = not in_code_block
@@ -1049,6 +1075,8 @@ def normalize_feishu_message(
         return _normalize_interactive_message(normalized_type, payload)
     if normalized_type == "location":
         return FeishuNormalizedMessage(raw_type="location", text_content=location_text_content(payload))
+    if normalized_type == "video_chat":
+        return FeishuNormalizedMessage(raw_type="video_chat", text_content=video_chat_text_content(payload))
     return FeishuNormalizedMessage(raw_type=normalized_type, text_content="")
 
 
@@ -1110,6 +1138,17 @@ def _card_display_fields(node: Any) -> Any:
     return cleaned
 
 
+def _card_source(payload: dict[str, Any]) -> dict[str, Any]:
+    """The card as its sender wrote it: ``user_dsl`` holds that as JSON text next to a simplified copy."""
+    card = payload.get("card") if isinstance(payload.get("card"), dict) else payload
+    for holder in (payload, card):
+        if isinstance(raw := holder.get("user_dsl"), str):
+            source = _load_feishu_payload(raw)
+            if any(key in source for key in ("body", "elements", "header", "i18n_elements")):
+                return source
+    return card
+
+
 def _card_text_value(value: Any) -> str:
     if isinstance(value, str):
         return _normalize_feishu_text(value)
@@ -1119,20 +1158,26 @@ def _card_text_value(value: Any) -> str:
 
 
 def _normalize_interactive_message(message_type: str, payload: dict[str, Any]) -> FeishuNormalizedMessage:
-    card_payload = payload.get("card") if isinstance(payload.get("card"), dict) else payload
-    card_payload = _card_display_fields(card_payload)
+    source = _card_source(payload)
+    card_payload = _card_display_fields(source)
     title = _first_non_empty_text(
         _find_header_title(card_payload), payload.get("title"),
         _find_first_text(card_payload, keys=("title", "summary", "subtitle")),
     )
     actions = _collect_action_labels(card_payload)
-    lines = ([title] if title else []) + [line for line in _collect_card_lines(card_payload) if line != title]
+    body = [line for line in _collect_card_lines(card_payload) if line != title]
+    lines = ([title] if title else []) + body
     if actions:
         lines.append(f"Actions: {', '.join(actions)}")
+    lines.extend(_collect_card_links(source))
+    # Events carry Feishu's simplified copy of a card: rows of elements, at worst only an "upgrade your
+    # client" line. A card as written has no rows.
+    elements = source.get("elements")
+    simplified = not body or (isinstance(elements, list) and any(isinstance(row, list) for row in elements))
     return FeishuNormalizedMessage(
         raw_type=message_type,
-        text_content="\n".join(lines[:12]).strip() or FALLBACK_INTERACTIVE_TEXT,
-        relation_kind="interactive", metadata={"title": title, "actions": actions},
+        text_content="\n".join(lines).strip() or FALLBACK_INTERACTIVE_TEXT,
+        relation_kind="interactive", metadata={"title": title, "actions": actions, "simplified": simplified},
     )
 
 
@@ -1192,6 +1237,43 @@ def _collect_action_labels(payload: Any) -> list[str]:
     return _unique_lines(labels)
 
 
+def _collect_card_links(payload: Any) -> list[str]:
+    """``label: address`` for link buttons, menu entries and links. Callback values are not included."""
+    links: list[str] = []
+    for node in _walk_nodes(payload):
+        tag = str(node.get("tag", "") or "").strip().lower() if isinstance(node, dict) else ""
+        options = node.get("options") if tag == "overflow" else [node] if tag in {"button", "a"} else None
+        for item in options if isinstance(options, list) else []:
+            if not isinstance(item, dict):
+                continue
+            behaviors = item.get("behaviors")
+            opened = [b.get("default_url") for b in behaviors if isinstance(b, dict)] if isinstance(behaviors, list) else []
+            multi_url = item.get("multi_url") if isinstance(item.get("multi_url"), dict) else {}
+            candidates = (item.get("url"), item.get("href"), multi_url.get("url"), multi_url.get("pc_url"), *opened)
+            url = next((u.strip() for u in candidates if isinstance(u, str) and u.strip().startswith(("http://", "https://"))), "")
+            if url:
+                label = _card_text_value(item.get("text"))
+                links.append(f"{label}: {url}" if label and label != url else url)
+    return _unique_lines(links)
+
+
+def _card_cell_text(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(filter(None, map(_card_cell_text, value)))
+    if value is None or isinstance(value, dict):
+        return _card_text_value(value)
+    return _normalize_feishu_text(str(value))
+
+
+def _card_table_text(table: dict[str, Any]) -> str:
+    """A native table as one line per row, headed by the column names."""
+    columns, rows = (value if isinstance(value, list) else [] for value in (table.get("columns"), table.get("rows")))
+    columns = [column for column in columns if isinstance(column, dict) and column.get("name")]
+    lines = [[str(column.get("display_name") or column["name"]) for column in columns]]
+    lines += [[_card_cell_text(row.get(column["name"])) for column in columns] for row in rows if isinstance(row, dict)]
+    return "\n".join(" | ".join(line) for line in lines)
+
+
 def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     if isinstance(value, str):
         return [_normalize_feishu_text(value)] if in_rich_block else []
@@ -1200,6 +1282,8 @@ def _collect_text_segments(value: Any, *, in_rich_block: bool) -> list[str]:
     if not isinstance(value, dict):
         return []
     tag = str(value.get("tag", "") or value.get("type", "")).strip().lower()
+    if tag == "table":
+        return [_card_table_text(value)]
     next_in_rich_block = in_rich_block or tag in _RICH_BLOCK_TAGS
     segments: list[str] = []
     if next_in_rich_block:
@@ -1537,6 +1621,37 @@ class _RequestsWithEndpointTimeout:
         return getattr(self._real, name)
 
 
+class _CardFrameClient:
+    """The SDK client while it handles one ``card`` frame: the answer goes out with its ``card`` type back."""
+
+    def __init__(self, client: Any, frame: Any, type_header: Any) -> None:
+        self._client, self._frame, self._type_header = client, frame, type_header
+
+    async def _write_message(self, _data: bytes) -> None:
+        self._type_header.value = "card"
+        await self._client._write_message(self._frame.SerializeToString())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+def _dispatch_card_frames(handle_data_frame: Any) -> Any:
+    """Card clicks can arrive in a ``card`` frame, which the SDK drops without an answer.
+
+    Its payload is the one an ``event`` frame carries and the SDK routes on the payload, so the stock
+    handler gets it as an ``event``.
+    """
+    async def _handle_data_frame(self: Any, frame: Any) -> None:
+        type_header = next((h for h in frame.headers if h.key == "type"), None)
+        if type_header is None or type_header.value != "card":
+            await handle_data_frame(self, frame)
+            return
+        type_header.value = "event"
+        await handle_data_frame(_CardFrameClient(self, frame, type_header), frame)
+
+    return _handle_data_frame
+
+
 def _install_lark_ws_isolation(ws_client_module: Any) -> None:
     """Install the SDK-local, thread-dispatching shims once per process."""
     global _WS_ISOLATION_INSTALLED
@@ -1545,6 +1660,13 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
             return
         ws_client_module.loop = _ThreadLocalLoopProxy(ws_client_module.loop)
         real_websockets = ws_client_module.websockets
+        # The SDK survives plugin reloads. Older dispatchers pin a host and port even for
+        # proxy dials. Match our class by module and name because reload replaces the class.
+        while (
+            type(real_websockets).__module__ == __name__
+            and type(real_websockets).__qualname__ == _LarkWebSockets.__qualname__
+        ):
+            real_websockets = real_websockets._real
         real_connect = real_websockets.connect
 
         def _dispatch_connect(*args: Any, **kwargs: Any) -> Any:
@@ -1606,6 +1728,9 @@ def _install_lark_ws_isolation(ws_client_module: Any) -> None:
                 asyncio.get_running_loop().stop()
 
         ws_client_module.Client._receive_message_loop = _receive_message_loop_exit_notify
+        original_handle_data_frame = getattr(ws_client_module.Client, "_handle_data_frame", None)
+        if original_handle_data_frame is not None:
+            ws_client_module.Client._handle_data_frame = _dispatch_card_frames(original_handle_data_frame)
         _WS_ISOLATION_INSTALLED = True
 
 
@@ -1697,6 +1822,27 @@ def _forget_lark_import(done: concurrent.futures.Future[bool]) -> None:
             _lark_pending = None
 
 
+class _LarkConnectionSecretFilter(logging.Filter):
+    """Masks the key and ticket in the WebSocket address the SDK logs.
+
+    The SDK's "Lark" logger prints straight to standard output, past the gateway's log masking.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        masked = _LARK_CONNECTION_SECRET_RE.sub(r"\1***", message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        return True
+
+
+def _mask_lark_connection_secrets() -> None:
+    lark_logger = logging.getLogger("Lark")
+    # By name: a plugin reload replaces the class, while the SDK and its logger stay.
+    if all(type(f).__name__ != _LarkConnectionSecretFilter.__name__ for f in lark_logger.filters):
+        lark_logger.addFilter(_LarkConnectionSecretFilter())
+
+
 def _load_lark_oapi() -> bool:
     """Import and bind the Feishu SDK after an explicit connection request."""
     if FEISHU_AVAILABLE:
@@ -1713,6 +1859,9 @@ def _load_lark_oapi() -> bool:
             bound["FeishuWSClient"] = importlib.import_module("lark_oapi.ws").Client
         except (ImportError, AttributeError):
             return False
+        # A button value may be plain text; the SDK declares a dict and raises on the click otherwise.
+        bound["CallBackAction"]._types["value"] = Any
+        _mask_lark_connection_secrets()
         bound["FEISHU_AVAILABLE"] = True
         globals().update(bound)
         return True
@@ -1765,7 +1914,7 @@ class _ResourceTooLargeError(Exception):
     def __init__(self, exc: ValueError, declared: int, limit: int):
         super().__init__(str(exc))
         self.size = declared if declared > limit else 0  # 0 reads as "size unknown" in the notice
-        self.limit = limit
+        self.limit = limit  # 0: over Feishu's own download limit, not ours
 
 
 def _with_attachment_notice(text: str, notices: list[str]) -> str:
@@ -1793,7 +1942,7 @@ def _card(title: str, template: str, markdown: str, *, actions: Optional[list[di
     if actions is not None:
         elements.append({"tag": "action", "actions": actions})
     return {
-        "config": {"wide_screen_mode": True},
+        "config": {"wide_screen_mode": True, "update_multi": True},  # shared: an answer updates the card for the whole group
         "header": {"title": {"content": title, "tag": "plain_text"}, "template": template},
         "elements": elements,
     }
@@ -1966,7 +2115,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             connection_mode=_extra_or_env("connection_mode", "FEISHU_CONNECTION_MODE", "websocket").lower(),
             encrypt_key=_extra_or_secret("encrypt_key", "FEISHU_ENCRYPT_KEY"),
             verification_token=_extra_or_secret("verification_token", "FEISHU_VERIFICATION_TOKEN"),
-            group_policy=_secret("FEISHU_GROUP_POLICY", "allowlist").lower(),
+            group_policy=_extra_or_env("group_policy", "FEISHU_GROUP_POLICY", "allowlist").lower(),
             allowed_group_users=frozenset(_id_set(_get_scoped_secret("FEISHU_ALLOWED_USERS", "").split(","))),
             bot_open_id=_secret("FEISHU_BOT_OPEN_ID"),
             bot_user_id=_secret("FEISHU_BOT_USER_ID"),
@@ -2210,7 +2359,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                     task.cancel()
                 ws_thread_loop.call_later(0.1, ws_thread_loop.stop)
 
-            ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            try:
+                ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            except RuntimeError:  # the answer to our CLOSE frame already ended the thread and closed its loop
+                logger.debug("[Feishu] Websocket thread loop already closed")
 
         ws_future = self._ws_future
         if ws_future is not None and link_stuck:
@@ -3480,6 +3632,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
 
     async def _dispatch_inbound_event(self, event: MessageEvent) -> None:
         """Apply Feishu-specific burst protection before entering the base adapter."""
+        if not self._should_batch_media_event(event):
+            await self._flush_media_before(event)
         if event.message_type == MessageType.TEXT and not event.is_command():
             await self._enqueue_text_event(event)
             return
@@ -3487,6 +3641,14 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             await self._enqueue_media_event(event)
             return
         await self._handle_message_with_guards(event)
+
+    async def _flush_media_before(self, event: MessageEvent) -> None:
+        """Hand over the photos and files still waiting for more of them: ``event`` was sent after them."""
+        prefix = f"{self._text_batch_key(event)}:media:"
+        for key in [key for key in self._pending_media_batches if key.startswith(prefix)]:
+            if (task := self._pending_media_batch_tasks.pop(key, None)) is not None:
+                task.cancel()
+            await self._flush_media_batch_now(key)
 
     # --- Media batching ---
     def _should_batch_media_event(self, event: MessageEvent) -> bool:
@@ -3824,6 +3986,10 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         message_id = str(getattr(message, "message_id", "") or "")
         logger.info("[Feishu] Received raw message type=%s message_id=%s", raw_type, message_id)
         normalized = self._normalize(raw_type, raw_content, getattr(message, "mentions", None))
+        if normalized.metadata.get("simplified"):
+            fetched = await self._fetch_parent_message(message_id)  # asks for the card as written
+            if fetched and fetched[1] and fetched[1].metadata.get("simplified") is False:
+                normalized = fetched[1]
         notices: list[str] = []
         media_urls, media_types = await self._download_feishu_message_resources(
             message_id=message_id, normalized=normalized, notices=notices,
@@ -3852,20 +4018,25 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     async def _download_feishu_message_resources(
         self, *, message_id: str, normalized: FeishuNormalizedMessage, notices: list[str],
     ) -> tuple[list[str], list[str]]:
-        """``notices`` gets a line per attachment skipped for its size."""
+        """``notices`` gets a line per attachment the agent will not see: skipped for its size, or a failed download."""
         media_urls: list[str] = []
         media_types: list[str] = []
 
         async def _collect(label: str, download: Awaitable[tuple[str, str]]) -> None:
+            label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
             try:
                 cached_path, media_type = await download
             except _ResourceTooLargeError as exc:
-                label = " ".join(label.split()).replace("@", "_")  # uploader's filename; core 1.0.0 doesn't escape "@"
-                notices.append(skipped_attachment_notice("Feishu", label, exc.size, exc.limit))
+                notices.append(
+                    skipped_attachment_notice("Feishu", label, exc.size, exc.limit) if exc.limit
+                    else f"Feishu attachment {label} could not be downloaded: it is over Feishu's own download limit for bots."
+                )
                 return
             if cached_path:
                 media_urls.append(cached_path)
                 media_types.append(media_type)
+            else:
+                notices.append(f"Feishu attachment {label} could not be downloaded, so its content is not available.")
 
         for image_key in normalized.image_keys:
             await _collect("image", self._download_feishu_image(message_id=message_id, image_key=image_key))
@@ -3965,6 +4136,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 response = GetMessageResourceResponse(json.loads(body.getvalue()))
             except ValueError:
                 response = GetMessageResourceResponse({"msg": f"HTTP {raw.status_code}"})
+            if response.code == _FEISHU_RESOURCE_TOO_LARGE_CODE:
+                raise _ResourceTooLargeError(ValueError(response.msg), 0, 0)
         response.raw = raw
         return response
 
@@ -4001,16 +4174,17 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return "", ""
         # audio/media uploads are sometimes only retrievable as type=file.
         request_types = [resource_type] + (["file"] if resource_type in {"audio", "media"} else [])
+        refusal = "empty answer"
         for request_type in request_types:
             try:
                 response = await self._fetch_message_resource(
                     message_id=message_id, file_key=file_key, resource_type=request_type,
                 )
                 if not response or not response.success():
+                    refusal = f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'request failed')}"
                     logger.debug(
-                        "[Feishu] Resource download failed for %s/%s via type=%s: %s %s",
-                        message_id, file_key, request_type,
-                        getattr(response, "code", "unknown"), getattr(response, "msg", "request failed"),
+                        "[Feishu] Resource download failed for %s/%s via type=%s: %s",
+                        message_id, file_key, request_type, refusal,
                     )
                     continue
                 raw_bytes = self._read_binary_response(response)
@@ -4047,6 +4221,9 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
                 raise
             except Exception:
                 logger.warning("[Feishu] Failed to cache message resource %s/%s", message_id, file_key, exc_info=True)
+                refusal = ""
+        if refusal:
+            logger.warning("[Feishu] Failed to download message resource %s/%s: %s", message_id, file_key, refusal)
         return "", ""
 
     # --- Static helpers — extension / media-type guessing ---
@@ -4314,7 +4491,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if normalized.text_content:
             return normalized.text_content
         placeholder = normalized.metadata.get("placeholder_text") if isinstance(normalized.metadata, dict) else None
-        return str(placeholder).strip() or None
+        return str(placeholder or "").strip() or None
 
     def _extract_text_from_raw_content(
         self, *, msg_type: str, raw_content: str, mentions: Optional[Sequence[Any]] = None,
@@ -4366,7 +4543,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             # default profile's value.
             # Empty FEISHU_ALLOWED_USERS is setup's pairing-mode default: forward DMs so the
             # pairing handshake can run (gateway auth fail-closes until approval).
-            if self._allow_all_dm or not self._allowed_group_users:
+            if self._allow_all_dm or not self._allowed_group_users or (sender_ids and "*" in self._allowed_group_users):
                 return None
             return None if sender_ids & self._allowed_group_users else "dm_policy_rejected"
         if not self._allow_group_message(getattr(sender, "sender_id", None), chat_id, is_bot=is_bot):
@@ -4420,13 +4597,17 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             return group_rule.require_mention
         return self._require_mention
 
+    def _group_access_rule(self, chat_id: str) -> Optional[FeishuGroupRule]:
+        rule = self._group_rules.get(chat_id) if chat_id else None
+        return rule if rule and rule.policy is not None else None
+
     def _allow_group_message(self, sender_id: Any, chat_id: str = "", *, is_bot: bool = False) -> bool:
         """Per-group policy gate for non-DM traffic."""
         sender_ids = {getattr(sender_id, "open_id", None), getattr(sender_id, "user_id", None)} - {None}
         if sender_ids and self._admins and (sender_ids & self._admins):
             return True
-        rule = self._group_rules.get(chat_id) if chat_id else None
-        if rule and rule.policy is not None:
+        rule = self._group_access_rule(chat_id)
+        if rule:
             policy, allowlist, blacklist = rule.policy, rule.allowlist, rule.blacklist
         else:
             policy, allowlist, blacklist = self._default_group_policy or self._group_policy, self._allowed_group_users, set()
@@ -4437,6 +4618,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if policy == "open" or is_bot:
             return True
         if policy == "allowlist":
+            if rule is None and "*" in allowlist:  # FEISHU_ALLOWED_USERS=*; a group's own list names people
+                return bool(sender_ids)
             return bool(sender_ids and (sender_ids & allowlist))
         if policy == "blacklist":
             return bool(sender_ids and not (sender_ids & blacklist))
@@ -4830,7 +5013,7 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
         if chat_id.startswith("feishu_user_id:"):
             receive_id, receive_id_type = chat_id.split(":", 1)[1], "user_id"
         else:
-            receive_id, receive_id_type = chat_id, "open_id" if chat_id.startswith("ou_") else "chat_id"
+            receive_id, receive_id_type = chat_id, {"ou_": "open_id", "on_": "union_id"}.get(chat_id[:3], "chat_id")
         body = self._build_create_message_body(
             receive_id=receive_id, msg_type=msg_type, content=payload, uuid_value=uuid_value,
         )
@@ -4860,10 +5043,11 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     def _response_error_result(
         self, response: Any, *, default_message: str, override_error: Optional[str] = None,
     ) -> SendResult:
-        if override_error:
-            return SendResult(success=False, error=override_error, raw_response=response)
         code = getattr(response, "code", "unknown")
         msg = getattr(response, "msg", default_message)
+        if override_error:
+            error = override_error if self._response_succeeded(response) else f"{override_error}: [{code}] {msg}"
+            return SendResult(success=False, error=error, raw_response=response)
         return SendResult(success=False, error=f"[{code}] {msg}", raw_response=response)
 
     def _finalize_send_result(self, response: Any, default_message: str) -> SendResult:
@@ -5223,7 +5407,8 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
     def _build_file_upload_body(*, file_type: str, file_name: str, file: Any, duration: int = 0) -> Any:
         if CreateFileRequestBody is None:
             return SimpleNamespace(file_type=file_type, file_name=file_name, file=file, duration=duration)
-        fields: dict[str, Any] = {"file_type": file_type, "file_name": file_name, "file": file}
+        # Named: SDK 1.7 sends a bare file object without a filename, which Feishu refuses for large files.
+        fields: dict[str, Any] = {"file_type": file_type, "file_name": file_name, "file": (file_name, file)}
         if duration > 0:
             fields["duration"] = duration
         return _sdk_build(CreateFileRequestBody, **fields)

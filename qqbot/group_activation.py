@@ -98,6 +98,18 @@ def strip_bot_mention(content: str, tag_ids: list[str]) -> str:
     return text if removed else re.sub(r"^@\S+\s*", "", text).strip()
 
 
+def name_mentions(content: str, payload: dict[str, Any]) -> str:
+    """``<@id>`` of a member QQ names in ``mentions`` becomes ``@name (<@id>)``; an unknown id stays as it is."""
+    mentions = payload.get("mentions")
+    names: dict[str, str] = {}
+    for entry in mentions if isinstance(mentions, list) else ():
+        if isinstance(entry, dict):
+            # Members choose their name, so it must not be able to look like a tag or a new line.
+            name = " ".join(re.sub(r"[<>@]", "", str(entry.get("member_nickname") or entry.get("username") or "")).split())
+            names.update({str(entry[key]): name for key in ("id", "member_openid") if name and entry.get(key)})
+    return _MENTION_TAG_RE.sub(lambda tag: f"@{names[tag[1]]} ({tag[0]})" if tag[1] in names else tag[0], content)
+
+
 def resolve_require_mention(
     group_openid: str, *, global_default: bool,
     per_group: Optional[dict[str, bool]] = None,

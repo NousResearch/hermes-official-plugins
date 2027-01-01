@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 from urllib.parse import quote
 
@@ -68,6 +69,20 @@ def location_text_content(payload: dict[str, Any]) -> str:
             marker_url += f"&name={quote(name, safe='')}"
         lines.append(f"Map: {marker_url}")
     return "\n".join(lines) or FALLBACK_LOCATION_TEXT
+
+
+def video_chat_text_content(payload: dict[str, Any]) -> str:
+    """Render a shared meeting (``video_chat``) as text. Never empty, or the adapter would drop the message."""
+    topic, number = (_WHITESPACE_RE.sub(" ", str(payload.get(key) or "")).strip() for key in ("topic", "meet_number"))
+    lines = [f"Video meeting: {topic}" if topic else "Video meeting"]
+    try:
+        start = datetime.fromtimestamp(int(payload["start_time"]) / 1000, timezone.utc)
+        lines.append(f"Start time: {start:%Y-%m-%d %H:%M} UTC")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    if number:
+        lines.append(f"Meeting number: {number}")
+    return "\n".join(lines)
 
 
 def _location_coordinate(payload: dict[str, Any], *keys: str) -> str:

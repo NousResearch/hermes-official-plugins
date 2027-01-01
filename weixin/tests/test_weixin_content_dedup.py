@@ -80,6 +80,35 @@ async def test_plain_text_with_new_message_id_is_still_deduplicated():
 
 
 @pytest.mark.asyncio
+async def test_the_same_text_or_command_sent_again_is_handled_but_its_copy_is_not():
+    """hermes-agent#36750, #29779: a repeat has its own creation time, a copy under a new message ID keeps the old one."""
+    adapter, delivered = _make_adapter(), []
+    adapter._poll_session = object()
+    adapter._is_dm_intake_allowed = lambda _sender_id: True
+    adapter._enqueue_text_event = delivered.append
+    adapter.handle_message = AsyncMock(side_effect=delivered.append)
+    for text in ("how is it going?", "/status"):
+        for message_id, created in (("first", 1000), ("copy", 1000), ("again", 61000), ("copy of again", 61000)):
+            await adapter._process_message({
+                "from_user_id": "wxid_user1", "message_id": f"{text} {message_id}", "create_time_ms": created,
+                "item_list": [{"type": weixin.ITEM_TEXT, "text_item": {"text": text}}]})
+    assert [event.message_id for event in delivered] == [
+        "how is it going? first", "how is it going? again", "/status first", "/status again"]
+
+
+@pytest.mark.asyncio
+async def test_a_message_with_only_unknown_item_types_is_logged_without_its_content(monkeypatch):
+    """hermes-agent#165214: a forwarded chat history left no trace at all."""
+    adapter, warnings = _make_adapter(), []
+    adapter._poll_session = object()
+    adapter._is_dm_intake_allowed = lambda _sender_id: True
+    monkeypatch.setattr(weixin.logger, "warning", lambda text, *args: warnings.append(text % args))
+    await adapter._process_message({
+        "from_user_id": "wxid_user1", "message_id": "m1", "item_list": [{"type": 9, "merged_item": {"text": "private"}}]})
+    assert len(warnings) == 1 and "item types: 9" in warnings[0] and "private" not in warnings[0]
+
+
+@pytest.mark.asyncio
 async def test_media_message_does_not_suppress_same_text_without_media(monkeypatch):
     adapter = _make_adapter()
     adapter._poll_session = object()

@@ -61,26 +61,27 @@ except ImportError:  # newer than our minimum core, whose check has nothing to w
     async def authorization_ready(adapter: Any) -> bool:
         return True
 from .constants import (
-    API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
-    CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
+    API_BASE, SANDBOX_API_BASE, TOKEN_URL, GATEWAY_URL_PATH, MEDIA_ORIGIN, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
+    CONNECT_TIMEOUT_SECONDS, OPEN_GATEWAY_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY, SLOW_PROBE_INTERVAL,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
-    TRANSPORT_HEARTBEAT_SECONDS,
+    MAX_DEAD_RESUMES, DEAD_RESUME_WINDOW_SECONDS,
+    TRANSPORT_HEARTBEAT_SECONDS, RETIRED_HTTP_CLIENT_SECONDS,
     DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE,
-    SLEEP_RESUME_THRESHOLD_SECONDS)
-from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
+    ROUTINE_SESSION_SECONDS, SLEEP_RESUME_THRESHOLD_SECONDS)
+from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error, use_sandbox
 from .chunked_upload import (
     ChunkedUploader, UploadDailyLimitExceededError, UploadFileTooLargeError)
 from .group_activation import (
     GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE, bot_mention_ids, config_flag,
-    detect_mentioned, has_mention_tag, history_limit, per_group_require_mention, resolve_require_mention,
+    detect_mentioned, has_mention_tag, history_limit, name_mentions, per_group_require_mention, resolve_require_mention,
     strip_bot_mention)
 from .group_context import GroupContextBuffer, summarize_attachments
 from .keyboards import (
     ApprovalRequest, InlineKeyboard, InteractionEvent, approval_button_request_id, build_approval_keyboard,
     build_update_prompt_keyboard, parse_approval_button_data, parse_interaction_event,
     parse_update_prompt_button_data)
-from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret
+from gateway.platforms._shared import get_scoped_secret as _resolve_qq_secret, request_never_left
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,7 @@ async def _apply_ws_no_proxy(req: aiohttp.ClientRequest, handler: aiohttp.Client
 
 
 _VOICE_EXTENSIONS = (".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".speex", ".flac")
+_IMAGE_FILE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 _STT_PROVIDER_BASE_URLS = {
     "zai": "https://open.bigmodel.cn/api/coding/paas/v4",
     # Aliases that target direct REST APIs not modeled as first-class providers in PROVIDER_REGISTRY. Used
@@ -234,6 +236,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         extra = config.extra or {}
         self._app_id = str(extra.get("app_id") or _resolve_qq_secret("QQ_APP_ID", "")).strip()
         self._client_secret = str(extra.get("client_secret") or _resolve_qq_secret("QQ_CLIENT_SECRET", "")).strip()
+        self._api_base = SANDBOX_API_BASE if use_sandbox() else API_BASE
         self._markdown_support = bool(extra.get("markdown_support", True))
         self._at_sender = str(extra.get("at_sender", False)).strip().lower() in {"true", "1", "yes", "on"}
         self._dm_policy = str(extra.get("dm_policy", "pairing")).strip().lower()
@@ -243,6 +246,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # Mention mode replies only when @-ed. Always mode needs the QQ console
         # permission that actually delivers GROUP_MESSAGE_CREATE.
         self._group_require_mention = config_flag(extra.get("group_require_mention"), True)
+        self._blocked_groups_logged: set[str] = set()
         self._group_mode_overrides = per_group_require_mention(extra.get("groups"))
         self._group_mode_runtime_overrides: dict[str, bool] = {}
         self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
@@ -252,6 +256,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._session: Optional[aiohttp.ClientSession] = None
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._http_client: Optional[httpx.AsyncClient] = None
+        self._retired_http_clients: list[tuple[float, httpx.AsyncClient]] = []  # (replaced at, client)
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
@@ -342,13 +347,16 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         logger.info("[%s] Disconnected", self._log_tag)
 
     async def _close_ws(self) -> None:
-        """Close the WebSocket + its aiohttp session (keeps _http_client alive)."""
-        if self._ws and not self._ws.closed:
-            await self._ws.close()
-        self._ws = None
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        """Close the WebSocket + its aiohttp session (keeps _http_client alive). Both are let go first, so a
+        close that is cut off by a timeout is not repeated by the next attempt."""
+        ws, session = self._ws, self._session
+        self._ws = self._session = None
+        try:
+            if ws and not ws.closed:
+                await ws.close()
+        finally:
+            if session and not session.closed:
+                await session.close()
 
     async def _cleanup(self) -> None:
         """Close WebSocket, HTTP session, and client; fail pending futures."""
@@ -356,7 +364,20 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._http_client:
             await self._http_client.aclose()
             self._http_client = None
+        await self._close_retired_http_clients(0)
         self._fail_pending("Disconnected")
+
+    def _replace_http_client(self) -> None:
+        """Start the next reconnect with a new client: one with a broken connection pool fails every request."""
+        if self._http_client:
+            self._retired_http_clients.append((time.monotonic(), self._http_client))
+            self._http_client = platform_http_client()
+
+    async def _close_retired_http_clients(self, older_than: float) -> None:
+        cutoff = time.monotonic() - older_than
+        while self._retired_http_clients and self._retired_http_clients[0][0] <= cutoff:
+            with contextlib.suppress(Exception):
+                await self._retired_http_clients.pop(0)[1].aclose()
 
     # ── Token management ──
 
@@ -394,7 +415,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _get_gateway_url(self) -> str:
         token = await self._ensure_token()
         data = await self._fetch_json("gateway URL", lambda: self._http_client.get(
-            f"{API_BASE}{GATEWAY_URL_PATH}",
+            f"{self._api_base}{GATEWAY_URL_PATH}",
             headers={"Authorization": f"QQBot {token}", "User-Agent": build_user_agent()},
             timeout=DEFAULT_API_TIMEOUT))
         url = data.get("url")
@@ -419,6 +440,25 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             gateway_url, headers={"User-Agent": build_user_agent()}, timeout=CONNECT_TIMEOUT_SECONDS,
             proxy=_ws_proxy(), heartbeat=TRANSPORT_HEARTBEAT_SECONDS)
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
+
+    _resume_unproven = False  # resumed on this connection, nothing delivered since
+    _dead_resumes = 0
+    _last_dead_resume_at = 0.0  # monotonic
+
+    def _drop_dead_session(self) -> None:
+        """After a dropped connection: forget a session that only ever resumes and drops again (#22179).
+        A session with missed messages delivers them on Resume, so nothing waiting is lost here."""
+        if not self._resume_unproven:
+            return
+        self._resume_unproven = False
+        now = time.monotonic()
+        recent = now - self._last_dead_resume_at < DEAD_RESUME_WINDOW_SECONDS
+        self._dead_resumes = self._dead_resumes + 1 if recent else 1
+        self._last_dead_resume_at = now
+        if self._dead_resumes >= MAX_DEAD_RESUMES:
+            logger.warning("[%s] Session dropped after each of %d resumes, logging in afresh", self._log_tag, self._dead_resumes)
+            self._session_id = self._last_seq = None
+            self._dead_resumes = 0
 
     async def _listen_loop(self) -> None:
         """Read WebSocket events and reconnect on errors. Close codes: 4004 → refresh
@@ -467,7 +507,11 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 if not self._running:
                     return
                 code = exc.code
-                logger.warning("[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
+                duration = time.monotonic() - connect_time
+                # QQ ends every session after about an hour with 4009 and expects a Resume: nothing is wrong.
+                routine = code == 4009 and duration >= ROUTINE_SESSION_SECONDS
+                logger.log(logging.INFO if routine else logging.WARNING,
+                           "[%s] WebSocket closed: code=%s reason=%s", self._log_tag, code, exc.reason)
 
                 desc = self._FATAL_CLOSE_CODES.get(code)
                 if desc:
@@ -478,7 +522,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     return
 
                 # Quick disconnect detection (permission issues, misconfiguration)
-                duration = time.monotonic() - connect_time
                 if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
                     quick_disconnect_count += 1
                     logger.info(
@@ -517,6 +560,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     self._session_id = None
                     self._last_seq = None
 
+                self._drop_dead_session()
                 await reconnect()
 
             except Exception as exc:
@@ -528,6 +572,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")
 
+                self._drop_dead_session()
                 await reconnect()
 
     async def _reconnect(self, backoff_idx: int) -> bool:
@@ -543,14 +588,18 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         self._heartbeat_interval = 30.0  # reset until Hello
         self._last_ack_at = None
+        await self._close_retired_http_clients(RETIRED_HTTP_CLIENT_SECONDS)
         try:
-            await self._open_gateway_ws()
+            await asyncio.wait_for(self._open_gateway_ws(), OPEN_GATEWAY_TIMEOUT_SECONDS)
             self._mark_connected()
             logger.info("[%s] Reconnected", self._log_tag)
             return True
+        except TimeoutError:
+            logger.warning("[%s] Reconnect failed: timed out (limit %.0fs)", self._log_tag, OPEN_GATEWAY_TIMEOUT_SECONDS)
         except Exception as exc:
             logger.warning("[%s] Reconnect failed: %s", self._log_tag, describe_connect_proxy_error(exc, _ws_proxy()) or exc)
-            return False
+        self._replace_http_client()
+        return False
 
     async def _read_events(self) -> None:
         if not self._ws:
@@ -654,14 +703,17 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._session_id = None
             self._last_seq = None
 
-    @staticmethod
-    def _create_task(coro):
-        """Schedule a coroutine; returns None (no error) when no loop is running
+    def _create_task(self, coro):
+        """Schedule a coroutine and hold it until it is done: the loop keeps only a weak reference, so an
+        unreferenced one can vanish halfway. Returns None (no error) when no loop is running
         (tests call _dispatch_payload synchronously)."""
         try:
-            return asyncio.get_running_loop().create_task(coro)
+            task = asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
             return None
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _close_ws_soon(self) -> None:
         """Close the WS so _read_events raises and _listen_loop reconnects (with Resume)."""
@@ -681,7 +733,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             logger.debug(
                 "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
                 self._log_tag, interval_ms, self._heartbeat_interval)
-            resume = self._session_id and self._last_seq is not None
+            resume = self._resume_unproven = bool(self._session_id and self._last_seq is not None)
             self._create_task(self._send_resume() if resume else self._send_identify())
         elif op == 0 and t:  # Dispatch
             if t == "READY":
@@ -691,7 +743,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
             elif t in self._INBOUND_HANDLERS:
-                asyncio.create_task(self._on_message(t, d))
+                self._resume_unproven, self._dead_resumes = False, 0
+                self._create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
                 self._create_task(self._on_interaction(d))
             else:
@@ -857,7 +910,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def _acknowledge_interaction(self, interaction_id: str, code: int = 0) -> None:
         """ACK a button interaction via ``PUT /interactions/{id}`` (code 0 = success)."""
         resp = await self._require_http_client().put(
-            f"{API_BASE}/interactions/{interaction_id}",
+            f"{self._api_base}/interactions/{interaction_id}",
             headers=await self._auth_headers(), json={"code": code}, timeout=DEFAULT_API_TIMEOUT)
         if resp.status_code >= 400:
             raise RuntimeError(f"Interaction ACK failed [{resp.status_code}]: {resp.text[:200]}")
@@ -883,7 +936,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             parsed["user_id"] = parts[5]
         return parsed
 
-    def _is_authorized_interaction_for_session(self, event: InteractionEvent, session_key: str) -> bool:
+    def _is_authorized_interaction_for_session(
+        self,
+        event: InteractionEvent,
+        session_key: str,
+        *,
+        allow_shared_group: bool = False,
+    ) -> bool:
         """Authorize approval/update interactions against session + operator."""
         parsed = self._parse_gateway_session_key(session_key)
         operator = str(event.operator_openid or "").strip()
@@ -900,7 +959,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if not event_chat or event_chat != chat_id:
                 return False
             session_user = str(parsed.get("user_id", "")).strip()
-            return bool(session_user) and operator == session_user
+            if session_user:
+                return operator == session_user
+            # Shared group/guild sessions have a 5-segment key (no :user_id): the clicker must be someone who may
+            # use the bot in this group, as for a typed /approve. The buttons themselves are open to every member.
+            return (allow_shared_group and self._is_group_allowed(chat_id, operator)
+                    and self._is_sender_authorized(operator, "group", chat_id) is True)
         return False
 
     def _update_prompt_session_key(self, event: InteractionEvent, chat: str) -> str:
@@ -968,7 +1032,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if choice is None:
                 logger.warning("[%s] Unknown approval decision %r (session=%s)", self._log_tag, decision, session_key)
                 return
-            if not self._is_authorized_interaction_for_session(event, session_key):
+            await authorization_ready(self)
+            if not self._is_authorized_interaction_for_session(event, session_key, allow_shared_group=True):
                 logger.warning(
                     "[%s] Rejected unauthorized approval click for session %s (operator=%s)",
                     self._log_tag, session_key, event.operator_openid)
@@ -1052,7 +1117,14 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         """
         group_openid = str(d.get("group_openid", ""))
         member = str(author.get("member_openid", ""))
-        if not group_openid or not self._is_group_allowed(group_openid, member):
+        if not group_openid:
+            return
+        if not self._is_group_allowed(group_openid, member):
+            if group_openid not in self._blocked_groups_logged and len(self._blocked_groups_logged) < 500:
+                self._blocked_groups_logged.add(group_openid)
+                logger.warning(
+                    "[%s] Ignoring all messages in group %s: group_policy is %r and does not admit it. Allow it with "
+                    "group_policy: allowlist and group_allow_from", self._log_tag, group_openid, self._group_policy)
             return
         # Full-push mode delivers other bots' messages, and this bot's own replies, as
         # GROUP_MESSAGE_CREATE. A bot author must never start a turn or join the context.
@@ -1073,7 +1145,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._requires_mention(group_openid) and not mentioned:
             if authorized:
                 self._group_context.record(
-                    group_openid, sender=member, text=content, msg_id=msg_id,
+                    group_openid, sender=member, text=name_mentions(content, d), msg_id=msg_id,
                     attachment_tag=summarize_attachments(d.get("attachments")))
             logger.debug(
                 "[%s] Group %s: non-mention message %s (event=%s)",
@@ -1082,6 +1154,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_context.discard(group_openid, msg_id)  # its gated full-event copy
         text = (self._strip_at_mention(content, self._app_id, d, self._own_group_openids.get(group_openid, ""))
                 if mentioned else content)
+        if not text.startswith("/"):  # a command reads its arguments itself
+            text = name_mentions(text, d)
         # A slash command is answered by core without a model turn, so buffered lines
         # would be dropped with it. Keep them for the next @ that starts a turn.
         pending = self._group_context.drain(group_openid) if authorized and not text.startswith("/") else []
@@ -1214,7 +1288,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         event = MessageEvent(
             source=self.build_source(chat_id=chat_id,** source_kwargs), text=text,
             channel_context=context or None,
-            message_type=self._detect_message_type(image_urls, image_media_types), raw_message=d,
+            message_type=self._detect_message_type(image_urls, image_media_types, has_voice=bool(voice_transcripts)),
+            raw_message=d,
             message_id=msg_id, media_urls=image_urls, media_types=image_media_types,
             timestamp=self._parse_qq_timestamp(timestamp),
         )
@@ -1266,9 +1341,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # ── Attachment processing ──
 
     @staticmethod
-    def _detect_message_type(media_urls: list, media_types: list):
+    def _detect_message_type(media_urls: list, media_types: list, has_voice: bool = False):
+        """``has_voice``: a voice note arrives here as its transcript in the text, not as media."""
         if not media_urls:
-            return MessageType.TEXT
+            return MessageType.VOICE if has_voice else MessageType.TEXT
         if not media_types:
             return MessageType.PHOTO
         first_type = media_types[0].lower()
@@ -1316,9 +1392,15 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                     voice_transcripts.append("[Voice] [语音识别失败]")
                 continue
 
+            cached_path = None
+            if ct in {"", "file"} and (guessed := mimetypes.guess_type(filename)[0]) in _IMAGE_FILE_TYPES:
+                # A picture sent as a file. One that is not really a picture is fetched as a file below.
+                with contextlib.suppress(Exception):
+                    if cached_path := await self._download_and_cache(url, guessed, filename):
+                        ct = guessed
             is_image = ct.startswith("image/")
             try:
-                cached_path = await self._download_and_cache(url, ct, filename)
+                cached_path = cached_path or await self._download_and_cache(url, ct, filename)
             except Exception as exc:
                 logger.debug("[%s] Failed to cache %s: %s", self._log_tag, "image" if is_image else "attachment", exc)
                 continue
@@ -1738,7 +1820,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         client = self._require_http_client()
         headers = await self._auth_headers()
         try:
-            resp = await client.request(method, f"{API_BASE}{path}", headers=headers, json=body, timeout=timeout)
+            resp = await client.request(method, f"{self._api_base}{path}", headers=headers, json=body, timeout=timeout)
             data = resp.json() if resp.content else {}  # DELETE (message recall) succeeds with an empty body
             if resp.status_code >= 400:
                 payload = data if isinstance(data, dict) else {}
@@ -1861,20 +1943,29 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # Permanent HTTP status codes (explicitly excluding 400, which is classified strictly
     # by structured QQ error codes below so retryable 400 responses like 22009 still retry).
     _PERMANENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({401, 403, 404})
+    # QQ refuses the message being replied to (too old, answered too often, not of this chat). The
+    # answer itself is fine and goes out as a normal message (hermes-agent#43467, #99144).
+    _REPLY_REFUSED_CODES: frozenset[int] = frozenset({
+        304026, 304027,  # guild: reply msg_id wrong / expired
+        304046,    # seen for an expired reply in groups
+        304103, 40034005, 40034036,  # reply msg_id expired
+        40034024,  # msg_id invalid or not of this chat (#821)
+        40034031,  # msg_id may not be replied to
+        40034128,  # reply window or reply count exceeded
+    })
     # Structured QQ Bot OpenAPI v2 error codes (``err_code`` / ``code``) whose failure is
     # permanent for this request (unlike generic HTTP 400 or rate-limit code 22009).
-    _FINAL_QQ_ERROR_CODES: frozenset[int] = frozenset({
-        40034005,  # passive reply msg_id expired
+    _FINAL_QQ_ERROR_CODES: frozenset[int] = _REPLY_REFUSED_CODES | frozenset({
         40054005,  # duplicate (msg_id, msg_seq) deduplicated
         40034102,  # proactive message permission denied
         11251,     # missing API permission
         11253,     # missing proactive/send permission
         # From QQ's send-message error table (v2_users_user_openid_messages.post): a retry or the
         # plain-text fallback resends the same msg_id / target, so these cannot succeed either.
-        304103,    # passive reply msg_id expired
-        40034024,  # msg_id invalid or not this bot's (#821)
+        40034035,  # proactive message: the user has not allowed them
         40034105,  # proactive message: no permission
-        40034128,  # passive reply window or reply count exceeded
+        40034122,  # recall message quota used up
+        40034145, 40034146,  # proactive messages: daily limit of the user / group
         40054004,  # no friend relationship
         40054013,  # user refuses the bot's messages
     })
@@ -1886,6 +1977,19 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     @classmethod
     def _is_permanent_qq_api_error(cls, exc: QQBotAPIError) -> bool:
         return exc.status_code in cls._PERMANENT_HTTP_STATUS_CODES or cls._is_final_qq_error_code(exc.error_codes)
+
+    def _reply_refused(self, exc: Exception, chat_id: str, reply_to: Optional[str]) -> bool:
+        """True when QQ refused only the message being replied to, so nothing was delivered."""
+        if not reply_to or not isinstance(exc, QQBotAPIError) or not self._REPLY_REFUSED_CODES.intersection(exc.error_codes):
+            return False
+        logger.warning("[%s] QQ no longer accepts a reply to this message, sending a normal one: chat=%s reply_to=%s: %s",
+                       self._log_tag, chat_id, reply_to[:24], exc)
+        return True
+
+    @staticmethod
+    def _may_have_arrived(exc: Exception) -> bool:
+        """False only when QQ refused the message or the request never reached it."""
+        return exc.status_code >= 500 if isinstance(exc, QQBotAPIError) else not request_never_left(exc)
 
     @staticmethod
     def _qq_api_error_raw(exc: QQBotAPIError) -> dict[str, Optional[int]]:
@@ -1900,6 +2004,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         raw = getattr(result, "raw_response", None)
         if not isinstance(raw, dict):
             return False
+        if raw.get("may_have_arrived"):
+            return True
         status_code = _parse_int_code(raw.get("status_code"))
         if status_code in self._PERMANENT_HTTP_STATUS_CODES:
             return True
@@ -1918,11 +2024,23 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         sender = self._text_sender(self._guess_chat_type(chat_id))
         if sender is None:
             return SendResult(success=False, error=f"Unknown chat type for {chat_id}")
+        reply_refused = uncertain = False
         for attempt in range(3):
             try:
-                return await sender(chat_id, content, reply_to)
+                try:
+                    return await sender(chat_id, content, None if reply_refused else reply_to)
+                except QQBotAPIError as exc:
+                    # After an attempt that may have arrived, "too many replies" can mean just that.
+                    if reply_refused or uncertain or not self._reply_refused(exc, chat_id, reply_to):
+                        raise
+                    reply_refused = True
+                    return await sender(chat_id, content, None)
             except Exception as exc:
                 last_exc = exc
+                uncertain = self._may_have_arrived(exc) or uncertain
+                if reply_refused and uncertain:  # QQ drops a repeated reply, but not a repeated normal message
+                    return SendResult(success=False, error=str(exc) or type(exc).__name__, retryable=False,
+                                      raw_response={"may_have_arrived": True})
                 if isinstance(exc, QQBotAPIError):
                     if self._is_permanent_qq_api_error(exc):
                         # Which chat / msg_id failed for good, so a permanent rejection is diagnosable (#821).
@@ -1942,9 +2060,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         logger.error("[%s] Send failed: %s", self._log_tag, error_msg)
         if isinstance(last_exc, QQBotAPIError):
             retryable = not self._is_permanent_qq_api_error(last_exc)
-            return SendResult(
-                success=False, error=error_msg, retryable=retryable, raw_response=self._qq_api_error_raw(last_exc)
-            )
+            raw: dict[str, Any] = self._qq_api_error_raw(last_exc)
+            if self._is_final_qq_error_code(last_exc.error_codes) and not uncertain:
+                raw["permanent"] = True  # else Hermes sends it again after 30 seconds and 2 minutes
+            return SendResult(success=False, error=error_msg, retryable=retryable, raw_response=raw)
         retryable = not any(k in error_msg.lower() for k in self._PERMANENT_SEND_ERRORS)
         return SendResult(success=False, error=error_msg, retryable=retryable)
 
@@ -2048,7 +2167,12 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 success=False, error=f"Inline keyboards not supported for chat_type {chat_type!r}", retryable=False)
         truncated = self.format_message(content)[: self.MAX_MESSAGE_LENGTH]
         try:
-            return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
+            try:
+                return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
+            except QQBotAPIError as exc:
+                if not self._reply_refused(exc, chat_id, reply_to):
+                    raise
+                return await sender(chat_id, truncated, None, keyboard=keyboard)
         except Exception as exc:
             logger.error("[%s] send_with_keyboard failed: %s", self._log_tag, exc)
             return SendResult(success=False, error=str(exc) or type(exc).__name__)
@@ -2183,7 +2307,13 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 body["content"] = caption[: self.MAX_MESSAGE_LENGTH]
             if reply_to:
                 body["msg_id"] = reply_to
-            return await self._post_message(self._messages_path(chat_type, chat_id), body)
+            path = self._messages_path(chat_type, chat_id)
+            try:
+                return await self._post_message(path, body)
+            except QQBotAPIError as exc:
+                if not self._reply_refused(exc, chat_id, body.pop("msg_id", None)):
+                    raise
+                return await self._post_message(path, body)
         except UploadDailyLimitExceededError as exc:
             # Non-retryable quota hit; give the model actionable text.
             logger.warning("[%s] Daily upload limit exceeded for %s (%s)", self._log_tag, exc.file_name, exc.file_size_human)

@@ -32,6 +32,7 @@ def call_with_fresh_token(client: Any, call: Callable[..., Any], *args: Any) -> 
         # An upload call replaces the body with a stream that is now used up.
         args[0].body = body
         for value in getattr(body, "__dict__", {}).values():
-            if isinstance(value, io.IOBase):
-                value.seek(0)
+            stream = value[-1] if isinstance(value, tuple) else value  # a file goes up as (name, stream)
+            if isinstance(stream, io.IOBase):
+                stream.seek(0)
     return call(*args)

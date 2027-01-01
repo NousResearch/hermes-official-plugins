@@ -10,6 +10,7 @@ import pytest
 
 from feishu_helpers import make_message, make_sender
 from feishu_plugin.adapter import FeishuAdapter
+from feishu_plugin.cards.authz import is_operator_authorized
 from gateway.config import PlatformConfig
 
 
@@ -82,6 +83,28 @@ def test_group_override_inherits_access_policy(monkeypatch):
 
     assert adapter._admit(make_sender(open_id="ou_allowed"), message) is None
     assert adapter._admit(make_sender(open_id="ou_other"), message) == "group_policy_rejected"
+
+
+def test_group_override_inherits_global_wildcard(monkeypatch):
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "*")
+    adapter = _adapter(
+        monkeypatch,
+        default_group_policy="allowlist",
+        group_rules={"oc_group": {"mention_all_triggers": False}},
+    )
+
+    assert adapter._admit(make_sender(), _broadcast(direct_mention=True)) is None
+
+
+def test_group_override_keeps_global_card_operator_authorization(monkeypatch):
+    monkeypatch.setenv("FEISHU_ALLOWED_USERS", "on_operator")
+    adapter = _adapter(
+        monkeypatch,
+        default_group_policy="allowlist",
+        group_rules={"oc_group": {"mention_all_triggers": False}},
+    )
+
+    assert is_operator_authorized(adapter, "ou_operator", union_id="on_operator", chat_id="oc_group")
 
 
 @pytest.mark.asyncio

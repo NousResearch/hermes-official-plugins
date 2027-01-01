@@ -11,6 +11,7 @@ import dataclasses
 import importlib
 import importlib.machinery
 import logging
+import re
 from typing import Any
 
 from gateway.platforms._shared import config_connected_extra, env_is_connected
@@ -141,13 +142,21 @@ _PLATFORM_HINT = (
 )
 
 
+# The OpenID of a person or a group; the REST sender finds out which one it is.
+_OPENID_RE = re.compile(r"\s*([0-9A-Fa-f]{32})\s*")
+
+
 def _send_target_kwargs(supported: set) -> dict[str, Any]:
     """send_message wiring: text and media go through ``standalone_send`` (REST, no live gateway needed).
     ``gateway.platforms.send_targets`` is core's send-contract module for platform plugins."""
     if "standalone_send" not in supported:
         return {}
-    from gateway.platforms.send_targets import StandaloneSendPolicy
-    return {"standalone_send": StandaloneSendPolicy(label="QQ Bot", media=True, captionable=True, text_direct=True)}
+    from gateway.platforms.send_targets import StandaloneSendPolicy, regex_groups_parser
+    kwargs: dict[str, Any] = {
+        "standalone_send": StandaloneSendPolicy(label="QQ Bot", media=True, captionable=True, text_direct=True)}
+    if "target_ref_syntax_fn" in supported:
+        kwargs["target_ref_syntax_fn"] = regex_groups_parser(_OPENID_RE, thread_group=False)
+    return kwargs
 
 
 # PlatformEntry fields newer than some cores this plugin may load on (PlatformEntry raises TypeError on

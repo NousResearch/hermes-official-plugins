@@ -88,6 +88,19 @@ class TestConfigEnvOverrides(unittest.TestCase):
 
 class TestFeishuMessageNormalization(unittest.TestCase):
 
+    def test_a_shared_meeting_reaches_the_agent(self):
+        from feishu_plugin.adapter import normalize_feishu_message
+
+        # Feishu documents topic and start_time; meet_number is in real messages. All of them can be missing.
+        for payload, text in (
+            ({"topic": "Weekly sync", "start_time": "1623124523829", "meet_number": "123456789"},
+             "Video meeting: Weekly sync\nStart time: 2021-06-08 03:55 UTC\nMeeting number: 123456789"),
+            ({"topic": "Weekly sync", "start_time": "soon"}, "Video meeting: Weekly sync"),
+            ({}, "Video meeting"),
+        ):
+            normalized = normalize_feishu_message(message_type="video_chat", raw_content=json.dumps(payload))
+            self.assertEqual(normalized.text_content, text)
+
     def test_normalize_interactive_card_preserves_title_body_and_actions(self):
         from feishu_plugin.adapter import normalize_feishu_message
 
@@ -476,6 +489,23 @@ class TestFeishuAdapterMessaging(unittest.TestCase):
             captured["calls"][1].request_body.content,
             json.dumps({"text": "可以用 粗体 和 斜体。"}, ensure_ascii=False),
         )
+
+
+class TestReceiveIdType(unittest.TestCase):
+    @_clean_env()
+    def test_each_kind_of_recipient_id_is_sent_under_its_own_type(self):
+        from gateway.config import PlatformConfig
+        from feishu_plugin.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        adapter._client = Mock()
+        create = AsyncMock(return_value=SimpleNamespace(
+            success=lambda: True, data=SimpleNamespace(message_id="om_1")))
+        with patch.object(adapter, "_run_blocking", create), \
+                patch.object(adapter, "_build_create_message_request", side_effect=lambda kind, body: kind):
+            for chat_id in ("oc_chat", "ou_person", "on_person", "feishu_user_id:u1"):
+                self.assertTrue(asyncio.run(adapter.send(chat_id, "hi")).success)
+        self.assertEqual([call.args[1] for call in create.await_args_list], ["chat_id", "open_id", "union_id", "user_id"])
 
 
 class TestDeleteMessage(unittest.TestCase):

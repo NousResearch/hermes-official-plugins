@@ -177,6 +177,31 @@ async def test_quick_disconnect_counter_resets_after_stable_connection(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("seconds, code, level", [
+    (3700.0, 4009, "INFO"), (60.0, 4009, "WARNING"), (3700.0, 4005, "WARNING"),
+], ids=["hourly session end", "every minute", "other code"])
+async def test_only_the_hourly_session_end_is_not_a_warning(monkeypatch, caplog, seconds, code, level):
+    adapter = _make_adapter()
+    mono_now = [100.0]
+    monkeypatch.setattr(qa.time, "monotonic", lambda: mono_now[0])
+
+    async def fake_read() -> None:
+        mono_now[0] += seconds
+        raise QQCloseError(code, "Session timed out")
+
+    async def one_reconnect(_backoff_idx: int) -> bool:
+        adapter._running = False
+        return True
+
+    monkeypatch.setattr(adapter, "_read_events", fake_read)
+    monkeypatch.setattr(adapter, "_reconnect", one_reconnect)
+    adapter._running = True
+    with caplog.at_level("INFO"):
+        await asyncio.wait_for(adapter._listen_loop(), timeout=10)
+    assert [r.levelname for r in caplog.records if "WebSocket closed" in r.getMessage()] == [level]
+
+
+@pytest.mark.asyncio
 async def test_fatal_close_code_notifies_gateway_non_retryable(monkeypatch, tmp_path):
     """Documented unrecoverable QQ close codes always report retryable=False and notify
     the gateway (even when quick_disconnect_count is already at MAX - 1)."""

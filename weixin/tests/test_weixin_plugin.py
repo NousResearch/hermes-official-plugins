@@ -44,6 +44,17 @@ class TestWeixinFormatting:
         assert adapter.format_message(content) == content.strip()
 
 
+    @pytest.mark.parametrize("line", [
+        "Read " + "the notes " * 11 + "in [the release notes of this version](https://example.com/a) today",
+        "- " + " ".join(f"knowledge-base-detail-{index}" for index in range(18)),
+        "10. " + " ".join(f"knowledge-base-detail-{index}" for index in range(18)),
+        "这个 Hermes 插件会把 WeChat 消息转发给 agent 处理，" * 5,
+        "Run " + "this and " * 13 + "then `git log --oneline --all --graph` once",
+    ], ids=["link", "bullet", "numbered", "chinese", "inline-code"])
+    def test_format_message_leaves_wrapping_to_the_phone_where_a_newline_breaks_the_text(self, line):
+        assert len(line) > weixin.WEIXIN_COPY_LINE_WIDTH
+        assert _make_adapter().format_message(line) == line
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("split_per_line", [False, True])
     async def test_send_preserves_trailing_whitespace_inside_fenced_code(self, split_per_line):
@@ -93,6 +104,17 @@ class TestWeixinChunking:
 
         assert chunks == ["今天结论：\n- 留存下降 3%\n- 转化上涨 8%\n- 主要问题在首日激活"]
 
+
+    @pytest.mark.parametrize("content, messages", [
+        ("Model switched to `mimo-v2.5-pro`\nProvider: xiaomi\nContext: 200,000 tokens\nMax output: 8,192 tokens\n"
+         "Capabilities: reasoning, tools\nSaved to session", 1),
+        ("模型已切换\n提供商：小米\n上下文：200,000\n最大输出：8,192", 1),
+        ("hey are you there\njust checking\ncall me when free", 3),
+        ("meeting moved: 3pm\nok sounds good\nsee you there", 3),
+        ("你吃饭了吗\n还没呢\n一起？", 3),
+    ], ids=["model switch", "chinese labels", "chat", "chat with one label", "chinese chat"])
+    def test_split_text_keeps_a_list_of_labels_in_one_message(self, content, messages):
+        assert len(_make_adapter()._split_text(content)) == messages
 
     def test_split_text_keeps_complete_code_block_together_when_possible(self):
         adapter = _make_adapter()
@@ -240,6 +262,12 @@ class TestWeixinSendMessageIntegration:
         assert _parse_target_ref("weixin", "wxid_test123") == ("wxid_test123", None, True)
         assert _parse_target_ref("weixin", "filehelper") == ("filehelper", None, True)
         assert _parse_target_ref("weixin", "group@chatroom") == ("group@chatroom", None, True)
+        # The form every private chat has since the QR login.
+        assert _parse_target_ref("weixin", " oExample_012-abc@im.wechat ") == ("oExample_012-abc@im.wechat", None, True)
+
+    @pytest.mark.parametrize("target", ["@im.wechat", "user@im.wechat.evil", "user@example.com", "a b@im.wechat"])
+    def test_parse_target_ref_leaves_other_text_to_the_directory(self, target):
+        assert _parse_target_ref("weixin", target) == (None, None, False)
 
 
 class TestWeixinChunkDelivery:
@@ -933,7 +961,7 @@ class TestWeixinApiTimeout:
                 timeout_ms=1,
             )
         )
-        assert result == {"ret": 0, "msgs": [], "get_updates_buf": "buf-123"}
+        assert result == {"ret": 0, "msgs": [], "get_updates_buf": "buf-123", "timed_out": True}
 
 
 class TestWeixinPollLoopSyncBuf:
@@ -972,6 +1000,81 @@ class TestWeixinPollLoopSyncBuf:
         saves, loop_thread = self._run_polls(monkeypatch, ["buf-1"])
         assert [buf for buf, _ in saves] == ["buf-1"]
         assert all(thread != loop_thread for _, thread in saves)
+
+    @pytest.mark.asyncio
+    async def test_a_picture_is_handled_before_the_text_sent_after_it(self, monkeypatch):
+        """Only the same person's ordinary messages wait: a command, another person and a stuck download do not."""
+        adapter, done, download = _make_adapter(), [], asyncio.Event()
+
+        async def _process(message):
+            if message["message_id"] == "picture":
+                await download.wait()
+            done.append(message["message_id"])
+
+        def deliver(message_id, item, sender="wxid_a"):
+            message = {"from_user_id": sender, "message_id": message_id, "item_list": [item]}
+            return asyncio.create_task(adapter._process_message_safe(message))
+
+        def text(body):
+            return {"type": weixin.ITEM_TEXT, "text_item": {"text": body}}
+
+        monkeypatch.setattr(adapter, "_process_message", _process)
+        tasks = [deliver("picture", {"type": weixin.ITEM_IMAGE}), deliver("caption", text("what is this?")),
+                 deliver("stop", text("/stop")), deliver("other", text("hi"), sender="wxid_b")]
+        await asyncio.gather(*tasks[2:])
+        assert done == ["stop", "other"]
+        download.set()
+        await asyncio.gather(*tasks)
+        assert done == ["stop", "other", "picture", "caption"]
+
+        download.clear()
+        monkeypatch.setattr(weixin, "INBOUND_ORDER_WAIT_SECONDS", 0.01)
+        stuck = deliver("picture", {"type": weixin.ITEM_IMAGE})
+        await deliver("later", text("hello?"))
+        assert done[-1] == "later"
+        download.set()
+        await stuck
+
+    @pytest.mark.asyncio
+    async def test_polls_without_an_answer_are_logged_and_get_a_new_connection(self, monkeypatch):
+        """hermes-agent#155978: they looked like a quiet chat for ever. An empty answer in between is a quiet chat."""
+        adapter, silent, warnings = _make_adapter(), {"timed_out": True}, []
+        adapter._running, adapter._poll_session = True, Mock()
+        adapter._recycle_poll_session = AsyncMock()
+        answers = iter([silent, silent, {"ret": 0}, silent, silent, silent, silent])
+
+        async def _get_updates(*args, **kwargs):
+            answer = next(answers, None)
+            adapter._running = answer is not None
+            return answer or {"ret": 0}
+
+        monkeypatch.setattr(weixin, "_get_updates", _get_updates)
+        monkeypatch.setattr(weixin.logger, "log", lambda level, text, *args: warnings.append((level, text % args)))
+        await adapter._poll_loop()
+        adapter._recycle_poll_session.assert_awaited_once()
+        assert len(warnings) == 1 and warnings[0][0] == weixin.logging.WARNING and "last 3 checks" in warnings[0][1]
+
+    @pytest.mark.asyncio
+    async def test_a_message_being_handled_is_held_until_it_is_done(self, monkeypatch):
+        """asyncio keeps only a weak reference to a task, so an unreferenced one can be collected with its message."""
+        adapter = _make_adapter()
+        adapter._running, adapter._poll_session, release = True, Mock(), asyncio.Event()
+
+        async def _process(_message):
+            await release.wait()
+
+        async def _get_updates(*args, **kwargs):
+            adapter._running = False
+            return {"ret": 0, "msgs": [{"message_id": "m1"}]}
+
+        monkeypatch.setattr(adapter, "_process_message_safe", _process)
+        monkeypatch.setattr(weixin, "_get_updates", _get_updates)
+        await adapter._poll_loop()
+        held = list(adapter._inbound_tasks)
+        assert len(held) == 1 and not held[0].done()
+        release.set()
+        await asyncio.gather(*held)
+        assert not adapter._inbound_tasks
 
     def test_unchanged_cursor_is_not_rewritten(self, monkeypatch):
         # Empty long-polls (and the timeout sentinel) echo the current buffer back.

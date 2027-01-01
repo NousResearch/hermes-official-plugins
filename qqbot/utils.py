@@ -25,6 +25,12 @@ def build_user_agent() -> str:
             f"{platform.system().lower()}; Hermes/{_get_hermes_version()})")
 
 
+def use_sandbox() -> bool:
+    """``QQ_SANDBOX``, read when needed: a profile's own settings are not in place yet at import."""
+    from gateway.platforms._shared import get_scoped_secret
+    return str(get_scoped_secret("QQ_SANDBOX", "") or "").strip().lower() in {"true", "1", "yes", "on"}
+
+
 def get_api_headers() -> dict[str, str]:
     """Standard QQBot API headers. ``q.qq.com`` requires ``Accept: application/json``
     — without it the server returns a JavaScript anti-bot challenge page."""

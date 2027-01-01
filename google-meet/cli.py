@@ -25,7 +25,7 @@ from typing import Optional
 from hermes_cli.browser_runtime import chromium_executable
 from utils import atomic_json_write
 
-from . import process_manager as pm
+from . import control, process_manager as pm
 from .meet_bot import _is_safe_meet_url
 from .node.cli import node_command, register_cli as _register_node_cli
 from .tools import resolve_node
@@ -84,16 +84,24 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     p["transcript"].add_argument("--last", type=int, default=None)
     p["say"].add_argument("text", help="what to say")
     p["say"].add_argument("--node", default=None)
+    p["join"].add_argument("--allow", action="append", choices=sorted(control.commands()), default=[],
+                           help="Enable one local control for this call. Repeat for more.")
+    ctrl = subs.add_parser("control", help="Operate an opted-in local call",
+                           formatter_class=argparse.RawDescriptionHelpFormatter,
+                           epilog="\n".join(m.__doc__ for m in control.commands().values()))
+    ctrl.add_argument("meeting", help="Meeting ID from status")
+    ctrl.add_argument("argv", nargs=argparse.REMAINDER, help="Action and arguments")
     _register_node_cli(p["node"])
     subparser.set_defaults(func=meet_command)
 
 
 _DISPATCH = {
+    "control": lambda a: _print_result(control.request(a.meeting, a.argv)),
     "setup": lambda a: _cmd_setup(),
     "install": lambda a: _cmd_install(realtime=bool(a.realtime), assume_yes=bool(a.yes)),
     "auth": lambda a: _cmd_auth(),
     "join": lambda a: _cmd_join(url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,
-                                mode=a.mode, node=a.node),
+                                mode=a.mode, node=a.node, allow=a.allow),
     "status": lambda a: _print_result(pm.status()),
     "transcript": lambda a: _cmd_transcript(last=a.last),
     "say": lambda a: _cmd_say(text=a.text, node=a.node),
@@ -104,7 +112,7 @@ _DISPATCH = {
 def meet_command(args: argparse.Namespace) -> int:
     sub = args.meet_command
     if not sub:
-        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,node}")
+        print("usage: hermes meet {setup,auth,join,status,transcript,say,stop,node,control}")
         return 2
     handler = _DISPATCH.get(sub)
     if handler is None:
@@ -302,7 +310,10 @@ def _remote(node: str, op: str, call) -> int:
 
 
 def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: bool,
-              mode: str = "transcribe", node: Optional[str] = None) -> int:
+              mode: str = "transcribe", node: Optional[str] = None, allow=()) -> int:
+    if node and allow:
+        print("--allow requires a local meeting")
+        return 2
     if not _is_safe_meet_url(url):
         print(f"refusing: not a meet.google.com URL: {url}")
         return 2
@@ -312,7 +323,7 @@ def _cmd_join(url: str, *, guest_name: str, duration: Optional[str], headed: boo
             url=url, guest_name=guest_name, duration=duration, headed=headed, mode=mode))
     auth = _auth_state_path()
     return _print_result(pm.start(url=url, headed=headed, guest_name=guest_name, duration=duration,
-                                  auth_state=str(auth) if auth.is_file() else None, mode=mode))
+                                  auth_state=str(auth) if auth.is_file() else None, mode=mode, allow=allow))
 
 
 def _cmd_say(text: str, node: Optional[str] = None) -> int:

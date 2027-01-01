@@ -21,7 +21,8 @@ from .._jsonfile import read_json, say_queue_lock
 from utils import atomic_json_write
 from . import protocol as _proto
 
-_START_BOT_KEYS = ("url", "guest_name", "duration", "headed", "auth_state", "session_id", "out_dir")
+_START_BOT_KEYS = ("url", "guest_name", "duration", "headed", "auth_state", "session_id", "out_dir", "mode")
+_VALID_MODES = frozenset({"transcribe", "realtime"})
 
 
 class _RpcError(Exception):
@@ -33,6 +34,8 @@ def _rpc_start_bot(payload: dict[str, Any], pm) -> dict[str, Any]:
     kwargs = {k: payload[k] for k in _START_BOT_KEYS if k in payload}
     if "url" not in kwargs:
         raise _RpcError("missing 'url' in payload")
+    if "mode" in kwargs and (not isinstance(kwargs["mode"], str) or kwargs["mode"] not in _VALID_MODES):
+        raise _RpcError("invalid 'mode' in payload: expected 'transcribe' or 'realtime'")
     return pm.start(**kwargs)
 
 

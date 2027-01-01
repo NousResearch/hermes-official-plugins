@@ -218,6 +218,58 @@ def test_client_waits_out_a_node_stop_deadline(monkeypatch):
     assert waits[2] == 10.0
 
 
+@pytest.mark.parametrize("mode", ["transcribe", "realtime"])
+def test_server_start_bot_forwards_mode(tmp_path, monkeypatch, mode):
+    """Remote meet_join(mode='realtime', node=...) must not silently fall back to transcribe."""
+    from google_meet_plugin import process_manager as pm
+    from google_meet_plugin.node import protocol
+    from google_meet_plugin.node.server import NodeServer
+
+    captured = {}
+    monkeypatch.setattr(pm, "start", lambda **kw: (captured.update(kw) or {"ok": True}))
+    node = NodeServer(token_path=tmp_path / "node_token.json")
+    tok = node.ensure_token()
+    req = protocol.make_request(
+        "start_bot", tok, {"url": "https://meet.google.com/abc-defg-hij", "mode": mode}
+    )
+    resp = _run(node._handle_request(req))
+    assert resp["type"] == "response"
+    assert resp["payload"] == {"ok": True}
+    assert captured["mode"] == mode
+
+
+@pytest.mark.parametrize("bad_mode", ["invalid", "", None, 123])
+def test_server_start_bot_rejects_invalid_mode(tmp_path, monkeypatch, bad_mode):
+    from google_meet_plugin import process_manager as pm
+    from google_meet_plugin.node import protocol
+    from google_meet_plugin.node.server import NodeServer
+
+    monkeypatch.setattr(pm, "start", lambda **kw: (_ for _ in ()).throw(AssertionError("should not call pm.start")))
+    node = NodeServer(token_path=tmp_path / "node_token.json")
+    tok = node.ensure_token()
+    req = protocol.make_request(
+        "start_bot", tok, {"url": "https://meet.google.com/abc-defg-hij", "mode": bad_mode}
+    )
+    resp = _run(node._handle_request(req))
+    assert resp["type"] == "error"
+    assert "mode" in resp["error"]
+
+
+def test_server_start_bot_omits_mode_when_absent(tmp_path, monkeypatch):
+    from google_meet_plugin import process_manager as pm
+    from google_meet_plugin.node import protocol
+    from google_meet_plugin.node.server import NodeServer
+
+    captured = {}
+    monkeypatch.setattr(pm, "start", lambda **kw: (captured.update(kw) or {"ok": True}))
+    node = NodeServer(token_path=tmp_path / "node_token.json")
+    tok = node.ensure_token()
+    req = protocol.make_request("start_bot", tok, {"url": "https://meet.google.com/abc-defg-hij"})
+    resp = _run(node._handle_request(req))
+    assert resp["type"] == "response"
+    assert "mode" not in captured
+
+
 # ---------------------------------------------------------------------------
 # cli.py
 # ---------------------------------------------------------------------------

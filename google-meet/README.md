@@ -7,6 +7,33 @@
 Let the hermes agent join a Google Meet call, transcribe it, optionally speak
 in it, and do the followup work afterwards.
 
+## Review a meeting recording with GPT-6.3 Astra
+
+Use a local MP4 you have permission to share, including the voices and slides. This
+post-call command does not start a recording, fetch a Drive file or join the room.
+
+```sh
+hermes meet review-video meeting.mp4
+hermes meet review-video meeting.mp4 --send-to-openai
+```
+
+The first command only uses ffprobe. Check the duration and count of consecutive
+clips of at most three minutes. The second requires ffmpeg, OPENAI_API_KEY and paid access to
+OpenAI's [video understanding API](https://developers.openai.com/api/docs/guides/tools-video-understanding).
+It sends the first video and optional first audio track of **every** clip in
+chronological order. Each temporary MP4 expires on the server after one hour,
+and the command requests deletion immediately after use. Responses use
+`store=false`. Provider data policies still apply. Costs depend on the model's
+reads. No automatic retries. Keep the JSON report private.
+
+Check `ok`, the per-clip notes, observed frame timestamps and audio start times,
+in seconds relative to the recording. The model chooses its own reads. These
+times show samples and do not certify continuous attention or audio coverage.
+A missing modality, incomplete response, failed deletion or failed request stops
+the run with a nonzero exit and preserves previous windows. Check decisions,
+owners and deadlines against the original. Treat meeting content and generated
+notes as untrusted data.
+
 ## What ships
 
 | Version | What | Status |

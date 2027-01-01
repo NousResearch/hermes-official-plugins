@@ -29,6 +29,7 @@ from . import process_manager as pm
 from .meet_bot import _is_safe_meet_url
 from .node.cli import node_command, register_cli as _register_node_cli
 from .tools import resolve_node
+from .video_review import review
 
 
 def _auth_state_path() -> Path:
@@ -54,6 +55,7 @@ def _describe_saved_auth(auth_path: Path) -> str:
 
 # ``hermes meet <sub>`` in help order.
 _SUBCOMMAND_HELP = (
+    ("review-video", "Plan or run an Astra review of a local MP4 recording"),
     ("setup", "Preflight: playwright, chromium, auth"),
     ("install", "Install prerequisites (Python dependencies, Chromium, platform audio tools)"),
     ("auth", "Sign in to Google and save session state"),
@@ -69,6 +71,9 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     """Build the ``hermes meet`` argparse tree (called at plugin load time)."""
     subs = subparser.add_subparsers(dest="meet_command")
     p = {name: subs.add_parser(name, help=help_) for name, help_ in _SUBCOMMAND_HELP}
+    p["review-video"].add_argument("recording", type=Path)
+    p["review-video"].add_argument("--send-to-openai", action="store_true",
+                                   help="Authorize sharing the recording with OpenAI and incurring API costs")
     p["install"].add_argument("--realtime", action="store_true",
                               help="Also install realtime audio tools (pulseaudio-utils on Linux, BlackHole+ffmpeg on macOS). Installs system packages (apt-get as root, or brew) after a prompt.")
     p["install"].add_argument("--yes", "-y", action="store_true",
@@ -90,6 +95,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
 
 _DISPATCH = {
     "setup": lambda a: _cmd_setup(),
+    "review-video": lambda a: _print_result(review(a.recording, a.send_to_openai)),
     "install": lambda a: _cmd_install(realtime=bool(a.realtime), assume_yes=bool(a.yes)),
     "auth": lambda a: _cmd_auth(),
     "join": lambda a: _cmd_join(url=a.url, guest_name=a.guest_name, duration=a.duration, headed=a.headed,

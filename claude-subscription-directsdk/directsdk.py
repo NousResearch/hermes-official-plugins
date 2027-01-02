@@ -33,25 +33,25 @@ try:
     from .cli_facts import npm_modules
     from .cli_update import update_hint
     from .model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
-    from .process_tree import kill_process_tree, own_process_group, unreaped
+    from .process_tree import kill_process_tree, unreaped, wait_native
     from .directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT as INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
-        wait_out_refresh)
+        spawn_native, wait_out_refresh)
 except ImportError:
     import concurrency
     from cli_facts import npm_modules
     from cli_update import update_hint
     from model_catalog import accepts_thinking_disable, names_foreign_model, native_model, supported_effort, supports_adaptive_thinking
-    from process_tree import kill_process_tree, own_process_group, unreaped
+    from process_tree import kill_process_tree, unreaped, wait_native
     from directsdk_setup import (
-        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
+        CONSOLE_KEY_HINT, ClaudeCodeLoggedOut, INSTALL_HINT as INSTALL_HINT, installed_facts, logged_out_message, _MIN_CLAUDE_VERSION, missing_hint, _resolve as resolve_claude,
         apply_config_dir, apply_login, apply_pool_login, is_console_api_key, pool_login,
         apply_traffic_policy, check_extra_usage, drop_api_credentials, egress_env, login_confirmed_signed_in, max_concurrent, observe_rate_limit,
         pool_has_another_login, reap_orphaned_refresh_lock, refresh_in_flight, relay, resolve_upstream, scrub_hermes_internal_env, Upstream,
-        wait_out_refresh)
+        spawn_native, wait_out_refresh)
 
 
 logger = logging.getLogger(__name__)
@@ -682,7 +682,7 @@ class Request:
             if self.cancelled.is_set():
                 raise RuntimeError('Claude request cancelled')
             self.env = kwargs.get('env')
-            self.process = subprocess.Popen(command, stdin=stdin, **kwargs, **own_process_group())
+            self.process = spawn_native(command, stdin=stdin, **kwargs)
         return self.process
 
 
@@ -698,8 +698,14 @@ def _kill_draining():
             # A cancelled native still saving its refreshed login; the wait has its own limit (_kill_after_refresh).
             logger.warning('Waiting for Claude Code to finish refreshing its login before Hermes exits')
             thread.join()
-    for process in list(_draining):
+    draining = list(_draining)
+    for process in draining:
         kill_process_tree(process)
+    # Daemon drain threads may not get another turn at interpreter shutdown.
+    deadline = time.monotonic() + 1
+    for process in draining:
+        with suppress(subprocess.TimeoutExpired):
+            wait_native(process, timeout=max(0, deadline - time.monotonic()))
 
 
 atexit.register(_kill_draining)
@@ -840,11 +846,11 @@ def _hand_off(process, admission, reader, err_drain, slot, tmp, settling=None):
                 settling.join()  # a cancelled native still saving its refreshed login (Request.cancel)
             try:
                 # Kanban may reap native first; its exit code is irrelevant after result.
-                process.wait(timeout=DRAIN_GRACE_S)
+                wait_native(process, timeout=DRAIN_GRACE_S)
             except subprocess.TimeoutExpired:
                 kill_process_tree(process)
                 with suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=5)
+                    wait_native(process, timeout=5)
         finally:
             # The answer returned long ago; the slot frees only now that this native has exited.
             slot.release()
@@ -1530,7 +1536,8 @@ class Client:
                 session_id = conversation_session_id(system, frames)
                 request.admission.eager = session_id not in _BUFFER_TOOL_INPUT
                 command += ['--session-id', session_id]
-                p = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', cwd=self._workdir(), env=env)
+                p = request.spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, encoding='utf-8', cwd=self._workdir(), env=env, session_id=session_id)
                 # Native's stderr is diagnosis, not noise: a gateway-only failure (issue #44)
                 # previously vanished into DEVNULL, and the reporter had to patch the plugin to
                 # learn the stream was empty. Drain on a thread so the child never blocks.
@@ -1562,7 +1569,7 @@ class Client:
                         # first: a launcher that exits leaves children the reap would orphan.
                         if os.name != 'nt' and hasattr(os, 'waitid') and unreaped(process, block=True):
                             kill_process_tree(process)
-                        process.wait()
+                        wait_native(process)
                         events.put(None)
                 reader = threading.Thread(target=read, daemon=True)
                 reader.start()
@@ -1706,7 +1713,7 @@ class Client:
                     _hand_off(p, admission, reader, err_drain, slot, tmp)
                     p = slot = None
                 else:
-                    p.wait(timeout=max(.1, deadline-time.monotonic()))
+                    wait_native(p, timeout=max(.1, deadline-time.monotonic()))
                     reader.join(timeout=1)
                     if err_drain is not None:
                         err_drain.join(timeout=1)
@@ -1873,7 +1880,7 @@ class Client:
                     request.admission.close()
                 if p is not None:
                     try:
-                        p.wait(timeout=5)
+                        wait_native(p, timeout=5)
                     except subprocess.TimeoutExpired:  # must not replace the error already raised
                         logger.warning('Claude Code (pid %s) is still running after it was stopped', p.pid)
                     shutil.rmtree(tmp, ignore_errors=True)  # what Windows would not delete while native had it open

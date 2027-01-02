@@ -116,6 +116,23 @@ class TestWeixinChunking:
     def test_split_text_keeps_a_list_of_labels_in_one_message(self, content, messages):
         assert len(_make_adapter()._split_text(content)) == messages
 
+    @pytest.mark.parametrize("content, messages", [
+        ("• Milk\n• Eggs\n• Bread", 1),
+        ("+ Milk\n+ Eggs", 1),
+        ("1) Milk\n2) Eggs\n3) Bread", 1),
+        ("1、牛奶\n2、鸡蛋\n3、面包", 1),
+        ("1）牛奶\n2）鸡蛋", 1),
+        ("（1）牛奶\n（2）鸡蛋", 1),
+        ("(1) Milk\n(2) Eggs", 1),
+        ("Shopping list\n• Milk\n• Eggs", 1),
+        ("3 people came\n2.5 hours in total", 2),
+        ("+1 from me\nsee you there", 2),
+        ("3、4点见吧\n别迟到", 2),
+    ], ids=["bullet", "plus", "paren", "chinese", "full-width paren", "two full-width parens", "two parens", "with a title",
+            "chat with numbers", "chat with +1", "chat with 3 or 4"])
+    def test_split_text_keeps_a_short_list_in_one_message(self, content, messages):
+        assert len(_make_adapter()._split_text(content)) == messages
+
     def test_split_text_keeps_complete_code_block_together_when_possible(self):
         adapter = _make_adapter()
         adapter.MAX_MESSAGE_LENGTH = 80

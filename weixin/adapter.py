@@ -89,6 +89,7 @@ _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _LABEL_LINE_RE = re.compile(r"^[^:：]{1,24}(?:: |：)\s*\S")  # "Provider: xiaomi"
 _FENCE_RE = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
+_LIST_LINE_RE = re.compile(r"^(?:[-+*•]\s|\d+\.\s|\d+[)）]|\d+、(?!\d)|[（(]\d+[）)])")  # "• milk", "2. milk", "2、牛奶", "（2）牛奶", not "3、4点" (3 or 4)
 # Lines the phone has to wrap itself: a newline added inside a list item or Chinese text shows as a new paragraph,
 # inside a Markdown link or inline code it breaks them.
 _NO_WRAP_RE = re.compile(r"^\s*(?:[-+*•]|\d+[.)]|[（(]\d+[）)])\s|\]\([^)]+\)|`|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -746,7 +747,7 @@ def _looks_like_chatty_line_for_weixin(line: str) -> bool:
     stripped = line.strip()
     return bool(
         stripped and len(stripped) <= 48 and not line.startswith((" ", "\t")) and not stripped.startswith((">", "-", "*", "【", "#", "|"))
-        and not _TABLE_RULE_RE.match(stripped) and not re.match(r"^\*\*[^*]+\*\*$", stripped) and not re.match(r"^\d+\.\s", stripped))
+        and not _TABLE_RULE_RE.match(stripped) and not re.match(r"^\*\*[^*]+\*\*$", stripped) and not _LIST_LINE_RE.match(stripped))
 
 
 def _should_split_short_chat_block_for_weixin(block: str) -> bool:

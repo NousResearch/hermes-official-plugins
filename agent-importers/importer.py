@@ -107,25 +107,117 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+_MANAGED_FALSE_VALUES = frozenset({"false", "0", "no", "off", "brew", "homebrew"})
+
+
 def _umask() -> int:
-    current = os.umask(0)
+    current = os.umask(0o077)
     os.umask(current)
     return current
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    """Temp file + fsync + rename in the target's directory; a symlinked target keeps its link.
-    An existing file keeps its permission bits; a new one gets the umask's (mkstemp alone would
-    make it 0600, which breaks shared-volume setups)."""
-    target = Path(os.path.realpath(path))
+def _read_managed_marker(home: Path) -> bool:
+    marker = home / ".managed"
+    if not marker.exists():
+        return False
     try:
-        mode = target.stat().st_mode & 0o777
-    except FileNotFoundError:
-        mode = 0o666 & ~_umask()
+        raw = marker.read_text(encoding="utf-8", errors="replace").strip().lower()
+    except OSError:
+        return True
+    return raw not in _MANAGED_FALSE_VALUES
+
+
+def _new_memory_file_mode(home: Optional[Path] = None) -> Optional[int]:
+    """Owner-only (0o600) for newly created memory stores and snapshots on standard POSIX installs;
+    None (preserve process umask) on Windows, in containers / HERMES_SKIP_CHMOD, or on managed
+    installs (including named profiles under a managed root, matching hermes-agent#178982)."""
+    if os.name != "posix":
+        return None
+    try:
+        from hermes_constants import (
+            _container_or_chmod_skipped,
+            get_default_hermes_root,
+            get_managed_system,
+        )
+    except ImportError:
+        if os.environ.get("HERMES_SKIP_CHMOD", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return None
+        if os.environ.get("HERMES_CONTAINER", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return None
+        if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+            return None
+        env_managed = os.environ.get("HERMES_MANAGED", "").strip().lower()
+        if env_managed and env_managed not in _MANAGED_FALSE_VALUES:
+            return None
+        if home is not None:
+            for candidate in (Path(home), *Path(home).parents):
+                if _read_managed_marker(candidate):
+                    return None
+        return 0o600
+
+    if _container_or_chmod_skipped():
+        return None
+    if get_managed_system() is not None:
+        return None
+    if get_managed_system(get_default_hermes_root()) is not None:
+        return None
+    if home is not None:
+        home_path = Path(home)
+        if get_managed_system(home_path) is not None:
+            return None
+        if get_managed_system(get_default_hermes_root(home=home_path)) is not None:
+            return None
+        if home_path.parent.name == "profiles" and get_managed_system(home_path.parent.parent) is not None:
+            return None
+    return 0o600
+
+
+def _write_memory_backup(source: Path, backup: Path, *, mode: Optional[int]) -> None:
+    """Snapshot *source* into *backup*. On standard installs (*mode* is 0o600), stage via mkstemp +
+    fchmod + fsync + replace so the backup has no permissive window and never follows a symlink at
+    *backup*; on managed/container installs or Windows (*mode* is None), use umask permissions."""
+    data = source.read_bytes()
+    if mode is not None and os.name == "posix":
+        fd, tmp = tempfile.mkstemp(dir=backup.parent, prefix=".tmp_bak_")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+                else:
+                    os.chmod(tmp, mode)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, backup)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    else:
+        if backup.is_symlink():
+            backup.unlink()
+        backup.write_bytes(data)
+
+
+def atomic_write_text(path: Path, content: str, *, create_mode: Optional[int] = None) -> None:
+    """Temp file + fsync + rename in the target's directory; a symlinked target keeps its link.
+    An existing file keeps its permission bits; a new one gets ``create_mode`` when supplied,
+    otherwise the umask's (mkstemp alone would make it 0600, which breaks shared-volume setups)."""
+    target = Path(os.path.realpath(path))
+    mode: Optional[int] = None
+    if os.name == "posix":
+        try:
+            mode = target.stat().st_mode & 0o777
+        except FileNotFoundError:
+            mode = create_mode if create_mode is not None else (0o666 & ~_umask())
     fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp_")
     try:
-        os.chmod(tmp, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if mode is not None:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+                else:
+                    os.chmod(tmp, mode)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -630,13 +722,18 @@ class AgentImporter:
             step = "create directory for"
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                memory_mode = _new_memory_file_mode(self.target_root)
                 step = "back up existing"
                 if destination.exists():
                     backup = destination.with_suffix(f"{destination.suffix}.bak.{int(time.time())}")
-                    shutil.copy2(destination, backup)
+                    _write_memory_backup(destination, backup, mode=memory_mode)
                     details["backup"] = str(backup)
                 step = "write merged"
-                atomic_write_text(destination, ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""))
+                atomic_write_text(
+                    destination,
+                    ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""),
+                    create_mode=memory_mode,
+                )
             except OSError as exc:
                 return f"Could not {step} memory file: {exc}"
             return None

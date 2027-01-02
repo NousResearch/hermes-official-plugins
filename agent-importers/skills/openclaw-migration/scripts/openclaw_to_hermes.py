@@ -548,10 +548,191 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return data
 
 
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+_MANAGED_FALSE_VALUES = frozenset({"false", "0", "no", "off", "brew", "homebrew"})
+_SENSITIVE_BACKUP_NAMES = frozenset({".env", "MEMORY.md", "USER.md"})
+
+
+def _umask() -> int:
+    current = os.umask(0o077)
+    os.umask(current)
+    return current
+
+
+def _container_or_chmod_skipped() -> bool:
+    """Whether chmod tightening should be skipped (container / HERMES_SKIP_CHMOD).
+
+    Uses ``hermes_constants._container_or_chmod_skipped`` when core is importable,
+    falling back to standalone env + container marker checks outside Hermes.
+    """
+    try:
+        from hermes_constants import _container_or_chmod_skipped as _core_skip
+    except ImportError:
+        if os.environ.get("HERMES_SKIP_CHMOD", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return True
+        if os.environ.get("HERMES_CONTAINER", "").strip().lower() in _TRUTHY_ENV_VALUES:
+            return True
+        return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+    return bool(_core_skip())
+
+
+def _read_managed_marker(home: Path) -> bool:
+    marker = home / ".managed"
+    if not marker.exists():
+        return False
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="replace").strip().lower()
+    except OSError:
+        return True
+    return raw not in _MANAGED_FALSE_VALUES
+
+
+def _is_managed_install(home: Optional[Path] = None) -> bool:
+    """True when *home* (or its owning Hermes root / active install) is package-managed
+    (e.g. NixOS, Home Manager) and should keep umask permissions for memory files."""
+    try:
+        from hermes_constants import get_default_hermes_root, get_managed_system
+    except ImportError:
+        env_managed = os.environ.get("HERMES_MANAGED", "").strip().lower()
+        if env_managed and env_managed not in _MANAGED_FALSE_VALUES:
+            return True
+        candidates: list[Path] = []
+        if home is not None:
+            resolved = Path(home)
+            candidates.append(resolved)
+            candidates.extend(resolved.parents)
+        env_home = os.environ.get("HERMES_HOME", "").strip()
+        if env_home:
+            candidates.append(Path(env_home).expanduser())
+        seen: set[str] = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            if _read_managed_marker(candidate):
+                return True
+        return False
+
+    if get_managed_system() is not None:
+        return True
+    if get_managed_system(get_default_hermes_root()) is not None:
+        return True
+    if home is not None:
+        home_path = Path(home)
+        if get_managed_system(home_path) is not None:
+            return True
+        if get_managed_system(get_default_hermes_root(home=home_path)) is not None:
+            return True
+        if home_path.parent.name == "profiles" and get_managed_system(home_path.parent.parent) is not None:
+            return True
+    return False
+
+
+def _infer_target_home(path: Path) -> Path:
+    """Map a target file like ``<home>/memories/MEMORY.md`` or ``<home>/.env`` to ``<home>``."""
+    return path.parent.parent if path.parent.name == "memories" else path.parent
+
+
+def _env_file_mode() -> Optional[int]:
+    """Owner-only (0o600) for .env files unless on Windows or chmod is skipped / container."""
+    if os.name != "posix" or _container_or_chmod_skipped():
+        return None
+    return 0o600
+
+
+def _new_memory_file_mode(home: Optional[Path] = None) -> Optional[int]:
+    """Owner-only (0o600) for newly created memory files on standard POSIX installs; None
+    (preserve process umask) on Windows, in containers / HERMES_SKIP_CHMOD, or on managed
+    installs (including named profiles under a managed root, matching hermes-agent#178982)."""
+    if os.name != "posix" or _container_or_chmod_skipped() or _is_managed_install(home):
+        return None
+    return 0o600
+
+
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    create_mode: Optional[int] = None,
+    force_mode: Optional[int] = None,
+) -> None:
+    """Write *content* to *path* via temp file + fsync + symlink-safe atomic rename.
+
+    - *force_mode*: always apply this POSIX mode (e.g. ``0o600`` for ``.env``), tightening even
+      pre-existing looser files.
+    - *create_mode*: POSIX mode applied only when *path* does not yet exist; an existing file
+      retains its permission bits (matching hermes-agent#178982).
+    - When neither applies for a new file, the process umask (``0o666 & ~umask``) is used so
+      ``mkstemp``'s default 0600 does not break container or managed setups.
+    """
+    target = os.path.realpath(str(path)) if os.path.islink(str(path)) else str(path)
+    target_path = Path(target)
+    ensure_parent(target_path)
+
+    mode: Optional[int] = None
+    if os.name == "posix":
+        if force_mode is not None:
+            mode = force_mode
+        else:
+            try:
+                mode = target_path.stat().st_mode & 0o777
+            except FileNotFoundError:
+                mode = create_mode if create_mode is not None else (0o666 & ~_umask())
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(target) or ".", prefix=".tmp_", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if mode is not None:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+                else:
+                    os.chmod(tmp_path, mode)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.replace(tmp_path, target)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EBUSY):
+                raise
+            if mode is not None and not os.path.exists(target):
+                dst_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                os.close(dst_fd)
+            shutil.copyfile(tmp_path, target)
+            if mode is not None:
+                try:
+                    os.chmod(target, mode)
+                except OSError:
+                    pass
+            else:
+                try:
+                    shutil.copystat(tmp_path, target)
+                except OSError:
+                    pass
+            try:
+                target_fd = os.open(target, os.O_RDONLY)
+                try:
+                    os.fsync(target_fd)
+                finally:
+                    os.close(target_fd)
+            except OSError:
+                pass
+            os.unlink(tmp_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def save_env_file(path: Path, data: dict[str, str]) -> None:
-    ensure_parent(path)
     lines = [f"{key}={value}" for key, value in data.items()]
-    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    content = "\n".join(lines) + ("\n" if lines else "")
+    _atomic_write_text(path, content, force_mode=_env_file_mode())
 
 
 def _backup_relative_name(path: Path) -> Path:
@@ -570,6 +751,57 @@ def _backup_relative_name(path: Path) -> Path:
     return Path(f"{digest}-{head}") / leaf if len(tail) == 2 else Path(f"{digest}-{leaf}")
 
 
+def _copy_file_with_mode(source: Path, dest: Path, mode: int) -> None:
+    """Copy *source* to *dest* atomically with *mode* (0o600), without a permissive window and
+    without following a symlink at *dest*."""
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(dest.parent), prefix=".tmp_bak_", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+            else:
+                os.chmod(tmp_path, mode)
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.replace(tmp_path, dest)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EBUSY):
+                raise
+            if dest.is_symlink():
+                dest.unlink()
+            dst_fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            with os.fdopen(dst_fd, "wb") as dst_handle:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(dst_handle.fileno(), mode)
+                with open(tmp_path, "rb") as tmp_src:
+                    shutil.copyfileobj(tmp_src, dst_handle)
+                dst_handle.flush()
+                try:
+                    os.fsync(dst_handle.fileno())
+                except OSError:
+                    pass
+            os.unlink(tmp_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _sensitive_backup_mode(path: Path) -> Optional[int]:
+    if path.name == ".env":
+        return _env_file_mode()
+    if path.name in _SENSITIVE_BACKUP_NAMES:
+        return _new_memory_file_mode(_infer_target_home(path))
+    return None
+
+
 def backup_existing(path: Path, backup_root: Path) -> Optional[Path]:
     if not path.exists():
         return None
@@ -579,7 +811,13 @@ def backup_existing(path: Path, backup_root: Path) -> Optional[Path]:
     if path.is_dir():
         shutil.copytree(path, dest, dirs_exist_ok=True)
     else:
-        shutil.copy2(path, dest)
+        backup_mode = _sensitive_backup_mode(path)
+        if backup_mode is not None and os.name == "posix":
+            _copy_file_with_mode(path, dest, backup_mode)
+        else:
+            if dest.is_symlink():
+                dest.unlink()
+            shutil.copy2(path, dest)
     return dest
 
 
@@ -1323,7 +1561,11 @@ class Migrator:
         self.overflow_dir.mkdir(parents=True, exist_ok=True)
         filename = f"{kind.replace('-', '_')}_overflow.txt"
         path = self.overflow_dir / filename
-        path.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        _atomic_write_text(
+            path,
+            "\n".join(entries) + "\n",
+            create_mode=_new_memory_file_mode(self.target_root),
+        )
         return path
 
     def copy_file(self, source: Path, destination: Path, kind: str,
@@ -1409,7 +1651,11 @@ class Migrator:
                 return
             backup_path = self.maybe_backup(destination)
             ensure_parent(destination)
-            destination.write_text(ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""), encoding="utf-8")
+            _atomic_write_text(
+                destination,
+                ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""),
+                create_mode=_new_memory_file_mode(self.target_root),
+            )
             self.record(
                 kind,
                 source,
@@ -2201,7 +2447,11 @@ class Migrator:
                 return
             backup_path = self.maybe_backup(destination)
             ensure_parent(destination)
-            destination.write_text(ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""), encoding="utf-8")
+            _atomic_write_text(
+                destination,
+                ENTRY_DELIMITER.join(merged) + ("\n" if merged else ""),
+                create_mode=_new_memory_file_mode(self.target_root),
+            )
             self.record(
                 "daily-memory",
                 source_dir,

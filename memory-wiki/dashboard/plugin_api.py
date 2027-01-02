@@ -76,9 +76,9 @@ def _memory_cache():
 
 
 class _StoreReader:
-    """The two reads memory_wiki_core makes (``list_sessions_rich`` / ``get_messages``), served by the storage
-    interface's read-only handle. Same rows as the deprecated ``hermes_state.SessionDB`` (which forwards to these
-    same repository calls); ``hermes_state`` is removed in a later Hermes release."""
+    """The reads memory_wiki_core makes (``list_sessions_rich`` / ``get_messages`` / ``display_count``), served by the storage
+    interface's read-only handle. Same row shape as the deprecated ``hermes_state.SessionDB`` (which forwards to
+    these same repository calls); ``hermes_state`` is removed in a later Hermes release."""
 
     def __init__(self, db_path: Path):
         from persistence_assembly import open_persistence_reader
@@ -103,10 +103,20 @@ class _StoreReader:
         return [entry.as_list_row() for entry in self._store.sessions.list_sessions(query, window)]
 
     def get_messages(self, session_id, *, limit=None):
+        """The conversation as the chat shows it: with the messages a compaction archived, and without the
+        summary it wrote for the model. Undone messages stay out."""
         from persistence.conversation.messages import TranscriptRead, TranscriptView
+        from session_rules.turns import project_compaction_message_for_display
 
-        request = TranscriptRead(view=TranscriptView.ACTIVE, limit=limit)
-        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, request)]
+        request = TranscriptRead(view=TranscriptView.DISPLAY, limit=limit)
+        rows = [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, request)]
+        if limit is not None and len(rows) >= limit:
+            return rows  # a full page stays full: callers tell from its length that more may follow
+        return [shown for row in rows if (shown := project_compaction_message_for_display(row)) is not None]
+
+    def display_count(self, session_id):
+        """How many rows ``get_messages`` reads; the session row's ``message_count`` leaves out archived ones."""
+        return self._store.messages.display_count(session_id)
 
     def close(self):
         handle, self._handle = self._handle, None

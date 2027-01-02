@@ -472,6 +472,13 @@ def _day_epoch_bounds(date: str) -> tuple[float, float] | None:
         return None
 
 
+def _transcript_length(db, session: dict) -> int:
+    """How many messages ``db.get_messages`` returns for the session, without reading them."""
+    if hasattr(db, "display_count"):
+        return db.display_count(session["id"])
+    return int(session.get("message_count") or 0)
+
+
 def get_daily_log(
     db,
     date: str,
@@ -502,7 +509,7 @@ def get_daily_log(
             continue
         unit = cache.lookup(session) if cache is not None else None
         if unit is None:
-            if remaining <= 0 or int(session.get("message_count") or 0) > remaining:
+            if remaining <= 0 or _transcript_length(db, session) > remaining:
                 truncated = True
                 continue
             messages = db.get_messages(session["id"], limit=remaining + 1)

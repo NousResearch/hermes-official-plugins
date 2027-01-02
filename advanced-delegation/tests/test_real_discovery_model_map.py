@@ -128,6 +128,24 @@ def test_each_option_reaches_child_construction_on_its_route(loaded, children):
     assert plain["override_service_tier"] is None and "label" not in getattr(plain_child, "_delegate_route", {})
 
 
+@pytest.mark.parametrize("off", ["false", "off", "none"])
+def test_a_route_with_reasoning_switched_off_never_thinks_at_the_parents_level(
+        tmp_path, monkeypatch, plugin_root, children, off):
+    """YAML reads ``reasoning_effort: false`` / ``off`` as a boolean; it means the same as on ``delegation.*``."""
+    from agent.subagents.config import _child_reasoning
+    from agent.subagents.spawn import delegate_task
+
+    manager = _load(tmp_path, monkeypatch, plugin_root, _delegation(
+        options=[{**OPTIONS[0], "reasoning_effort": yaml.safe_load(off)}]))
+    try:
+        delegate_task(tasks=[{"goal": "grep the local repository", "option": "local"}], parent_agent=_parent())
+    finally:
+        manager.unload()
+    (built, _child), = children
+    thinking_parent = types.SimpleNamespace(reasoning_config={"enabled": True, "effort": "high"})
+    assert _child_reasoning(thinking_parent, {}, built["override_reasoning_effort"]) == {"enabled": False}
+
+
 def test_unknown_option_is_refused_before_any_child_is_built(loaded, children):
     from agent.subagents.spawn import delegate_task
 

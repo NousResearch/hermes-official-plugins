@@ -162,8 +162,10 @@ def parse_options_json(data: Any, warnings: Optional[List[str]] = None) -> List[
         elif not where or not model:
             warnings.append(_malformed(i, name, "needs a provider or base_url and a model"))
         else:
+            effort = item.get("reasoning_effort")
             out.append(_route(name, _text(item.get("description")), where, model,
-                              _text(item.get("reasoning_effort")), _text(item.get("service_tier")),
+                              "none" if effort is False else _text(effort),  # YAML false/off, as `--show` prints it
+                              _text(item.get("service_tier")),
                               item.get("daybreak") is True))
     return out
 

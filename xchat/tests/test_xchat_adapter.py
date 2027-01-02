@@ -11,6 +11,7 @@ import base64
 import json
 import time
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -838,6 +839,46 @@ async def test_send_encrypts_and_posts(monkeypatch):
     assert body["encoded_message_create_event"] == "ZW5j"
     # Echo suppression: returned event id marked as seen.
     assert "evt-echo" in adapter._seen_event_ids
+
+
+@pytest.mark.asyncio
+async def test_long_reply_arrives_whole_in_several_messages(monkeypatch):
+    """The gateway hands send() the whole reply; what does not fit one X message goes in the next one."""
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    adapter._cache_event("111:999", "e5", "RU5DT0RFRA==")
+    words = [f"word{i}" for i in range(3000)]
+
+    result = await adapter._send_with_retry("111:999", " ".join(words), reply_to="e5")
+
+    assert result.success
+    parts = [crypto.replies[0][1], *(text for _, text, _ in crypto.encrypted)]
+    assert [w for part in parts for w in part.split() if w.startswith("word")] == words
+    assert all(len(part) <= adapter.MAX_MESSAGE_LENGTH for part in parts)
+    assert len(api.sent) == len(parts) == 3
+    assert len(crypto.replies) == 1  # only the first part is threaded
+
+
+@pytest.mark.parametrize("error", [xchat_adapter.XChatApiError(400, "refused"), ConnectionError("network is down")],
+                         ids=["refused", "connection lost"])
+@pytest.mark.asyncio
+async def test_long_reply_failing_midway_does_not_repeat_the_delivered_part(monkeypatch, error):
+    adapter = _make_adapter(monkeypatch)
+    api, crypto = _wire(adapter)
+    deliver = api.send_message
+
+    async def only_the_first_arrives(conversation_id, body):
+        if api.sent:
+            raise error
+        return await deliver(conversation_id, body)
+
+    monkeypatch.setattr(api, "send_message", only_the_first_arrives)
+    monkeypatch.setattr("gateway.platforms.base.asyncio.sleep", AsyncMock())
+
+    result = await adapter._send_with_retry("111:999", "word " * 3000)
+
+    assert not result.success
+    assert len(api.sent) == 1
 
 
 @pytest.mark.asyncio

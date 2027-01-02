@@ -336,6 +336,22 @@ class TestWeixinChunkDelivery:
         assert send_message_mock.await_count == 2
         assert sleep_mock.await_count == 1
 
+    @patch("weixin_plugin.adapter._send_message", new_callable=AsyncMock)
+    def test_sends_skipped_during_the_pause_name_what_ilink_answered(self, send_message_mock):
+        from gateway.platforms.base import classify_send_error
+
+        adapter = self._connected_adapter()
+        send_message_mock.return_value = {"ret": weixin.RATE_LIMIT_ERRCODE, "errmsg": "freq limit: daily quota"}
+
+        first = asyncio.run(adapter.send("wxid_test123", "first"))
+        skipped = asyncio.run(adapter.send("wxid_other", "second"))
+
+        assert send_message_mock.await_count == 1  # the second one was not tried
+        for result in (first, skipped):
+            assert "ret=-2 errcode=None errmsg=freq limit: daily quota" in (result.error or "")
+            assert "cooldown active for" in (result.error or "")
+            assert classify_send_error(None, result.error or "") == "rate_limited"
+
     @pytest.mark.parametrize("error_field", ["ret", "errcode"])
     @patch("weixin_plugin.adapter._send_message", new_callable=AsyncMock)
     def test_prepare_failed_retries_without_context_token(self, send_message_mock, error_field):

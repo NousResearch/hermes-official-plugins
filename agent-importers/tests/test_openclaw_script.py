@@ -772,10 +772,137 @@ def test_rebrand_text_replaces_openclaw_variants():
     assert mod.rebrand_text("I told Open Claw to use dark mode") == "I told Hermes to use dark mode"
     assert mod.rebrand_text("Open-Claw config is great") == "Hermes config is great"
     assert mod.rebrand_text("OPENCLAW uses tools well") == "Hermes uses tools well"
-    # All-lowercase matches → lowercase ``hermes``; this preserves the
-    # real filesystem path ``~/.hermes`` (Hermes home) when rebranding
-    # memory entries that reference ``~/.openclaw`` or ``openclaw`` prose.
+    assert mod.rebrand_text("ClawdBot and MoltBot legacy names") == "Hermes and Hermes legacy names"
+    # Standalone all-lowercase prose tokens stay lowercase.
     assert mod.rebrand_text("openclaw should always respond concisely") == "hermes should always respond concisely"
+    assert mod.rebrand_text("migrated from openclaw to hermes") == "migrated from hermes to hermes"
+    assert mod.rebrand_text("legacy clawdbot and moltbot prose") == "legacy hermes and hermes prose"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("I migrated from OpenClaw.", "I migrated from Hermes."),
+        ("I used OpenClaw. Now I use Hermes.", "I used Hermes. Now I use Hermes."),
+        ("OpenClaw...", "Hermes..."),
+        ("Welcome to OpenClaw!", "Welcome to Hermes!"),
+        ("OpenClaw's memory", "Hermes's memory"),
+        ("OpenClaw: ready", "Hermes: ready"),
+        ("(OpenClaw)", "(Hermes)"),
+        ("使用 OpenClaw 迁移", "使用 Hermes 迁移"),
+        ("使用OpenClaw迁移", "使用Hermes迁移"),
+        ("在OpenClaw中配置", "在Hermes中配置"),
+        (
+            "OpenClaw reads openclaw.json from ~/.openclaw/config.yaml under trim.openclaw.",
+            "Hermes reads openclaw.json from ~/.openclaw/config.yaml under trim.openclaw.",
+        ),
+    ],
+)
+def test_rebrand_text_handles_prose_punctuation_and_cjk(text: str, expected: str):
+    mod = load_module()
+    assert mod.rebrand_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "trim.openclaw",
+        "svc.openclaw",
+        "state/openclaw.sqlite",
+        "~/.openclaw/config.yaml",
+        "/tmp/openclaw/gateway.log",
+        "openclaw.json",
+        "openclaw.json.bak-20260101",
+        "preupgrade-openclaw-20260101.tar.gz.enc",
+        "docs/runbooks/openclaw.md",
+        "openclaw-control-ui",
+        "startOpenclaw",
+        "openclaw_db",
+        "~openclaw/notes",
+        "openclaw@host",
+        "bot@openclaw.dev",
+        "https://github.com/openclaw/openclaw",
+        "https://openclaw.ai/docs",
+        r"C:\Users\alice\.openclaw\config.yaml",
+        "my-open-claw-plugin",
+        "~/.clawdbot/config.yaml",
+        "/var/log/moltbot.log",
+    ],
+)
+def test_rebrand_text_preserves_paths_usernames_filenames_and_identifiers(token: str):
+    mod = load_module()
+    assert mod.rebrand_text(token) == token
+    assert mod.rebrand_text(f"Check `{token}` before restart.") == f"Check `{token}` before restart."
+
+
+def test_migrate_memory_rebrands_prose_without_corrupting_paths(tmp_path: Path):
+    """End-to-end migrate_memory rewrites prose brand mentions while keeping
+    real paths, usernames, filenames, and identifiers intact."""
+    mod = load_module()
+    source = tmp_path / ".openclaw"
+    target = tmp_path / "hermes-target"
+    ws = source / "workspace"
+    ws.mkdir(parents=True)
+    target.mkdir()
+
+    (ws / "MEMORY.md").write_text(
+        "# Operations\n\n"
+        "- I migrated from OpenClaw. Earlier notes also mention ClawdBot.\n"
+        "- 使用OpenClaw迁移时保留 trim.openclaw 和 openclaw@host 账号。\n"
+        "- Legacy files live at ~/.openclaw/config.yaml, state/openclaw.sqlite, "
+        "/tmp/openclaw/gateway.log, openclaw.json, and docs/runbooks/openclaw.md.\n"
+        "- Do not rename openclaw-control-ui or startOpenclaw.\n",
+        encoding="utf-8",
+    )
+
+    migrator = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=True,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=False,
+        output_dir=None,
+        selected_options={"memory"},
+    )
+    report = migrator.migrate()
+
+    mem_items = [i for i in report["items"] if i["kind"] == "memory"]
+    assert mem_items and mem_items[0]["status"] == "migrated"
+
+    migrated = (target / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+    # Prose brand mentions are rebranded.
+    assert "I migrated from Hermes." in migrated
+    assert "Earlier notes also mention Hermes." in migrated
+    assert "使用Hermes迁移时保留" in migrated
+
+    # Real paths, usernames, filenames, and identifiers remain untouched.
+    for preserved in (
+        "trim.openclaw",
+        "openclaw@host",
+        "~/.openclaw/config.yaml",
+        "state/openclaw.sqlite",
+        "/tmp/openclaw/gateway.log",
+        "openclaw.json",
+        "docs/runbooks/openclaw.md",
+        "openclaw-control-ui",
+        "startOpenclaw",
+    ):
+        assert preserved in migrated
+
+    # No fabricated Hermes equivalents were produced.
+    for fabricated in (
+        "trim.hermes",
+        "hermes@host",
+        "~/.hermes/config.yaml",
+        "state/hermes.sqlite",
+        "/tmp/hermes/gateway.log",
+        "hermes.json",
+        "docs/runbooks/hermes.md",
+        "hermes-control-ui",
+        "startHermes",
+    ):
+        assert fabricated not in migrated
 
 
 

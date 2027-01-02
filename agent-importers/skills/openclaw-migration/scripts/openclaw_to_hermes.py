@@ -584,28 +584,58 @@ def backup_existing(path: Path, backup_root: Path) -> Optional[Path]:
 
 
 # ── Brand rewriting ─────────────────────────────────────────
-# Replace OpenClaw brand names with Hermes in migrated text so that
-# memory entries, user profiles, SOUL.md, and workspace instructions
-# read as self-referential to the new agent identity.
+# Replace standalone OpenClaw / ClawdBot / MoltBot brand mentions with Hermes
+# in migrated prose (memory entries, user profiles, SOUL.md, and workspace
+# instructions) so the text reads as self-referential to the new agent.
 #
-# Case-preserving: ``OpenClaw`` → ``Hermes`` (prose), but lowercase matches
-# like ``openclaw`` → ``hermes`` (so filesystem paths like ``~/.openclaw``
-# become ``~/.hermes`` — the real Hermes home — not the broken ``~/.Hermes``).
+# Paths, usernames, filenames, URLs, host/email tokens, and code identifiers
+# (e.g. ``trim.openclaw``, ``state/openclaw.sqlite``, ``~/.openclaw/config.yaml``,
+# ``openclaw.json``, ``openclaw-control-ui``, ``startOpenclaw``, ``openclaw@host``)
+# are intentionally left untouched so migration never fabricates nonexistent
+# files, directories, accounts, or symbols.
+#
+# ASCII identifier/path boundaries are used instead of ``\b``/``\w`` so that:
+# - punctuation like ``.``, ``/``, ``\``, ``-``, ``~``, and ``@`` does NOT act
+#   as a word boundary around paths, filenames, flags, or usernames;
+# - a trailing ``.`` only blocks rebranding when followed by an ASCII identifier
+#   char (``openclaw.json`` stays intact, while sentence-ending ``OpenClaw.``
+#   rewrites to ``Hermes.``); and
+# - non-ASCII scripts such as CJK adjacent to a brand name (``使用OpenClaw``)
+#   still rebrand cleanly.
+_REBRAND_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_./~\\@-])"
+_REBRAND_RIGHT_BOUNDARY = r"(?![A-Za-z0-9_/\\@-]|\.[A-Za-z0-9_])"
+
 _REBRAND_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r'\bOpen[\s-]?Claw\b', re.IGNORECASE), 'Hermes'),
-    (re.compile(r'\bClawdBot\b', re.IGNORECASE), 'Hermes'),
-    (re.compile(r'\bMoltBot\b', re.IGNORECASE), 'Hermes'),
+    (
+        re.compile(
+            rf"{_REBRAND_LEFT_BOUNDARY}Open[\s-]?Claw{_REBRAND_RIGHT_BOUNDARY}",
+            re.IGNORECASE,
+        ),
+        "Hermes",
+    ),
+    (
+        re.compile(
+            rf"{_REBRAND_LEFT_BOUNDARY}ClawdBot{_REBRAND_RIGHT_BOUNDARY}",
+            re.IGNORECASE,
+        ),
+        "Hermes",
+    ),
+    (
+        re.compile(
+            rf"{_REBRAND_LEFT_BOUNDARY}MoltBot{_REBRAND_RIGHT_BOUNDARY}",
+            re.IGNORECASE,
+        ),
+        "Hermes",
+    ),
 ]
 
 
 def _case_preserving_replacement(replacement: str):
     """Return a re.sub replacement fn that lowercases the result when the
-    matched text was all-lowercase.
+    matched prose token was all-lowercase.
 
-    Keeps ``OpenClaw`` → ``Hermes`` but maps ``openclaw`` → ``hermes`` so a
-    filesystem path like ``~/.openclaw/config.yaml`` rewrites to
-    ``~/.hermes/config.yaml`` (the real Hermes home) instead of the broken
-    ``~/.Hermes/config.yaml``.
+    Maps ``OpenClaw`` / ``OPENCLAW`` → ``Hermes`` while keeping standalone
+    all-lowercase prose matches such as ``openclaw`` → ``hermes``.
     """
     def _sub(match: re.Match[str]) -> str:
         matched = match.group(0)
@@ -616,10 +646,9 @@ def _case_preserving_replacement(replacement: str):
 
 
 def rebrand_text(text: str) -> str:
-    """Replace OpenClaw / ClawdBot / MoltBot brand names with Hermes.
-
-    Preserves case so filesystem-path matches (lowercase) don't become
-    capitalized directory names that don't exist.
+    """Replace standalone OpenClaw / ClawdBot / MoltBot prose brand mentions
+    with Hermes while leaving paths, usernames, filenames, URLs, and code
+    identifiers intact.
     """
     for pattern, replacement in _REBRAND_PATTERNS:
         text = pattern.sub(_case_preserving_replacement(replacement), text)

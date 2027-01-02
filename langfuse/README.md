@@ -132,7 +132,7 @@ failed export or abrupt kill can lose telemetry (there is no offline spool).
 
 Session grouping keys off the Hermes session ID (or task ID for subagents) via
 `langfuse.propagate_attributes`, so everything in one `hermes chat` session lives under one Langfuse
-session. Under a multiplexed gateway each profile traces with its own keys.
+session. Under a multiplexed gateway each profile traces with its own keys and capture settings.
 Each turn is its own trace, so `HERMES_LANGFUSE_SAMPLE_RATE` samples individual turns, not whole
 conversations.
 
@@ -172,6 +172,9 @@ mode.
 | `metadata` | No content. Each content field is replaced by a shape/size stub (`{"omitted": true, "type": "text", "chars": N}`). |
 | `sanitized` | **(default)** Content is exported after secret-pattern redaction (API keys, tokens, JWTs, private keys, `password=`-style assignments) and truncation. Redaction runs *before* truncation. |
 | `full` | Raw content, truncated only. Explicit opt-in: traces will contain whatever passed through the conversation, including injected memory and file contents. |
+
+Under a multiplexed gateway a profile that doesn't set it gets `sanitized`, or `metadata` when that is set
+for the whole gateway.
 
 The active mode is recorded on every trace as `metadata.capture_mode`. `sanitized` is pattern-based
 defense in depth, not a DLP guarantee. It masks named secrets wherever they appear, with or without a

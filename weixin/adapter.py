@@ -1218,6 +1218,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._rate_limit_circuit_window_seconds = float(_extra_or_secret(extra, "rate_limit_circuit_window_seconds", "30.0"))
         self._rate_limit_circuit_open_seconds = float(_extra_or_secret(extra, "rate_limit_circuit_open_seconds", "30.0"))
         self._rate_limit_circuit_until: float = 0.0
+        self._rate_limit_answer = ""  # what iLink said when it started the current pause
         self._rate_limit_events: list[float] = []
         self._dm_policy = _extra_or_secret(extra, "dm_policy", "pairing").lower()
         self._group_policy = _extra_or_secret(extra, "group_policy", "disabled").lower()
@@ -1694,6 +1695,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             self._rate_limit_circuit_until = max(self._rate_limit_circuit_until, time.monotonic() + self._rate_limit_circuit_open_seconds)
         return self._rate_limit_cooldown_remaining() > 0
 
+    def _rate_limit_pause_error(self) -> _RateLimitedError:
+        return _RateLimitedError(
+            f"iLink sendmessage rate limited ({self._rate_limit_answer}); cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+
     async def _send_text_chunk(self, *, chat_id: str, chunk: str, context_token: Optional[str], client_id: str) -> tuple[Optional[str], Optional[str]]:
         """Send one text chunk with retry/backoff under the adapter-wide text gate. A stale-session response (``-14``,
         or a ``-2`` that :func:`_is_unready_send` knows) is re-sent once *without* ``context_token`` — iLink accepts
@@ -1711,7 +1716,7 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             attempt = 0  # counts real failures only — the tokenless re-send must not eat the retry budget
             while True:
                 if self._rate_limit_cooldown_remaining() > 0:
-                    last_error = _RateLimitedError(f"iLink sendmessage rate limited; cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+                    last_error = self._rate_limit_pause_error()
                     break
                 try:
                     resp = await _send_message(
@@ -1732,11 +1737,10 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                         if ret != RATE_LIMIT_ERRCODE and errcode != RATE_LIMIT_ERRCODE:
                             raise _ILinkRejected(f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg or 'unknown error'}")
                         # Keep a descriptive error for when the loop exhausts while still limited.
-                        last_error = _RateLimitedError(f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}")
+                        self._rate_limit_answer = f"ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}"
+                        last_error = _RateLimitedError(f"iLink sendmessage rate limited: {self._rate_limit_answer}")
                         if self._record_rate_limit_event():
-                            last_error = _RateLimitedError(
-                                f"iLink sendmessage rate limited (ret={ret} errcode={errcode} errmsg={errmsg or 'rate limited'}); "
-                                f"cooldown active for {self._rate_limit_cooldown_remaining():.1f}s")
+                            last_error = self._rate_limit_pause_error()
                             break
                         if attempt >= self._send_chunk_retries:
                             break

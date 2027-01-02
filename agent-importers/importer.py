@@ -405,6 +405,8 @@ def _translate_mcp_server(name: str, srv: dict[str, Any]) -> tuple[dict[str, Any
             if kept_headers:
                 hermes_srv["headers"] = kept_headers
             stripped.extend(f"mcp_servers.{name}.headers.{k}" for k in headers if k not in kept_headers)
+    if hermes_srv and srv.get("enabled") is False:  # Codex: switched off without deleting it
+        hermes_srv["enabled"] = False
     return hermes_srv, stripped
 
 

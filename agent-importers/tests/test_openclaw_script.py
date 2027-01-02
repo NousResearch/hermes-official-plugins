@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -876,3 +878,307 @@ def test_blank_env_entry_does_not_hide_a_lower_precedence_key(tmp_path, dotenv, 
                  overwrite=False, migrate_secrets=True, output_dir=None,
                  selected_options={"provider-keys"}).migrate()
     assert mod.parse_env_file(target / ".env") == {"OPENAI_API_KEY": "fixture-only"}
+
+
+# ── unreadable / malformed openclaw.json & .env handling (#1516) ────────────
+
+
+def _patch_read_text_permission_error(monkeypatch, blocked_path: Path) -> None:
+    """Make ``Path.read_text`` raise ``PermissionError`` only for *blocked_path*.
+
+    Works reliably across Linux (including root containers), macOS, and Windows.
+    """
+    orig_read_text = Path.read_text
+    resolved_blocked = blocked_path.resolve()
+
+    def _guarded_read_text(self: Path, *args, **kwargs):
+        if self.resolve() == resolved_blocked:
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _guarded_read_text)
+
+
+@pytest.mark.parametrize("filename", ["openclaw.json", "clawdbot.json", "moltbot.json"])
+@pytest.mark.parametrize("execute", [False, True])
+def test_unreadable_openclaw_config_records_single_error_and_nonzero_exit(
+    tmp_path: Path, monkeypatch, filename: str, execute: bool
+):
+    """An existing but unreadable OpenClaw config must record one error and exit non-zero."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    config_path = source / filename
+    config_path.write_text('{"agents": {"defaults": {"model": "openai/gpt-4o"}}}', encoding="utf-8")
+
+    _patch_read_text_permission_error(monkeypatch, config_path)
+
+    migrator = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=execute,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=False,
+        output_dir=None,
+    )
+    # Call load_openclaw_config() again directly to verify error deduplication.
+    assert migrator.load_openclaw_config() == {}
+    report = migrator.migrate()
+
+    config_errors = [
+        i for i in report["items"]
+        if i["kind"] == "openclaw-config" and i["status"] == mod.STATUS_ERROR
+    ]
+    assert len(config_errors) == 1
+    assert config_errors[0]["source"] == str(config_path)
+    assert "Permission denied" in config_errors[0]["reason"]
+    assert str(config_path) in config_errors[0]["reason"]
+    assert report["summary"]["error"] == 1
+
+    # CLI main() must exit non-zero in both human-readable and --json modes.
+    for extra_flags in ([], ["--json"]):
+        argv = [str(SCRIPT_PATH), "--source", str(source), "--target", str(target), *extra_flags]
+        if execute:
+            argv.append("--execute")
+        monkeypatch.setattr(sys, "argv", argv)
+        assert mod.main() == 1
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX chmod(0o000) is not enforced on Windows or as root",
+)
+def test_unreadable_openclaw_config_real_chmod_cli_exits_nonzero(tmp_path: Path):
+    """End-to-end subprocess check with a real chmod 0o000 openclaw.json on POSIX."""
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    config_path = source / "openclaw.json"
+    config_path.write_text('{"agents": {"defaults": {"model": "openai/gpt-4o"}}}', encoding="utf-8")
+    config_path.chmod(0o000)
+    try:
+        try:
+            config_path.read_text(encoding="utf-8")
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("Filesystem/environment does not enforce chmod(0o000)")
+
+        for extra_flags in ([], ["--execute"], ["--json"]):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--source", str(source), "--target", str(target), *extra_flags],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert result.returncode == 1, f"Expected exit 1 for flags={extra_flags}, got {result.returncode}: {result.stdout}\n{result.stderr}"
+            if "--json" in extra_flags:
+                payload = json.loads(result.stdout)
+                assert payload["summary"]["error"] == 1
+                assert any(
+                    i["kind"] == "openclaw-config" and i["status"] == "error"
+                    for i in payload["items"]
+                )
+            else:
+                assert "openclaw-config" in result.stdout
+    finally:
+        config_path.chmod(0o644)
+
+
+@pytest.mark.parametrize(("raw_content", "expected_fragment"), [
+    pytest.param("{not valid json", "Invalid JSON", id="syntax-error"),
+    pytest.param("", "Invalid JSON", id="empty-file"),
+    pytest.param("[1, 2, 3]", "expected a JSON object", id="top-level-list"),
+    pytest.param("null", "expected a JSON object", id="top-level-null"),
+])
+def test_invalid_openclaw_config_json_records_error_and_exits_nonzero(
+    tmp_path: Path, raw_content: str, expected_fragment: str
+):
+    """Malformed JSON or non-object top-level JSON in openclaw.json must error and exit non-zero."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    config_path = source / "openclaw.json"
+    config_path.write_text(raw_content, encoding="utf-8")
+
+    report = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=False,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=False,
+        output_dir=None,
+    ).migrate()
+
+    config_errors = [
+        i for i in report["items"]
+        if i["kind"] == "openclaw-config" and i["status"] == mod.STATUS_ERROR
+    ]
+    assert len(config_errors) == 1
+    assert config_errors[0]["source"] == str(config_path)
+    assert expected_fragment in config_errors[0]["reason"]
+    assert report["summary"]["error"] == 1
+
+    for extra_flags in ([], ["--json"]):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--source", str(source), "--target", str(target), *extra_flags],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 1
+
+
+def test_absent_openclaw_config_does_not_record_error_and_exits_zero(tmp_path: Path):
+    """When no openclaw.json/clawdbot.json/moltbot.json exists, migration succeeds without error."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+
+    report = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=False,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=False,
+        output_dir=None,
+    ).migrate()
+
+    assert report["summary"]["error"] == 0
+    assert not any(i["kind"] == "openclaw-config" for i in report["items"])
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--source", str(source), "--target", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0
+
+
+def test_unreadable_source_env_records_single_error_and_nonzero_exit(tmp_path: Path, monkeypatch):
+    """An existing but unreadable source .env must record one error and exit non-zero."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    (source / "openclaw.json").write_text(
+        json.dumps({"models": {"providers": {"openrouter": {"baseUrl": "https://openrouter.ai/api/v1"}}}}),
+        encoding="utf-8",
+    )
+    source_env = source / ".env"
+    source_env.write_text("OPENROUTER_API_KEY=fixture-only\n", encoding="utf-8")
+
+    _patch_read_text_permission_error(monkeypatch, source_env)
+
+    report = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=False,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=True,
+        output_dir=None,
+        selected_options={"provider-keys", "full-providers"},
+    ).migrate()
+
+    env_errors = [
+        i for i in report["items"]
+        if i["kind"] == "openclaw-env" and i["status"] == mod.STATUS_ERROR
+    ]
+    assert len(env_errors) == 1
+    assert env_errors[0]["source"] == str(source_env)
+    assert "Permission denied" in env_errors[0]["reason"]
+    assert report["summary"]["error"] == 1
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SCRIPT_PATH), "--source", str(source), "--target", str(target), "--migrate-secrets"],
+    )
+    assert mod.main() == 1
+
+
+def test_unreadable_target_env_is_refused_not_overwritten_via_merge(tmp_path: Path, monkeypatch):
+    """An unreadable destination .env must never be treated as {} and overwritten."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    (source / "openclaw.json").write_text(
+        json.dumps({"channels": {"slack": {"botToken": "xoxb-fixture", "allowFrom": ["U1"]}}}),
+        encoding="utf-8",
+    )
+    target_env = target / ".env"
+    original_bytes = b"EXISTING_KEY=keep-me\n"
+    target_env.write_bytes(original_bytes)
+
+    _patch_read_text_permission_error(monkeypatch, target_env)
+
+    report = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=True,
+        workspace_target=None,
+        overwrite=True,
+        migrate_secrets=False,
+        output_dir=None,
+        selected_options={"slack-settings"},
+    ).migrate()
+
+    assert target_env.read_bytes() == original_bytes
+    slack_errors = [
+        i for i in report["items"]
+        if i["kind"] == "slack-settings" and i["status"] == mod.STATUS_ERROR
+    ]
+    assert len(slack_errors) == 1
+    assert slack_errors[0]["destination"] == str(target_env)
+    assert "Refusing to overwrite" in slack_errors[0]["reason"]
+    assert report["summary"]["error"] == 1
+
+
+def test_unreadable_target_env_is_refused_not_overwritten_via_set_env_var(tmp_path: Path, monkeypatch):
+    """``_set_env_var`` must also refuse to overwrite an unreadable destination .env."""
+    mod = load_module()
+    source, target = tmp_path / ".openclaw", tmp_path / "hermes-target"
+    source.mkdir()
+    target.mkdir()
+    (source / "openclaw.json").write_text(
+        json.dumps({"gateway": {"auth": {"token": "gw-fixture-token"}}}),
+        encoding="utf-8",
+    )
+    target_env = target / ".env"
+    original_bytes = b"EXISTING_KEY=keep-me\n"
+    target_env.write_bytes(original_bytes)
+
+    _patch_read_text_permission_error(monkeypatch, target_env)
+
+    report = mod.Migrator(
+        source_root=source,
+        target_root=target,
+        execute=True,
+        workspace_target=None,
+        overwrite=True,
+        migrate_secrets=True,
+        output_dir=None,
+        selected_options={"gateway-config"},
+    ).migrate()
+
+    assert target_env.read_bytes() == original_bytes
+    env_var_errors = [
+        i for i in report["items"]
+        if i["kind"] == "env-var" and i["status"] == mod.STATUS_ERROR
+    ]
+    assert len(env_var_errors) == 1
+    assert env_var_errors[0]["destination"] == str(target_env)
+    assert "Refusing to overwrite" in env_var_errors[0]["reason"]
+    assert report["summary"]["error"] == 1

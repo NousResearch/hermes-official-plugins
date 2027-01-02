@@ -533,12 +533,10 @@ def parse_env_file(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     data: dict[str, str] = {}
-    try:
-        # errors="replace" means read_text() cannot raise UnicodeDecodeError;
-        # OSError covers races like the file disappearing or being unreadable.
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return {}
+    # errors="replace" means read_text() cannot raise UnicodeDecodeError;
+    # let OSError (e.g. PermissionError) propagate so callers distinguish an
+    # absent .env from a present-but-unreadable one and never overwrite it.
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -937,6 +935,9 @@ class Migrator:
         self.backup_dir = self.output_dir / "backups" if self.output_dir else None
         self.overflow_dir = self.output_dir / "overflow" if self.output_dir else None
         self.items: list[ItemResult] = []
+        # Deduplicate error records for source files that may be loaded more
+        # than once during construction and migration (e.g. openclaw.json, .env).
+        self._recorded_source_errors: set[tuple[str, str]] = set()
         # Once a config.yaml write hits conflict/error mid-run, later
         # config.yaml writes are deliberately short-circuited to avoid
         # leaving config in a partially-written state.  Modelled on
@@ -951,7 +952,10 @@ class Migrator:
         # lets source_candidate() find files in the actual workspace.
         self._custom_workspace: Optional[Path] = None
         oc_config = self.load_openclaw_config()
-        ws = (oc_config.get("agents", {}).get("defaults", {}).get("workspace") or "").strip()
+        agents_cfg = oc_config.get("agents")
+        defaults_cfg = agents_cfg.get("defaults") if isinstance(agents_cfg, dict) else None
+        raw_ws = defaults_cfg.get("workspace") if isinstance(defaults_cfg, dict) else None
+        ws = raw_ws.strip() if isinstance(raw_ws, str) else ""
         if ws:
             ws_path = Path(ws).expanduser().resolve()
             # Only use it if it exists and is outside the source_root tree
@@ -1481,27 +1485,77 @@ class Migrator:
         else:
             self.record("command-allowlist", source, destination, "migrated", "Would merge patterns", added_patterns=added)
 
+    def _record_source_error_once(self, kind: str, source: Path, reason: str) -> None:
+        key = (kind, str(source))
+        if key in self._recorded_source_errors:
+            return
+        self._recorded_source_errors.add(key)
+        self.record(kind, source, None, STATUS_ERROR, reason)
+
     def load_openclaw_config(self) -> dict[str, Any]:
         # Check current name and legacy config filenames
         for name in ("openclaw.json", "clawdbot.json", "moltbot.json"):
             config_path = self.source_root / name
-            if config_path.exists():
-                try:
-                    # errors="replace" means read_text() cannot raise
-                    # UnicodeDecodeError; OSError covers unreadable/vanished files.
-                    data = json.loads(config_path.read_text(encoding="utf-8", errors="replace"))
-                    return data if isinstance(data, dict) else {}
-                except (json.JSONDecodeError, OSError):
-                    continue
+            if not config_path.exists():
+                continue
+            try:
+                # errors="replace" means read_text() cannot raise
+                # UnicodeDecodeError; OSError covers unreadable/vanished files.
+                raw = config_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                self._record_source_error_once(
+                    "openclaw-config",
+                    config_path,
+                    f"Could not read OpenClaw config {config_path}: {exc}",
+                )
+                return {}
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self._record_source_error_once(
+                    "openclaw-config",
+                    config_path,
+                    f"Invalid JSON in OpenClaw config {config_path}: {exc}",
+                )
+                return {}
+            if not isinstance(data, dict):
+                self._record_source_error_once(
+                    "openclaw-config",
+                    config_path,
+                    f"Invalid OpenClaw config {config_path}: expected a JSON object, "
+                    f"got {type(data).__name__}",
+                )
+                return {}
+            return data
         return {}
 
     def load_openclaw_env(self) -> dict[str, str]:
         """Load the OpenClaw .env file for secrets that live there instead of config."""
-        return parse_env_file(self.source_root / ".env")
+        env_path = self.source_root / ".env"
+        try:
+            return parse_env_file(env_path)
+        except OSError as exc:
+            self._record_source_error_once(
+                "openclaw-env",
+                env_path,
+                f"Could not read OpenClaw env file {env_path}: {exc}",
+            )
+            return {}
 
     def merge_env_values(self, additions: dict[str, str], kind: str, source: Path) -> None:
         destination = self.target_root / ".env"
-        env_data = parse_env_file(destination)
+        try:
+            env_data = parse_env_file(destination)
+        except OSError as exc:
+            self.record(
+                kind,
+                source,
+                destination,
+                STATUS_ERROR,
+                f"Refusing to overwrite {destination}: the existing file cannot be read "
+                f"({exc}). Fix the file permissions or move it aside first.",
+            )
+            return
         added: dict[str, str] = {}
         conflicts: list[str] = []
 
@@ -1546,7 +1600,7 @@ class Migrator:
             )
 
     def migrate_messaging_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         additions: dict[str, str] = {}
 
         workspace = (
@@ -1619,7 +1673,7 @@ class Migrator:
             self.record("working-directory", source, destination, "migrated", "Would set terminal.cwd", cwd=ws_path)
 
     def handle_secret_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         if self.migrate_secrets:
             self.migrate_secret_settings(config)
             return
@@ -1682,7 +1736,7 @@ class Migrator:
         return None
 
     def migrate_discord_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         additions: dict[str, str] = {}
         discord = config.get("channels", {}).get("discord", {})
         if isinstance(discord, dict):
@@ -1700,7 +1754,7 @@ class Migrator:
             self.record("discord-settings", self.source_root / "openclaw.json", self.target_root / ".env", "skipped", "No Discord settings found")
 
     def migrate_slack_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         additions: dict[str, str] = {}
         slack = config.get("channels", {}).get("slack", {})
         if isinstance(slack, dict):
@@ -1721,7 +1775,7 @@ class Migrator:
             self.record("slack-settings", self.source_root / "openclaw.json", self.target_root / ".env", "skipped", "No Slack settings found")
 
     def migrate_whatsapp_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         additions: dict[str, str] = {}
         whatsapp = config.get("channels", {}).get("whatsapp", {})
         if isinstance(whatsapp, dict):
@@ -1736,7 +1790,7 @@ class Migrator:
             self.record("whatsapp-settings", self.source_root / "openclaw.json", self.target_root / ".env", "skipped", "No WhatsApp settings found")
 
     def migrate_signal_settings(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         additions: dict[str, str] = {}
         signal = config.get("channels", {}).get("signal", {})
         if isinstance(signal, dict):
@@ -1757,7 +1811,7 @@ class Migrator:
             self.record("signal-settings", self.source_root / "openclaw.json", self.target_root / ".env", "skipped", "No Signal settings found")
 
     def handle_provider_keys(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         if not self.migrate_secrets:
             config_path = self.source_root / "openclaw.json"
             self.record(
@@ -1895,7 +1949,7 @@ class Migrator:
             )
 
     def migrate_model_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         destination = self.target_root / "config.yaml"
         source_path = self.source_root / "openclaw.json"
 
@@ -1986,7 +2040,7 @@ class Migrator:
             self.record("model-config", source_path, destination, "migrated", "Would set model", model=model_str)
 
     def migrate_tts_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         destination = self.target_root / "config.yaml"
         source_path = self.source_root / "openclaw.json"
 
@@ -2011,7 +2065,7 @@ class Migrator:
         providers = tts.get("providers") or {}
 
         # Also check the top-level "talk" config which has provider settings too
-        talk_cfg = (config or self.load_openclaw_config()).get("talk") or {}
+        talk_cfg = config.get("talk") or {}
         talk_providers = talk_cfg.get("providers") or {}
 
         # Merge: messages.tts.providers takes priority, then talk.providers,
@@ -2372,7 +2426,7 @@ class Migrator:
 
     # ── MCP servers ─────────────────────────────────────────────
     def migrate_mcp_servers(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         mcp_raw = (config.get("mcp") or {}).get("servers") or {}
         if not mcp_raw:
             self.record("mcp-servers", None, None, "skipped", "No MCP servers found in OpenClaw config")
@@ -2448,7 +2502,7 @@ class Migrator:
 
     # ── Plugins ───────────────────────────────────────────────
     def migrate_plugins_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         plugins = config.get("plugins") or {}
         if not plugins:
             self.record("plugins-config", None, None, "skipped", "No plugins configuration found")
@@ -2485,7 +2539,7 @@ class Migrator:
 
     # ── Cron jobs ─────────────────────────────────────────────
     def migrate_cron_jobs(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         cron = config.get("cron") or {}
         cron_store = self.source_root / "cron"
         found_any = False
@@ -2517,7 +2571,7 @@ class Migrator:
 
     # ── Hooks ─────────────────────────────────────────────────
     def migrate_hooks_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         hooks = config.get("hooks") or {}
         if not hooks:
             self.record("hooks-config", None, None, "skipped", "No hooks configuration found")
@@ -2547,7 +2601,7 @@ class Migrator:
 
     # ── Agent config ──────────────────────────────────────────
     def migrate_agent_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         agents = config.get("agents") or {}
         defaults = agents.get("defaults") or {}
         agent_list = agents.get("list") or []
@@ -2666,7 +2720,7 @@ class Migrator:
 
     # ── Gateway config ────────────────────────────────────────
     def migrate_gateway_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         gateway = config.get("gateway") or {}
         if not gateway:
             self.record("gateway-config", None, None, "skipped", "No gateway configuration found")
@@ -2687,7 +2741,7 @@ class Migrator:
 
     # ── Session config ────────────────────────────────────────
     def migrate_session_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         session = config.get("session") or {}
         if not session:
             self.record("session-config", None, None, "skipped", "No session configuration found")
@@ -2711,7 +2765,7 @@ class Migrator:
 
     # ── Full model providers ──────────────────────────────────
     def migrate_full_providers(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         models = config.get("models") or {}
         providers = models.get("providers") or {}
         if not providers:
@@ -2806,7 +2860,7 @@ class Migrator:
 
     # ── Deep channel config ───────────────────────────────────
     def migrate_deep_channels(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         channels = config.get("channels") or {}
         if not channels:
             self.record("deep-channels", None, None, "skipped", "No channel configuration found")
@@ -2894,7 +2948,7 @@ class Migrator:
 
     # ── Browser config ────────────────────────────────────────
     def migrate_browser_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         browser = config.get("browser") or {}
         if not browser:
             self.record("browser-config", None, None, "skipped", "No browser configuration found")
@@ -2934,7 +2988,7 @@ class Migrator:
 
     # ── Tools config ──────────────────────────────────────────
     def migrate_tools_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         tools = config.get("tools") or {}
         if not tools:
             self.record("tools-config", None, None, "skipped", "No tools configuration found")
@@ -2978,7 +3032,7 @@ class Migrator:
 
     # ── Approvals config ──────────────────────────────────────
     def migrate_approvals_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         approvals = config.get("approvals") or {}
         if not approvals:
             self.record("approvals-config", None, None, "skipped", "No approvals configuration found")
@@ -3011,7 +3065,7 @@ class Migrator:
 
     # ── Memory backend ────────────────────────────────────────
     def migrate_memory_backend(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         memory = config.get("memory") or {}
         if not memory:
             self.record("memory-backend", None, None, "skipped", "No memory backend configuration found")
@@ -3026,7 +3080,7 @@ class Migrator:
 
     # ── Skills config ─────────────────────────────────────────
     def migrate_skills_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         skills = config.get("skills") or {}
         entries = skills.get("entries") or {}
         if not entries and not skills:
@@ -3042,7 +3096,7 @@ class Migrator:
 
     # ── UI / Identity ─────────────────────────────────────────
     def migrate_ui_identity(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         ui = config.get("ui") or {}
         if not ui:
             self.record("ui-identity", None, None, "skipped", "No UI/identity configuration found")
@@ -3057,7 +3111,7 @@ class Migrator:
 
     # ── Logging / Diagnostics ─────────────────────────────────
     def migrate_logging_config(self, config: Optional[dict[str, Any]] = None) -> None:
-        config = config or self.load_openclaw_config()
+        config = self.load_openclaw_config() if config is None else config
         logging_cfg = config.get("logging") or {}
         diagnostics = config.get("diagnostics") or {}
         combined = {}
@@ -3079,8 +3133,19 @@ class Migrator:
     # ── Helper: set env var ───────────────────────────────────
     def _set_env_var(self, key: str, value: str, source_label: str) -> None:
         env_path = self.target_root / ".env"
-        if self.execute:
+        try:
             env_data = parse_env_file(env_path)
+        except OSError as exc:
+            self.record(
+                "env-var",
+                source_label,
+                env_path,
+                STATUS_ERROR,
+                f"Refusing to overwrite {env_path}: the existing file cannot be read "
+                f"({exc}). Fix the file permissions or move it aside first.",
+            )
+            return
+        if self.execute:
             if key in env_data and not self.overwrite:
                 self.record("env-var", source_label, f".env {key}", "conflict",
                             f"Env var {key} already set")
@@ -3286,7 +3351,7 @@ def main() -> int:
     # human-readable terminal recap.  Useful for CI and scripted wrappers.
     if getattr(args, "json_output", False):
         print(json.dumps(redact_migration_value(report), indent=2, ensure_ascii=False))
-        return 0
+        return 0 if report["summary"].get("error", 0) == 0 else 1
 
     # ── Human-readable terminal recap ─────────────────────────
     s = report["summary"]

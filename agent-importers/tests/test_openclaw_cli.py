@@ -175,6 +175,25 @@ class TestMigrateCommand:
         assert (kwargs["preset_name"], kwargs["skill_conflict_mode"]) == ("full", "skip")
         assert kwargs["source_root"] == openclaw_dir.resolve()
 
+    def test_preview_surfaces_invalid_config_error_instead_of_nothing_to_migrate(self, tmp_path, capsys):
+        """A malformed openclaw.json must report errors in the preview instead of a silent no-op."""
+        openclaw_dir = tmp_path / ".openclaw"
+        openclaw_dir.mkdir()
+        (openclaw_dir / "openclaw.json").write_text("{broken json", encoding="utf-8")
+        args = Namespace(
+            source=str(openclaw_dir), dry_run=True, preset="full", overwrite=False,
+            migrate_secrets=False, workspace_target=None, skill_conflict="skip",
+            yes=False, no_backup=False)
+
+        with patch.object(claw_mod, "_warn_if_gateway_running"):
+            claw_mod.migrate_command(args)
+
+        out = capsys.readouterr().out
+        assert "Nothing to migrate from OpenClaw." not in out
+        assert "1 error(s)" in out
+        assert "openclaw-config" in out
+        assert "Invalid JSON" in out
+
 
 # ---------------------------------------------------------------------------
 # cleanup_command

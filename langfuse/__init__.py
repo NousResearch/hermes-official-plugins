@@ -158,6 +158,18 @@ def _secret(name: str) -> str:
     return (get_secret(name) or "").strip()
 
 
+def _profile_setting(name: str, *, unscoped: str = "") -> str:
+    """Non-secret option as the profile the turn runs for sets it, from the same place as its keys. Empty for a
+    served profile that leaves it out. Read while content is captured, so a scope-less multiplex caller gets
+    *unscoped* instead of an exception that would lose the observation."""
+    from agent.secret_scope import UnscopedSecretError
+
+    try:
+        return _secret(name)
+    except UnscopedSecretError:
+        return unscoped
+
+
 # Langfuse's own rule for an environment name; anything else is rejected server-side.
 _LANGFUSE_ENVIRONMENT_RE = re.compile(r"^(?!langfuse)[a-z0-9_-]{1,40}$")
 
@@ -229,17 +241,19 @@ def _capture_mode() -> str:
     can flip modes. Invalid values warn once and fall back to the default (never
     capture more than the operator intended)."""
     global _warned_invalid_capture
-    value = _env("HERMES_LANGFUSE_CAPTURE").lower()
-    if not value or value in _CAPTURE_MODES:
-        return value or _DEFAULT_CAPTURE_MODE
-    if not _warned_invalid_capture:
+    value = _profile_setting("HERMES_LANGFUSE_CAPTURE", unscoped="metadata").lower()
+    if value in _CAPTURE_MODES:
+        return value
+    # Set for the whole gateway, a served profile without a valid mode inherits less capture, never more.
+    fallback = "metadata" if _env("HERMES_LANGFUSE_CAPTURE").lower() == "metadata" else _DEFAULT_CAPTURE_MODE
+    if value and not _warned_invalid_capture:
         _warned_invalid_capture = True
         logger.warning(
             "Langfuse plugin: invalid HERMES_LANGFUSE_CAPTURE=%r, falling back "
             "to %r (valid: %s)",
-            value, _DEFAULT_CAPTURE_MODE, ", ".join(_CAPTURE_MODES),
+            value, fallback, ", ".join(_CAPTURE_MODES),
         )
-    return _DEFAULT_CAPTURE_MODE
+    return fallback
 
 
 # The sender id is a third-party identifier, and Langfuse credentials are not consent to export it, so
@@ -805,9 +819,9 @@ def _is_secret_field(key: Any, value: Any) -> bool:
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False, max_depth: Optional[int] = None) -> Any:
     if max_chars is None:
-        max_chars = _resolve_max_chars(_env("HERMES_LANGFUSE_MAX_CHARS", "12000") or "12000")
+        max_chars = _resolve_max_chars(_profile_setting("HERMES_LANGFUSE_MAX_CHARS") or _env("HERMES_LANGFUSE_MAX_CHARS") or "12000")
     if max_depth is None:
-        max_depth = _resolve_max_depth(_env("HERMES_LANGFUSE_MAX_DEPTH", "4") or "4")
+        max_depth = _resolve_max_depth(_profile_setting("HERMES_LANGFUSE_MAX_DEPTH") or _env("HERMES_LANGFUSE_MAX_DEPTH") or "4")
     if depth > max_depth:
         return "<max-depth>"
     if value is None or isinstance(value, (int, float, bool)):

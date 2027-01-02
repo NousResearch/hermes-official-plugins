@@ -251,6 +251,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._group_mode_runtime_overrides: dict[str, bool] = {}
         self._gated_group_ids: OrderedDict[str, str] = OrderedDict()  # msg_id -> group, non-@ full events
         self._own_group_openids: dict[str, str] = {}  # group_openid -> this bot's member_openid there
+        self._own_guild_user_id = ""  # this bot's user id in guilds, from READY
         self._group_context = GroupContextBuffer(limit=history_limit(extra.get("group_history_limit", 20)))
 
         self._session: Optional[aiohttp.ClientSession] = None
@@ -739,6 +740,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             if t == "READY":
                 if isinstance(d, dict):  # store session_id for resume
                     self._session_id = d.get("session_id")
+                    user = d.get("user") if isinstance(d.get("user"), dict) else {}
+                    self._own_guild_user_id = str(user.get("id") or "")
                     logger.info("[%s] Ready, session_id=%s", self._log_tag, self._session_id)
             elif t == "RESUMED":
                 logger.info("[%s] Session resumed", self._log_tag)
@@ -1199,6 +1202,8 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         channel_id = str(d.get("channel_id", ""))
         if not channel_id:
             return
+        if author.get("bot"):  # as in groups: two bots must not answer each other
+            return
         # group_policy ACL — guild channels are group-like; without it any guild
         # member could bypass the allowlist.
         guild_id = str(d.get("guild_id", ""))
@@ -1209,10 +1214,10 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
         member = d.get("member") if isinstance(d.get("member"), dict) else {}
         nick = str(member.get("nick", "")) or str(author.get("username", ""))
+        content = self._strip_at_mention(content, self._app_id, d, self._own_guild_user_id)
         await self._ingest(
             d, msg_id, content, d.get("attachments"), timestamp,
-            chat_id=channel_id, qq_chat_type="guild", user_id=author_id, user_name=nick or None, chat_type="group",
-            is_bot=bool(author.get("bot")))
+            chat_id=channel_id, qq_chat_type="guild", user_id=author_id, user_name=nick or None, chat_type="group")
 
     async def _handle_dm_message(self, d, msg_id, content, author, timestamp) -> None:
         guild_id = str(d.get("guild_id", ""))
@@ -1234,7 +1239,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         "GROUP_AT_MESSAGE_CREATE": "_handle_group_message",
         "GROUP_MESSAGE_CREATE": "_handle_group_message",
         "GUILD_MESSAGE_CREATE": "_handle_guild_message",
-        "GUILD_AT_MESSAGE_CREATE": "_handle_guild_message",
+        "AT_MESSAGE_CREATE": "_handle_guild_message",  # QQ's name for an @ in a guild channel
         "DIRECT_MESSAGE_CREATE": "_handle_dm_message"}
 
     # ── Shared inbound pipeline (all four message kinds) ──

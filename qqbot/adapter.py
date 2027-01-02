@@ -1918,26 +1918,22 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if not content or not content.strip():
             return SendResult(success=True)
 
-        next_reply_to = self._metadata_reply_to(reply_to, metadata)
+        reply_to = self._metadata_reply_to(reply_to, metadata)
         if (
             self._at_sender
             and self._markdown_support
-            and next_reply_to
+            and reply_to
             and self._guess_chat_type(chat_id) == "group"
         ):
-            sender_id = self._msg_id_to_sender.get(next_reply_to)
+            sender_id = self._msg_id_to_sender.get(reply_to)
             if sender_id and "<qqbot-at-user" not in content:
                 content = f'<qqbot-at-user id="{sender_id}" />\n{content}'
 
         chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH)
 
-        async def _send_one(chunk: str) -> SendResult:
-            nonlocal next_reply_to
-            result = await self._send_chunk(chat_id, chunk, next_reply_to)
-            next_reply_to = None  # only reply_to the first chunk
-            return result
-
-        return await send_chunks(chunks, _send_one)
+        # Every chunk is a reply: without a msg_id it is a proactive message, which QQ limits and a user can
+        # turn off. Past the reply limit of a message, _send_chunk sends the chunk as a normal one.
+        return await send_chunks(chunks, lambda chunk: self._send_chunk(chat_id, chunk, reply_to))
 
     _PERMANENT_SEND_ERRORS = ("invalid", "forbidden", "not found")
     # Permanent HTTP status codes (explicitly excluding 400, which is classified strictly

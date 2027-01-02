@@ -203,6 +203,96 @@ def test_open_db_uses_the_storage_interface_with_sessiondb_rows(hermes_home, plu
         old.close()
 
 
+def _compact(store, session_id: str, *, keep: int, timestamp: float, ask: str = "") -> None:
+    """Compact a session in place as Hermes does: a summary row replaces all but the last ``keep`` messages.
+    With ``ask`` the summary row also carries a user message that was still waiting for its answer."""
+    from persistence.conversation.messages import NewMessage
+    from session_rules.turns import _SUMMARY_END_MARKER, SUMMARY_PREFIX
+
+    tail = [NewMessage.from_live(m.as_openai_message()) for m in store.messages.read_conversation(session_id)][-keep:]
+    summary = f"{SUMMARY_PREFIX}\n## Goal\nRenovate the kitchen\n{_SUMMARY_END_MARKER}\n\n{ask}".rstrip()
+    store.messages.compact(session_id, [
+        NewMessage(role="user", content=summary, timestamp=timestamp, compressed_summary=True), *tail,
+    ], carried_tail_count=keep)
+
+
+def test_a_compacted_chat_keeps_its_earlier_days_and_subjects(hermes_home, plugin_api):
+    """Compaction archives the older messages of a long chat; the wiki is a history, so it still shows them,
+    and the summary Hermes wrote for the model is neither a message nor a subject."""
+    pytest.importorskip("persistence_assembly")
+    import sqlite3
+    from datetime import datetime
+
+    from fastapi import FastAPI
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    from starlette.testclient import TestClient
+
+    first, second = (datetime(2026, 5, day, 12).timestamp() for day in (4, 5))
+    store = open_persistence(profile_scope(), eager=True)
+    try:
+        store.sessions.create(NewSession(session_id="s-long", source="telegram"))
+        for role, content, timestamp in (
+            ("user", "Plan the kitchen renovation budget", first),
+            ("assistant", "Here is a budget.", first + 5),
+            ("user", "Compare bathroom tile suppliers", second),
+            ("assistant", "Here are three suppliers.", second + 5),
+        ):
+            store.messages.append("s-long", NewMessage(role=role, content=content, timestamp=timestamp))
+        _compact(store, "s-long", keep=2, timestamp=second + 10, ask="Order the cheapest grout")
+    finally:
+        store.close()
+    with sqlite3.connect(hermes_home / "state.db") as fixture_db:
+        fixture_db.execute("UPDATE sessions SET started_at = ?, last_activity_at = ?", (first, second + 10))
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/memory-wiki")
+    client = TestClient(app)
+
+    opened = client.get("/api/plugins/memory-wiki/days/2026-05-04")
+    assert opened.status_code == 200, "the day before the compaction is gone"
+    assert [item["text"] for item in opened.json()["daily_log"]["work_items"]] == ["Plan the kitchen renovation budget"]
+    days = client.get("/api/plugins/memory-wiki/days").json()["daily_logs"]
+    assert [(day["date"], day["message_count"]) for day in days] == [("2026-05-05", 3), ("2026-05-04", 2)]
+    subjects = client.get("/api/plugins/memory-wiki/subjects").json()["subjects"]
+    assert {subject["name"] for subject in subjects} == {
+        "plan kitchen renovation budget", "compare bathroom tile suppliers", "order cheapest grout"}
+
+
+def test_a_long_compacted_chat_does_not_hide_the_rest_of_its_day(hermes_home, plugin_api):
+    """Few live rows are left after a compaction, but the whole chat counts toward the day's message budget."""
+    pytest.importorskip("persistence_assembly")
+    import sqlite3
+    from datetime import datetime
+
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
+    noon = datetime(2026, 5, 4, 12).timestamp()
+    store = open_persistence(profile_scope(), eager=True)
+    try:
+        for session_id, start, count in (("s-quiet", noon, 2), ("s-long", noon + 60, 8)):
+            store.sessions.create(NewSession(session_id=session_id, source="telegram"))
+            for i in range(count):
+                store.messages.append(session_id, NewMessage(
+                    role="assistant" if i % 2 else "user", content=f"Message {i} of {session_id}", timestamp=start + i))
+        _compact(store, "s-long", keep=1, timestamp=noon + 90)
+    finally:
+        store.close()
+    with sqlite3.connect(hermes_home / "state.db") as fixture_db:
+        fixture_db.execute("UPDATE sessions SET started_at = ?, last_activity_at = ? + (id = 's-long')", (noon, noon + 90))
+
+    reader = plugin_api._StoreReader(hermes_home / "state.db")
+    try:
+        day = plugin_api._core().get_daily_log(reader, "2026-05-04", max_messages=5)
+    finally:
+        reader.close()
+    assert [session["id"] for session in day["sessions"]] == ["s-quiet"]
+    assert day["truncated"] is True
+
+
 def test_real_web_server_discovers_enables_and_mounts_the_plugin(hermes_home, monkeypatch):
     """The dashboard host's own discovery + enable gate + API mount, with this repo installed."""
     import importlib

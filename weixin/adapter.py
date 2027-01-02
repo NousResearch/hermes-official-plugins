@@ -1458,13 +1458,18 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         assert self._poll_session is not None
         sender_id = str(message.get("from_user_id") or "").strip()
         message_id = str(message.get("message_id") or "").strip()
+        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
+        if (chat_type == "group" and self._authorization_check is not None
+                and self._is_sender_authorized(sender_id, chat_type, effective_chat_id) is not True):
+            # Chat admission is not sender authorization. Reject before dedup or approval side effects;
+            # an absent check keeps the legacy group path, while False, None and errors fail closed.
+            return
         if not sender_id or sender_id == self._account_id or (message_id and await self._is_duplicate_message_id(message_id)):
             return
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
         words = text.split(maxsplit=1)
         is_approval_command = bool(words) and words[0].split("@", 1)[0].lower() in {"/approve", "/deny"}
-        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         is_approval_reply = (
             _is_plaintext_approval_reply(item_list, text) and self._approval_pending(sender_id, chat_type, effective_chat_id))
         # The creation time tells a text sent again (a new time) from a copy iLink delivers again under a new ID.

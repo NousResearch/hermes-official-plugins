@@ -24,6 +24,12 @@ class TestNetscapeParser:
                 ".a.com\tTRUE\t/\tFALSE\t0\tn1\tv1\r\n.b.com\tTRUE\t/\tFALSE\tbad\tn2\tv2\r\n")
         assert [c["domain"] for c in t._netscape_parse(text)] == [".a.com"]
 
+    def test_session_cookies_are_sent_as_session_cookies(self):
+        """A cookies.txt marks a session cookie with expiry 0; Playwright reads 0 as 1970 and drops it."""
+        text = (".a.com\tTRUE\t/\tTRUE\t0\tsid\tv\n.a.com\tTRUE\t/\tTRUE\t-5\told\tv\n"
+                ".a.com\tTRUE\t/\tTRUE\t1735689600\tkept\tv\n")
+        assert {c["name"]: c["expires"] for c in t._netscape_parse(text)} == {"sid": -1, "old": -1, "kept": 1735689600}
+
     def test_value_keeps_embedded_tabs(self):
         (cookie,) = t._netscape_parse(".example.com\tTRUE\t/\tFALSE\t0\ttoken\taaa\tbbb\tccc")
         assert cookie["value"] == "aaa\tbbb\tccc"
@@ -88,7 +94,7 @@ class TestImport:
         assert call["path"] == f"/sessions/{result['user_id']}/cookies"
         assert call["headers"]["Authorization"] == "Bearer k-secret-123"
         assert call["body"]["cookies"][0] == {"name": "foo", "value": "bar", "domain": ".example.com", "path": "/",
-                                              "expires": 0, "httpOnly": False, "secure": False}
+                                              "expires": -1, "httpOnly": False, "secure": False}
 
     def test_server_refusal_is_surfaced(self, camofox, cookies_dir, monkeypatch):
         monkeypatch.setenv("CAMOFOX_API_KEY", "wrong")

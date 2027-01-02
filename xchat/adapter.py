@@ -48,6 +48,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.platforms.helpers import send_chunks
 
 from .api import HTTPX_AVAILABLE, XChatApi, XChatApiError, XChatRateLimited, persist_rotated_tokens
 from .stream import ActivityStream
@@ -395,6 +396,7 @@ class XChatAdapter(BasePlatformAdapter):
     """X Chat (encrypted X DMs) adapter."""
 
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
+    splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
 
     def __init__(self, config: PlatformConfig):
         platform = Platform("xchat")
@@ -1353,8 +1355,18 @@ class XChatAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if self._api is None or self._crypto is None:
             return SendResult(success=False, error="xchat adapter not connected")
-        if len(content) > MAX_MESSAGE_LENGTH:
-            content = content[:MAX_MESSAGE_LENGTH]
+        next_reply_to = reply_to
+
+        async def _send_one(chunk: str) -> SendResult:
+            nonlocal next_reply_to
+            result = await self._send_chunk(chat_id, chunk, next_reply_to)
+            next_reply_to = None  # only the first chunk is a threaded reply
+            return result
+
+        return await send_chunks(self.truncate_message(content, self.MAX_MESSAGE_LENGTH), _send_one)
+
+    async def _send_chunk(self, chat_id: str, content: str, reply_to: Optional[str]) -> SendResult:
+        """Encrypt and post one message that fits X's length limit."""
         try:
             body = self._encrypt_outbound(chat_id, content, reply_to=reply_to)
         except ValueError:
@@ -1380,6 +1392,9 @@ class XChatAdapter(BasePlatformAdapter):
         except XChatApiError as e:
             logger.warning("[xchat] send failed conv=%s: %s", chat_id, e)
             return SendResult(success=False, error=str(e))
+        except Exception as e:  # raised, it would hide from the caller that earlier parts arrived
+            logger.warning("[xchat] send failed conv=%s: %s: %s", chat_id, type(e).__name__, e)
+            return SendResult(success=False, error=f"{type(e).__name__}: {e}")
         data = out.get("data") or {}
         msg_id = str(data.get("message_id") or body.get("message_id") or "")
         # Suppress the echo when it comes back around the poll loop.

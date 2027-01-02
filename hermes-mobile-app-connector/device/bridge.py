@@ -336,8 +336,8 @@ class Store:
             at, time_of_day, weekdays = arguments.get("at"), arguments.get("time"), arguments.get("weekdays")
             if (at is None) == (time_of_day is None):
                 raise BridgeError("An alarm needs either at (a date and time) or time (HH:MM), not both")
-            if at is not None and (not isinstance(at, str) or not at.strip()):
-                raise BridgeError("at is an ISO 8601 date and time with timezone")
+            if at is not None:
+                _instant(at, "at")
             if time_of_day is not None:
                 parts = time_of_day.split(":") if isinstance(time_of_day, str) else []
                 if len(parts) != 2 or not all(part.isdigit() and len(part) == 2 for part in parts) \
@@ -474,6 +474,10 @@ class Store:
                 requested = arguments.get("calendar_ids", []) if operation == "calendar.events" else [arguments["calendar_id"]] if "calendar_id" in arguments else []
                 if not isinstance(requested, list) or not all(isinstance(value, str) and value in scope.get("calendar_ids", []) for value in requested):
                     raise BridgeError("One or more calendars are not shared with this agent")
+            if operation in {"calendar.events", "calendar.create", "health.summary"}:
+                for name in ("start", "end"):
+                    if name in arguments:
+                        _instant(arguments[name], name)
             if operation == "health.summary" and "metrics" in arguments:
                 requested = arguments["metrics"]
                 if not isinstance(requested, list) or not requested or not all(value in scope.get("health_metrics", []) for value in requested):
@@ -481,6 +485,8 @@ class Store:
             if operation == "health.summary" and "interval" in arguments and arguments["interval"] not in HEALTH_INTERVALS:
                 raise BridgeError("Health interval must be hour, day, week or month")
             if operation == "health.log":
+                if "date" in arguments:
+                    _instant(arguments["date"], "date")
                 entries = arguments.get("entries")
                 if not isinstance(entries, list) or not 1 <= len(entries) <= 20 or not all(
                         isinstance(entry, dict) and isinstance(entry.get("value"), (int, float))

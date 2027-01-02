@@ -43,6 +43,40 @@ class NotificationTextTests(unittest.TestCase):
         self.assertEqual(self.adapter._plain_notification_text("snake_case_name and 2*3*4 stay"),
                          "snake_case_name and 2*3*4 stay")
 
+    def test_inline_code_keeps_its_characters(self):
+        for markdown, text in (
+                ("I edited `__init__.py` and `**kwargs`.", "I edited __init__.py and **kwargs."),
+                ("Ignore `*.pyc`/`*.pyo` and `~~old~~`.", "Ignore *.pyc/*.pyo and ~~old~~."),
+                ("**Set `__all__`** in _this_ file", "Set __all__ in this file"),
+                ("See [`__main__.py`](https://example.com).", "See __main__.py."),
+                ("Write ``a `b` _c_``.", "Write a `b` _c_.")):
+            with self.subTest(markdown=markdown):
+                self.assertEqual(self.adapter._plain_notification_text(markdown), text)
+
+    def test_code_blocks_keep_their_lines(self):
+        code = "# install first\n- name: build\n---\ndef __init__(self, **kwargs):\n    > quoted"
+        for fence, language in (("```", "python"), ("~~~", ""), ("````", "markdown")):
+            with self.subTest(fence=fence):
+                self.assertEqual(
+                    self.adapter._plain_notification_text(f"## Done\n{fence}{language}\n{code}\n{fence}\n**Shipped**"),
+                    f"Done\n{code}\nShipped")
+
+    def test_a_code_block_that_starts_on_a_list_marker_ends_with_its_fence(self):
+        for opener in ("- ```sh", "1. ```", "- ~~~ a`b"):
+            with self.subTest(opener=opener):
+                self.assertEqual(
+                    self.adapter._plain_notification_text(
+                        f"Steps:\n{opener}\n  ls __pycache__\n  {opener.split()[1][:3]}\n\n## Result\n**Passed**"),
+                    "Steps:\n  ls __pycache__\n\nResult\nPassed")
+
+    def test_a_longer_fence_holds_a_shorter_one(self):
+        self.assertEqual(self.adapter._plain_notification_text("````\n```sh\n# x\n```\n````\n# Title"),
+                         "```sh\n# x\n```\nTitle")
+
+    def test_a_fence_on_a_list_marker_does_not_close_the_code_block_that_quotes_it(self):
+        self.assertEqual(self.adapter._plain_notification_text("```diff\n- ```\n+ x\n```\n**after**"),
+                         "- ```\n+ x\nafter")
+
     def test_replies_and_deliveries_are_cleaned_before_sealing(self):
         for kind in ("reply", "delivery"):
             self.adapter._private_payload({"title": "Hermes", "body": "## Done\n**Shipped**", "kind": kind}, "k" * 32)

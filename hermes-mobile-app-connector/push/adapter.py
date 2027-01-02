@@ -102,9 +102,9 @@ def _relay_settings(extra=None):
 # Notification text is a lock-screen surface, not a transcript: markdown arrives as literal
 # hashes and asterisks. The relay cleans what it can read; a sealed preview it can't, so the
 # agent's prose (replies and deliveries) is cleaned here. Approvals and questions carry
-# commands and prompts verbatim, where an asterisk means something.
+# commands and prompts verbatim, where an asterisk means something; so does code in prose.
 _PROSE_KINDS = frozenset({"reply", "delivery"})
-_MD_FENCE = re.compile(r"^\s*(```|~~~)")
+_MD_FENCE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 _MD_RULE = re.compile(r"^\s*([-*_])(\s*\1){2,}\s*$")
 _MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+")
 _MD_QUOTE = re.compile(r"^\s{0,3}>\s?")
@@ -114,24 +114,38 @@ _MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _MD_STRONG = re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1")
 _MD_EMPHASIS = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])|(?<![\w_])_(?=\S)([^_\n]+?)(?<=\S)_(?![\w_])")
 _MD_STRIKE = re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")
-_MD_CODE = re.compile(r"`([^`\n]+)`")
+_MD_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_CODE_SLOT = re.compile(r"\0(\d+)\0")
 
 
 def _plain_notification_text(text):
-    """*text* without markdown syntax, keeping its words and line structure."""
+    """*text* without markdown syntax, keeping its words, line structure and code as written."""
     lines = []
-    for raw in str(text or "").splitlines():
-        if _MD_FENCE.match(raw) or _MD_RULE.match(raw):
+    fence = ""  # What opened the code block this line is in.
+    for raw in str(text or "").replace("\0", "").splitlines():
+        mark = _MD_FENCE.match(raw)
+        if fence:
+            if mark and raw.lstrip().startswith(fence) and not mark[2].strip():
+                fence = ""
+            elif raw.strip() or (lines and lines[-1]):
+                lines.append(raw.rstrip())
             continue
-        line = _MD_HEADING.sub("", raw)
+        if mark:
+            fence = mark[1]
+            continue
+        if _MD_RULE.match(raw):
+            continue
+        code = []  # Code spans sit out the other rules: `__init__.py` is not bold.
+        line = _MD_CODE.sub(lambda m: code.append(m[2]) or f"\0{len(code) - 1}\0", raw)
+        line = _MD_HEADING.sub("", line)
         line = _MD_QUOTE.sub("", line)
         line = _MD_BULLET.sub(lambda m: m.group(1) + "• ", line)
         line = _MD_IMAGE.sub(lambda m: m.group(1), line)
         line = _MD_LINK.sub(lambda m: m.group(1), line)
-        line = _MD_CODE.sub(lambda m: m.group(1), line)
         line = _MD_STRONG.sub(lambda m: m.group(2), line)
         line = _MD_STRIKE.sub(lambda m: m.group(1), line)
         line = _MD_EMPHASIS.sub(lambda m: m.group(1) or m.group(2), line)
+        line = _CODE_SLOT.sub(lambda m: code[int(m[1])], line)
         if line.strip() or (lines and lines[-1]):
             lines.append(line.rstrip())
     return "\n".join(lines).strip()

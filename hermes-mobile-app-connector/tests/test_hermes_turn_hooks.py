@@ -363,6 +363,28 @@ class HermesTurnHookTests(unittest.TestCase):
         self.assertEqual(self.stored_titles(ids), [
             "Morning digest", "Morning digest #2", "Caller name", "Sourced job", "Device update", "n" * 80])
 
+    def test_unnamed_deliveries_use_the_first_readable_line_and_number_repeats(self):
+        from persistence_assembly import open_persistence_reader, profile_scope
+
+        report = "\n  ## 📌 **[情报]   财经早报**。\nFull report below."
+        first = self.adapter._store_delivery(report, {})
+        second = self.adapter._store_delivery("[情报] 财经早报\nDifferent details", {})
+        other = self.adapter._store_delivery("\n- **Build passed!**\nMore details", {"job_id": "j1"})
+        self.assertEqual(self.stored_titles([d["session_id"] for d in (first, second, other)]),
+                         ["[情报] 财经早报", "[情报] 财经早报 #2", "Build passed"])
+        with open_persistence_reader(profile_scope().profile_dir) as reader:
+            self.assertEqual(reader.messages.read_transcript(first["session_id"])[0].content, report)
+
+    def test_delivery_title_fallback_respects_display_width_and_job_names(self):
+        def deliver(body, **meta):
+            return self.adapter._store_delivery(body, meta)["session_id"]
+
+        ids = [deliver("📚 ## News " + "早" * 20), deliver("a" * 41),
+               deliver("Cronjob Response: Weekly digest\nReport"),
+               deliver("Ignored", subtitle="s" * 55), deliver(" \n", job_id="j1")]
+        self.assertEqual(self.stored_titles(ids), [
+            "News " + "早" * 17, "a" * 40, "Weekly digest", "s" * 55, "Scheduled delivery"])
+
     def test_simultaneous_deliveries_are_all_titled(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
@@ -390,7 +412,8 @@ class HermesTurnHookTests(unittest.TestCase):
         third = self.adapter._store_delivery("Third report body", {"job_id": "j1", "job_name": "Daily brief"})
         self.assertEqual((first["source"], second["source"]), ("cron", "cron"))
         self.assertNotEqual(first["session_id"], second["session_id"])
-        pushes = [self.adapter._store_delivery(f"Gateway notice {i}", {}) for i in range(2)]
+        # The generic title still numbers repeats when there's no text to use.
+        pushes = [self.adapter._store_delivery(body, {}) for body in ("", " \n ")]
 
         with open_persistence_reader(profile_scope().profile_dir) as reader:
             rec1 = reader.sessions.get(first["session_id"])

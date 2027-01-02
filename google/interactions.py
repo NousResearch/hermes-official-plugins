@@ -91,6 +91,7 @@ def _image_content(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     try:
         header, encoded = url.split(",", 1)
         mime = header.split(":", 1)[1].split(";", 1)[0].strip().lower()
+        mime = "image/jpeg" if mime == "image/jpg" else mime  # common alias, not in Interactions' mime_type enum
         data = base64.b64encode(base64.b64decode(encoded)).decode("ascii")
     except (ValueError, IndexError):  # malformed data URL (binascii.Error is a ValueError)
         return None

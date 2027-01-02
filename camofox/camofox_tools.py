@@ -487,7 +487,9 @@ def _netscape_parse(text: str) -> list[dict[str, Any]]:
         except ValueError:
             continue
         cookies.append({"name": parts[5], "value": "\t".join(parts[6:]), "domain": parts[0], "path": parts[2],
-                        "expires": expires, "httpOnly": http_only, "secure": parts[3].upper() == "TRUE"})
+                        # 0 marks a session cookie in this format; Playwright spells that -1 and reads 0 as 1970.
+                        "expires": expires if expires > 0 else -1,
+                        "httpOnly": http_only, "secure": parts[3].upper() == "TRUE"})
     return cookies
 
 

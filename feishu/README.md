@@ -233,19 +233,22 @@ If you leave the allowlist empty, people who write to the bot directly get a pai
 
 #### Webhook Encryption Key
 
-When running in webhook mode, set an encryption key to enable signature verification of inbound webhook payloads:
+To receive [encrypted callbacks](https://open.feishu.cn/document/server-docs/event-subscription-guide/event-subscription-configure-/encrypt-key-encryption-configuration-case), copy the Encrypt Key and Verification Token from **Events & Callbacks → Encryption Strategy** into the gateway environment before saving the request URL. Restart the gateway after changing either value.
 
 ```bash
 FEISHU_ENCRYPT_KEY=your-encrypt-key
+FEISHU_VERIFICATION_TOKEN=your-verification-token
 ```
 
-This key is found in the **Event Subscriptions** section of your Feishu app configuration. When set, the adapter verifies every webhook request using the signature algorithm:
+During URL verification, Hermes decrypts the challenge with the Lark SDK and checks its token before returning the challenge. Feishu can omit the signature for this step, so encrypted URL verification requires the token.
+
+For event deliveries, Hermes checks the signature over the original HTTP body before decryption. A signed event can still be received with just the Encrypt Key. When both values are configured, Hermes also checks the token inside the decrypted payload. The signature uses the following formula.
 
 ```
 SHA256(timestamp + nonce + encrypt_key + body)
 ```
 
-The computed hash is compared against the `x-lark-signature` header using timing-safe comparison, and the signed `x-lark-request-timestamp` must be within 5 minutes of the gateway's clock, so a captured request cannot be replayed later. Requests with invalid or missing signatures, or a stale timestamp, are rejected with HTTP 401.
+Hermes compares the result with `x-lark-signature` and checks that `x-lark-request-timestamp` is within five minutes of the gateway clock. Events with a missing or invalid signature or a stale timestamp receive HTTP 401.
 
 > **Tip**
 In WebSocket mode, signature verification is handled by the SDK itself, so `FEISHU_ENCRYPT_KEY` is optional. In webhook mode, it is strongly recommended for production.
@@ -259,7 +262,7 @@ An additional layer of authentication that checks the `token` field inside webho
 FEISHU_VERIFICATION_TOKEN=your-verification-token
 ```
 
-This token is also found in the **Event Subscriptions** section of your Feishu app. When set, every inbound webhook payload must contain a matching `token` in its `header` object. Mismatched tokens are rejected with HTTP 401.
+This token is also found in the **Event Subscriptions** section of your Feishu app. When configured, it must match `header.token` on events or the top-level `token` on URL challenges. Mismatched tokens are rejected with HTTP 401.
 
 Both `FEISHU_ENCRYPT_KEY` and `FEISHU_VERIFICATION_TOKEN` can be used together for defense in depth.
 
@@ -677,7 +680,7 @@ Inbound messages are deduplicated using message IDs with a 24-hour TTL. The dedu
 | `FEISHU_ALLOW_BOTS` | — | `none` | Accept messages from other bots: `none`, `mentions`, or `all` |
 | `FEISHU_REQUIRE_MENTION` | — | `true` | Whether group messages must @mention the bot |
 | `FEISHU_HOME_CHANNEL` | — | — | Chat ID for cron/notification output |
-| `FEISHU_ENCRYPT_KEY` | — | _(empty)_ | Encrypt key for webhook signature verification |
+| `FEISHU_ENCRYPT_KEY` | — | _(empty)_ | Encrypt key for webhook signature verification and decryption |
 | `FEISHU_VERIFICATION_TOKEN` | — | _(empty)_ | Verification token for webhook payload auth |
 | `FEISHU_GROUP_POLICY` | — | `allowlist` | Group message policy: `open`, `allowlist`, `disabled` |
 | `FEISHU_BOT_OPEN_ID` | — | _(empty)_ | Bot's open_id (for @mention detection) |

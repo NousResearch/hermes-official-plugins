@@ -2283,6 +2283,22 @@ class FeishuAdapter(FeishuModelPickerMixin, FeishuChoiceCardsMixin, FeishuSynthe
             logger.error("[Feishu] Failed to connect: %s", exc, exc_info=True)
             return False
 
+    async def stop_inbound(self) -> None:
+        """Gateway drain: hand over what still waits for more messages while the message handler is installed.
+
+        Feishu counts these as delivered, so one left here is lost. Their timers then find nothing to send.
+        The gateway answers each one that it is stopping; the wait lets that go out before the teardown cancels it.
+        """
+        running = set(self._background_tasks)
+        waiting = [self._pop_text_batch(key) for key in list(self._pending_text_batches)]
+        waiting += [self._pending_media_batches.pop(key) for key in list(self._pending_media_batches)]
+        handovers = [asyncio.create_task(self._handle_message_with_guards(event)) for event in waiting]
+        for handover in handovers:
+            handover.add_done_callback(self._log_background_failure)
+        await asyncio.gather(*handovers, return_exceptions=True)
+        if answers := self._background_tasks - running:
+            await asyncio.wait(answers)  # not the turns that already ran; the drain bounds this wait
+
     async def disconnect(self) -> None:
         """Disconnect from Feishu/Lark."""
         self._running = False

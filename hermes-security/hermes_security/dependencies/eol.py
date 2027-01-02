@@ -13,6 +13,8 @@ API = 'https://endoflife.date/api/v1/products/{product}'
 NETWORK = ['endoflife.date']
 
 _IMAGES = {'node': 'nodejs', 'python': 'python', 'php': 'php', 'golang': 'go', 'ruby': 'ruby'}
+RANGE_CHARS = 500   # of a constraint are read: it comes from the repository
+_COMPARATOR = re.compile(r'(?<![\w.-])(~>|[<>~!=]=|===|[<>^~=])?\s*v?(\d+(?:\.\d+)*)(\.\*)?')
 
 
 def _cycle(product, text):
@@ -25,9 +27,41 @@ def _cycle(product, text):
     return match.group(1) + '.' + match.group(2) if match.group(2) else None
 
 
-def _open_minimum(declared):
-    """True for constraints like '>=20' or '^18 || >=22' that never cap the version."""
-    return any(re.match(r'\s*>=?', part) and '<' not in part for part in (declared or '').split('||'))
+def _version(text):
+    return tuple(int(part) for part in text.split('.'))
+
+
+def _admits(declared, line):
+    """True when the constraint *declared* (npm, Composer or PEP 440) lets in a version of release *line*.
+
+    *line* is compared at its own precision: (20,) for Node, (3, 12) for the others.
+    """
+    def fits(operator, text, wildcard):
+        version = _version(text)
+        start = version[:len(line)]
+        if operator in {'>', '>='}:
+            return line >= start
+        if operator == '<':
+            while version[-1:] == (0,):   # <21.0.0 stops before line 21, as <21 does
+                version = version[:-1]
+            return line < version
+        if operator == '<=':
+            return line <= start
+        if operator == '!=':
+            return not (wildcard and line[:len(version)] == version)   # without .* it leaves out one version
+        # ^18.2 keeps the major, ~3.9.1 (npm also takes ~>) and ~=3.9.1 all but the last part, a plain version every part.
+        kept = {'^': 1, **dict.fromkeys(('~', '~>', '~='), max(1, len(version) - 1))}.get(operator, len(version))
+        return line[:kept] == start[:kept] and line >= start
+
+    ranges = re.sub(r'(\S+)\s+-\s+(\S+)', r'>=\1 <=\2', declared)   # npm's "18 - 22"
+    parts = [_COMPARATOR.findall(part) for part in re.split(r'\|\|?', ranges)]
+    return any(part and all(fits(*comparator) for comparator in part) for part in parts)
+
+
+def _admits_supported(declared, releases):
+    """True when some release line that is not past end of life satisfies *declared*."""
+    return any(not release.get('isEol') and re.fullmatch(r'\d+(\.\d+)?', name) and _admits(declared, _version(name))
+               for name, release in releases.items())
 
 
 def declarations(files, read):
@@ -60,7 +94,7 @@ def declarations(files, read):
         elif name == 'pyproject.toml':
             match = re.search(r'^requires-python\s*=\s*["\']([^"\']+)', text, re.M)
             if match:
-                found.append(('python', match.group(1)[:40], path))
+                found.append(('python', match.group(1)[:RANGE_CHARS], path))
         elif name in {'package.json', 'composer.json'}:
             try:
                 data = json.loads(text)
@@ -69,9 +103,9 @@ def declarations(files, read):
             if not isinstance(data, dict):
                 continue
             if name == 'package.json' and isinstance(data.get('engines'), dict) and isinstance(data['engines'].get('node'), str):
-                found.append(('nodejs', data['engines']['node'][:40], path))
+                found.append(('nodejs', data['engines']['node'][:RANGE_CHARS], path))
             if name == 'composer.json' and isinstance(data.get('require'), dict) and isinstance(data['require'].get('php'), str):
-                found.append(('php', data['require']['php'][:40], path))
+                found.append(('php', data['require']['php'][:RANGE_CHARS], path))
         else:
             for match in re.finditer(r'^\s*FROM\s+(?:--platform=\S+\s+)?(?:docker\.io/)?(?:library/)?([a-z]+):(\d[\w.\-]*)', text, re.M | re.I):
                 product = _IMAGES.get(match.group(1).lower())
@@ -95,7 +129,7 @@ def check_runtimes(files, read, *, opener=None, timeout=20):
     cache, results = {}, []
     for product, declared, path in declarations(files, read):
         cycle = _cycle(product, declared)
-        row = {'runtime': product, 'declared': declared, 'path': path, 'cycle': cycle,
+        row = {'runtime': product, 'declared': declared[:40], 'path': path, 'cycle': cycle,
                'status': 'unknown', 'eolDate': None, 'latest': None}
         if cycle is None:
             row['reason'] = 'version constraint does not name a release cycle'
@@ -114,8 +148,8 @@ def check_runtimes(files, read, *, opener=None, timeout=20):
         else:
             release = releases[cycle]
             status = 'end_of_life' if release.get('isEol') else 'supported'
-            # ">=20" with no upper bound only permits an end-of-life minimum; supported versions qualify too.
-            if status == 'end_of_life' and _open_minimum(declared):
+            # ">=18", "^18 || ^22" or ">=3.9,<4.0" only permit an end-of-life minimum; supported versions qualify too.
+            if status == 'end_of_life' and _admits_supported(declared, releases):
                 status = 'allows_end_of_life'
             latest = release.get('latest')
             row.update(

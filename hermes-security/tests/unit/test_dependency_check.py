@@ -106,6 +106,66 @@ def test_runtime_declarations_and_end_of_life(tmp_path):
     assert rows[('python', 'api/pyproject.toml')]['status'] == 'allows_end_of_life'
 
 
+RELEASES = {'nodejs': [{'name': '18', 'isEol': True, 'eolFrom': '2025-04-30'}, {'name': '20', 'isEol': True, 'eolFrom': '2026-04-30'},
+                       {'name': '22', 'isEol': False}, {'name': '24', 'isEol': False}],
+            'python': [{'name': '3.8', 'isEol': True, 'eolFrom': '2024-10-07'}, {'name': '3.9', 'isEol': True, 'eolFrom': '2025-10-31'},
+                       {'name': '3.13', 'isEol': False}, {'name': '3.14', 'isEol': False}],
+            'php': [{'name': '7.4', 'isEol': True, 'eolFrom': '2022-11-28'}, {'name': '8.1', 'isEol': True, 'eolFrom': '2025-12-31'},
+                    {'name': '8.4', 'isEol': False}]}
+
+
+def release_table(url, timeout):
+    return Response(json.dumps({'result': {'releases': RELEASES[url.rsplit('/', 1)[1]]}}).encode())
+
+
+@pytest.mark.parametrize('runtime,declared,status', [
+    ('node', '^18.18.0 || ^20.9.0 || ^22', 'allows_end_of_life'),
+    ('node', '18.x || 20.x || 22.x', 'allows_end_of_life'),
+    ('node', '^18.12.0 || ^20.9.0 || ^21.1.0 || ^23.0.0 || ^24.0.0', 'allows_end_of_life'),   # longer than the 40 characters shown
+    ('node', '>=18 <23', 'allows_end_of_life'),
+    ('node', '18 - 22', 'allows_end_of_life'),
+    ('node', '>=18', 'allows_end_of_life'),
+    ('python', '>=3.8,<4.0', 'allows_end_of_life'),
+    ('python', '~=3.9', 'allows_end_of_life'),
+    ('python', '>=3.8,!=3.13.0', 'allows_end_of_life'),
+    ('php', '^7.4 || ^8.0', 'allows_end_of_life'),
+    ('php', '~7.4.0|~8.4.0', 'allows_end_of_life'),
+    # Nothing supported fits these.
+    ('node', '^18 || ^20', 'end_of_life'),
+    ('node', '>=18 <22.0.0', 'end_of_life'),
+    ('node', '~18.19', 'end_of_life'),
+    ('node', '~>20', 'end_of_life'),
+    ('python', '>=3.8,<3.13', 'end_of_life'),
+    ('python', '~=3.9.1', 'end_of_life'),
+    ('python', '>=3.8,<=3.13,!=3.13.*', 'end_of_life'),
+    ('python', '==3.9.*', 'end_of_life'),
+    ('php', '^7.4', 'end_of_life'),
+    ('php', '~8.1.0', 'end_of_life'),
+])
+def test_a_range_is_past_end_of_life_only_when_no_supported_release_fits(runtime, declared, status):
+    files = {'node': {'package.json': json.dumps({'engines': {'node': declared}})},
+             'php': {'composer.json': json.dumps({'require': {'php': declared}})},
+             'python': {'pyproject.toml': f'[project]\nrequires-python = "{declared}"\n'}}[runtime]
+    row, = eol.check_runtimes(files, files.get, opener=release_table)
+    assert row['status'] == status and len(row['declared']) <= 40
+
+
+def test_a_range_that_allows_a_supported_runtime_is_no_finding(tmp_path, monkeypatch):
+    monkeypatch.delenv('HERMES_SECURITY_DEPENDENCY_CHECK')
+    monkeypatch.setattr(osv, 'ensure_scanner', lambda data_dir, opener=None: ('osv', {'source': 'cached'}))
+    monkeypatch.setattr(osv, 'run_scanner', lambda exe, root, work: ({'results': []}, {'exitCode': 128}))
+    root = tmp_path / 'repo'; root.mkdir()
+    (root / 'package.json').write_text('{"engines": {"node": "^18.18.0 || ^20.9.0 || ^22"}}\n')
+    (root / 'app.js').write_text('module.exports = 1\n')
+    service = SecurityService(tmp_path / 'data', dependency_checker=lambda **kw: dependencies.check_dependencies(
+        **{**kw, 'opener': release_table}))
+    sid = service.start_scan(path=str(root))['scanId']
+    assert service.finalize(sid)['manifest']['counts']['low'] == 0
+    report = service.get_scan(sid, 'report')['content']
+    assert 'No reportable findings.' in report and 'Runtime past end of life' not in report
+    assert 'Runtime minimum is past end of life: nodejs' in report
+
+
 def test_turned_off_by_environment_or_option(tmp_path, monkeypatch):
     args = dict(root=tmp_path, inventory=[], data_dir=tmp_path, work_dir=tmp_path / 'w', read=lambda p: None)
     assert dependencies.check_dependencies(**args)['status'] == 'disabled'   # conftest sets the env var

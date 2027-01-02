@@ -906,6 +906,58 @@ def write_report(output_dir: Path, report: dict[str, Any]) -> None:
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _is_exact_mcp_secret_reference(value: Any) -> bool:
+    """A reference names an existing secret, but extra fields may contain literals."""
+    return bool(secret_env_reference(value)) and (
+        isinstance(value, str)
+        or (isinstance(value, dict) and set(value) == {"source", "id"})
+    )
+
+
+def _mcp_without_literal_secrets(
+    value: Any, credential_field: str, path: str = "",
+) -> tuple[Any, list[str]]:
+    """Return filtered MCP credential fields and their omitted names, never values.
+
+    Environment and HTTP settings retain non-secret entries and exact references. Auth's ``type``
+    is a protocol name, not a credential; every other auth value must be an exact SecretInput
+    reference or copied only under explicit --migrate-secrets consent. This also fails closed for
+    scalar or otherwise malformed auth payloads. The source is not mutated.
+    """
+    path = path or credential_field
+    if _is_exact_mcp_secret_reference(value):
+        return value, []
+    if not isinstance(value, (dict, list)):
+        return None, [path]
+    result = {}
+    omitted = []
+    entries = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, entry in entries:
+        entry_path = path + "." + str(key)
+        if _is_exact_mcp_secret_reference(entry):
+            result[key] = entry
+        elif credential_field == "auth":
+            if key == "type" and isinstance(entry, str) and _redact_string(entry) == entry:
+                result[key] = entry
+            else:
+                omitted.append(entry_path)
+        elif (
+            (isinstance(key, str) and _is_secret_key(key))
+            or (isinstance(entry, str) and _redact_string(entry) != entry)
+        ):
+            omitted.append(entry_path)
+        elif isinstance(entry, (dict, list)):
+            curated, nested_omitted = _mcp_without_literal_secrets(
+                entry, credential_field, entry_path,
+            )
+            if curated or not nested_omitted:
+                result[key] = curated
+            omitted.extend(nested_omitted)
+        else:
+            result[key] = entry
+    return result, omitted
+
+
 class Migrator:
     def __init__(
         self,
@@ -2392,22 +2444,31 @@ class Migrator:
                 continue
 
             hermes_srv: dict[str, Any] = {}
-            # STDIO transport
+            omitted_credential_fields = []
+            # Secret consent applies to every credential-bearing MCP transport, not only provider keys.
+            for credential_field in ("env", "headers", "auth"):
+                raw_value = srv.get(credential_field)
+                if not raw_value:
+                    continue
+                if self.migrate_secrets:
+                    hermes_srv[credential_field] = raw_value
+                    continue
+                value, omitted = _mcp_without_literal_secrets(raw_value, credential_field)
+                omitted_credential_fields.extend(omitted)
+                if value:
+                    hermes_srv[credential_field] = value
             if srv.get("command"):
                 hermes_srv["command"] = srv["command"]
                 if srv.get("args"):
                     hermes_srv["args"] = srv["args"]
-                if srv.get("env"):
-                    hermes_srv["env"] = srv["env"]
                 if srv.get("cwd"):
                     hermes_srv["cwd"] = srv["cwd"]
-            # HTTP/SSE transport
             if srv.get("url"):
                 hermes_srv["url"] = srv["url"]
-                if srv.get("headers"):
-                    hermes_srv["headers"] = srv["headers"]
-                if srv.get("auth"):
-                    hermes_srv["auth"] = srv["auth"]
+            if omitted_credential_fields:
+                self.record("mcp-server-credentials", f"mcp.servers.{name}", None, "skipped",
+                            "Literal MCP credentials need --migrate-secrets; set them again in Hermes",
+                            fields=omitted_credential_fields)
             # Common fields
             if srv.get("enabled") is False:
                 hermes_srv["enabled"] = False

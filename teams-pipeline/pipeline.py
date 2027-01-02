@@ -89,8 +89,14 @@ class TeamsPipelineConfig:
             teams_delivery=data.get("teams_delivery") or data.get("teamsDelivery"))
 
 
+# Notion refuses a text.content over 2000 characters. Half of that fits even when every character is an
+# emoji that counts as two; Notion shows the pieces as one text.
+_NOTION_TEXT_CHARS = 1000
+
+
 def _rich_text(content: str) -> dict[str, Any]:
-    return {"rich_text": [{"text": {"content": content}}]}
+    return {"rich_text": [{"text": {"content": content[start : start + _NOTION_TEXT_CHARS]}}
+                          for start in range(0, len(content) or 1, _NOTION_TEXT_CHARS)]}
 
 
 def _bullets(items: list[str]) -> str:

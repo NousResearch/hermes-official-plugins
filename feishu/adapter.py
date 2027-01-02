@@ -1236,18 +1236,25 @@ def _collect_action_labels(payload: Any) -> list[str]:
 
 
 def _collect_card_links(payload: Any) -> list[str]:
-    """``label: address`` for link buttons, menu entries and links. Callback values are not included."""
+    """``label: address`` for link buttons, menu entries and links, and the address that a click on the whole
+    card, a container or a column opens. Callback values are not included."""
     links: list[str] = []
-    for node in _walk_nodes(payload):
-        tag = str(node.get("tag", "") or "").strip().lower() if isinstance(node, dict) else ""
-        options = node.get("options") if tag == "overflow" else [node] if tag in {"button", "a"} else None
+    for node in _walk_nodes(payload, skip="value"):
+        tag = str(node.get("tag", "") or "").strip().lower()
+        if tag == "overflow":
+            options = node.get("options")
+        elif tag in {"column_set", "column"}:
+            options = [node.get("action")]
+        else:
+            options = [node if tag in {"button", "a", "interactive_container"} else node.get("card_link")]
         for item in options if isinstance(options, list) else []:
             if not isinstance(item, dict):
                 continue
             behaviors = item.get("behaviors")
             opened = [b.get("default_url") for b in behaviors if isinstance(b, dict)] if isinstance(behaviors, list) else []
             multi_url = item.get("multi_url") if isinstance(item.get("multi_url"), dict) else {}
-            candidates = (item.get("url"), item.get("href"), multi_url.get("url"), multi_url.get("pc_url"), *opened)
+            candidates = (item.get("url"), item.get("pc_url"), item.get("href"),
+                          multi_url.get("url"), multi_url.get("pc_url"), *opened)
             url = next((u.strip() for u in candidates if isinstance(u, str) and u.strip().startswith(("http://", "https://"))), "")
             if url:
                 label = _card_text_value(item.get("text"))
@@ -1342,14 +1349,16 @@ def _find_first_text(payload: Any, *, keys: tuple[str, ...]) -> str:
     return ""
 
 
-def _walk_nodes(value: Any):
+def _walk_nodes(value: Any, skip: str = ""):
+    """Every dict in ``value``, without what is under the key ``skip``."""
     if isinstance(value, dict):
         yield value
-        for item in value.values():
-            yield from _walk_nodes(item)
+        for key, item in value.items():
+            if key != skip:
+                yield from _walk_nodes(item, skip)
     elif isinstance(value, list):
         for item in value:
-            yield from _walk_nodes(item)
+            yield from _walk_nodes(item, skip)
 
 
 def _first_non_empty_text(*values: Any) -> str:

@@ -45,6 +45,35 @@ def test_simplified_card_keeps_its_text_and_link():
     assert _text({"title": "CI", "elements": [row]}) == "CI\nDeployed\nlog\nlog: https://ex.com/log"
 
 
+@pytest.mark.parametrize("card", [
+    {"card_link": {"url": "https://ex.com/v"}},
+    {"card_link": {"url": "", "pc_url": "https://ex.com/v", "ios_url": "lark://msgcard/unsupported_action"}},
+    {"body": {"elements": [{"tag": "interactive_container", "elements": [],
+                            "behaviors": [{"type": "open_url", "default_url": "https://ex.com/v"}]}]}},
+    {"elements": [{"tag": "column_set", "columns": [], "action": {"multi_url": {"url": "https://ex.com/v"}}}]},
+    {"elements": [{"tag": "column_set", "columns": [
+        {"tag": "column", "elements": [], "action": {"multi_url": {"url": "https://ex.com/v"}}}]}]},
+], ids=["card", "card-per-device", "container", "column_set", "column"])
+def test_address_a_click_on_the_card_or_a_part_of_it_opens_is_read(card):
+    header = {"title": {"tag": "plain_text", "content": "Shared video"}}
+
+    assert _text({"header": header, **card}) == "Shared video\nhttps://ex.com/v"
+
+
+@pytest.mark.parametrize("link", [None, "https://ex.com/v", {"url": None}, {"url": "lark://msgcard/unsupported_action"}])
+def test_card_link_without_a_web_address_adds_nothing(link):
+    card = {"title": "T", "card_link": link, "elements": [{"tag": "column_set", "action": link, "columns": []}]}
+
+    assert _text(card) == "T"
+
+
+def test_address_in_a_callback_value_is_not_read():
+    value = {"card_link": {"url": "https://ex.com/callback"}}
+    button = {"tag": "button", "value": value, "behaviors": [{"type": "callback", "value": value}]}
+
+    assert "https://" not in _text({"title": "T", "elements": [button]})
+
+
 @pytest.mark.parametrize("answer, expected", [(CARD, _text(CARD)), (SIMPLIFIED, _text(SIMPLIFIED)), (None, _text(SIMPLIFIED))],
                          ids=["card", "still-simplified", "refused"])
 async def test_posted_card_is_looked_up_as_its_sender_wrote_it(answer, expected):

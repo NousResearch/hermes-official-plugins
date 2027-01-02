@@ -999,6 +999,18 @@ async def _verify_unchanged_entity(
     return out
 
 
+def _flatten_service_fields(fields: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A service's fields with each section replaced by the fields it holds. A section (light.turn_on's
+    ``additional_fields``) only groups fields on Home Assistant's form; the service takes them flat."""
+    flat: Dict[str, Any] = {}
+    for name, field in (fields or {}).items():
+        if isinstance(field, dict) and isinstance(field.get("fields"), dict):
+            flat.update(field["fields"])
+        else:
+            flat[name] = field
+    return flat
+
+
 async def _async_list_services(domain: Optional[str] = None) -> Dict[str, Any]:
     """Available services, optionally filtered by domain, compacted for context."""
     services = await _api_json("GET", "/api/services", 15)
@@ -1009,7 +1021,7 @@ async def _async_list_services(domain: Optional[str] = None) -> Dict[str, Any]:
         domain_services = {}
         for svc_name, svc_info in svc_domain.get("services", {}).items():
             svc_entry: Dict[str, Any] = {"description": svc_info.get("description", "")}
-            fields = svc_info.get("fields", {})
+            fields = _flatten_service_fields(svc_info.get("fields"))
             if fields:
                 svc_entry["fields"] = {
                     k: v.get("description", "") for k, v in fields.items() if isinstance(v, dict)}

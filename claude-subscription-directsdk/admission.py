@@ -612,6 +612,7 @@ class Capture:
         self.error = {}
         self.events = 0  # all but pings
         self.part = None  # the type of the content block that is open now
+        self.open_wire_index = None  # the open block's SSE index; arguments are keyed by it
 
     def must_flow(self):
         """Whether the answer is where events follow each other closely: inside a text or a tool call.
@@ -647,6 +648,7 @@ class Capture:
     def _block_start(self, event):
         self.message['content'].append(copy.deepcopy(event['content_block']))
         self.part = event['content_block'].get('type')
+        self.open_wire_index = event['index']
 
     def _block_delta(self, event):
         delta = event['delta']
@@ -701,7 +703,7 @@ class Capture:
             index = len(self.message['content']) - 1
             block = self.message['content'][index]
             self.unparsed.append(index)
-            self.unparsed_calls.append((block.get('id'), block.get('name'), self.arguments.pop(index, '')))
+            self.unparsed_calls.append((block.get('id'), block.get('name'), self.arguments.pop(self.open_wire_index, '')))
             self.part = None
         for index in sorted(self.unparsed, reverse=True):
             del self.message['content'][index]

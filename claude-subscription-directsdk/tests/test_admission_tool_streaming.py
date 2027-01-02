@@ -127,6 +127,32 @@ def test_an_open_tool_call_without_truncation_is_still_incomplete(fragments):
     assert not capture.complete
 
 
+def test_a_cut_tool_call_uses_its_wire_index_for_arguments():
+    capture = Capture()
+    capture._start({'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}})
+    capture._block_start({'index': 0, 'content_block': {'type': 'text', 'text': 'Reading'}})
+    # A gateway removed a middle block but kept the later wire indices (#1282); its content slot is 1, not 2.
+    capture._block_start({'index': 2, 'content_block': {'type': 'tool_use', 'id': 't2', 'name': 'read', 'input': {}}})
+    capture.arguments[2] = '{"path": "a'
+    capture._delta({'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}})
+    capture._stop({'type': 'message_stop'})
+    assert capture.complete
+    assert capture.message['content'] == [{'type': 'text', 'text': 'Reading'}]
+    assert capture.unparsed_calls == [('t2', 'read', '{"path": "a')]
+
+
+def test_two_tool_starts_without_a_stop_and_arguments_on_the_first_stay_incomplete():
+    capture = Capture()
+    capture.feed(sse(
+        {'type': 'message_start', 'message': {'id': 'm', 'role': 'assistant', 'content': [], 'usage': {'input_tokens': 1}}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'tool_use', 'id': 'first', 'name': 'w', 'input': {}}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{"first":'}},
+        {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'tool_use', 'id': 'second', 'name': 'w', 'input': {}}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}, 'usage': {'output_tokens': 9}},
+        {'type': 'message_stop'}))
+    assert not capture.complete
+
+
 def test_a_complete_call_with_a_raw_control_character_in_a_string_is_kept():
     """#538: a literal tab or newline inside an argument string is a finished call, not a cut-off one; strict
     parsing dropped it and Hermes re-sent the request with finish length on every retry."""

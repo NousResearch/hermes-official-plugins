@@ -1,5 +1,6 @@
 """The plugin as Hermes loads it: found by Hermes' own plugin discovery in a temporary Hermes home,
 its hooks fired by Hermes' own code or dispatch, with the arguments Hermes passes."""
+import io
 import os
 import shutil
 import sys
@@ -69,6 +70,7 @@ class HermesTurnHookTests(unittest.TestCase):
         self.adapter = next(module for name, module in list(sys.modules.items()) if name.endswith(".adapter")
                             and Path(getattr(module, "__file__", None) or "/").resolve().is_relative_to(home))
         self.sent = []
+        self.post_notify = self.adapter._post_notify
         posting = patch.object(self.adapter, "_post_notify",
                                lambda relay_url, install_key, payload: self.sent.append(payload) or (200, "{}"))
         posting.start()
@@ -109,6 +111,15 @@ class HermesTurnHookTests(unittest.TestCase):
         self.finish("20261019_090000_abcdef", "desktop", "The draft is ready.")
         self.assertEqual([(p["kind"], p["body"], p["thread_id"]) for p in self.sent],
                          [("reply", "The draft is ready.", "20261019_090000_abcdef")])
+
+    def test_a_reply_that_names_code_reaches_the_phone_as_written(self):
+        sealed, response = [], io.BytesIO(b"{}")
+        response.status = 200
+        with patch.object(self.adapter.privacy, "protect", lambda payload, key: sealed.append(payload["body"]) or {}), \
+                patch.object(self.adapter, "_post_notify", self.post_notify), \
+                patch.object(self.adapter.pairing, "open_relay_request", return_value=response):
+            self.finish("20261019_090000_abcdef", "desktop", "**Fixed** the import in `__init__.py`.")
+        self.assertEqual(sealed, ["Fixed the import in __init__.py."])
 
     def test_silent_cron_and_webhook_turns_notify_nobody(self):
         self.finish("cron_job1_20261019_090000", "cron", "[SILENT]")

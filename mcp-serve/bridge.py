@@ -127,14 +127,30 @@ def _close_quietly(db, what: str) -> None:
 
 
 class _StoreSessionReader:
-    """Session reads on a ``persistence_assembly`` handle, in the dict shapes of the deprecated ``SessionDB``:
-    ``get_messages`` and ``list_gateway_sessions`` are the only calls the bridge makes; ``close`` releases the handle."""
+    """Session reads on a ``persistence_assembly`` handle, in the dict shapes of the deprecated ``SessionDB``;
+    ``close`` releases the handle."""
 
     def __init__(self, store):
         self._store = store
 
-    def get_messages(self, session_id: str) -> list:
-        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id)]
+    def get_messages(self, session_id: str, *, live_only: bool = False) -> list:
+        """The conversation as the chat shows it: with the messages a compaction archived, and without the
+        summary it wrote for the model. Undone messages stay out."""
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+        from session_rules.turns import project_compaction_message_for_display
+
+        view = TranscriptView.ACTIVE if live_only else TranscriptView.DISPLAY
+        rows = self._store.messages.read_transcript(session_id, TranscriptRead(view=view))
+        shown = (project_compaction_message_for_display(row.as_wire_row()) for row in rows)
+        return [message for message in shown if message is not None]
+
+    def get_live_messages(self, session_id: str) -> list:
+        """The same without the archived messages, which makes it cheap enough for the 200 ms poll."""
+        return self.get_messages(session_id, live_only=True)
+
+    def newest_message_id(self, session_id: str) -> int:
+        """Id of the last live message, 0 without one. Cheap: no message is read."""
+        return int(self._store.messages.active_watermark(session_id).last_active or 0)
 
     def list_gateway_sessions(self, *, platform: Optional[str] = None, active_only: bool = True) -> list:
         return [{**entry.session.as_session_row(), "last_active": entry.last_active}
@@ -339,15 +355,19 @@ def _message_id(msg) -> int:
 
 
 def _message_events(db, index: dict, after_id: int, upto_id: Optional[int],
-                    session_key: Optional[str] = None) -> list[QueueEvent]:
+                    session_key: Optional[str] = None, *, live_only: bool = False) -> list[QueueEvent]:
     """Message events for after_id < id <= upto_id (no upper bound when None), in id order."""
     events = []
+    read = getattr(db, "get_live_messages", db.get_messages) if live_only else db.get_messages
+    newest_id = getattr(db, "newest_message_id", None)
     for key, entry in index.items():
         session_id = entry.get("session_id", "")
         if not session_id or (session_key and key != session_key):
             continue
         try:
-            messages = db.get_messages(session_id)
+            if newest_id and newest_id(session_id) <= after_id:
+                continue  # Nothing new in this chat, and its whole history can take long to read.
+            messages = read(session_id)
         except Exception:
             continue
         for msg in messages or ():
@@ -566,7 +586,7 @@ class EventBridge:
         upto = self._db_version.latest_message_id()
         # Refresh the index on every change tick: one indexed query, never lags messages.
         self._cached_sessions_index = _load_sessions_index()
-        events = _message_events(db, self._cached_sessions_index, self._last_id, upto)
+        events = _message_events(db, self._cached_sessions_index, self._last_id, upto, live_only=True)
         for event in events:
             self._enqueue(event)
         if upto is None:

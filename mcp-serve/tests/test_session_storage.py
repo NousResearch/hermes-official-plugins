@@ -7,6 +7,7 @@ test's writer open the same state.db.
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 import warnings
@@ -40,6 +41,19 @@ def seeded_store():
         store.close()
 
 
+def _compact(store):
+    """Compact ``s1`` in place as Hermes does: a summary for the model replaces all but the last message."""
+    from persistence.conversation.messages import NewMessage
+    from session_rules.turns import SUMMARY_PREFIX
+
+    last = store.messages.read_conversation("s1")[-1]
+    store.messages.compact("s1", [
+        NewMessage(role="user", content=f"{SUMMARY_PREFIX}\n## Goal\nSay hello", timestamp=105.0,
+                   compressed_summary=True),
+        NewMessage.from_live(last.as_openai_message()),
+    ], carried_tail_count=1)
+
+
 class TestPersistenceAssemblyPath:
     def test_messages_come_back_in_the_wire_row_shape(self, bridge, seeded_store):
         messages, error = bridge._load_session_messages("s1")
@@ -49,6 +63,56 @@ class TestPersistenceAssemblyPath:
             ("user", "hello"), ("assistant", "hi there"), ("user", "thanks")]
         assert [m["timestamp"] for m in messages] == [100.0, 101.0, 102.0]
         assert all(m["session_id"] == "s1" and isinstance(m["id"], int) for m in messages)
+
+    def test_a_compacted_conversation_keeps_its_older_messages(self, bridge, seeded_store):
+        """Compaction archives the older messages of a long chat and puts a summary for the model in their place.
+        A client reads the conversation: the older messages and their attachments, without that summary."""
+        from persistence.conversation.messages import NewMessage
+
+        handlers = bridge._ToolHandlers(bridge.EventBridge())
+        photo = seeded_store.messages.append(
+            "s1", NewMessage(role="assistant", content="MEDIA:/tmp/plan.png", timestamp=103.0))
+        seeded_store.messages.append("s1", NewMessage(role="user", content="and now?", timestamp=104.0))
+        before = json.loads(handlers.messages_read(SESSION_KEY))
+
+        _compact(seeded_store)
+
+        after = json.loads(handlers.messages_read(SESSION_KEY))
+        assert [m["content"] for m in after["messages"]] == [m["content"] for m in before["messages"]]
+        assert after["total_in_session"] == 5
+        fetched = json.loads(handlers.attachments_fetch(SESSION_KEY, str(int(photo))))
+        assert fetched.get("attachments") == [{"type": "media", "path": "/tmp/plan.png"}]
+
+    def test_the_summary_is_not_an_event(self, bridge, seeded_store):
+        events = bridge.EventBridge()
+        events.prime()
+        _compact(seeded_store)
+        events._poll_once(bridge._get_session_db())
+        assert not [e for e in events.poll_events()["events"] if "CONTEXT COMPACTION" in e["content"]]
+
+    def test_a_restarted_client_gets_the_messages_archived_while_it_was_away(self, bridge, seeded_store):
+        seen = bridge._load_session_messages("s1")[0][0]["id"] * bridge._CURSOR_SLOTS
+        _compact(seeded_store)
+        events = bridge.EventBridge()
+        events.prime()
+        assert [e["content"] for e in events.poll_events(seen)["events"]] == ["hi there", "thanks"]
+
+    def test_catching_up_does_not_read_a_chat_without_new_messages(self, bridge, seeded_store, monkeypatch):
+        """A client can have hundreds of long chats, and every page of events would read them all."""
+        from persistence.conversation.messages import NewMessage
+        from persistence.conversation.sessions import NewSession
+
+        seen = bridge._load_session_messages("s1")[0][-1]["id"] * bridge._CURSOR_SLOTS
+        seeded_store.sessions.create(NewSession(session_id="s2", source="telegram", session_key=f"{SESSION_KEY}2",
+                                                chat_id="storage2", chat_type="dm", display_name="Bob"))
+        seeded_store.messages.append("s2", NewMessage(role="user", content="new", timestamp=200.0))
+        events = bridge.EventBridge()
+        events.prime()
+        read, chats = bridge._StoreSessionReader.get_messages, []
+        monkeypatch.setattr(bridge._StoreSessionReader, "get_messages",
+                            lambda self, session_id, **kw: chats.append(session_id) or read(self, session_id, **kw))
+        assert [e["content"] for e in events.poll_events(seen)["events"]] == ["new"]
+        assert chats == ["s2"]
 
     def test_unknown_session_reads_as_empty(self, bridge, seeded_store):
         assert bridge._load_session_messages("no-such-session") == ([], None)

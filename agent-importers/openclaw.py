@@ -338,15 +338,23 @@ def _preview_migration(run_migrator: Callable[[bool], dict], opts: SimpleNamespa
         _error_block(f"Migration preview failed: {e}", debug="OpenClaw migration preview error")
         return False
     summary = preview_report.get("summary", {})
-    count, conflicts = summary.get("migrated", 0), summary.get("conflict", 0)
-    # "Nothing to migrate" means nothing migrated AND nothing blocked by conflicts. With
-    # conflicts, still show the plan and surface the --overwrite guidance instead of bailing.
+    count, conflicts, errors = (
+        summary.get("migrated", 0),
+        summary.get("conflict", 0),
+        summary.get("error", 0),
+    )
+    # "Nothing to migrate" means nothing migrated, no conflicts, and no errors. With
+    # conflicts or errors, still show the plan and surface what went wrong instead of bailing.
     print()
-    if count == 0 and conflicts == 0:
+    if count == 0 and conflicts == 0 and errors == 0:
         print_info("Nothing to migrate from OpenClaw.")
     else:
-        what = (f"{count} item(s) would be imported" if count > 0
-                else f"{conflicts} conflict(s), nothing would be imported")
+        if count > 0:
+            what = f"{count} item(s) would be imported"
+        elif conflicts > 0:
+            what = f"{conflicts} conflict(s), nothing would be imported"
+        else:
+            what = f"{errors} error(s), nothing would be imported"
         print_header(f"Migration Preview — {what}")
         print_info("No changes have been made yet. Review the list below:")
     _print_migration_report(preview_report, dry_run=True, compact_skipped=opts.from_setup)

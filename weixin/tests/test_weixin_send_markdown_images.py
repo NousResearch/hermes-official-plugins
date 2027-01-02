@@ -186,3 +186,36 @@ async def test_send_shields_local_paths_inside_image_urls_while_delivering_separ
     assert delivered_files == [str(standalone_file)]
     assert send_msg.await_count == 1
     assert send_msg.await_args.kwargs["text"] == img_tag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, data, item_type", [
+    ("https://v3.fal.media/files/b/panda", b"\x89PNG\r\n\x1a\n....", weixin.ITEM_IMAGE),
+    ("https://example.com/render.php?file=chart.png", b"RIFF....WEBPVP8 ", weixin.ITEM_IMAGE),
+    ("https://example.com/cat.jpg!thumb", b"\xff\xd8\xff\xe0....", weixin.ITEM_IMAGE),
+    ("https://example.com/chart.png", b"img", weixin.ITEM_IMAGE),
+    ("https://example.com/logo.svg?v=1.png", b"<svg xmlns=''/>", weixin.ITEM_FILE),
+    ("https://example.com/page?file=chart.png", b"<html></html>", weixin.ITEM_FILE),
+    ("https://example.com/cars.csv?preview=a.png", b"BMW,Audi", weixin.ITEM_FILE),
+], ids=["no extension", "script", "thumbnail suffix", "image extension", "svg", "not an image", "text starting with BM"])
+async def test_image_link_arrives_as_a_picture_whatever_the_link_looks_like(monkeypatch, url, data, item_type):
+    adapter = _connected_adapter()
+    sent: list[dict] = []
+
+    async def fake_send_items(_session, **kwargs):
+        sent.extend(kwargs["item_list"])
+        return {"ret": 0, "message_id": 31}
+
+    upload_url = AsyncMock(return_value={"upload_full_url": "https://cdn.example.com/upload"})
+    monkeypatch.setattr("tools.url_safety.is_safe_url", lambda _url: True)
+    monkeypatch.setattr(weixin, "_download_bytes", AsyncMock(return_value=data))
+    monkeypatch.setattr(weixin, "_get_upload_url", upload_url)
+    monkeypatch.setattr(weixin, "_upload_ciphertext", AsyncMock(return_value="encrypted-param"))
+    monkeypatch.setattr(weixin, "_send_items", fake_send_items)
+
+    result = await adapter.send("wxid_user1", f"![]({url})")
+
+    assert result.success is True
+    assert [item["type"] for item in sent] == [item_type]
+    assert upload_url.await_args.kwargs["media_type"] == (
+        weixin.MEDIA_IMAGE if item_type == weixin.ITEM_IMAGE else weixin.MEDIA_FILE)

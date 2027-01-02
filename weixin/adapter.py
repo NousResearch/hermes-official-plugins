@@ -2013,7 +2013,15 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             raise ValueError(f"Blocked unsafe URL (SSRF protection): {url}")
         assert self._send_session is not None
         data = await _download_bytes(self._send_session, url=url, timeout_seconds=30)
-        with tempfile.NamedTemporaryFile(delete=False, suffix=Path(url.split("?", 1)[0]).suffix or ".bin") as handle:
+        suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
+        if suffix.lower() not in _DIRECT_IMAGE_EXTS:
+            # The link does not end like an image (".../render?id=7", ".../cat.jpg!thumb"). _send_file goes by the
+            # extension, so take it from the picture itself, or it arrives as a file nobody can open.
+            image_ext = _inbound_image_format(data)[0]
+            # .jpg is also its answer for unknown bytes, and a text can start with the "BM" of a .bmp.
+            if image_ext not in {".jpg", ".bmp"} or data.startswith(b"\xff\xd8\xff"):
+                suffix = image_ext
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
             handle.write(data)
             return handle.name
 

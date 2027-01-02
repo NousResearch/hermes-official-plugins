@@ -16,6 +16,7 @@ import pytest
 import admission
 import concurrency
 import directsdk
+import directsdk_setup
 import process_tree
 
 PRELUDE = r'''
@@ -120,6 +121,161 @@ def test_a_prompt_file_claude_still_holds_is_deleted_once_it_has_exited(make, ho
     assert not thread.is_alive()
     until(lambda: concurrency._pool.held == held, 15, "slot kept")
     until(lambda: not private_dirs(make.scratch), 3, f"the private prompt stayed on disk after {how}")
+
+
+# Like Claude Code, advertise the session until normal exit. SIGKILL / taskkill skips the atexit handler.
+REGISTER = r'''
+import atexit
+from pathlib import Path
+home = Path(os.environ["HOME"])
+config = Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude"))
+path = config / "sessions" / f"{os.getpid()}.json"
+path.parent.mkdir(parents=True, exist_ok=True)
+row = dict(pid=os.getpid(), entrypoint=os.environ["CLAUDE_CODE_ENTRYPOINT"], cwd=os.getcwd(),
+           startedAt=time.time_ns() // 1_000_000, sessionId=arg("--session-id") if "--session-id" in sys.argv else "probe")
+if sys.platform == "linux":
+    row["procStart"] = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+path.write_text(json.dumps(row))
+atexit.register(path.unlink)
+(home / "registered").touch()
+'''
+
+
+def registered_client(make, answer=False):
+    client = make(REGISTER + ("answer()\n" if answer else "") + "time.sleep(60)\n")
+    # A Windows venv's python.exe is itself a launcher. Here we want the registered child to be the leader.
+    if os.name == "nt":
+        client.command[0] = sys._base_executable
+    return client
+
+
+@pytest.mark.parametrize("how", ["cancel", "drain"])
+def test_a_killed_claude_leaves_only_the_other_sessions(make, tmp_path, monkeypatch, how):
+    monkeypatch.setattr(directsdk, "DRAIN_GRACE_S", .25)
+    client = registered_client(make, answer=how == "drain")
+    config = tmp_path / ".claude"
+    if how == "drain":
+        config = tmp_path / "pool-login"
+        client.env["CLAUDE_CONFIG_DIR"] = str(config)
+    sessions = config / "sessions"
+    sessions.mkdir(parents=True)
+    active = sessions / f"{os.getpid()}.json"
+    other = json.dumps(dict(pid=os.getpid(), entrypoint="hermes-agent", startedAt=time.time_ns() // 1_000_000))
+    active.write_text(other)
+    held = concurrency._pool.held
+    thread, errors = background(client)
+    until((tmp_path / "registered").exists, 20, "Claude never registered")
+    pid = int(make.log.read_text())
+    registration = sessions / f"{pid}.json"
+    if how == "cancel":
+        assert registration.exists() and psutil.pid_exists(pid)
+        client.cancel()
+    thread.join(20)
+    assert not thread.is_alive()
+    assert [str(e) for e in errors] == (["Claude request cancelled"] if how == "cancel" else [])
+    until(lambda: concurrency._pool.held == held, 10, "slot held after forced exit")
+    assert not psutil.pid_exists(pid)
+    assert active.read_text() == other
+    assert not registration.exists()
+
+
+def test_a_launcher_is_not_proof_of_which_descendant_registered(make, tmp_path):
+    client = registered_client(make)
+    launcher = "import subprocess, sys; subprocess.run(sys.argv[1:])"
+    client.command = [client.command[0], "-c", launcher, *client.command]
+    thread, errors = background(client)
+    until((tmp_path / "registered").exists, 20, "Claude never registered")
+    request, = client._requests
+    child = int(make.log.read_text())
+    assert request.process.pid != child
+    path = tmp_path / ".claude" / "sessions" / f"{child}.json"
+    original = path.read_bytes()
+    client.cancel()
+    thread.join(20)
+    assert [str(e) for e in errors] == ["Claude request cancelled"]
+    assert path.read_bytes() == original  # Not the leader's file, even though --session-id matches.
+
+
+def test_a_killed_probe_leaves_no_registration(make, tmp_path):
+    # Picker and usage probes have a private cwd instead of a caller-supplied session id.
+    client = registered_client(make)
+    env = directsdk_setup.apply_traffic_policy(directsdk._with_windows_essentials(dict(client.env)))
+    with pytest.raises(subprocess.TimeoutExpired):
+        directsdk_setup._probe(client.command, input="", env=env, timeout=3, prefix="probe-")
+    assert (tmp_path / "registered").exists()
+    pid = int(make.log.read_text())
+    assert not psutil.pid_exists(pid)
+    assert not (tmp_path / ".claude" / "sessions" / f"{pid}.json").exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"pid": 0}, {"entrypoint": "cli"}, {"startedAt": 1}, {"sessionId": "different"}, {"cwd": ""}, None,
+    pytest.param({"procStart": "0"}, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux process start ticks")),
+    pytest.param({"pidDomain": "other"}, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux PID namespace")),
+])
+def test_cancel_keeps_a_registration_that_is_not_ours(make, tmp_path, change):
+    client = registered_client(make)
+    thread, errors = background(client)
+    until((tmp_path / "registered").exists, 20, "Claude never registered")
+    path = tmp_path / ".claude" / "sessions" / f"{make.log.read_text()}.json"
+    foreign = json.dumps({**json.loads(path.read_text()), **change}) if change else '{"pid":'
+    path.write_text(foreign)
+    client.cancel()
+    thread.join(20)
+    assert [str(e) for e in errors] == ["Claude request cancelled"]
+    assert path.read_text() == foreign
+
+
+@pytest.mark.parametrize("change", [
+    "replace", "rewrite", "mtime",
+    pytest.param("reuse", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX PID liveness check")),
+])
+def test_cleanup_after_wait_requires_the_same_file_and_contents(make, tmp_path, monkeypatch, change):
+    reaped, resume = threading.Event(), threading.Event()
+    wait = subprocess.Popen.wait
+
+    def pause_after_wait(process, *args, **kwargs):
+        code = wait(process, *args, **kwargs)
+        if "--session-id" in process.args:
+            reaped.set()
+            resume.wait(10)
+        return code
+
+    monkeypatch.setattr(subprocess.Popen, "wait", pause_after_wait)
+    client = registered_client(make)
+    thread, errors = background(client)
+    until((tmp_path / "registered").exists, 20, "Claude never registered")
+    path = tmp_path / ".claude" / "sessions" / f"{make.log.read_text()}.json"
+    client.cancel()
+    try:
+        assert reaped.wait(10)
+        assert path.exists(), "signalling alone must not remove a registration"
+        original = path.read_bytes()
+        if change == "reuse":
+            # The PID is live again, but its new owner has not rewritten the file yet.
+            kill = os.kill
+            pid = int(make.log.read_text())
+            monkeypatch.setattr(os, "kill", lambda p, sig: None if (p, sig) == (pid, 0) else kill(p, sig))
+        elif change == "mtime":
+            # A delayed timestamp update on close (e.g. WSL on NTFS) doesn't change the record.
+            before = path.stat()
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        elif change == "rewrite":
+            # A rewrite can keep the same length and timestamp on a coarse filesystem.
+            before = path.stat()
+            updated = original.replace(b"hermes-agent", b"other-client")
+            assert updated != original and len(updated) == len(original)
+            path.write_bytes(updated)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        else:
+            replacement = tmp_path / "new.json"
+            replacement.write_bytes(original)  # Even the same conversation can reuse a PID.
+            replacement.replace(path)
+    finally:
+        resume.set()
+        thread.join(20)
+    assert [str(e) for e in errors] == ["Claude request cancelled"]
+    assert path.exists() == (change != "mtime")
 
 
 def test_folders_left_by_killed_processes_are_swept_after_a_day(make, monkeypatch):

@@ -38,14 +38,14 @@ try:
     from . import cli_facts, extra_usage, plan_history
     from .admission import Admission
     from .model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from .process_tree import kill_process_tree, own_process_group, unreaped
+    from .process_tree import SessionRegistration, kill_process_tree, own_process_group, unreaped, wait_native
 except ImportError:
     import cli_facts
     import extra_usage
     import plan_history
     from admission import Admission
     from model_catalog import MODEL_METADATA, PICKER_ROUTES, inferred_long_context, native_model
-    from process_tree import kill_process_tree, own_process_group, unreaped
+    from process_tree import SessionRegistration, kill_process_tree, own_process_group, unreaped, wait_native
 try:
     from agent.secret_scope import UnscopedSecretError
 except ImportError:  # a core without per-profile secret scopes never raises it
@@ -884,6 +884,16 @@ def _config_dir(env):
     return _env_home(env) / ".claude"
 
 
+def spawn_native(argv, *, env=None, cwd=None, session_id=None, **kwargs):
+    """Keep the selected login and session identity with the child, including across a drain hand-off."""
+    registration = None
+    if cwd and env and env.get("CLAUDE_CODE_ENTRYPOINT") == "hermes-agent":
+        registration = SessionRegistration(_config_dir(env), cwd, session_id)
+    process = subprocess.Popen(argv, env=env, cwd=cwd, **kwargs, **own_process_group())
+    process._directsdk_registration = registration
+    return process
+
+
 def reap_orphaned_refresh_lock(env):
     """Remove the empty ``.oauth_refresh.lock`` a Claude Code that exited mid-refresh left in the child's config dir.
 
@@ -933,7 +943,7 @@ def _reap_probes():
         wait_out_refresh(env, lambda: unreaped(process))  # as _probe does before it kills
         kill_process_tree(process)
         try:
-            process.wait(timeout=5)
+            wait_native(process, timeout=5)
         except subprocess.TimeoutExpired:
             pass
 
@@ -955,9 +965,8 @@ def _probe(argv, *, input, env, timeout, prefix):
             _reaper_registered = True
     process = None
     try:
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   text=True, encoding="utf-8", errors="replace", cwd=scratch.name, env=env,
-                                   **own_process_group())
+        process = spawn_native(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, encoding="utf-8", errors="replace", cwd=scratch.name, env=env)
         with _probes_lock:
             _probes[process] = env
         # Not communicate(): it reaps the leader, and once reaped its group id no longer proves the group is ours,
@@ -989,7 +998,7 @@ def _probe(argv, *, input, env, timeout, prefix):
         if process is not None:
             kill_process_tree(process)
             try:
-                process.wait(timeout=5)
+                wait_native(process, timeout=5)
             except subprocess.TimeoutExpired:
                 pass
             with _probes_lock:

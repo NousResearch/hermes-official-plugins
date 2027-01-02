@@ -203,6 +203,26 @@ def test_routes_list_shows_name_description_and_route_and_sets_the_default(termi
 
 
 @needs_model_picker
+def test_edit_keeps_reasoning_switched_off_with_a_yaml_false(terminal, home):
+    _write(home, {"delegation": {"backends": {"model_map": {"options": [
+        {"name": "fast", "description": "Quick.", "provider": "openrouter", "model": "m1",
+         "reasoning_effort": False}]}}}})
+    terminal.menu(DOWN, ENTER)                 # Model routes
+    terminal.menu(ENTER)                       # routes list -> "fast"
+    terminal.menu(ENTER)                       # route actions -> "Edit"
+    terminal.type("", "Quick lookups.")        # keep the name, new description
+    terminal.menu(DOWN, ENTER)                 # provider -> Anthropic
+    terminal.menu(ENTER)                       # model -> claude-opus-5
+    terminal.menu(QUIT)                        # reasoning: keep the current one
+    terminal.menu(ENTER)                       # speed tier -> "Normal"
+    terminal.menu(QUIT)
+    _run("config")
+    assert "openrouter · m1 · reasoning none" in terminal.shown(1)
+    option, = _config(home)["delegation"]["backends"]["model_map"]["options"]
+    assert option["description"] == "Quick lookups." and option["reasoning_effort"] == "none"
+
+
+@needs_model_picker
 def test_edit_keeps_unedited_keys_and_delete_removes_a_route(terminal, home):
     _write(home, {"delegation": {"backends": {"model_map": {"options": [
         {"name": "fast", "description": "Quick.", "provider": "openrouter", "model": "m1",

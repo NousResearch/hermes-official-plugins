@@ -279,7 +279,7 @@ def _edit_route(existing: Mapping[str, Any], others: list[dict[str, Any]]) -> Op
         keep_always = key in ("fallback_providers", "instructions", "toolsets")
         if key not in route and key not in store.ROUTE_KEYS and (same_endpoint or keep_always):
             route[key] = value
-    _pick_effort(route, _text(existing.get("reasoning_effort")))
+    _pick_effort(route, store.route_effort(existing))
     _pick_tier(route, _text(existing.get("service_tier")))
     _pick_daybreak(route, existing.get("daybreak") is True)
     problems = store.validate_route(route, others)

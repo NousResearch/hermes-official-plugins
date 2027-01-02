@@ -57,6 +57,12 @@ def _text(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+def route_effort(route: Mapping[str, Any]) -> str:
+    """The route's reasoning effort. YAML reads ``false`` and ``off`` as a boolean: thinking off, as in core."""
+    effort = route.get("reasoning_effort")
+    return "none" if effort is False else _text(effort)
+
+
 def routes(section: Mapping[str, Any]) -> list[dict[str, Any]]:
     return _entries(_block(section, "model_map"), "options")
 
@@ -475,8 +481,8 @@ def route_summary(route: Mapping[str, Any]) -> str:
     route = resolved(route)
     where = _text(route.get("provider")) or _text(route.get("base_url"))
     parts = [where, _text(route.get("model"))]
-    if _text(route.get("reasoning_effort")):
-        parts.append(f"reasoning {_text(route.get('reasoning_effort'))}")
+    if route_effort(route):
+        parts.append(f"reasoning {route_effort(route)}")
     if _text(route.get("service_tier")) and _text(route.get("service_tier")) != "normal":
         parts.append(_text(route.get("service_tier")))
     if route.get("daybreak") is True:

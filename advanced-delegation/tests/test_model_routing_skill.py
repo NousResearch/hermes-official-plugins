@@ -365,6 +365,8 @@ def test_fingerprint_covers_tier_and_daybreak_and_strips_url_credentials(rl):
                                        "model": "m", "service_tier": "priority", "daybreak": True}])
     assert route["fingerprint"] == "https://api.example.test/v1:m@inherit+priority+daybreak"
     assert "s3cret" not in json.dumps(route) and "user" not in json.dumps(route)
+    (off,) = rl.parse_options_json([{"name": "y", "provider": "p", "model": "m", "reasoning_effort": False}])
+    assert off["fingerprint"] == "p:m@none"
     (normal,) = rl.parse_options_json([{"name": "y", "provider": "p", "model": "m", "service_tier": "normal"}])
     assert normal["fingerprint"] == "p:m@inherit"
     assert rl.strip_credentials("provider-a") == "provider-a"

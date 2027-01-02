@@ -59,7 +59,7 @@ from typing import Any, Mapping, Optional
 
 from agent.delegation_provider import DelegationProvider
 
-from .store import resolved
+from .store import resolved, route_effort
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +135,8 @@ def configured_options(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]
             continue
         route = {key: entry[key].strip() for key in ROUTE_FIELDS
                  if isinstance(entry.get(key), str) and entry[key].strip()}
+        if route_effort(entry):
+            route["reasoning_effort"] = route_effort(entry)
         if isinstance(entry.get("fallback_providers"), list):
             route["fallback_providers"] = list(entry["fallback_providers"])
         # Standing instructions + a toolset cap (core validates their shape and narrows to the parent's tools). Blank

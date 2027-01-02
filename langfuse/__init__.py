@@ -86,6 +86,9 @@ _MAX_TRACE_STATE = 256
 # like the trace state, guarded by ``_STATE_LOCK``, and keyed per profile (``_profile_attribution_key``).
 _SENDER_BY_TURN: OrderedDict[str, str] = OrderedDict()
 _USER_BY_CHILD_SESSION: OrderedDict[str, str] = OrderedDict()
+# Spans of subagents still running when their parent turn ended (background delegation), by child session:
+# subagent_stop ends them. Bounded, guarded and keyed like the maps above.
+_BACKGROUND_SUBAGENTS: OrderedDict[str, Any] = OrderedDict()
 _LANGFUSE_CLIENT = None
 # Under a multiplexed profile override, one settled client (or _INIT_FAILED) per Hermes home: the
 # keys live in each profile's .env, so a single slot would trace profile B into profile A's project
@@ -632,7 +635,7 @@ def _profile_attribution_key(key: str) -> str:
     return f"{_profile_state_prefix()}{key}"
 
 
-def _remember_locked(mapping: OrderedDict, key: str, value: str) -> None:
+def _remember_locked(mapping: OrderedDict, key: str, value: Any) -> None:
     """Caller holds ``_STATE_LOCK``. Insert or refresh ``key``, dropping the oldest entries over the cap."""
     mapping[key] = value
     mapping.move_to_end(key)
@@ -1162,6 +1165,17 @@ def _end_children(state: TraceState, *, include_subagents: bool = False) -> None
         _end_observation(observation)
 
 
+def _end_background_subagents(prefix: str = "") -> bool:
+    """End the spans of background subagents still running at process exit, for the profile with this key
+    ``prefix`` (every profile by default). True when there were any."""
+    with _STATE_LOCK:
+        keys = [key for key in _BACKGROUND_SUBAGENTS if key.startswith(prefix)]
+        observations = [_BACKGROUND_SUBAGENTS.pop(key) for key in keys]
+    for observation in observations:
+        _end_observation(observation)
+    return bool(observations)
+
+
 def _end_root(state: TraceState, label: str) -> None:
     """End the root span; never raises."""
     with _failsafe(label):
@@ -1180,7 +1194,7 @@ def _finalize_all_traces() -> None:
         with _failsafe(f"atexit finalize for {key}"):  # _end_root never raises
             _end_children(state, include_subagents=True)
             _end_root(state, f"atexit finalize for {key}")
-    if states:
+    if _end_background_subagents() or states:
         # atexit runs with NO profile scope, so it must never build a client (a credential read
         # here raises UnscopedSecretError under multiplex and would skip every flush). Flush only
         # the clients that settled during the run — the launch profile's slot plus one per home.
@@ -1207,6 +1221,8 @@ def _finish_trace(task_key: str, *, output: Any = None) -> None:
         _, marker, turn_id = task_key.rpartition(":turn:")
         if marker:
             _SENDER_BY_TURN.pop(_profile_attribution_key(turn_id), None)
+        for child_session_id, observation in (state.subagents.items() if state is not None else ()):
+            _remember_locked(_BACKGROUND_SUBAGENTS, _profile_attribution_key(child_session_id), observation)
     if state is None:
         return
 
@@ -1593,6 +1609,7 @@ def on_session_finalize(*, session_id: str = "", reason: str = "", **_: Any) -> 
             if should_shutdown:
                 _SHUT_DOWN_CLIENTS.add(client)
         if should_shutdown:
+            _end_background_subagents(profile_prefix)
             with _failsafe("langfuse shutdown"):
                 client.shutdown()
 
@@ -1626,11 +1643,13 @@ def on_subagent_stop(*, parent_turn_id: str = "", child_session_id: Any = None, 
         return
 
     with _STATE_LOCK:
-        _USER_BY_CHILD_SESSION.pop(_profile_attribution_key(str(child_session_id)), None)
-        state = _state_for_turn(parent_turn_id)
-        if state is None:
-            return
-        observation = state.subagents.pop(str(child_session_id), None)
+        child_key = _profile_attribution_key(str(child_session_id))
+        _USER_BY_CHILD_SESSION.pop(child_key, None)
+        # A background child outlives its turn, and parent_turn_id then names whatever turn the parent is on.
+        observation = _BACKGROUND_SUBAGENTS.pop(child_key, None)
+        state = _state_for_turn(parent_turn_id) if observation is None else None
+        if state is not None:
+            observation = state.subagents.pop(str(child_session_id), None)
     if observation is None:
         return
 
